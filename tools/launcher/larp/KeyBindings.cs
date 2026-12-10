@@ -321,7 +321,7 @@ internal sealed class KeyBindings {
                 lines.Add(raw);
             }
         } else {
-            lines.Add("; Written by the Night Drive Launcher. F10 \u2192 Controls edits these in game.");
+            lines.Add("; Written by the Night Drive Launcher. F10 \u2192 Controls edits these in the title.");
             lines.Add("profile = custom");
         }
 

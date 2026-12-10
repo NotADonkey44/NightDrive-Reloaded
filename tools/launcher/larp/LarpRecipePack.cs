@@ -76,7 +76,7 @@ internal static class LarpRecipePack {
         var shaders=new HashSet<ulong>();
         using(var input=new BinaryReader(File.OpenRead(pack))) {
             Header(input,Magic);
-            Require(Exact(input,32).SequenceEqual(TitleId(title)),"This recipe pack is for a different game executable.");
+            Require(Exact(input,32).SequenceEqual(TitleId(title)),"This recipe pack is for a different title executable.");
             foreach(var name in Names) {
                 long size=input.ReadInt64();
                 if(size==0&&name!=Names[0])continue;

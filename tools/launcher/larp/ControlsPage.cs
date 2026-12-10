@@ -215,7 +215,7 @@ internal sealed class ControlsPage {
             presetNote.Text="Layout: Classic PC.";
             presetNote.Foreground=Res("Muted");
         } else if(profile=="modern") {
-            presetNote.Text="Layout: Modern PC \u2014 larp's previous built-in layout. Its bindings are the game's own defaults, so they are not listed here. Editing any binding switches this layout to Custom.";
+            presetNote.Text="Layout: Modern PC \u2014 larp's previous built-in layout. Its bindings are the title's own defaults, so they are not listed here. Editing any binding switches this layout to Custom.";
             presetNote.Foreground=Res("Muted");
         } else {
             presetNote.Text="Layout: Custom.";
@@ -360,7 +360,7 @@ internal sealed class ControlsPage {
             SetFromStored(stored);
             RenderAll();
             if(!File.Exists(file)) {
-                status.Text="No custom bindings yet. Choosing a key writes a new controls.ini for this game folder.";
+                status.Text="No custom bindings yet. Choosing a key writes a new controls.ini for this title folder.";
                 status.Foreground=Res("Muted");
             }
         } catch(Exception e) {

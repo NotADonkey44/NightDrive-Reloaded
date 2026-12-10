@@ -218,7 +218,7 @@ internal sealed class NvidiaShaderHeap {
         try {Check(runtimePath);} catch(Exception ex) {Say("The change ran, but reading it back failed: "+ex.Message,false);return;}
         if(!Checked) {Say("The change ran, but the new value could not be read back.",false);return;}
         if(DefaultHeap) {Say("The change ran, but the driver still reports the default. Close and reopen the launcher to read it again.",false);return;}
-        Say("Now "+CurrentText+". Start the game again to use it.",true);
+        Say("Now "+CurrentText+". Start the title again to use it.",true);
     }
 
     void Render() {

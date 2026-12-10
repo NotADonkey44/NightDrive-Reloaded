@@ -39,7 +39,7 @@ internal static class LarpRuntimeStore {
             try {
                 var files=rows.Select(row=>new KeyValuePair<string,string>(row.Substring(65),row.Substring(0,64))).ToArray();
                 if(files.All(f=>Matches(Path.Combine(target,f.Key),f.Value)))return Path.Combine(target,"larp.exe");
-                if(Directory.Exists(target))throw new IOException("Installed larp runtime failed verification. Close the game and remove this runtime folder to reinstall: "+target);
+                if(Directory.Exists(target))throw new IOException("Installed larp runtime failed verification. Close the title and remove this runtime folder to reinstall: "+target);
                 string payload=Path.Combine(AppDirectory,"runtime");
                 string stage=Directory.CreateDirectory(Path.Combine(root,Guid.NewGuid().ToString("N"))).FullName;
                 try {
