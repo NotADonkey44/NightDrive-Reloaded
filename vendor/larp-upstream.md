@@ -12,7 +12,7 @@ Three layers, in this order:
 2. The unmerged pull requests below, committed over that.
 3. Night Drive's integration patch, 12 files, applied last.
 
-The reproduction point for the current bump is our local merge commit `fde02913`, which is step 1 plus step 2 with every conflict resolved. Step 1 itself merges upstream `main` `e9ff69c1` onto the `v1.3.0` baseline `f2d29fea`. Steps 1–2 live in a scratch clone; the result is committed into `vendor/larp`, so `vendor/larp` itself is the authoritative record.
+Step 1 merges upstream `main` `e9ff69c1` onto the `v1.3.0` baseline `f2d29fea`. Steps 1–2 were done in a scratch clone and the result was committed into `vendor/larp`, so `vendor/larp` itself is the authoritative record of the merge; there is no separately published merge commit to follow.
 
 **The integration patch alone does not reproduce `vendor/larp`.** It carries Night Drive's own integration layer only. The pull-request ports are committed directly into `vendor/larp` and are not in the patch, so comparing "upstream baseline plus patch" against `vendor/larp` will show those ported files as differing. That is expected, not drift. Verify the patch by applying it to the clean merged baseline and checking it applies with no conflict, and verify the ports by the marker checks below.
 
