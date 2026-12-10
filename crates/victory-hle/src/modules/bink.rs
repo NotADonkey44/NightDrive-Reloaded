@@ -1,0 +1,757 @@
+//! Skipping the title's Bink movies (`VICTORY_SKIP_BINK`). The title's own
+//! Bink DLL stays loaded and opens every movie as before, but a movie that is
+//! skipped is put on its last frame before its first one is shown and no
+//! frame of it is decoded, so the title's own end-of-movie check ends it at
+//! once. Off unless asked for: `1` skips the movies that do not loop (logos,
+//! intros), `all` those that loop too (menu backgrounds, which then stay
+//! dark), and `intro` the ones `1` skips that open before the title first
+//! draws its world ([`victory_gpu::world_since`]: a frame of 500 draws or
+//! more), so the start's movies go and a movie shown in the game plays.
+//! `1` froze this title (2026-11-30, RTX 4060 Ti, Ryzen 9 5900X): a movie of
+//! the game (1080x1080, 82 frames) a minute into play was skipped, the title
+//! then called the player about 15 million times a second waiting for it,
+//! and frames stopped 15 s later. With `intro` the start's movie (3840x2160,
+//! 450 frames) is skipped and that one is not.
+//!
+//! Only the exports a player loop calls on an open movie are wrapped; they
+//! all take the movie first and at most three integer or pointer arguments,
+//! so a wrapper passes all four argument registers on unchanged. Opening,
+//! frame buffers, sound and the decoding threads go straight to the DLL,
+//! except that a skipped movie is paused (`BinkPause`, if the title
+//! imports it), which stops its sound. A structure that does not read as
+//! the known movie header (another Bink version) is not skipped.
+//! `BinkCopyToBuffer` and `BinkCopyToBufferRect` take more than four
+//! arguments: they are wrapped with eleven slots ([`Copy`]), and a skipped
+//! movie's frame is not copied.
+//! shortcut: GPU frame paths (`BinkGetFrameBuffersInfo`, textures) are not
+//! wrapped: a skipped movie's planes stay as the DLL left them.
+//! Each movie is looked at once, on the first of these calls for it, when
+//! its looping flag is final (`BinkSetWillLoop` may change it after opening).
+//!
+//! Imports bound by the loader are wrapped ([`SkipMovies`]): those of the
+//! executable and its DLLs at startup (beneath the FidelityFX interposer,
+//! which only looks at its own DLL), and those of DLLs the title loads
+//! later. Bink exports looked up with `GetProcAddress` are wrapped too
+//! (`modules::kernel`), whether the DLL was loaded by the host or mapped as
+//! a title image. They are wrapped even when no movie is skipped, to tell
+//! frame generation that a movie is being shown. Only the first Bink DLL's
+//! export address can be wrapped; a second one is reported and left alone.
+//!
+//! Written by C-GDev (fork PR 613, 75fe122c; the idea from XCL PR #1053,
+//! code written anew for VIctory's loader), as carried in
+//! CuteBooty/victory-8gb; moved under `modules` for this tree.
+
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use victory_loader::{ImportResolver, Provenance, Resolution};
+use victory_pe::ImportSymbol;
+
+/// Which movies are skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Mode {
+    Off,
+    /// Movies that play once.
+    NotLooping,
+    All,
+    /// Movies that play once, opened before the world is drawn.
+    Intro,
+}
+
+fn parse_mode(value: Option<&OsStr>) -> Mode {
+    let Some(value) = value.and_then(OsStr::to_str) else {
+        return Mode::Off;
+    };
+    match value.trim() {
+        "" | "0" => Mode::Off,
+        "1" => Mode::NotLooping,
+        v if v.eq_ignore_ascii_case("all") => Mode::All,
+        v if v.eq_ignore_ascii_case("intro") => Mode::Intro,
+        v => {
+            tracing::warn!(
+                value = v,
+                "VICTORY_SKIP_BINK: expected 1, intro or all; not skipping"
+            );
+            Mode::Off
+        }
+    }
+}
+
+/// The start of the player's movie structure (`HBINK` points at it).
+#[repr(C)]
+#[allow(dead_code)] // the layout; not every field is read
+struct Movie {
+    width: u32,
+    height: u32,
+    frames: u32,
+    /// The frame shown now, from 1.
+    frame_num: u32,
+    last_frame_num: u32,
+    frame_rate: u32,
+    frame_rate_div: u32,
+    read_error: u32,
+    open_flags: u32,
+}
+const _: () = assert!(std::mem::offset_of!(Movie, open_flags) == 0x20);
+
+/// `open_flags`: the movie starts over after its last frame.
+const WILL_LOOP: u32 = 0x80;
+
+/// The wrapped exports, in the order of [`WRAPPERS`].
+const NAMES: [&str; 12] = [
+    "BinkClose",
+    "BinkWait",
+    "BinkShouldSkip",
+    "BinkDoFrame",
+    "BinkDoFrameAsync",
+    "BinkDoFrameAsyncMulti",
+    "BinkDoFrameAsyncWait",
+    "BinkNextFrame",
+    "BinkGoto",
+    "BinkPause",
+    "BinkCopyToBuffer",
+    "BinkCopyToBufferRect",
+];
+const CLOSE: usize = 0;
+/// `BinkPause(movie, pause)`: a skipped movie is paused, so its sound stops.
+const PAUSE: usize = 9;
+
+type Export = extern "system" fn(*mut Movie, usize, usize, usize) -> usize;
+
+const WRAPPERS: [Export; 10] = [
+    close,
+    wait,
+    should_skip,
+    do_frame,
+    do_frame_async,
+    do_frame_async_multi,
+    do_frame_async_wait,
+    next_frame,
+    goto,
+    pause,
+];
+/// The copies of a frame to the title's memory, wrapped with eleven
+/// argument slots ([`Copy`]).
+const COPIES: [Copy; 2] = [copy_to_buffer, copy_to_buffer_rect];
+
+/// The DLL's own address of each wrapped export (0 until bound).
+static ORIGINALS: [AtomicUsize; 12] = [const { AtomicUsize::new(0) }; 12];
+/// The [`Mode`] the wrappers were bound with.
+static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
+/// Open movies seen so far, and whether each is skipped.
+static MOVIES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+
+/// The address an import of `dll!name` found at `address` is bound to: a
+/// wrapper for a wrapped Bink export (whether or not movies are skipped).
+pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
+    static FROM_ENV: OnceLock<Mode> = OnceLock::new();
+    let mode = *FROM_ENV.get_or_init(|| {
+        let mode = parse_mode(std::env::var_os("VICTORY_SKIP_BINK").as_deref());
+        if mode != Mode::Off {
+            tracing::info!(?mode, "Bink movies are skipped");
+        }
+        mode
+    });
+    wrap_with(mode, dll, name, address)
+}
+
+fn wrap_with(mode: Mode, dll: &str, name: &str, address: usize) -> usize {
+    let is_bink = dll
+        .get(..4)
+        .is_some_and(|start| start.eq_ignore_ascii_case("bink"));
+    if !is_bink || address == 0 {
+        return address;
+    }
+    if name == "BinkRegisterFrameBuffers" {
+        if REGISTER.compare_exchange(0, address, Ordering::AcqRel, Ordering::Acquire).is_err_and(|bound| bound != address) {
+            return address;
+        }
+        return register_frame_buffers as *const () as usize;
+    }
+    let Some(i) = NAMES.iter().position(|&n| n == name) else {
+        return address;
+    };
+    // One Bink DLL: the wrappers call the first one's exports.
+    let first = ORIGINALS[i].compare_exchange(0, address, Ordering::AcqRel, Ordering::Acquire);
+    if first.is_err_and(|bound| bound != address) {
+        tracing::warn!(dll, name, "a second Bink DLL: its movies are not skipped");
+        return address;
+    }
+    MODE.store(mode as u8, Ordering::Relaxed);
+    match WRAPPERS.get(i) {
+        Some(&w) => w as usize,
+        None => COPIES[i - WRAPPERS.len()] as usize,
+    }
+}
+
+/// Calls the DLL's own export `i`.
+fn forward(i: usize, movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    let address = ORIGINALS[i].load(Ordering::Acquire);
+    // SAFETY: only a wrapper calls this, and a wrapper is only bound once
+    // its original is stored; every wrapped export has this shape (see the
+    // module comment).
+    let original: Export = unsafe { std::mem::transmute::<usize, Export>(address) };
+    original(movie, a, b, c)
+}
+
+/// The DLL's own `BinkRegisterFrameBuffers` (0 until bound).
+static REGISTER: AtomicUsize = AtomicUsize::new(0);
+/// Each movie's frame planes in the title's memory, as registered: start,
+/// bytes (marked generously: a plane's pitch times the tallest plane).
+static PLANES: Mutex<Option<HashMap<usize, Vec<(usize, usize)>>>> = Mutex::new(None);
+
+/// `BinkRegisterFrameBuffers(movie, buffers)`: the planes are read from the
+/// title's `BINKFRAMEBUFFERS` (its six header words, then frame sets of
+/// planes of a buffer pointer, an `Allocate` word and a pitch), then the DLL
+/// is called. Read defensively, as the layout is a Bink version's: a plane is
+/// a pointer at an 8-byte place with a plausible pitch after it. Marking too
+/// much costs a refresh; marking too little, a stale picture.
+extern "system" fn register_frame_buffers(movie: *mut Movie, buffers: usize, b: usize, c: usize) -> usize {
+    if !movie.is_null() && buffers != 0 {
+        // Read through the kernel: a span past the structure's end (a
+        // version with fewer planes) reads as zeros instead of faulting.
+        let mut bytes = vec![0u8; 24 + 4 * 5 * 24];
+        let mut got = 0usize;
+        // SAFETY: our own process; `bytes` takes what is read.
+        unsafe {
+            windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                buffers as *const _,
+                bytes.as_mut_ptr().cast(),
+                bytes.len(),
+                &mut got,
+            )
+        };
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap_or_default());
+        let (total, height) = (word(0), word(8).max(word(16)) as usize);
+        let mut planes = Vec::new();
+        if got >= 24 && (1..=4).contains(&total) && (1..=16_384).contains(&height) {
+            let span = (24 + total as usize * 5 * 24).min(got);
+            let mut at = 24;
+            while at + 16 <= span {
+                // A plane is the buffer's pointer, then its `Allocate` word
+                // and its pitch (read from the game's own registrations,
+                // 2026-12-01: five planes a frame set, 16 bytes each).
+                let pointer = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or_default()) as usize;
+                let pitch = word(at + 12) as usize;
+                if pointer > 0x10000 && pointer < 1 << 40 && (16..=65_536).contains(&pitch) {
+                    planes.push((pointer, pitch * height));
+                }
+                at += 8;
+            }
+            planes.sort_unstable();
+            planes.dedup();
+        }
+        let exact = exact_planes(&bytes[..got.min(bytes.len())]);
+        // (The layout is a Bink version's: the first registrations are
+        // shown whole, to read it from.)
+        static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let words: Vec<String> = if SHOWN.fetch_add(1, Ordering::Relaxed) < 4 {
+            bytes[..got.min(bytes.len())].chunks(8).map(|c| format!("{:016x}", u64::from_le_bytes(c.try_into().unwrap_or_default()))).collect()
+        } else {
+            Vec::new()
+        };
+        tracing::info!(
+            movie = format_args!("{:#x}", movie as usize),
+            total,
+            height,
+            planes = planes.len(),
+            bytes = %words.join(" "),
+            "Bink frame buffers registered"
+        );
+        PLANES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(movie as usize, planes);
+        // With the pages at home on the card, the card reads them from the
+        // PC's memory where the decoder writes them (`VICTORY_BINK_FROM_RAM`).
+        victory_gpu::bink_planes_registered(movie as usize, &exact);
+    }
+    let address = REGISTER.load(Ordering::Acquire);
+    // SAFETY: bound only once its original is stored; two arguments, passed
+    // on in the first registers as the other wrappers do.
+    let original: Export = unsafe { std::mem::transmute::<usize, Export>(address) };
+    original(movie, buffers, b, c)
+}
+
+/// The planes of a `BINKFRAMEBUFFERS` as read (`bytes`), each the size it
+/// is: its pitch times its own plane's height (Y and alpha the first height,
+/// the two colour planes the second), for the planes the card reads from the
+/// PC's memory. The layout, read from the game's registrations
+/// (2026-12-01/03): six header words (frame sets, the Y and alpha planes'
+/// width and height, the colour planes' width and height, the frame set
+/// shown), then frame sets of five planes (Y, cR, cB, alpha, and one more),
+/// each a pointer, an `Allocate` word and a pitch.
+fn exact_planes(bytes: &[u8]) -> Vec<(usize, usize)> {
+    let word = |at: usize| bytes.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or_default()) as usize);
+    let (total, ya, crcb) = (word(0), word(8), word(16));
+    if !(1..=4).contains(&total) || !(1..=16_384).contains(&ya) || !(1..=16_384).contains(&crcb) {
+        return Vec::new();
+    }
+    let mut planes = Vec::new();
+    for set in 0..total {
+        for k in 0..5 {
+            let at = 24 + set * 80 + k * 16;
+            let Some(pointer) = bytes.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default()) as usize) else {
+                continue;
+            };
+            let pitch = word(at + 12);
+            let height = if k == 1 || k == 2 { crcb } else { ya };
+            if pointer > 0x10000 && pointer < 1 << 40 && (16..=65_536).contains(&pitch) {
+                planes.push((pointer, pitch * height));
+            }
+        }
+    }
+    planes.sort_unstable();
+    planes.dedup();
+    planes
+}
+
+/// A frame of `movie` was decoded into its planes: they are written. A plane
+/// the card reads from the PC's memory (`VICTORY_BINK_FROM_RAM`) is not told
+/// (nothing to copy): only its count of frames goes up.
+fn frame_decoded(movie: *mut Movie) {
+    let planes = PLANES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|p| p.get(&(movie as usize)).cloned());
+    for (at, len) in planes.unwrap_or_default() {
+        if !victory_gpu::bink_plane_decoded(movie as usize, at, len) {
+            victory_gpu::bink_frame_written(at, len);
+        }
+    }
+}
+
+fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, bool>>> {
+    MOVIES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the start of a movie structure reads as `Movie` does: a size a
+/// movie has, a frame count and a frame rate. Another Bink version's header
+/// would not, and is then not written to.
+fn plausible(m: &Movie) -> bool {
+    (1..=16_384).contains(&m.width)
+        && (1..=16_384).contains(&m.height)
+        && (1..=10_000_000).contains(&m.frames)
+        && m.frame_rate > 0
+        && m.frame_rate_div > 0
+}
+
+/// Whether a movie first seen now is skipped, by the [`Mode`] (as a `u8`),
+/// its looping flag, and whether the title has drawn its world yet.
+fn decide(mode: u8, looping: bool, world: bool) -> bool {
+    match mode {
+        m if m == Mode::NotLooping as u8 => !looping,
+        m if m == Mode::All as u8 => true,
+        m if m == Mode::Intro as u8 => !looping && !world,
+        _ => false,
+    }
+}
+
+/// Whether `movie` is skipped, deciding it the first time; a skipped movie
+/// is (kept) on its last frame, and paused when first skipped (its sound
+/// comes from the DLL's own thread, which frame skipping does not stop).
+fn skipped(movie: *mut Movie) -> bool {
+    if movie.is_null() {
+        return false;
+    }
+    let mode = MODE.load(Ordering::Relaxed);
+    let mut first = false;
+    let skip = {
+        let mut movies = movies();
+        let movies = movies.get_or_insert_with(HashMap::new);
+        *movies.entry(movie as usize).or_insert_with(|| {
+            // SAFETY: the title passes the handle the DLL opened; it points at
+            // the movie structure, which starts with `Movie`.
+            let m = unsafe { &*movie };
+            let looping = m.open_flags & WILL_LOOP != 0;
+            // The movie is on screen from the first player call until BinkClose,
+            // including skipped movies held on their last frame and long gaps
+            // between wrapped calls. Keep frame generation off for all of it.
+            victory_gpu::streamline::bink_movie_opened();
+            if !plausible(m) {
+                tracing::warn!(
+                    width = m.width,
+                    height = m.height,
+                    frames = m.frames,
+                    "a Bink movie whose structure is not the one known here (another Bink version?): not skipped"
+                );
+                return false;
+            }
+            let skip = decide(mode, looping, victory_gpu::world_since().is_some());
+            tracing::info!(width = m.width, height = m.height, frames = m.frames, looping, skip, "Bink movie");
+            first = skip;
+            skip
+        })
+    };
+    if first && ORIGINALS[PAUSE].load(Ordering::Acquire) != 0 {
+        // Not under our lock: the DLL may call back into the player.
+        forward(PAUSE, movie, 1, 0, 0);
+    }
+    if skip {
+        // SAFETY: as above; the title reads these fields, the DLL does not
+        // run for this movie any more (except to close it).
+        unsafe {
+            let frames = (*movie).frames;
+            (*movie).frame_num = frames;
+            (*movie).last_frame_num = frames;
+        }
+        // A skipped movie is held on its last frame. The wrapper returns
+        // before the normal Bink sign below, so without this the frame
+        // generation gate's bounded idle lease would expire while the last
+        // frame (and its letterbox borders) is still on screen.
+        victory_gpu::streamline::note_bink_movie();
+    }
+    skip
+}
+
+extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    if movies()
+        .as_mut()
+        .is_some_and(|movies| movies.remove(&(movie as usize)).is_some())
+    {
+        victory_gpu::streamline::bink_movie_closed();
+    }
+    // Its planes: no frame is decoded into them any more.
+    if let Some(planes) = PLANES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        planes.remove(&(movie as usize));
+    }
+    victory_gpu::bink_planes_closed(movie as usize);
+    forward(CLOSE, movie, a, b, c)
+}
+
+/// Generates the wrapper of export `$i` (in [`NAMES`]): it answers
+/// `$skipped` for a skipped movie and calls the DLL for any other.
+macro_rules! wrapper {
+    ($name:ident, $i:literal, $skipped:expr) => {
+        extern "system" fn $name(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+            if skipped(movie) {
+                return $skipped;
+            }
+            // A movie frame is being shown or worked on: hold frame
+            // generation off, even with VICTORY_SKIP_BINK=0.
+            victory_gpu::streamline::note_bink_movie();
+            forward($i, movie, a, b, c)
+        }
+    };
+}
+
+/// [`wrapper`] of an export after which a frame is decoded into the planes
+/// (when `$done` says so of its result): they are reported written.
+macro_rules! decoding_wrapper {
+    ($name:ident, $i:literal, $skipped:expr, $done:expr) => {
+        extern "system" fn $name(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+            if skipped(movie) {
+                return $skipped;
+            }
+            victory_gpu::streamline::note_bink_movie();
+            let got = forward($i, movie, a, b, c);
+            if ($done)(got) {
+                frame_decoded(movie);
+            }
+            got
+        }
+    };
+}
+
+// No waiting for the frame's time; nothing to skip; decoding done at once
+// (a started asynchronous decode is reported started and finished); no
+// advancing or seeking off the last frame.
+wrapper!(wait, 1, 0);
+wrapper!(should_skip, 2, 0);
+decoding_wrapper!(do_frame, 3, 0, |_| true);
+wrapper!(do_frame_async, 4, 1);
+wrapper!(do_frame_async_multi, 5, 1);
+decoding_wrapper!(do_frame_async_wait, 6, 1, |done| done != 0);
+wrapper!(next_frame, 7, 0);
+wrapper!(goto, 8, 0);
+
+/// `BinkCopyToBuffer(movie, dest, pitch, height, x, y, flags)` and
+/// `BinkCopyToBufferRect(movie, dest, pitch, height, x, y, src x, src y,
+/// width, height, flags)`, taken with eleven argument slots: the longest,
+/// so either goes through whole. A callee reads only the arguments it has
+/// and the caller frees the stack (the x64 convention), so slots beyond a
+/// call's are never a problem.
+type Copy = extern "system" fn(*mut Movie, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
+
+/// A frame of a skipped movie is never decoded: none is copied to the
+/// title's memory (which keeps what it held, not the frame buffers' leftovers),
+/// and the copy says it went well.
+macro_rules! copy_wrapper {
+    ($name:ident, $i:literal) => {
+        #[allow(clippy::too_many_arguments)]
+        extern "system" fn $name(
+            movie: *mut Movie,
+            a: usize,
+            b: usize,
+            c: usize,
+            d: usize,
+            e: usize,
+            f: usize,
+            g: usize,
+            h: usize,
+            i: usize,
+            j: usize,
+        ) -> usize {
+            if skipped(movie) {
+                return 0;
+            }
+            let address = ORIGINALS[$i].load(Ordering::Acquire);
+            // SAFETY: bound once its original is stored; see `Copy`.
+            let original: Copy = unsafe { std::mem::transmute::<usize, Copy>(address) };
+            original(movie, a, b, c, d, e, f, g, h, i, j)
+        }
+    };
+}
+copy_wrapper!(copy_to_buffer, 10);
+copy_wrapper!(copy_to_buffer_rect, 11);
+
+/// `BinkPause(movie, pause)`: a skipped movie stays paused (the title may
+/// resume it when its first frame would show); others go to the DLL.
+extern "system" fn pause(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    if skipped(movie) {
+        return forward(PAUSE, movie, 1, b, c);
+    }
+    forward(PAUSE, movie, a, b, c)
+}
+
+/// Resolves through `inner`, binding the title's Bink exports to the
+/// wrappers above when `VICTORY_SKIP_BINK` asks for it.
+pub struct SkipMovies<'a> {
+    pub inner: &'a dyn ImportResolver,
+}
+
+impl ImportResolver for SkipMovies<'_> {
+    fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+        match (self.inner.resolve(dll, symbol), symbol) {
+            (
+                Resolution::Found {
+                    address,
+                    provenance: Provenance::Title,
+                },
+                ImportSymbol::Name { name, .. },
+            ) => Resolution::Found {
+                address: wrap(dll, name, address),
+                provenance: Provenance::Title,
+            },
+            (found, _) => found,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_values() {
+        let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
+        assert_eq!(parse_mode(None), Mode::Off);
+        assert_eq!(mode(""), Mode::Off);
+        assert_eq!(mode("0"), Mode::Off);
+        assert_eq!(mode("1"), Mode::NotLooping);
+        assert_eq!(mode("all"), Mode::All);
+        assert_eq!(mode(" ALL "), Mode::All);
+        assert_eq!(mode("intro"), Mode::Intro);
+        assert_eq!(mode(" Intro "), Mode::Intro);
+        assert_eq!(mode("yes"), Mode::Off);
+    }
+
+    #[test]
+    fn intro_skips_only_what_plays_once_before_the_world() {
+        let intro = Mode::Intro as u8;
+        assert!(decide(intro, false, false));
+        assert!(!decide(intro, false, true));
+        assert!(!decide(intro, true, false));
+        assert!(!decide(intro, true, true));
+        // The other modes do not look at the world.
+        assert!(decide(Mode::NotLooping as u8, false, true));
+        assert!(!decide(Mode::NotLooping as u8, true, false));
+        assert!(decide(Mode::All as u8, true, true));
+        assert!(!decide(Mode::Off as u8, false, false));
+    }
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    static CLOSED: AtomicUsize = AtomicUsize::new(0);
+
+    extern "system" fn dll_wait(_: *mut Movie, _: usize, _: usize, _: usize) -> usize {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        7
+    }
+    extern "system" fn dll_next(movie: *mut Movie, _: usize, _: usize, _: usize) -> usize {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: the test's own movie.
+        unsafe { (*movie).frame_num += 1 };
+        0
+    }
+    extern "system" fn dll_close(_: *mut Movie, _: usize, _: usize, _: usize) -> usize {
+        CLOSED.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    fn movie(frames: u32, open_flags: u32) -> Box<Movie> {
+        Box::new(Movie {
+            width: 1920,
+            height: 1080,
+            frames,
+            frame_num: 1,
+            last_frame_num: 0,
+            frame_rate: 30,
+            frame_rate_div: 1,
+            read_error: 0,
+            open_flags,
+        })
+    }
+
+    // The wrappers' state is global, so all of it in one test.
+    #[test]
+    fn skips_movies_and_passes_the_rest_through() {
+        let bind = |mode, dll: &str, name: &str, f: Export| -> Export {
+            let address = wrap_with(mode, dll, name, f as usize);
+            // SAFETY: either `f` or a wrapper of the same type.
+            unsafe { std::mem::transmute::<usize, Export>(address) }
+        };
+        let dll = "Bink2Scarlett.dll";
+        // Other DLLs and exports that are not wrapped stay as they are.
+        assert_eq!(wrap_with(Mode::Off, "game.dll", "BinkWait", 0x1000), 0x1000);
+        assert_eq!(wrap_with(Mode::Off, dll, "BinkGetRects", 0x1000), 0x1000);
+        assert_eq!(wrap_with(Mode::Off, dll, "BinkWait", 0), 0);
+
+        // Bink exports are wrapped even when movies are not skipped.
+        let wait = bind(Mode::Off, dll, "BinkWait", dll_wait);
+        let next = bind(Mode::NotLooping, dll, "BinkNextFrame", dll_next);
+        let close = bind(Mode::NotLooping, dll, "BinkClose", dll_close);
+        let do_async = bind(Mode::NotLooping, dll, "BinkDoFrameAsyncMulti", dll_wait);
+        // The same wrapper now serves the not-skipping mode.
+        bind(Mode::NotLooping, dll, "BinkWait", dll_wait);
+        assert_ne!(wait as usize, dll_wait as *const () as usize);
+        // A second Bink DLL keeps its own exports.
+        assert_eq!(
+            wrap_with(Mode::NotLooping, "bink2other.dll", "BinkWait", 0x2000),
+            0x2000
+        );
+
+        // A movie that plays once is on its last frame at its first wait,
+        // and stays there; the DLL is not called until it is closed.
+        let mut intro = movie(300, 0);
+        let intro_ptr: *mut Movie = &mut *intro;
+        assert_eq!(wait(intro_ptr, 0, 0, 0), 0);
+        assert_eq!((intro.frame_num, intro.last_frame_num), (300, 300));
+        assert_eq!(do_async(intro_ptr, 0, 0, 0), 1);
+        assert_eq!(next(intro_ptr, 0, 0, 0), 0);
+        assert_eq!(intro.frame_num, 300);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+
+        // A looping one plays.
+        let mut menu = movie(120, WILL_LOOP);
+        let menu_ptr: *mut Movie = &mut *menu;
+        assert_eq!(wait(menu_ptr, 0, 0, 0), 7);
+        next(menu_ptr, 0, 0, 0);
+        assert_eq!(menu.frame_num, 2);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+
+        close(intro_ptr, 0, 0, 0);
+        close(menu_ptr, 0, 0, 0);
+        assert_eq!(CLOSED.load(Ordering::Relaxed), 2);
+        assert!(movies().as_ref().unwrap().is_empty());
+
+        // With `all`, looping movies are skipped too (decided per movie,
+        // when it is first seen).
+        bind(Mode::All, dll, "BinkWait", dll_wait);
+        let mut menu = movie(120, WILL_LOOP);
+        let menu_ptr: *mut Movie = &mut *menu;
+        assert_eq!(wait(menu_ptr, 0, 0, 0), 0);
+        assert_eq!(menu.frame_num, 120);
+        close(menu_ptr, 0, 0, 0);
+        // A null handle (a failed open) goes to the DLL.
+        assert_eq!(wait(std::ptr::null_mut(), 0, 0, 0), 7);
+
+        // With BinkPause bound, a skipped movie is paused when first seen,
+        // and stays paused when the title resumes it.
+        let pause = bind(Mode::All, dll, "BinkPause", dll_pause);
+        let mut logo = movie(90, 0);
+        let logo_ptr: *mut Movie = &mut *logo;
+        assert_eq!(wait(logo_ptr, 0, 0, 0), 0);
+        assert_eq!((PAUSES.load(Ordering::Relaxed), PAUSED.load(Ordering::Relaxed)), (1, 1));
+        pause(logo_ptr, 0, 0, 0);
+        assert_eq!((PAUSES.load(Ordering::Relaxed), PAUSED.load(Ordering::Relaxed)), (2, 1));
+        close(logo_ptr, 0, 0, 0);
+
+        // A structure that does not read as a movie is not written to.
+        let mut odd = movie(90, 0);
+        odd.width = 0;
+        let odd_ptr: *mut Movie = &mut *odd;
+        assert_eq!(wait(odd_ptr, 0, 0, 0), 7);
+        assert_eq!(odd.frame_num, 1);
+        assert_eq!(PAUSES.load(Ordering::Relaxed), 2);
+        close(odd_ptr, 0, 0, 0);
+
+        // Copies: a skipped movie's frame is not copied; another movie's
+        // copy gets all eleven argument slots.
+        let address = wrap_with(Mode::NotLooping, dll, "BinkCopyToBufferRect", dll_copy as *const () as usize);
+        // SAFETY: the wrapper has `Copy`'s shape.
+        let copy = unsafe { std::mem::transmute::<usize, Copy>(address) };
+        let mut intro = movie(300, 0);
+        assert_eq!(copy(&mut *intro, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10), 0);
+        assert_eq!(COPIED.load(Ordering::Relaxed), 0);
+        let mut menu = movie(120, WILL_LOOP);
+        assert_eq!(copy(&mut *menu, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10), 55);
+        assert_eq!(COPIED.load(Ordering::Relaxed), 1);
+        close(&mut *intro, 0, 0, 0);
+        close(&mut *menu, 0, 0, 0);
+    }
+
+    /// The planes of a registration as the card reads them from the PC's
+    /// memory: each at its own height, the colour planes at theirs, every
+    /// frame set, the empty ones left out.
+    #[test]
+    fn exact_planes_take_each_plane_at_its_height() {
+        let mut bytes = vec![0u8; 24 + 4 * 5 * 24];
+        let put = |bytes: &mut Vec<u8>, at: usize, v: u32| bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        // Two frame sets; Y and alpha 1280 rows, the colour planes 640.
+        for (at, v) in [(0, 2), (4, 0x2e0), (8, 1280), (12, 0x170), (16, 640)] {
+            put(&mut bytes, at, v);
+        }
+        let plane = |bytes: &mut Vec<u8>, set: usize, k: usize, pointer: u64, pitch: u32| {
+            let at = 24 + set * 80 + k * 16;
+            bytes[at..at + 8].copy_from_slice(&pointer.to_le_bytes());
+            bytes[at + 8..at + 12].copy_from_slice(&1u32.to_le_bytes());
+            bytes[at + 12..at + 16].copy_from_slice(&pitch.to_le_bytes());
+        };
+        plane(&mut bytes, 0, 0, 0x2_4ce0_0000, 0x300);
+        plane(&mut bytes, 0, 1, 0x2_8ea0_0000, 0x200);
+        plane(&mut bytes, 0, 2, 0x1_24d8_0000, 0x200);
+        plane(&mut bytes, 1, 0, 0x2_d4f0_0000, 0x300);
+        assert_eq!(
+            exact_planes(&bytes),
+            vec![(0x1_24d8_0000, 0x200 * 640), (0x2_4ce0_0000, 0x300 * 1280), (0x2_8ea0_0000, 0x200 * 640), (0x2_d4f0_0000, 0x300 * 1280)]
+        );
+        // Not a registration this layout knows: nothing.
+        put(&mut bytes, 0, 9);
+        assert!(exact_planes(&bytes).is_empty());
+    }
+
+    static COPIED: AtomicUsize = AtomicUsize::new(0);
+    #[allow(clippy::too_many_arguments)]
+    extern "system" fn dll_copy(
+        _: *mut Movie,
+        a: usize,
+        b: usize,
+        c: usize,
+        d: usize,
+        e: usize,
+        f: usize,
+        g: usize,
+        h: usize,
+        i: usize,
+        j: usize,
+    ) -> usize {
+        COPIED.fetch_add(1, Ordering::Relaxed);
+        a + b + c + d + e + f + g + h + i + j
+    }
+
+    static PAUSES: AtomicUsize = AtomicUsize::new(0);
+    static PAUSED: AtomicUsize = AtomicUsize::new(9);
+    extern "system" fn dll_pause(_: *mut Movie, pause: usize, _: usize, _: usize) -> usize {
+        PAUSES.fetch_add(1, Ordering::Relaxed);
+        PAUSED.store(pause, Ordering::Relaxed);
+        0
+    }
+}

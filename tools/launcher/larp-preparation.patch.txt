@@ -1,0 +1,513 @@
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+index 577c269..b5c00e3 100644
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -213,6 +213,11 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
+ }
+ 
+ fn main() -> Result<()> {
++    let args: Vec<_> = std::env::args_os().collect();
++    if args.get(1).is_some_and(|arg| arg == "nightdrive-resolve-recipes") {
++        anyhow::ensure!(args.len() == 5, "expected game folder, shader references and output file");
++        return shader::nightdrive_resolve(args[2].as_os_str().as_ref(), args[3].as_os_str().as_ref(), args[4].as_os_str().as_ref());
++    }
+     agility::choose();
+     larp_core::logging::init();
+     larp_tracy::thread_name("larp-main");
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index af90f50..a9ce9af 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -45,6 +45,7 @@ pub fn run(
+     ));
+     let images = cfg.cache_subdir("images")?;
+     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
++    let _ = larp_hle::modules::d3d12x::NIGHTDRIVE_SCAN.set(crate::shader::nightdrive_scan);
+     // Our replacement shaders, before the title starts.
+     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+     // DirectStorage's decoded results, beside the translations.
+diff --git a/apps/larp/src/shader.rs b/apps/larp/src/shader.rs
+index b705703..7ea29fe 100644
+--- a/apps/larp/src/shader.rs
++++ b/apps/larp/src/shader.rs
+@@ -12,6 +12,82 @@ use larp_shader::{Container, DxilProgram, FourCC, HwStage, ShaderError, native_p
+ /// Files above this size are skipped (read whole into memory for now).
+ pub(crate) const MAX_FILE: u64 = 2 << 30;
+ 
++/// Recover shader inputs locally, without starting the title or a graphics device.
++pub(crate) fn nightdrive_resolve(root: &std::path::Path, refs: &std::path::Path, output: &std::path::Path) -> Result<()> {
++    use std::collections::{HashMap, HashSet};
++    use std::io::{BufWriter, Write};
++    anyhow::ensure!(root.is_dir(), "game source is not a folder");
++    let mut missing: HashSet<u64> = std::fs::read_to_string(refs)?.lines()
++        .map(|line| u64::from_str_radix(line, 16)).collect::<std::result::Result<_, _>>()?;
++    anyhow::ensure!(!missing.is_empty(), "no shader references");
++    let mut found = HashMap::new();
++    let mut out = BufWriter::new(std::fs::OpenOptions::new().write(true).create_new(true).open(output)?);
++    out.write_all(b"VICPSHD1")?;
++    for entry in walkdir::WalkDir::new(root).into_iter().filter_map(std::result::Result::ok) {
++        if !entry.file_type().is_file() || entry.metadata().map_or(true, |m| m.len() > MAX_FILE) { continue; }
++        let Ok(data) = std::fs::read(entry.path()) else { continue };
++        for source in sources(&data) {
++            let Some(bytes) = source.bytes() else { continue };
++            let digest = blake3::hash(&bytes);
++            let key = u64::from_be_bytes(digest.as_bytes()[..8].try_into()?);
++            if let Some(prior) = found.get(&key) {
++                anyhow::ensure!(*prior == digest, "ambiguous shader reference {key:016x}");
++            } else if missing.remove(&key) {
++                found.insert(key, digest);
++                out.write_all(&u32::try_from(bytes.len())?.to_le_bytes())?;
++                out.write_all(&bytes)?;
++            }
++        }
++    }
++    anyhow::ensure!(missing.is_empty(), "{} shader references were not found in this installation", missing.len());
++    out.flush()?;
++    println!("Resolved {} local shader inputs", found.len());
++    Ok(())
++}
++
++pub(crate) fn nightdrive_scan(root: &std::path::Path) -> Result<()> {
++    use larp_hle::modules::d3d12x::nightdrive_cache_shader;
++    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
++    anyhow::ensure!(root.is_dir(), "shader source is not a folder");
++    let mut seen = std::collections::HashSet::new();
++    let mut total = 0;
++    let mut unsupported = 0;
++    let mut unreadable = 0;
++    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
++    for entry in walkdir::WalkDir::new(root) {
++        let Ok(entry) = entry else { unreadable += 1; continue };
++        if !entry.file_type().is_file() { continue; }
++        let Ok(meta) = entry.metadata() else { unreadable += 1; continue };
++        if meta.len() > MAX_FILE { continue; }
++        let Ok(data) = std::fs::read(entry.path()) else { unreadable += 1; continue };
++        let inputs = sources(&data);
++        let jobs: Vec<_> = inputs.iter().filter_map(|s| s.bytes())
++            .filter(|bytes| seen.insert(blake3::hash(bytes))).collect();
++        if jobs.is_empty() { continue; }
++        let prepared = AtomicUsize::new(0);
++        let failed = AtomicUsize::new(0);
++        std::thread::scope(|scope| {
++            for offset in 0..threads.min(jobs.len()) {
++                let (jobs, prepared, failed) = (&jobs, &prepared, &failed);
++                scope.spawn(move || {
++                    for bytes in jobs.iter().skip(offset).step_by(threads) {
++                        match nightdrive_cache_shader(bytes) {
++                            Some(true) => { prepared.fetch_add(1, Relaxed); }
++                            Some(false) => { failed.fetch_add(1, Relaxed); }
++                            None => {},
++                        }
++                    }
++                });
++            }
++        });
++        total += prepared.load(Relaxed);
++        unsupported += failed.load(Relaxed);
++    }
++    tracing::info!(total, unsupported, unreadable, "Night Drive: shader folder preparation finished");
++    anyhow::ensure!(total != 0, "no usable shaders found in the selected folder");
++    Ok(())
++}
++
+ /// A shader container in a file: as is, or packed in an SGD5 record.
+ pub(crate) enum Source<'a> {
+     Raw { offset: usize, data: &'a [u8] },
+diff --git a/crates/larp-core/src/policy.rs b/crates/larp-core/src/policy.rs
+index dc01e2b..ce13b8a 100644
+--- a/crates/larp-core/src/policy.rs
++++ b/crates/larp-core/src/policy.rs
+@@ -10,11 +10,6 @@ use std::path::{Component, Path, PathBuf};
+ /// Marker file at the root of the source tree.
+ pub const ROOT_MARKER: &str = ".larp-root";
+ 
+-/// The source tree this binary was compiled from.
+-fn compiled_workspace_root() -> PathBuf {
+-    // crates/larp-core -> workspace root
+-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
+-}
+ 
+ #[derive(Debug, thiserror::Error)]
+ pub enum PolicyError {
+@@ -32,25 +27,13 @@ pub enum PolicyError {
+ 
+ /// Returns `Ok` only if `path` is outside every larp source tree.
+ ///
+-/// `path` does not have to exist yet. Two checks are made:
+-/// 1. it is not below the source tree this binary was built from;
+-/// 2. none of its ancestors contains the [`ROOT_MARKER`] file (catches
+-///    other clones/copies of the repository).
++/// `path` does not have to exist yet. The resolved path must not have a
++/// larp or Night Drive workspace marker in its ancestry.
+ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
+     let resolved = resolve(path)?;
+ 
+-    if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
+-        && root.join(ROOT_MARKER).is_file()
+-        && resolved.starts_with(&root)
+-    {
+-        return Err(PolicyError::InsideRepo {
+-            path: path.to_path_buf(),
+-            root,
+-        });
+-    }
+-
+     for ancestor in resolved.ancestors() {
+-        if ancestor.join(ROOT_MARKER).is_file() {
++        if ancestor.join(ROOT_MARKER).is_file() || ancestor.join(".victory-root").is_file() {
+             return Err(PolicyError::InsideRepo {
+                 path: path.to_path_buf(),
+                 root: ancestor.to_path_buf(),
+diff --git a/crates/larp-core/src/switch.rs b/crates/larp-core/src/switch.rs
+index 7ea53d6..525189d 100644
+--- a/crates/larp-core/src/switch.rs
++++ b/crates/larp-core/src/switch.rs
+@@ -9,6 +9,12 @@
+ 
+ use std::ffi::OsStr;
+ 
++/// Preparation keeps its graphics device and swap chain, but has no player window.
++pub fn background_preparation() -> bool {
++    static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ACTIVE.get_or_init(|| on("LARP_NIGHTDRIVE_BACKGROUND_PREP"))
++}
++
+ /// Read the switch `name` from the environment: off when unset or an off
+ /// word, on for an on word, and on with a warning for any other value. Each
+ /// call reads the variable again and warns again, so a caller that needs a
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 0f7baa1..f265621 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -15252,7 +15252,7 @@ impl Meter {
+             self.caption = Some(buffer);
+         }
+         let Some(caption) = &self.caption else { return };
+-        let text = format!(" | LarpCity {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
++        let text = format!(" | Night Drive {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
+         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+         text.push(0);
+         // Setting the text waits for the window's thread (a title thread,
+@@ -18993,6 +18993,7 @@ mod presenter_window_proc_tests {
+ 
+ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
+     const CLASS: PCWSTR = w!("larp");
++    let background = larp_core::switch::background_preparation();
+     // SAFETY: registers our class once and creates a window of it.
+     unsafe {
+         let instance = GetModuleHandleW(None)?;
+@@ -19013,10 +19014,10 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
+         };
+         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+         CreateWindowExW(
+-            WINDOW_EX_STYLE(0),
++            if background { WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW } else { WINDOW_EX_STYLE(0) },
+             CLASS,
+             w!("larp"),
+-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
++            if background { WS_OVERLAPPEDWINDOW | WS_DISABLED } else { WS_OVERLAPPEDWINDOW | WS_VISIBLE },
+             CW_USEDEFAULT,
+             CW_USEDEFAULT,
+             rect.right - rect.left,
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index 614b8d4..a124cd6 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -743,15 +743,17 @@ fn hand_out(
+     tracing::trace!(?shaders, "pipeline: created");
+     let host = make::Pending::new(shaders.clone(), graphics);
+     let builder = of_builder(&shaders);
+-    // The structure builder's are never made; every other is queued for
+-    // the workers now, and listed for the next start.
++    // The structure builder's are never made. In list-only mode the
++    // imported list is fixed, so live creations must not expand it.
+     let host = if builder || shaders.is_empty() {
+         Arc::new(host)
+     } else {
+-        for s in &shaders {
+-            record.shader(s);
++        if !make::prewarm_list_only() {
++            for s in &shaders {
++                record.shader(s);
++            }
++            created::note(host.key(), &record, &shaders);
+         }
+-        created::note(host.key(), &record, &shaders);
+         make::created(host)
+     };
+     let quad = OnceLock::new();
+@@ -992,6 +994,20 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
+     blobs::use_pipeline_cache(dir);
+ }
+ 
++pub static NIGHTDRIVE_SCAN: OnceLock<fn(&std::path::Path) -> anyhow::Result<()>> = OnceLock::new();
++
++/// Uses the real runtime translation and cache with the already initialized GPU.
++pub fn nightdrive_cache_shader(bytes: &[u8]) -> Option<bool> {
++    use larp_shader::{Container, FourCC, HwStage};
++    let container = Container::parse(bytes).ok()?;
++    let programs = larp_shader::native_programs(container.part(FourCC::DXIL)?.data).ok()?;
++    let stage = programs.iter().find_map(|p| match p.stage {
++        HwStage::Vs => Some("vertex"), HwStage::Ps => Some("pixel"),
++        HwStage::Ms => Some("mesh"), HwStage::Cs => Some("compute"), _ => None,
++    })?;
++    Some(shader(stage, bytes).translated().is_some())
++}
++
+ /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):
+ /// while the title's threads wait for pipelines it is fed ([`make`]).
+ pub fn feed_watchdog_at(at: usize) {
+diff --git a/crates/larp-gpu/src/pipeline/created.rs b/crates/larp-gpu/src/pipeline/created.rs
+index 9422909..7dc3be4 100644
+--- a/crates/larp-gpu/src/pipeline/created.rs
++++ b/crates/larp-gpu/src/pipeline/created.rs
+@@ -706,6 +706,18 @@ fn container_bytes_in(dir: &Path) -> io::Result<Vec<u8>> {
+     read_or_empty(&dir.join(SHADERS_FILE))
+ }
+ 
++/// The stored containers of the pipeline cache, empty when there is none
++/// (Night Drive reads them directly for a shader-only preparation).
++pub(crate) fn container_bytes() -> Vec<u8> {
++    super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok()).unwrap_or_default()
++}
++
++/// The list of saved creations, before a pipeline is queued (Night Drive
++/// substitutes its own selected list).
++pub(crate) fn list_bytes() -> Vec<u8> {
++    super::blobs::dir().and_then(|dir| std::fs::read(dir.join(FILE)).ok()).unwrap_or_default()
++}
++
+ /// The list of saved creations: empty without a file; an error other than a
+ /// missing file is returned.
+ fn list_bytes_in(dir: &Path) -> io::Result<Vec<u8>> {
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index e93b7bf..532ea08 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -1323,6 +1323,11 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
+     LISTED.call_once(listed);
+     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
+     let p = shared(p);
++    // The imported list is the only speculative work in this mode.
++    // `ready` still requests and waits for any pipeline actually used.
++    if prewarm_list_only() {
++        return p;
++    }
+     // The world's load (after the menu's hold, before the render phases):
+     // kept once made (`LARP_KEEP_WORLD_LOAD=1`, opt-in). Otherwise these
+     // are made and let go with nothing asking, and the world's first frames
+@@ -1366,6 +1371,17 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
+     p
+ }
+ 
++pub(super) fn prewarm_list_only() -> bool {
++    static ONLY: OnceLock<bool> = OnceLock::new();
++    *ONLY.get_or_init(|| {
++        let enabled = preload_asked(std::env::var("LARP_PREWARM_LIST_ONLY").ok().as_deref());
++        if enabled {
++            tracing::info!("pipelines: prewarming only the imported list; other pipelines are made on use");
++        }
++        enabled
++    })
++}
++
+ /// Pipelines made and kept because the title created them during its
+ /// world's load ([`Pending::world`]).
+ static WORLD_LOAD_KEPT: AtomicU64 = AtomicU64::new(0);
+@@ -1461,11 +1477,96 @@ fn listed() {
+     HOLD.store(true, Ordering::Relaxed);
+     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
+         let began = Instant::now();
++        if let Some(source) = std::env::var_os("LARP_NIGHTDRIVE_SHADER_SOURCE") {
++            let scan = super::NIGHTDRIVE_SCAN.get().expect("Night Drive shader scanner registered");
++            match scan(std::path::Path::new(&source)) {
++                Ok(()) => std::process::exit(0),
++                Err(error) => {
++                    tracing::error!(%error, "Night Drive: shader folder preparation failed");
++                    std::process::exit(1);
++                }
++            }
++        }
+         // Before any listed pipeline is queued: those it names are then
+         // passed over undescribed (`Pending::make`).
+         super::manifest::load();
+         let with_variant = super::created::quads();
+         let [mut queued, mut variants] = [0u64; 2];
++        let selected = std::env::var_os("LARP_NIGHTDRIVE_PIPELINE_LIST");
++        let shaders_only = preload_asked(std::env::var("LARP_NIGHTDRIVE_SHADERS_ONLY").ok().as_deref());
++        if selected.is_some() || shaders_only {
++            // Night Drive prepares a list it selected, and may stop after the
++            // shaders alone, without opening a window or a graphics device.
++            let list_bytes = match &selected {
++                Some(path) => match std::fs::read(path) {
++                    Ok(bytes) => bytes,
++                    Err(error) => {
++                        tracing::error!(%error, "Night Drive: cannot read the selected pipeline list");
++                        std::process::exit(1);
++                    }
++                },
++                None => super::created::list_bytes(),
++            };
++            let bytes = super::created::container_bytes();
++            if shaders_only {
++                let (mut stored, _) = super::created::ListedShaders::new(&bytes);
++                let mut shaders = std::collections::HashSet::new();
++                super::created::visit_listed(&list_bytes, |listed| {
++                    shaders.extend(listed.shaders().iter().copied());
++                });
++                let count = shaders.len();
++                let mut missing = 0;
++                let jobs: Vec<_> = shaders.into_iter().filter_map(|(stage, key)| {
++                    let shader = stored.resolve(stage, key);
++                    missing += usize::from(shader.is_none());
++                    shader
++                }).collect();
++                let failed = AtomicU64::new(0);
++                let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(jobs.len().max(1));
++                std::thread::scope(|scope| {
++                    for offset in 0..threads {
++                        let jobs = &jobs;
++                        let failed = &failed;
++                        scope.spawn(move || {
++                            for shader in jobs.iter().skip(offset).step_by(threads) {
++                                failed.fetch_add(u64::from(shader.translated().is_none()), Ordering::Relaxed);
++                            }
++                        });
++                    }
++                });
++                let failed = failed.load(Ordering::Relaxed);
++                tracing::info!(count, missing, failed, "Night Drive: shader preparation finished");
++                std::process::exit(i32::from(count == 0 || missing != 0 || failed != 0));
++            }
++            if selected.is_some() {
++                // The stored read keys the files the first save needs; it
++                // cannot see a list Night Drive supplies, so this one is
++                // queued here and left unkeyed.
++                let (mut stored, _) = super::created::ListedShaders::new(&bytes);
++                let mut states = super::created::GraphicsStates::default();
++                super::created::visit_listed(&list_bytes, |listed| {
++                    let shaders: Option<Vec<Arc<Shader>>> = listed
++                        .shaders()
++                        .iter()
++                        .map(|&(stage, hash)| stored.resolve(stage, hash))
++                        .collect();
++                    let Some(shaders) = shaders else {
++                        queued += 1;
++                        return;
++                    };
++                    let (graphics, described) = listed.graphics_cached(&mut states);
++                    let p = shared(super::make::Pending::new_described(shaders, graphics, described));
++                    queue(&p);
++                    queued += 1;
++                    if let Some(g) = p.graphics.as_deref()
++                        && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
++                    {
++                        queue(&shared(Pending::quad_of(&p)));
++                        variants += 1;
++                    }
++                });
++            }
++        }
+         // What is read here is also what the first save of the list needs
+         // of the files (`super::created::seed`), so that the blobs' writer
+         // does not read and key them again; only when both read whole.
+@@ -1641,6 +1742,8 @@ fn progress() {
+         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
+         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+         let mut empty_since: Option<Instant> = None;
++        let background = larp_core::switch::background_preparation();
++        let mut last_report = None;
+         let mut shown: Option<(u64, u64, bool)> = None;
+         let mut last_commit_sample = Instant::now();
+         let mut commit_warning_active = false;
+@@ -1721,6 +1824,15 @@ fn progress() {
+                 empty_since = None;
+             }
+             if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
++                if background {
++                    let now = Instant::now();
++                    if of != 0 && last_report.is_none_or(|time| now.duration_since(time) >= Duration::from_secs(5)) {
++                        tracing::info!("Preparing pipelines: {made} / {of}");
++                        last_report = Some(now);
++                        shown = Some((made, of, loading_cache));
++                    }
++                    continue;
++                }
+                 shown = Some((made, of, loading_cache));
+                 crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+             }
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index b7991cd..25216b3 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -222,6 +222,10 @@ fn made() -> Option<&'static Ready> {
+ 
+ fn make_ready() -> Option<Ready> {
+     let _zone = larp_tracy::zone!("ray tracing: set-up");
++    if larp_core::switch::on("LARP_NIGHTDRIVE_DISABLE_DXR") {
++        tracing::info!("host ray tracing: disabled by Night Drive settings");
++        return None;
++    }
+     let host = host()?;
+     let tier = crate::host::raytracing_tier(&host.device).unwrap_or(0);
+     TIER.store(tier as u64, Ordering::Relaxed);
+diff --git a/crates/larp-hle/src/modules/d3d12x.rs b/crates/larp-hle/src/modules/d3d12x.rs
+index 922ad51..c013101 100644
+--- a/crates/larp-hle/src/modules/d3d12x.rs
++++ b/crates/larp-hle/src/modules/d3d12x.rs
+@@ -44,6 +44,7 @@ pub fn use_shader_cache(dir: std::path::PathBuf, pipelines: std::path::PathBuf)
+ }
+ 
+ pub use larp_gpu::pipeline::{
++    NIGHTDRIVE_SCAN, nightdrive_cache_shader,
+     configure_graphics_pipeline_residency, render_phases_hooked, save_pipeline_cache, stacks_at_stall,
+     wait_until_all_made,
+ };
+diff --git a/crates/larp-hle/src/modules/lifecycle.rs b/crates/larp-hle/src/modules/lifecycle.rs
+index 169a730..f92ac91 100644
+--- a/crates/larp-hle/src/modules/lifecycle.rs
++++ b/crates/larp-hle/src/modules/lifecycle.rs
+@@ -151,6 +151,14 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration:
+ static TITLE_PROCS: LazyLock<Mutex<HashMap<usize, isize>>> =
+     LazyLock::new(|| Mutex::new(HashMap::new()));
+ 
++fn title_window_styles(ex_style: u32, style: u32) -> (u32, u32) {
++    if larp_core::switch::background_preparation() {
++        (ex_style | wm::WS_EX_NOACTIVATE | wm::WS_EX_TOOLWINDOW, (style & !wm::WS_VISIBLE) | wm::WS_DISABLED)
++    } else {
++        (ex_style, style)
++    }
++}
++
+ pub extern "system" fn CreateWindowExW(
+     ex_style: u32,
+     class: PCWSTR,
+@@ -168,6 +176,7 @@ pub extern "system" fn CreateWindowExW(
+     let (x, y, width, height) = fit(parent, x, y, width, height);
+     // SAFETY: the title's own arguments, forwarded (the size fitted).
+     let hwnd = unsafe {
++        let (ex_style, style) = title_window_styles(ex_style, style);
+         wm::CreateWindowExW(
+             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+         )
+@@ -194,6 +203,7 @@ pub extern "system" fn CreateWindowExA(
+     let (x, y, width, height) = fit(parent, x, y, width, height);
+     // SAFETY: the title's own arguments, forwarded (the size fitted).
+     let hwnd = unsafe {
++        let (ex_style, style) = title_window_styles(ex_style, style);
+         wm::CreateWindowExA(
+             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+         )
+@@ -315,6 +325,12 @@ extern "system" fn window_proc(
+     wparam: WPARAM,
+     lparam: LPARAM,
+ ) -> LRESULT {
++    if message == wm::WM_WINDOWPOSCHANGING && larp_core::switch::background_preparation() {
++        // SAFETY: WM_WINDOWPOSCHANGING passes a writable WINDOWPOS for this call.
++        let position = unsafe { &mut *(lparam as *mut wm::WINDOWPOS) };
++        position.flags = (position.flags & !wm::SWP_SHOWWINDOW) | wm::SWP_NOACTIVATE;
++        return 0;
++    }
+     // A user close (close button, Alt+F4, window or taskbar menu); a
+     // console title never sees one, nor a WM_CLOSE from it.
+     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {

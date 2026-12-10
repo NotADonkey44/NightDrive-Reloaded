@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<profile>
+  <stockProfile>false</stockProfile>
+  <nvmePages>true</nvmePages>
+  <exactWave64>true</exactWave64>
+  <disableCpuVram>false</disableCpuVram>
+  <framegenTextureRoom>true</framegenTextureRoom>
+  <allKnownPipelines>false</allKnownPipelines>
+  <includeCompute>true</includeCompute>
+  <customSource>false</customSource>
+  <fullscreen>true</fullscreen>
+  <rt>true</rt>
+  <extra />
+  <console>series-x</console>
+  <res>1440p</res>
+  <dlss>quality</dlss>
+  <fg>2x</fg>
+  <prompts>gamepad</prompts>
+  <rayMode>dxr</rayMode>
+  <settings>
+    <setting key="VICTORY_CNF_SHARED_ALLOCATORS">1</setting>
+    <setting key="VICTORY_CNF_TEXHEAP">0</setting>
+    <setting key="VICTORY_CNF_HEAP_FEED">1</setting>
+    <setting key="VICTORY_CNF_DSTORAGE_CACHE">1</setting>
+    <setting key="VICTORY_CNF_TEX_DISCARD">1</setting>
+    <setting key="VICTORY_FRAME_INTERVAL_US">1000</setting>
+    <setting key="VICTORY_DLSS_PRESET">l</setting>
+    <setting key="VICTORY_TEXTURE_ROOM_PERCENT">97</setting>
+    <setting key="VICTORY_WINDOW_ALIAS">1</setting>
+    <setting key="VICTORY_WINDOW_STICKY_S">0</setting>
+    <setting key="VICTORY_SANDBAR_SHADER_OPT">1</setting>
+    <setting key="VICTORY_VRAM_DISCARD_TEXTURES">0</setting>
+    <setting key="VICTORY_INPLACE_VIEW">2</setting>
+    <setting key="VICTORY_RELAY">1</setting>
+    <setting key="VICTORY_CARD_STEPS">1</setting>
+    <setting key="VICTORY_JOIN_PARTS">8</setting>
+    <setting key="VICTORY_THIN">1</setting>
+    <setting key="VICTORY_LOG">warning</setting>
+    <setting key="VICTORY_HWRT_MIN_T">0</setting>
+  </settings>
+</profile>

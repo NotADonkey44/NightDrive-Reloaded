@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+. "$(dirname "$0")/nightdrive-identity.sh"
+if [ -n "$identity" ]; then
+    for role in GIT_AUTHOR_IDENT GIT_COMMITTER_IDENT; do
+        ident=$(git var "$role") || reject "Cannot read $role."
+        case "$ident" in
+            *" <$identity> "*) ;;
+            *) reject "$role must use $identity." ;;
+        esac
+    done
+else
+    printf '%s\n' "Night Drive: no commit identity configured (git config user.email); skipping the identity check." >&2
+fi
+exec cargo xtask policy --staged

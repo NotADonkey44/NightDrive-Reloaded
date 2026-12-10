@@ -1,0 +1,75 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The launcher targets .NET 11, not .NET Framework. It ships self-contained
+       for win-x64 as a single file, so a player needs no .NET runtime installed
+       and the package carries no framework-specific prerequisites.
+
+       Default items are off deliberately: the sources this project compiles live
+       in both this folder and the parent 'launcher' folder, and the XAML views are
+       embedded under fixed logical names that the code loads by string. Letting
+       the SDK glob for them would pull in the retired Victory launcher's files. -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+
+    <AssemblyName>VictoryLauncher</AssemblyName>
+    <RootNamespace>NightDrive</RootNamespace>
+    <StartupObject>LarpLauncher</StartupObject>
+    <ApplicationIcon>../victory.ico</ApplicationIcon>
+
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <EnableDefaultItems>false</EnableDefaultItems>
+
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <!-- .NET 11 bundles WPF's DirectWriteForwarder.dll as an IJW mixed-mode assembly,
+         and loading it from the default in-memory bundle throws BadImageFormatException
+         before the first window appears (dotnet/wpf issue 11842). Extracting to disk at
+         startup avoids that path. If the SDK changes the default back, this property can
+         be removed and re-tested with the launcher self test. -->
+    <IncludeAllContentForSelfExtract>true</IncludeAllContentForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <!-- Trimming is not compatible with WPF reflection over XAML. -->
+    <PublishTrimmed>false</PublishTrimmed>
+    <PublishReadyToRun>false</PublishReadyToRun>
+
+    <DebugType>none</DebugType>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <Deterministic>true</Deterministic>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The GPU vendor probe reads Win32_VideoController through WMI. -->
+    <PackageReference Include="System.Management" Version="11.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="LarpLauncher.cs" />
+    <Compile Include="LarpSetup.cs" />
+    <Compile Include="LarpRuntimeStore.cs" />
+    <Compile Include="LarpRecipePack.cs" />
+    <Compile Include="NvidiaShaderHeap.cs" />
+    <Compile Include="NightDriveChrome.cs" />
+    <Compile Include="ControlsPage.cs" />
+    <Compile Include="KeyBindings.cs" />
+    <Compile Include="../GameLocation.cs" />
+    <Compile Include="../VendorSetup.cs" />
+    <Compile Include="../SaveHistory.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="../Shell.xaml" LogicalName="Shell.xaml" />
+    <EmbeddedResource Include="../SaveHistory.xaml" LogicalName="SaveHistory.xaml" />
+    <EmbeddedResource Include="$(RevisionFile)" LogicalName="revision.txt" Condition="'$(RevisionFile)' != ''" />
+    <EmbeddedResource Include="$(PayloadManifest)" LogicalName="larp-payload.txt" Condition="'$(PayloadManifest)' != ''" />
+  </ItemGroup>
+
+</Project>

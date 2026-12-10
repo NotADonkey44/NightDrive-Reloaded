@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Overrides applied on top of Quality.xml. -->
+<profile>
+  <res>1080p to 1440p</res>
+  <dlss>balanced</dlss>
+  <rayMode>off</rayMode>
+  <rt>false</rt>
+  <settings>
+    <setting key="VICTORY_TEXTURE_ROOM_PERCENT">95</setting>
+  </settings>
+</profile>
