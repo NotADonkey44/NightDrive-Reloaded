@@ -1,14 +1,30 @@
 # larp source
 
-The runtime workspace in `larp/` is based on [larp `v1.3.0`](https://github.com/larpcity/larp/tree/f2d29fea48a920b608c2e750d25ebfe06e0288c2) with [upstream `main`](https://github.com/larpcity/larp/tree/e9ff69c1e94ce9c42f7ba9d024fb3f8c19b5d1a2) merged on top, then the unmerged pull requests listed below, then Night Drive's [runtime integration patch](../tools/launcher/larp-preparation.patch.txt) applied last. The upstream revision and patch are recorded separately so updates can be compared against the same upstream baseline.
+The runtime workspace in `larp/` is based on [larp `v1.3.0`](https://github.com/larpcity/larp/tree/f2d29fea48a920b608c2e750d25ebfe06e0288c2) with [upstream `main`](https://github.com/larpcity/larp/tree/14bd1def88ef495f4ecf000cbee1b0f1259baf42) merged on top, then the unmerged pull requests listed below, then Night Drive's [runtime integration patch](../tools/launcher/larp-preparation.patch.txt) applied last. The upstream revision and patch are recorded separately so updates can be compared against the same upstream baseline.
 
 **Both upstream sides are still needed.** `v1.3.0` and `main` had diverged by thirteen commits one way and sixteen the other at the `v1.3.0` bump, so both were merged rather than one chosen. This bump adds upstream `main` `e9ff69c1`, thirty commits on from the previous pin `b020a17f`, on top of that combined baseline. The `v1.3.1` release-candidate tags are deliberately **not** used: `main` carried 139 commits `v1.3.1-rc.3` lacked, against 32 the other way.
+
+## Current pin
+
+**`14bd1def`** (`14bd1def88ef495f4ecf000cbee1b0f1259baf42`), thirty commits on from `e9ff69c1`, followed by seven approved pull
+requests. Nothing was superseded by the upstream move itself: all 25 carried numbers were
+checked against `1847d32a..14bd1def` and none had landed. Two then needed handling:
+
+| Change | Detail |
+|---|---|
+| **#3753 dropped** | Upstream `#936` (`60cf468e`) rewrote `heapfeed.rs` to do the same job — bridges gaps from title memory, honours `cards_own`, and adds budget caps, OOM handling, order preservation and span clipping ours lacked. Taking upstream's file whole removed our copy, so the README and ledger rows are gone. Proof: `GAP_MOST`/`pad_fillable` absent, `COALESCE_GAP` present nine times. |
+| **#5664 upgraded** | Upstream merged it in `7605b88d` at 17:56Z, *after* this pin, so the hand-merge is what ships. Verified present in `crates/larp-gpu/src/draw.rs` (eight `WHOLE_PASS` references). Drop it at the next bump and confirm upstream's copy is the one present. |
+| **Seven added** | #4212, #4234, #4241, #4316, #4404, #4914, #5664 — approved upstream, none touching our twelve integration files. |
+
+Correction to the section below: it says nothing was superseded at `e9ff69c1`. That held
+for **that** bump. The following `1847d32a` bump brought upstream `#936`, which replaced
+our `#3753`, and our copy was dropped rather than merged. Do not restore `#3753`.
 
 ## How this tree is reproduced
 
 Three layers, in this order:
 
-1. Upstream `v1.3.0` with upstream `main` (`e9ff69c1`) merged on top.
+1. Upstream `v1.3.0` with upstream `main` (`14bd1def`) merged on top.
 2. The unmerged pull requests below, committed over that.
 3. Night Drive's integration patch, 12 files, applied last.
 

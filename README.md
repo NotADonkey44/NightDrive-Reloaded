@@ -123,7 +123,7 @@ These are Night Drive's own interface, captured from the launcher itself. No gam
 - [Community compatibility and rights notice](COMMUNITY-POLICY.md)
 - [Launcher guide](tools/launcher/README.md)
 - [Build and package Night Drive](docs/release-packaging.md)
-- [larp runtime settings](https://github.com/larpcity/larp/blob/e9ff69c1e94ce9c42f7ba9d024fb3f8c19b5d1a2/docs/environment-variables.md)
+- [larp runtime settings](https://github.com/larpcity/larp/blob/14bd1def88ef495f4ecf000cbee1b0f1259baf42/docs/environment-variables.md)
 - [Asset policy](docs/asset-policy.md)
 
 ## Credits
@@ -174,11 +174,17 @@ its measured effect in [vendor/larp-upstream.md](vendor/larp-upstream.md).
 | [#3527](https://github.com/larpcity/larp/pull/3527) | [BeegSchmooze](https://github.com/BeegSchmooze) | Releases fire and aim when the button-up went to another window |
 | [#3582](https://github.com/larpcity/larp/pull/3582) | [BeegSchmooze](https://github.com/BeegSchmooze) | Keeps the object-detail hold following the object_detail_distance setting |
 | [#3629](https://github.com/larpcity/larp/pull/3629) | [byburak3525](https://github.com/byburak3525) | Keeps zlib-only DirectStorage results in the decoded-result store instead of inflating again |
-| [#3753](https://github.com/larpcity/larp/pull/3753) | [Skid-ster](https://github.com/Skid-ster) | Fills heapfeed staging pad and gaps so small copies coalesce |
 | [#3756](https://github.com/larpcity/larp/pull/3756) | [Altroo](https://github.com/Altroo) | Removes temporary allocations from FSR and DittoSR dispatch bookkeeping |
 | [#3867](https://github.com/larpcity/larp/pull/3867) | [BeegSchmooze](https://github.com/BeegSchmooze) | The frame-generation size warning names a resolution LARP_RESOLUTION accepts |
 | [#3899](https://github.com/larpcity/larp/pull/3899) | [BeegSchmooze](https://github.com/BeegSchmooze) | Keeps the warm manifest when larp’s own folder variables change |
+| [#4212](https://github.com/larpcity/larp/pull/4212) | [sagita88123](https://github.com/sagita88123) | Inlines the 4-byte `TableSlab` allocator in `draw::State`, removing a per-draw allocation |
+| [#4234](https://github.com/larpcity/larp/pull/4234) | [sagita88123](https://github.com/sagita88123) | Pre-casts pipeline `IUnknown` holds and batches `HostList::keep`: 147.8 to 31.4 us per list |
+| [#4241](https://github.com/larpcity/larp/pull/4241) | [sagita88123](https://github.com/sagita88123) | Deduplicates and batches read-only texture `SHADER_READ` transitions: 19.1 to 5.8 ns per read |
+| [#4316](https://github.com/larpcity/larp/pull/4316) | [ilovetoscam](https://github.com/ilovetoscam) | Writes DXIL bitcode straight to bytes instead of through a temporary buffer |
+| [#4404](https://github.com/larpcity/larp/pull/4404) | [RodriMora](https://github.com/RodriMora) | O(1) `seen` lookup and wave-batched barriers in `Host::mips_send`, plus two mips correctness fixes |
 | [#4448](https://github.com/larpcity/larp/pull/4448) | [owsware](https://github.com/owsware) | Releases the mip lock before reading upload memory |
+| [#4914](https://github.com/larpcity/larp/pull/4914) | [tevanc14](https://github.com/tevanc14) | Intermediate command-list scratch chunk: 56.1 to 43.9 MiB of scratch |
+| [#5664](https://github.com/larpcity/larp/pull/5664) | [kdima8398-ctrl](https://github.com/kdima8398-ctrl) | Claims the heap-pass frame before `WHOLE_PASS` so sibling recording threads stop stalling. Upstream merged it after this pin, so our port is what ships |
 
 A pull request is removed from this list once upstream merges it, because from then on the
 credit belongs in the upstream project. If you authored one of these and would rather not be
