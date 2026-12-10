@@ -31,8 +31,32 @@ def plan(mode):
     return '"' + p.attrib['exe'] + '" ' + p.attrib['args'], Path(p.attrib['cwd']), env
 
 warm, cwd, env = plan('warm')
-for kind in ('cache', 'data'):
-    shutil.copytree(seed / kind, cwd / kind)
+
+# Seeding the scratch session used to copy the whole cache: dstorage, pipelines
+# and shaders together are tens of gigabytes, and a full copy per run is what
+# filled the drive. The cache files are content addressed, so a hardlink shares
+# the bytes with the seed and costs nothing. Set LARP_SMOKE_SEED_LINK=1 to link.
+# A hardlink cannot cross volumes, so the scratch has to sit on the same one as
+# the seed; say so plainly rather than quietly copying tens of gigabytes.
+if os.environ.get('LARP_SMOKE_SEED_LINK') == '1':
+    # Compare the scratch root, not the session folder: copytree makes that
+    # folder's parents itself, so it does not exist yet.
+    if os.stat(seed).st_dev != os.stat(scratch).st_dev:
+        raise SystemExit(
+            'LARP_SMOKE_SEED_LINK=1 needs the scratch on the same volume as the seed '
+            '(seed=%s, scratch=%s); move the scratch or unset the variable'
+            % (seed, scratch)
+        )
+    copy_function = os.link
+else:
+    copy_function = shutil.copy2
+
+# cache/ is content addressed and is the whole 34 GB, so it is linked and never
+# costs disk. data/ is mutable runtime state and the launcher rewrites files in
+# place, which would break the link and write through to the seed, so it is
+# copied instead: it is only about 10 MB.
+for kind, fn in (('cache', copy_function), ('data', shutil.copy2)):
+    shutil.copytree(seed / kind, cwd / kind, copy_function=fn)
 if slow_catalog is not None:
     shutil.copyfile(slow_catalog, env['LARP_NIGHTDRIVE_PIPELINE_LIST'])
 log = scratch / 'warm.log'
