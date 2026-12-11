@@ -109,10 +109,11 @@ internal sealed class LarpLauncher {
             try {TestRecipeRoundTrip(args[1],args[2],args[3],log);return 0;}
             catch(Exception error) {log.WriteLine(error);return 1;}
         }
-        if(args.Length==5 && args[0]=="--export-plan") {
+        if(args.Length==5 && (args[0]=="--export-plan"||args[0]=="--export-current-plan")) {
             try {
                 AppRoot=Path.GetFullPath(args[2]);var launcher=new LarpLauncher();
-                launcher.game.Text=Path.GetFullPath(args[3]);launcher.Set("LARP_UPSCALER","dlss");
+                launcher.game.Text=Path.GetFullPath(args[3]);
+                if(args[0]=="--export-plan")launcher.Set("LARP_UPSCALER","dlss");
                 bool folder=args[1]=="shader-folder";
                 var p=launcher.Plan(args[1]!="play",args[1]=="shaders"||folder,folder?launcher.game.Text:null);
                 new XElement("plan",new XAttribute("exe",p.FileName),new XAttribute("args",p.Arguments),new XAttribute("cwd",p.WorkingDirectory),p.EnvironmentVariables.Keys.Cast<string>().Where(k=>k.StartsWith("LARP_")).Select(k=>new XElement("env",new XAttribute("key",k),Env.Of(p, k)))).Save(args[4]);
