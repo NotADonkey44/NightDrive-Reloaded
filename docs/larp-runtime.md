@@ -10,6 +10,6 @@ The catalog converter reads locally recorded pipeline descriptions and shader in
 python tools/launcher/larp_catalog.py <Victory-pipelines-folder> <new-larp-catalog-folder>
 ```
 
-The default converts the startup shortlist. Use `--slow` to include recorded slow pipelines or `--all` to convert all recorded pipelines. In **Smoother play**, select the matching preparation scope and choose **Import pipeline recipes…**. Import the startup scope first. The broader scopes must use the same shader inputs.
+The default converts the startup shortlist. Use `--slow` to include recorded slow pipelines or `--all` to convert all recorded pipelines. In **Smoother play**, choose **Import recipes…** and select `created-pipelines.bin` in the converted folder. The launcher imports every scope it finds in that folder. Select your preparation scope after importing.
 
 Keep these catalogs private: they contain game shader inputs. Compile them locally using **Prepare pipelines**.

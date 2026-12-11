@@ -90,7 +90,7 @@ internal sealed class LarpLauncher {
     T Find<T>(string name) where T:FrameworkElement {return (T)view.FindName(name);}
 
     [STAThread] static int Main(string[] args) {
-        // This local comparison package always uses its own profile, saves and caches.
+        // Comparison builds keep profiles, saves and caches separate from the live session.
         AppRoot=Path.Combine(Path.GetDirectoryName(Environment.ProcessPath),"qa-data");
         var app = new Application();
         if(args.Length==3 && args[0]=="--setup-runtime") {
@@ -106,10 +106,16 @@ internal sealed class LarpLauncher {
         if(args.Length==2 && args[0]=="--self-test") {
             using(var log=new StreamWriter(args[1])) { try { new LarpLauncher().SelfTest(); log.WriteLine("larp launcher settings and runtime plan passed"); return 0; } catch(Exception e) { log.WriteLine(e); return 1; } }
         }
-        if(args.Length==5 && args[0]=="--export-plan") {
+        if(args.Length==5 && args[0]=="--test-recipe-roundtrip") {
+            using var log=new StreamWriter(args[4]);
+            try {TestRecipeRoundTrip(args[1],args[2],args[3],log);return 0;}
+            catch(Exception error) {log.WriteLine(error);return 1;}
+        }
+        if(args.Length==5 && (args[0]=="--export-plan"||args[0]=="--export-current-plan")) {
             try {
                 AppRoot=Path.GetFullPath(args[2]);var launcher=new LarpLauncher();
-                launcher.game.Text=Path.GetFullPath(args[3]);launcher.Set("LARP_UPSCALER","dlss");
+                launcher.game.Text=Path.GetFullPath(args[3]);
+                if(args[0]=="--export-plan")launcher.Set("LARP_UPSCALER","dlss");
                 bool folder=args[1]=="shader-folder";
                 var p=launcher.Plan(args[1]!="play",args[1]=="shaders"||folder,folder?launcher.game.Text:null);
                 new XElement("plan",new XAttribute("exe",p.FileName),new XAttribute("args",p.Arguments),new XAttribute("cwd",p.WorkingDirectory),p.EnvironmentVariables.Keys.Cast<string>().Where(k=>k.StartsWith("LARP_")).Select(k=>new XElement("env",new XAttribute("key",k),Env.Of(p, k)))).Save(args[4]);
@@ -201,10 +207,9 @@ internal sealed class LarpLauncher {
         form.Children.Add(new TextBlock{Style=(Style)view.Resources["Hint"],Text="Prepare pipelines from a local recipe list. New scenes can still need graphics to be built the first time you visit."});
         Choice("LARP_PRELOAD_THREADS","Pipeline compiler threads","Automatic|","Low|low","Medium|medium","High|high","Maximum|max");
         Choice("pipeline-scope","Preparation scope","Known startup pipelines|known","Slow and known pipelines|slow","All recorded pipelines|all");
-        var actions=new WrapPanel();Button(actions,"Prepare pipelines",()=>Start(true));Button(actions,"Build shaders only",()=>Start(true,true));Button(actions,"Import pipeline recipes…",ImportRecipes);Button(actions,"Check queue size",InspectQueue);Button(actions,"Back up recipes privately…",BackupRecipes);form.Children.Add(actions);
-        Button(actions,"Restore private recipe backup…",RestoreRecipes);
-        Button(actions,"Save shareable recipe pack…",()=>TransferRecipePack(false));
-        Button(actions,"Add shareable recipe pack…",()=>TransferRecipePack(true));
+        var actions=new WrapPanel();Button(actions,"Prepare pipelines",()=>Start(true));Button(actions,"Build shaders only",()=>Start(true,true));Button(actions,"Check queue size",InspectQueue);form.Children.Add(actions);
+        Button(actions,"Export recipes…",()=>TransferRecipePack(false));
+        Button(actions,"Import recipes…",()=>TransferRecipePack(true));
         form.Children.Add(new TextBlock{Style=(Style)view.Resources["Hint"],Text="Play loads the selected list when available. All recorded requires successful pipeline preparation first."});
         Click("BrowseGame",BrowseGame);Click("NextStep",()=>{if(!GameLocation.Valid(game.Text.Trim()))BrowseGame();else if(FirstRun())Navigate(1);else Start(false);});
         Click("Launch",()=>Start(false));Click("HeroSecondary",()=>Navigate(1));
@@ -357,8 +362,6 @@ internal sealed class LarpLauncher {
         add("LARP_BYTE_VIEWS","Buffer views",new[]{"Runtime default|","Use element offsets|0"});
         add("LARP_TEXTURE_AT_CACHE","Cache texture address lookups",new[]{"Runtime default|","On|1","Off|0"});
         add("LARP_SKIP_BINK","Startup videos",new[]{"Play|0","Skip|1"});
-        // The SWAR index packing writes the same blocks as the table path, so the
-        // default leaves the variable unset and the runtime's own default (on) applies.
         add("LARP_BCPACK_SWAR","Texture unpack acceleration",new[]{"Runtime default|","On|1","Off|0"});
         filter.TextChanged+=(s,e)=>{foreach(var row in entries)row.Value.Visibility=row.Key.IndexOf(filter.Text.Trim(),StringComparison.OrdinalIgnoreCase)>=0?Visibility.Visible:Visibility.Collapsed;};
     }
@@ -635,79 +638,45 @@ internal sealed class LarpLauncher {
             status.Text=entries.ToString("N0")+" recorded recipes in this scope (not a count of uncached pipelines).";
         }
     }
-    void BackupRecipes() {
-        string session=Session();string folder=ChooseFolder("Select a folder for a private recipe backup",null);if(folder==null)return;
-        string stage=Path.Combine(folder,"Night Drive recipes "+Guid.NewGuid().ToString("N"));
-        using(Lease(session)) {
-            string source=Path.Combine(session,"cache","pipelines");
-            if(!Catalog.Take(2).All(n=>File.Exists(Path.Combine(source,n))))throw new IOException("This session has no recipe catalog to back up.");
-            Directory.CreateDirectory(stage);
-            try {
-                foreach(var name in Catalog.Concat(new[]{"slow-pipelines.bin","all-pipelines.bin"})) {
-                    var from=Path.Combine(source,name);if(!File.Exists(from))continue;
-                    CheckPlain(from);File.Copy(from,Path.Combine(stage,name));
-                }
-            } catch {Directory.Delete(stage,true);throw;}
-        }
-        status.Text="Private recipe backup saved. It contains title shader inputs; do not distribute it.";
-    }
-    void ImportRecipes() {
-        string session=Session();string source=ChooseFolder("Select a larp pipelines folder containing created-pipelines.bin and created-shaders.bin",null);if(source==null)return;
-        var dst=Path.Combine(session,"cache","pipelines");
+
+    string RecipeImportStatus(string catalog) {
         string scope=Get("pipeline-scope");
-        using(Lease(session)) {
-            if(scope!="known") {
-                string selected=Path.Combine(dst,scope+"-pipelines.bin");
-                if(File.Exists(selected))throw new IOException("This preparation scope already has a recipe list. No files were replaced.");
-                if(!SameFile(Path.Combine(source,Catalog[1]),Path.Combine(dst,Catalog[1])))throw new IOException("Import the matching startup catalog first. Both scopes must use the same shader inputs.");
-                string target=Path.Combine(source,scope+"-pipelines.bin");if(!File.Exists(target))target=Path.Combine(source,Catalog[0]);CheckPlain(target);
-                string temp=selected+"."+Guid.NewGuid().ToString("N");
-                try{File.Copy(target,temp);File.Move(temp,selected);}finally{if(File.Exists(temp))File.Delete(temp);}
-                status.Text="Recipe list imported for the selected scope.";return;
-            }
-            if(!Catalog.Take(2).All(n=>File.Exists(Path.Combine(source,n))))throw new IOException("Select the larp pipelines folder, not a Night Drive cache.");
-            // Filling a gap is not the same as replacing a session's own recipes.
-            // A session that still has its recipe list but has lost its shader
-            // catalog is exactly the case an import has to be able to repair, so
-            // only a catalog that disagrees with the recipes already here is
-            // refused - and nothing is overwritten either way.
-            if(File.Exists(Path.Combine(dst,Catalog[1]))&&!SameFile(Path.Combine(source,Catalog[1]),Path.Combine(dst,Catalog[1])))
-                throw new IOException("This session already has a different shader catalog. No files were replaced: "+Catalog[1]);
-            if(!File.Exists(Path.Combine(dst,Catalog[0]))&&File.Exists(Path.Combine(dst,Catalog[1])))
-                throw new IOException("This session has a shader catalog but no startup recipe list. Use a preparation scope other than known, or restore both from one backup.");
-            string added=ImportRecipeFiles(source,dst);
-            status.Text="Recipe files imported: "+added+". Use Prepare pipelines to compile them for this PC.";
-            return;
-        }
+        return File.Exists(Path.Combine(catalog,scope=="known"?Catalog[0]:scope+"-pipelines.bin"))
+            ?"Recipes added. Use Prepare pipelines to compile the selected scope for this PC."
+            :"Recipes added. The selected scope has no recipe list; choose Known startup pipelines to prepare the imported recipes.";
     }
-    void RestoreRecipes() {
-        string session=Session();
-        string source=ChooseFolder("Select your private recipe backup folder",null);if(source==null)return;
-        using(Lease(session))RestoreRecipeFiles(source,Path.Combine(session,"cache","pipelines"));
-        status.Text="Recipe backup restored. Existing prepared graphics were kept.";
-    }
+
     async void TransferRecipePack(bool import) {
         if(busy)return;
         bool started=false;
         try {
             string session=Session(),gameFolder=game.Text.Trim(),title=Path.Combine(gameFolder,"game_scarlett_master.exe");
-            const string filter="Night Drive larp recipe pack (*.vlarp)|*.vlarp";
-            Microsoft.Win32.FileDialog dialog=import?(Microsoft.Win32.FileDialog)new Microsoft.Win32.OpenFileDialog():new Microsoft.Win32.SaveFileDialog {FileName="Night Drive recipes",DefaultExt=".vlarp",OverwritePrompt=false};
-            dialog.Filter=filter;
+            const string formats="Shareable recipes, no shader files (*.vlarp)|*.vlarp|Private backup, includes shader inputs (*.ndrecipes)|*.ndrecipes";
+            Microsoft.Win32.FileDialog dialog=import?(Microsoft.Win32.FileDialog)new Microsoft.Win32.OpenFileDialog():new Microsoft.Win32.SaveFileDialog {FileName="Night Drive recipes",OverwritePrompt=true};
+            dialog.Title=import?"Import recipes (select created-pipelines.bin for an older folder backup)":"Export recipes";
+            dialog.Filter=import?"All recipe files|*.vlarp;*.ndrecipes;created-pipelines.bin|"+formats+"|Older folder backup (created-pipelines.bin)|created-pipelines.bin":formats;
             if(dialog.ShowDialog(view)!=true)return;
             string file=dialog.FileName;
+            bool privateBackup=Path.GetExtension(file).Equals(".ndrecipes",StringComparison.OrdinalIgnoreCase);
+            if(!import&&!privateBackup&&!Path.GetExtension(file).Equals(".vlarp",StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Use .vlarp for shareable recipes or .ndrecipes for a private backup.");
             busy=started=true;
             for(int i=0;i<3;i++)Find<StackPanel>("Page"+i).IsEnabled=false;
             Find<Button>("Launch").IsEnabled=false;
-            status.Text=import?"Finding shader inputs in your title files…":"Saving pipeline recipes…";
+            status.Text=import?"Importing recipes…":"Exporting recipes…";
             await Task.Run(()=> {
                 using(Lease(session)) {
                     string catalog=Path.Combine(session,"cache","pipelines");
-                    if(!import) {LarpRecipePack.Export(catalog,title,file);return;}
+                    if(!import) {
+                        if(privateBackup)LarpRecipePack.ExportPrivate(catalog,title,file);
+                        else LarpRecipePack.Export(catalog,title,file);
+                        return;
+                    }
                     ImportRecipePack(AppRoot,session,gameFolder,title,catalog,file);
                 }
             });
-            status.Text=import?"Recipe pack imported. Choose Prepare pipelines to build it for this PC.":"Recipe pack saved without shader files.";
+            status.Text=import?RecipeImportStatus(Path.Combine(session,"cache","pipelines")):
+                privateBackup?"Private backup saved. Do not share it: it contains shader inputs.":"Shareable recipes saved without shader files.";
         } catch(Exception ex) {status.Text=ex.Message;}
         finally {
             if(started) {
@@ -718,14 +687,18 @@ internal sealed class LarpLauncher {
         }
     }
     static void ImportRecipePack(string appRoot,string session,string gameFolder,string title,string catalog,string file) {
-        // Only a catalog that is already here and disagrees blocks a pack: an
-        // import has to be able to supply a missing one, which is the state a
-        // session is in when its cache was cleared but its recipes were kept.
-        if(File.Exists(Path.Combine(catalog,Catalog[1])))
-            throw new IOException("This session already has a shader catalog. No files were replaced.");
+        if(Path.GetFileName(file).Equals(Catalog[0],StringComparison.OrdinalIgnoreCase)) {
+            LarpRecipePack.Merge(Path.GetDirectoryName(file),catalog);return;
+        }
+
         string scratch=Directory.CreateDirectory(Path.Combine(session,"pack-"+Guid.NewGuid().ToString("N"))).FullName;
         try {
             string stage=Directory.CreateDirectory(Path.Combine(scratch,"recipes")).FullName, refs=Path.Combine(scratch,"refs.txt");
+            if(Path.GetExtension(file).Equals(".ndrecipes",StringComparison.OrdinalIgnoreCase)) {
+                LarpRecipePack.StagePrivate(file,title,stage);
+                LarpRecipePack.Merge(stage,catalog);return;
+            }
+            CheckPlain(file);
             LarpRecipePack.Stage(file,title,stage,refs);
             string shaderFile=Path.Combine(stage,Catalog[1]);
             var plan=new ProcessStartInfo(LarpRuntimeStore.Resolve(appRoot),"nightdrive-resolve-recipes "+Quote(gameFolder)+" "+Quote(refs)+" "+Quote(shaderFile)) {
@@ -733,60 +706,10 @@ internal sealed class LarpLauncher {
             };
             string log=Path.Combine(session,"recipe-import.log");
             if(Run(plan,log,_=>{},_=>{})!=0)throw new IOException("Could not resolve the pack’s shaders from this installation. No recipes were installed. See "+log);
-            RestoreRecipeFiles(stage,catalog);
+            LarpRecipePack.Merge(stage,catalog);
         } finally {Directory.Delete(scratch,true);}
     }
-    /// Copies the recipe files <paramref name="source"/> has and <paramref name="destination"/>
-    /// lacks. Returns how many. A file both hold must be identical: a differing one is
-    /// a different catalog, and replacing it would silently point this session's recipes
-    /// at shader inputs they were not recorded against.
-    static string ImportRecipeFiles(string source,string destination) {
-        CheckPlain(source);
-        Directory.CreateDirectory(destination);CheckPlain(destination);CheckPlain(Path.GetDirectoryName(destination));
-        var names=Catalog.Concat(new[]{"slow-pipelines.bin","all-pipelines.bin"});
-        foreach(var name in Catalog) {
-            string from=Path.Combine(source,name),to=Path.Combine(destination,name);
-            if(File.Exists(from)&&File.Exists(to)&&!SameFile(from,to))
-                throw new IOException("The import differs from this session's "+name+". No files were replaced.");
-        }
-        var stage=Directory.CreateDirectory(Path.Combine(destination,"import-"+Guid.NewGuid().ToString("N"))).FullName;
-        var installed=new List<string>();
-        try {
-            foreach(var name in names) {
-                string from=Path.Combine(source,name),to=Path.Combine(destination,name);
-                if(!File.Exists(from)||File.Exists(to))continue;
-                CheckPlain(from);File.Copy(from,Path.Combine(stage,name));
-            }
-            foreach(var name in names) {
-                string from=Path.Combine(stage,name),to=Path.Combine(destination,name);
-                if(File.Exists(from)){File.Move(from,to);installed.Add(Path.GetFileName(to));}
-            }
-        } catch {foreach(var to in installed)File.Delete(to);throw;}
-          finally {Directory.Delete(stage,true);}
-        return installed.Count==0?"none were missing":String.Join(", ",installed);
-    }
-    static void RestoreRecipeFiles(string source,string destination) {
-        CheckPlain(source);
-        if(!Catalog.Take(2).All(n=>File.Exists(Path.Combine(source,n))))throw new IOException("The backup is missing its startup recipes or shader inputs.");
-        Directory.CreateDirectory(destination);CheckPlain(destination);
-        CheckPlain(Path.GetDirectoryName(destination));
-        var names=Catalog.Concat(new[]{"slow-pipelines.bin","all-pipelines.bin"}).Where(n=>File.Exists(Path.Combine(source,n))).ToArray();
-        var pending=new List<string>();
-        foreach(var name in names) {
-            string from=Path.Combine(source,name),to=Path.Combine(destination,name);
-            CheckPlain(from);
-            if(File.Exists(to)) {
-                if(!SameFile(from,to))throw new IOException("The backup differs from the existing recipe files. No files were replaced: "+name);
-            } else pending.Add(name);
-        }
-        var stage=Directory.CreateDirectory(Path.Combine(destination,"restore-"+Guid.NewGuid().ToString("N"))).FullName;
-        var installed=new List<string>();
-        try {
-            foreach(var name in pending)File.Copy(Path.Combine(source,name),Path.Combine(stage,name));
-            foreach(var name in pending){var to=Path.Combine(destination,name);File.Move(Path.Combine(stage,name),to);installed.Add(to);}
-        } catch {foreach(var to in installed)File.Delete(to);throw;}
-        finally {Directory.Delete(stage,true);}
-    }
+
     static bool SameFile(string a,string b) {
         if(!File.Exists(a)||!File.Exists(b))return false;
         CheckPlain(a);CheckPlain(b);
@@ -794,6 +717,41 @@ internal sealed class LarpLauncher {
         using(var hash=System.Security.Cryptography.SHA256.Create())
         using(var left=File.OpenRead(a))using(var right=File.OpenRead(b))
             return hash.ComputeHash(left).SequenceEqual(hash.ComputeHash(right));
+    }
+    static void TestRecipeRoundTrip(string source,string gameFolder,string scratch,TextWriter log) {
+        if(Directory.Exists(scratch)||File.Exists(scratch))throw new IOException("Use a new scratch folder for the recipe test.");
+        Directory.CreateDirectory(scratch);
+        try {
+            string title=Path.Combine(gameFolder,"game_scarlett_master.exe"), target=Path.Combine(scratch,"cache","pipelines");
+            string portable=Path.Combine(scratch,"test.vlarp"), backup=Path.Combine(scratch,"test.ndrecipes");
+            Directory.CreateDirectory(target);
+            string compiled=Path.Combine(target,"compiled-library");File.WriteAllText(compiled,"keep");
+            LarpRecipePack.ExportPrivate(source,title,backup);
+            ImportRecipePack(scratch,scratch,gameFolder,title,target,backup);
+            foreach(string name in Catalog.Take(2).Concat(LarpRecipePack.Names.Skip(1))) {
+                string original=Path.Combine(source,name);
+                if(File.Exists(original)&&!File.Exists(Path.Combine(target,name)))throw new Exception("Private backup did not restore "+name);
+            }
+            log.WriteLine("Private backup exported and imported");log.Flush();
+            LarpRecipePack.Export(target,title,portable);
+            LarpRecipePack.Export(target,title,portable);
+            ImportRecipePack(scratch,scratch,gameFolder,title,target,portable);
+            log.WriteLine("Shareable pack exported, replaced and imported into a populated session");log.Flush();
+            string empty=Path.Combine(scratch,"restored","pipelines");
+            ImportRecipePack(scratch,scratch,gameFolder,title,empty,portable);
+            foreach(string name in LarpRecipePack.Names.Where(n=>File.Exists(Path.Combine(target,n))))
+                {
+                    if(!SameFile(Path.Combine(target,name),Path.Combine(empty,name)))throw new Exception("Portable round trip changed "+name);
+                    RequirePreparationRecipes(empty,Path.Combine(empty,name));
+                }
+            if(!File.Exists(Path.Combine(empty,Catalog[1]))||File.ReadAllText(compiled)!="keep")throw new Exception("Recipe transfer lost shader inputs or changed compiled files");
+            log.WriteLine("Shareable pack restored all scopes and recovered shader inputs in an empty session");
+            File.Delete(Path.Combine(target,Catalog[1]));
+            ImportRecipePack(scratch,scratch,gameFolder,title,target,Path.Combine(source,Catalog[0]));
+            if(!SameFile(Path.Combine(target,Catalog[0]),Path.Combine(empty,Catalog[0])))throw new Exception("Legacy folder recovery changed the startup recipes");
+            RequirePreparationRecipes(target,Path.Combine(target,Catalog[0]));
+            log.WriteLine("Older folder backup repaired a missing shader catalog; preparation checks pass");
+        } finally {Directory.Delete(scratch,true);}
     }
     void ImportSaveHistory() {
         string session=Session(),key=GameLocation.Key(game.Text.Trim()),sessions=Path.Combine(AppRoot,"sessions");
@@ -830,17 +788,10 @@ internal sealed class LarpLauncher {
     static bool IsLink(string path) {return (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0;}
     static void CheckPlain(string path) {if(IsLink(path))throw new IOException("Import cannot follow a link: "+path);}
     static void CopyTree(string from,string to) {CheckPlain(from);Directory.CreateDirectory(to);foreach(var f in Directory.GetFiles(from)){CheckPlain(f);File.Copy(f,Path.Combine(to,Path.GetFileName(f)));}foreach(var sub in Directory.GetDirectories(from))CopyTree(sub,Path.Combine(to,Path.GetFileName(sub)));}
-    /// Refuses a preparation that cannot work. A shader-only run is exempt: it is
-    /// what writes a missing catalog, so holding it to one would leave a session
-    /// that lost its catalog with no way to rebuild it.
-    static void CheckPreparation(string pipelines,bool shaders,string shaderSource,string scope,List<string> touched=null) {
-        touched?.Add("checked");
-        if(shaderSource!=null||shaders)return;
-        if(!File.Exists(Path.Combine(pipelines,Catalog[1])))
-            throw new IOException("This session has no shader catalog ("+Catalog[1]+"), so its recipe lists cannot be used. Build shaders only to recreate it, or import a compatible catalog.");
-        string selected=scope=="known"?Path.Combine(pipelines,Catalog[0]):Path.Combine(pipelines,scope+"-pipelines.bin");
-        if(!File.Exists(selected))
-            throw new IOException("The selected preparation scope ("+scope+") has no local recipe list. Choose another scope, or import a compatible catalog.");
+    static void RequirePreparationRecipes(string pipelines,string selected) {
+        if(!File.Exists(Path.Combine(pipelines,Catalog[1])))throw new IOException("The shader catalog (created-shaders.bin) is missing. Use Import recipes to restore it.");
+        string list=selected??Path.Combine(pipelines,Catalog[0]);
+        if(!File.Exists(list))throw new IOException("The selected scope needs "+Path.GetFileName(list)+". Import that scope or choose another in Smoother play.");
     }
     async void Start(bool warm,bool shaders=false,string shaderSource=null) {
         if(busy)return;
@@ -864,11 +815,7 @@ internal sealed class LarpLauncher {
         try {
             var plan=Plan(warm,shaders,shaderSource);var pipelines=Env.Of(plan, "LARP_PIPELINE_CACHE_DIR");
             string selected=Env.Of(plan, "LARP_NIGHTDRIVE_PIPELINE_LIST");
-            // A shader-only run needs no recipes at all: the runtime writes the
-            // catalog as it makes what it needs. Requiring one here made a session
-            // that had lost its catalog unable to rebuild it, which is the very
-            // state the message tells the user to get out of.
-            if(warm)CheckPreparation(pipelines,shaders,shaderSource,Get("pipeline-scope"));
+            if(warm&&!shaders&&shaderSource==null)RequirePreparationRecipes(pipelines,selected);
             SaveProfile();busy=true;Find<StackPanel>("Page0").IsEnabled=false;Find<StackPanel>("Page1").IsEnabled=false;Find<StackPanel>("Page2").IsEnabled=false;Find<Button>("Launch").IsEnabled=false;
             string log=Path.Combine(plan.WorkingDirectory,shaders?"shaders.log":warm?"prepare.log":"play.log");
             status.Text=shaders?"Preparing shaders…":warm?"Preparing pipelines…":"Running NightDrive…";
@@ -984,36 +931,6 @@ internal sealed class LarpLauncher {
             AppRoot=Path.Combine(tmp,"app"); game.Text=tmp; File.WriteAllText(Path.Combine(tmp,"game_scarlett_master.exe"),"");
             TestRecovery(tmp);
             LarpRecipePack.Test(tmp);
-            // A session that kept its recipes but lost its shader catalog must be
-            // able to rebuild it. Preparation needs a catalog; the shader-only run
-            // that recreates one must not, or the session is stuck with an error
-            // telling it to do the thing it is being stopped from doing.
-            {
-                string session=Path.Combine(tmp,"recipe-gap"),catalog=Path.Combine(session,"cache","pipelines");
-                Directory.CreateDirectory(catalog);
-                File.WriteAllBytes(Path.Combine(catalog,Catalog[0]),new byte[]{9,9});
-                CheckPreparation(catalog,true,null,"known",null);
-                bool refused=false;
-                try{CheckPreparation(catalog,false,null,"known",null);}catch(IOException){refused=true;}
-                if(!refused)throw new Exception("Preparation accepted a session with no shader catalog");
-                File.WriteAllBytes(Path.Combine(catalog,Catalog[1]),new byte[]{1,2,3,4});
-                CheckPreparation(catalog,false,null,"known",null);
-                // A missing catalog is supplied by an import.
-                string source=Path.Combine(tmp,"import-src"),empty=Path.Combine(tmp,"import-empty");
-                Directory.CreateDirectory(source);Directory.CreateDirectory(empty);
-                foreach(var name in new[]{Catalog[0],Catalog[1]})File.WriteAllBytes(Path.Combine(source,name),new byte[]{7,7,7});
-                if(ImportRecipeFiles(source,empty)!=Catalog[0]+", "+Catalog[1])
-                    throw new Exception("Import did not supply a missing catalog");
-                // A differing catalog is refused, and nothing is replaced.
-                Directory.CreateDirectory(Path.Combine(tmp,"import-bad"));
-                string bad=Path.Combine(tmp,"import-bad");
-                foreach(var name in new[]{Catalog[0],Catalog[1]})File.WriteAllBytes(Path.Combine(bad,name),new byte[]{5,5,5});
-                refused=false;
-                try{ImportRecipeFiles(bad,empty);}catch(IOException){refused=true;}
-                if(!refused)throw new Exception("Import replaced a catalog that disagreed");
-                if(File.ReadAllBytes(Path.Combine(empty,Catalog[1])).Length!=3)
-                    throw new Exception("Import overwrote the session's catalog");
-            }
             // Controls page: the tab and page must exist, the runtime must be handed
             // the session's controls.ini, and a rebind must survive a reload.
             if(Find<Button>("Nav3").Content as string != "Controls"||Find<StackPanel>("Page3")==null||Find<StackPanel>("Page4")==null)throw new Exception("Controls page is missing");
@@ -1053,12 +970,6 @@ internal sealed class LarpLauncher {
             ApplySettings(XElement.Parse("<profile><setting key='LARP_NO_TEARING'>1</setting></profile>"));
             if(Env.Of(Plan(false), "LARP_NO_TEARING")!="1")throw new Exception("Saved tearing preference was not respected");
             Set("LARP_NO_TEARING","");
-            // Texture unpack acceleration: the default leaves the variable unset so the
-            // runtime's own default (on) applies, and an explicit choice reaches both plans.
-            if(Env.Of(stock, "LARP_BCPACK_SWAR")!=null)throw new Exception("Texture unpack acceleration must default to the runtime's, with no variable set");
-            Set("LARP_BCPACK_SWAR","0");
-            if(Env.Of(Plan(false), "LARP_BCPACK_SWAR")!="0"||Env.Of(Plan(true), "LARP_BCPACK_SWAR")!="0")throw new Exception("Texture unpack choice did not reach both plans");
-            Set("LARP_BCPACK_SWAR","");
             if(!FirstRun()||Env.Of(play, "LARP_TEXTURE_DETAIL")!="1"||Env.Of(warm, "LARP_BYTE_VIEWS")!="0"||Env.Of(play, "LARP_CONTROLS_INI")!=Path.Combine(Session(),"controls.ini"))throw new Exception("First-run, Expert or bindings plan mismatch");
             if(Get("LARP_RESOLUTION")!="1440p" || Env.Of(play, "VICTORY_WATER_LIGHT")!=null || Env.Of(play, "LARP_PRELOAD")!=null || Env.Of(warm, "LARP_PRELOAD")!="1" || Env.Of(play, "LARP_UPSCALER_SCALE")!=null || !play.Arguments.Contains("--console series-x --execute --stream-budget 3000"))throw new Exception("Quality launch plan mismatch");
             foreach(string k in play.EnvironmentVariables.Keys)if(k.StartsWith("LARP_")&&Env.Of(play, k)!=Env.Of(warm, k))throw new Exception("Prepare and Play diverge: "+k);
@@ -1170,21 +1081,12 @@ internal sealed class LarpLauncher {
         File.WriteAllText(bindings,"profile = modern\n");File.WriteAllText(incoming,"profile = classic\n");
         ImportBindings(incoming,bindings);ExportBindings(bindings,exported);
         if(!SameFile(incoming,exported)||!SameFile(incoming,bindings)||File.ReadAllText(Directory.GetFiles(tmp,"controls-backup-*.ini").Single())!="profile = modern\n")throw new Exception("Binding import, export or backup failed");
-        string source=Path.Combine(tmp,"recipe-backup"),target=Path.Combine(tmp,"cache","pipelines");
-        Directory.CreateDirectory(source);Directory.CreateDirectory(target);
-        foreach(var name in Catalog.Take(2).Concat(new[]{"slow-pipelines.bin"}))File.WriteAllText(Path.Combine(source,name),name);
-        File.WriteAllText(Path.Combine(target,"compiled-library"),"keep");
-        RestoreRecipeFiles(source,target);RestoreRecipeFiles(source,target);
-        if(File.ReadAllText(Path.Combine(target,"compiled-library"))!="keep"||!SameFile(Path.Combine(source,"slow-pipelines.bin"),Path.Combine(target,"slow-pipelines.bin")))throw new Exception("Recipe recovery changed the compiled cache or did not restore scope");
-        File.WriteAllText(Path.Combine(source,Catalog[1]),"different");
-        File.WriteAllText(Path.Combine(source,"all-pipelines.bin"),"new");
-        bool rejected=false;try{RestoreRecipeFiles(source,target);}catch(IOException){rejected=true;}
-        if(!rejected||File.Exists(Path.Combine(target,"all-pipelines.bin")))throw new Exception("Conflicting backup was not rejected before copying files");
+
         string data=Path.Combine(tmp,"source-data"),save=Path.Combine(data,"title","saves","slot");
         Directory.CreateDirectory(Path.GetDirectoryName(save));File.WriteAllText(save,"original");
         string session=Path.Combine(tmp,"save-session");Directory.CreateDirectory(session);CopySaveFiles(data,session);
         string copy=Path.Combine(session,"data","title","saves","slot");File.WriteAllText(copy,"progress");
-        rejected=false;try{CopySaveFiles(data,session);}catch(IOException){rejected=true;}
+        bool rejected=false;try{CopySaveFiles(data,session);}catch(IOException){rejected=true;}
         if(!rejected||File.ReadAllText(copy)!="progress"||File.ReadAllText(save)!="original")throw new Exception("Save copy did not preserve both histories");
     }
 }

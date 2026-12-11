@@ -50,9 +50,9 @@ For a local recipe catalog, choose a **Preparation scope**:
 
 **Build shaders only** translates the shader inputs for the selected scope. **Prepare pipelines** builds the selected pipelines. These tasks run in the background without opening a game window; follow progress in **Activity**. **Check queue size** counts recipes in that scope, not just entries missing from the compiled cache. Keep the scope selected to load it at startup. **All recorded** requires a successful **Prepare pipelines** run with this launcher and the current settings and catalog. Until then, or if the selected catalog is unavailable, Play uses **Known startup**. New pipelines can still compile on first use.
 
-Use **Import pipeline recipes…** to add compatible catalogs. Import the startup catalog first; additional scopes must use the same shader inputs. **Back up recipes privately…** includes game shader inputs and is for personal use only. **Restore private recipe backup…** restores missing catalog files without overwriting existing recipes or compiled graphics. Prepared graphics files from older Night Drive runtimes are not interchangeable with larp’s compiled cache, but you can [convert recorded recipes](../../docs/larp-runtime.md) and prepare them again.
+Use **Export recipes…** to save all recorded scopes. Choose a **shareable pack** (`.vlarp`) for pipeline recipes without shader files, or a **private backup** (`.ndrecipes`) to keep the local shader inputs as well. Do not share private backups.
 
-**Save shareable recipe pack…** exports the recorded scopes as a `.vlarp` file containing pipeline states and shader references, not shader code or compiled caches. **Add shareable recipe pack…** checks that your game executable matches and resolves the references from your local installation. Import requires a session without an existing recipe catalog. If any shader inputs are missing, no recipes are installed.
+Use **Import recipes…** to open either format. For an older backup folder or a [converted catalog](../../docs/larp-runtime.md), select its `created-pipelines.bin`. Shareable packs resolve shader inputs from your installation before any recipes are installed. Import adds recipes to their original scopes without replacing compiled graphics or requiring an empty session. Then choose a scope and use **Prepare pipelines**.
 
 ## Memory and streaming
 
