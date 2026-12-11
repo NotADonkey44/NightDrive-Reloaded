@@ -114,8 +114,8 @@ internal sealed class LarpLauncher {
                 return 0;
             }catch(Exception e){File.WriteAllText(args[4],e.ToString());return 1;}
         }
-        // Local comparison builds keep profiles, saves and caches out of the live session.
-        if(args.Length==2 && args[0]=="--qa-app-root") AppRoot=Path.GetFullPath(args[1]);
+        // This local comparison package always uses its own profile, saves and caches.
+        AppRoot=Path.Combine(AppContext.BaseDirectory,"qa-data");
         return app.Run(new LarpLauncher().view);
     }
     LarpLauncher() {
