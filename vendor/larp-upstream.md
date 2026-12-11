@@ -6,6 +6,14 @@ The runtime workspace in `larp/` is based on [larp `v1.3.0`](https://github.com/
 
 ## Current pin
 
+The vendored runtime includes larp `main` through [`e04f8f0a`](https://github.com/larpcity/larp/tree/e04f8f0a108ae3a6e666ea76eb5fa9ef39d7bfad), applied to the Night Drive tree previously based on `14bd1def`. The committed vendored tree is the cumulative source; this is not a stock larp build.
+
+- `#716`, `#1025`, `#3899` and `#5664` are included upstream at this pin. Night Drive's additional path-independent shader replacement and pipeline manifest identity remains separate.
+- Upstream's aligned scratch spans replace the separate `#4914` chunk-growth port. Night Drive's `#4212` descriptor table slab reserves its full capacity from that allocator before suballocating.
+- The BCPack decoder and table file follow the new upstream format. Night Drive's optional SWAR index packing covers the BC1/BC4 packing stages, not the full earlier `#666`/`#1881` implementation.
+
+## Previous pin: `14bd1def`
+
 **`14bd1def`** (`14bd1def88ef495f4ecf000cbee1b0f1259baf42`), thirty commits on from `e9ff69c1`, followed by seven approved pull
 requests. Nothing was superseded by the upstream move itself: all 25 carried numbers were
 checked against `1847d32a..14bd1def` and none had landed. Two then needed handling:

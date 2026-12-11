@@ -952,7 +952,7 @@ impl State {
     }
 }
 
-/// Size of each scratch slab carved from [`HostList::scratch_view`] for
+/// Size of each scratch slab carved from [`HostList::scratch_words`] for
 /// `SLOT_TABLES` descriptor-slot lists (64 KiB = 16,384 `u32` words per slab).
 const TABLE_SLAB_BYTES: usize = 64 << 10;
 
@@ -6612,9 +6612,9 @@ impl State {
             return Some(hit);
         }
         let alloc_bytes = if bytes > 0 && bytes <= TABLE_SLAB_BYTES { TABLE_SLAB_BYTES } else { bytes };
-        // (The chunk's buffer is lent for this call, not counted: the list
-        // holds the chunk until its reset, `HostList::scratch_view`.)
-        let Some((buffer, offset, to)) = list.scratch_words(n) else {
+        // Reserve the entire slab before publishing its capacity. Other scratch
+        // users on this list must start after it, not after its first table.
+        let Some((buffer, offset, to)) = list.scratch_words(alloc_bytes / size_of::<u32>()) else {
             once!("draw: dropped, no scratch memory for a stage's table lists");
             return None;
         };
@@ -8814,6 +8814,23 @@ mod tests {
         cache.clear();
         assert_eq!(cache.key, (0, 0));
         assert!(cache.seen.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device and mapped scratch buffers"]
+    fn table_slab_reservation_does_not_overlap_other_list_scratch() {
+        let host = crate::host::host().expect("D3D12 device");
+        let list = host.new_list().expect("host list");
+        let heap = crate::descriptor::host::HostHeap::new(false, 32).expect("view heap");
+        let heap_key = std::ptr::from_ref(&heap) as usize;
+        let mut state = Box::<State>::default();
+        let (chunk, off, first) = state.place(&list, heap_key, &heap, 4).expect("first descriptor table");
+        let (_, _, other) = list.scratch_words(4).expect("independent scratch words");
+        let (next_chunk, next_off, next) = state.place(&list, heap_key, &heap, 4).expect("second descriptor table");
+        assert_eq!((next_chunk, next_off), (chunk, off + 16));
+        assert_eq!(next as usize, first as usize + 16);
+        let (next, other) = (next as usize, other as usize);
+        assert!(next + 16 <= other || other + 16 <= next, "descriptor table overlaps independent list scratch");
     }
 
     #[test]

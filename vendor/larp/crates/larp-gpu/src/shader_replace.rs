@@ -187,8 +187,8 @@ static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
-/// What the folder [`open`] read holds, taken just before [`read`]: its path
-/// and every file of it and of its variant folders, by name and bytes
+/// What the folder [`open`] read holds, taken just before [`read`]:
+/// every file of it and of its variant folders, by relative name and bytes
 /// ([`folder_identity`]).
 static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 
@@ -214,7 +214,7 @@ pub(crate) fn identity() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-/// The folder's path and its files and those of its variant folders
+/// The files in the folder and its variant folders
 /// ([`attach_variants`]), each by its path in the folder and its bytes, in
 /// sorted order; a file that does not read counts by its error's kind.
 fn folder_identity(dir: &Path) -> [u8; 32] {
@@ -223,7 +223,7 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     };
-    part(dir.as_os_str().as_encoded_bytes());
+
     for sub in [
         "",
         "heap-2097152",
@@ -1360,6 +1360,27 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+
+    #[test]
+    fn relocated_replacements_keep_identity_but_changed_variants_do_not() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-replacement-identity-{}-{unique}", std::process::id()));
+        let a = root.join("first");
+        let b = root.join("second");
+        let variant = "heap-2097152/example.compute.dxil";
+        for dir in [&a, &b] {
+            std::fs::create_dir_all(dir.join("heap-2097152")).unwrap();
+            std::fs::write(dir.join("example.compute.dxil"), b"root program").unwrap();
+            std::fs::write(dir.join(variant), b"wide program").unwrap();
+        }
+        let original = super::folder_identity(&a);
+        let relocated = super::folder_identity(&b);
+        std::fs::write(b.join(variant), b"changed wide program").unwrap();
+        let modified = super::folder_identity(&b);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(original, relocated);
+        assert_ne!(original, modified);
+    }
 
     #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {
