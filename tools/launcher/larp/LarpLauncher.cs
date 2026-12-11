@@ -664,16 +664,19 @@ internal sealed class LarpLauncher {
                 status.Text="Recipe list imported for the selected scope.";return;
             }
             if(!Catalog.Take(2).All(n=>File.Exists(Path.Combine(source,n))))throw new IOException("Select the larp pipelines folder, not a Night Drive cache.");
-            if(Directory.Exists(dst)&&Directory.EnumerateFileSystemEntries(dst).Any())throw new IOException("This session already has a pipeline cache. Existing recipes were not replaced.");
-            Directory.CreateDirectory(Path.GetDirectoryName(dst));
-            var stage=dst+"."+Guid.NewGuid().ToString("N");Directory.CreateDirectory(stage);
-            try {
-                foreach(var n in Catalog.Where(n=>File.Exists(Path.Combine(source,n)))) {var from=Path.Combine(source,n);CheckPlain(from);File.Copy(from,Path.Combine(stage,n));}
-                if(Directory.Exists(dst)){CheckPlain(dst);Directory.Delete(dst,false);}
-                Directory.Move(stage,dst);
-            } finally {if(Directory.Exists(stage))Directory.Delete(stage,true);}
+            // Filling a gap is not the same as replacing a session's own recipes.
+            // A session that still has its recipe list but has lost its shader
+            // catalog is exactly the case an import has to be able to repair, so
+            // only a catalog that disagrees with the recipes already here is
+            // refused - and nothing is overwritten either way.
+            if(File.Exists(Path.Combine(dst,Catalog[1]))&&!SameFile(Path.Combine(source,Catalog[1]),Path.Combine(dst,Catalog[1])))
+                throw new IOException("This session already has a different shader catalog. No files were replaced: "+Catalog[1]);
+            if(!File.Exists(Path.Combine(dst,Catalog[0]))&&File.Exists(Path.Combine(dst,Catalog[1])))
+                throw new IOException("This session has a shader catalog but no startup recipe list. Use a preparation scope other than known, or restore both from one backup.");
+            string added=ImportRecipeFiles(source,dst);
+            status.Text="Recipe files imported: "+added+". Use Prepare pipelines to compile them for this PC.";
+            return;
         }
-        status.Text="Pipeline recipes imported. Use Prepare pipelines to compile them for this PC.";
     }
     void RestoreRecipes() {
         string session=Session();
@@ -713,7 +716,11 @@ internal sealed class LarpLauncher {
         }
     }
     static void ImportRecipePack(string appRoot,string session,string gameFolder,string title,string catalog,string file) {
-        if(Catalog.Take(2).Any(n=>File.Exists(Path.Combine(catalog,n))))throw new IOException("This session already has a recipe catalog. No files were replaced.");
+        // Only a catalog that is already here and disagrees blocks a pack: an
+        // import has to be able to supply a missing one, which is the state a
+        // session is in when its cache was cleared but its recipes were kept.
+        if(File.Exists(Path.Combine(catalog,Catalog[1])))
+            throw new IOException("This session already has a shader catalog. No files were replaced.");
         string scratch=Directory.CreateDirectory(Path.Combine(session,"pack-"+Guid.NewGuid().ToString("N"))).FullName;
         try {
             string stage=Directory.CreateDirectory(Path.Combine(scratch,"recipes")).FullName, refs=Path.Combine(scratch,"refs.txt");
@@ -726,6 +733,35 @@ internal sealed class LarpLauncher {
             if(Run(plan,log,_=>{},_=>{})!=0)throw new IOException("Could not resolve the pack’s shaders from this installation. No recipes were installed. See "+log);
             RestoreRecipeFiles(stage,catalog);
         } finally {Directory.Delete(scratch,true);}
+    }
+    /// Copies the recipe files <paramref name="source"/> has and <paramref name="destination"/>
+    /// lacks. Returns how many. A file both hold must be identical: a differing one is
+    /// a different catalog, and replacing it would silently point this session's recipes
+    /// at shader inputs they were not recorded against.
+    static string ImportRecipeFiles(string source,string destination) {
+        CheckPlain(source);
+        Directory.CreateDirectory(destination);CheckPlain(destination);CheckPlain(Path.GetDirectoryName(destination));
+        var names=Catalog.Concat(new[]{"slow-pipelines.bin","all-pipelines.bin"});
+        foreach(var name in Catalog) {
+            string from=Path.Combine(source,name),to=Path.Combine(destination,name);
+            if(File.Exists(from)&&File.Exists(to)&&!SameFile(from,to))
+                throw new IOException("The import differs from this session's "+name+". No files were replaced.");
+        }
+        var stage=Directory.CreateDirectory(Path.Combine(destination,"import-"+Guid.NewGuid().ToString("N"))).FullName;
+        var installed=new List<string>();
+        try {
+            foreach(var name in names) {
+                string from=Path.Combine(source,name),to=Path.Combine(destination,name);
+                if(!File.Exists(from)||File.Exists(to))continue;
+                CheckPlain(from);File.Copy(from,Path.Combine(stage,name));
+            }
+            foreach(var name in names) {
+                string from=Path.Combine(stage,name),to=Path.Combine(destination,name);
+                if(File.Exists(from)){File.Move(from,to);installed.Add(Path.GetFileName(to));}
+            }
+        } catch {foreach(var to in installed)File.Delete(to);throw;}
+          finally {Directory.Delete(stage,true);}
+        return installed.Count==0?"none were missing":String.Join(", ",installed);
     }
     static void RestoreRecipeFiles(string source,string destination) {
         CheckPlain(source);
@@ -792,6 +828,18 @@ internal sealed class LarpLauncher {
     static bool IsLink(string path) {return (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0;}
     static void CheckPlain(string path) {if(IsLink(path))throw new IOException("Import cannot follow a link: "+path);}
     static void CopyTree(string from,string to) {CheckPlain(from);Directory.CreateDirectory(to);foreach(var f in Directory.GetFiles(from)){CheckPlain(f);File.Copy(f,Path.Combine(to,Path.GetFileName(f)));}foreach(var sub in Directory.GetDirectories(from))CopyTree(sub,Path.Combine(to,Path.GetFileName(sub)));}
+    /// Refuses a preparation that cannot work. A shader-only run is exempt: it is
+    /// what writes a missing catalog, so holding it to one would leave a session
+    /// that lost its catalog with no way to rebuild it.
+    static void CheckPreparation(string pipelines,bool shaders,string shaderSource,string scope,List<string> touched=null) {
+        touched?.Add("checked");
+        if(shaderSource!=null||shaders)return;
+        if(!File.Exists(Path.Combine(pipelines,Catalog[1])))
+            throw new IOException("This session has no shader catalog ("+Catalog[1]+"), so its recipe lists cannot be used. Build shaders only to recreate it, or import a compatible catalog.");
+        string selected=scope=="known"?Path.Combine(pipelines,Catalog[0]):Path.Combine(pipelines,scope+"-pipelines.bin");
+        if(!File.Exists(selected))
+            throw new IOException("The selected preparation scope ("+scope+") has no local recipe list. Choose another scope, or import a compatible catalog.");
+    }
     async void Start(bool warm,bool shaders=false,string shaderSource=null) {
         if(busy)return;
         // Play uses what is on screen, so anything not applied yet is applied here rather
@@ -814,7 +862,11 @@ internal sealed class LarpLauncher {
         try {
             var plan=Plan(warm,shaders,shaderSource);var pipelines=Env.Of(plan, "LARP_PIPELINE_CACHE_DIR");
             string selected=Env.Of(plan, "LARP_NIGHTDRIVE_PIPELINE_LIST");
-            if(warm&&shaderSource==null&&(!File.Exists(Path.Combine(pipelines,Catalog[1]))||!File.Exists(selected??Path.Combine(pipelines,Catalog[0]))))throw new IOException("The selected preparation scope has no local recipes. Import a compatible catalog first.");
+            // A shader-only run needs no recipes at all: the runtime writes the
+            // catalog as it makes what it needs. Requiring one here made a session
+            // that had lost its catalog unable to rebuild it, which is the very
+            // state the message tells the user to get out of.
+            if(warm)CheckPreparation(pipelines,shaders,shaderSource,Get("pipeline-scope"));
             SaveProfile();busy=true;Find<StackPanel>("Page0").IsEnabled=false;Find<StackPanel>("Page1").IsEnabled=false;Find<StackPanel>("Page2").IsEnabled=false;Find<Button>("Launch").IsEnabled=false;
             string log=Path.Combine(plan.WorkingDirectory,shaders?"shaders.log":warm?"prepare.log":"play.log");
             status.Text=shaders?"Preparing shaders…":warm?"Preparing pipelines…":"Running NightDrive…";
@@ -930,6 +982,36 @@ internal sealed class LarpLauncher {
             AppRoot=Path.Combine(tmp,"app"); game.Text=tmp; File.WriteAllText(Path.Combine(tmp,"game_scarlett_master.exe"),"");
             TestRecovery(tmp);
             LarpRecipePack.Test(tmp);
+            // A session that kept its recipes but lost its shader catalog must be
+            // able to rebuild it. Preparation needs a catalog; the shader-only run
+            // that recreates one must not, or the session is stuck with an error
+            // telling it to do the thing it is being stopped from doing.
+            {
+                string session=Path.Combine(tmp,"recipe-gap"),catalog=Path.Combine(session,"cache","pipelines");
+                Directory.CreateDirectory(catalog);
+                File.WriteAllBytes(Path.Combine(catalog,Catalog[0]),new byte[]{9,9});
+                CheckPreparation(catalog,true,null,"known",null);
+                bool refused=false;
+                try{CheckPreparation(catalog,false,null,"known",null);}catch(IOException){refused=true;}
+                if(!refused)throw new Exception("Preparation accepted a session with no shader catalog");
+                File.WriteAllBytes(Path.Combine(catalog,Catalog[1]),new byte[]{1,2,3,4});
+                CheckPreparation(catalog,false,null,"known",null);
+                // A missing catalog is supplied by an import.
+                string source=Path.Combine(tmp,"import-src"),empty=Path.Combine(tmp,"import-empty");
+                Directory.CreateDirectory(source);Directory.CreateDirectory(empty);
+                foreach(var name in new[]{Catalog[0],Catalog[1]})File.WriteAllBytes(Path.Combine(source,name),new byte[]{7,7,7});
+                if(ImportRecipeFiles(source,empty)!=Catalog[0]+", "+Catalog[1])
+                    throw new Exception("Import did not supply a missing catalog");
+                // A differing catalog is refused, and nothing is replaced.
+                Directory.CreateDirectory(Path.Combine(tmp,"import-bad"));
+                string bad=Path.Combine(tmp,"import-bad");
+                foreach(var name in new[]{Catalog[0],Catalog[1]})File.WriteAllBytes(Path.Combine(bad,name),new byte[]{5,5,5});
+                refused=false;
+                try{ImportRecipeFiles(bad,empty);}catch(IOException){refused=true;}
+                if(!refused)throw new Exception("Import replaced a catalog that disagreed");
+                if(File.ReadAllBytes(Path.Combine(empty,Catalog[1])).Length!=3)
+                    throw new Exception("Import overwrote the session's catalog");
+            }
             // Controls page: the tab and page must exist, the runtime must be handed
             // the session's controls.ini, and a rebind must survive a reload.
             if(Find<Button>("Nav3").Content as string != "Controls"||Find<StackPanel>("Page3")==null||Find<StackPanel>("Page4")==null)throw new Exception("Controls page is missing");
