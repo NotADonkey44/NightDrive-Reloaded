@@ -91,7 +91,7 @@ internal sealed class LarpLauncher {
 
     [STAThread] static int Main(string[] args) {
         // This local comparison package always uses its own profile, saves and caches.
-        AppRoot=Path.Combine(AppContext.BaseDirectory,"qa-data");
+        AppRoot=Path.Combine(Path.GetDirectoryName(Environment.ProcessPath),"qa-data");
         var app = new Application();
         if(args.Length==3 && args[0]=="--setup-runtime") {
             using(var log=new StreamWriter(args[2])) {
