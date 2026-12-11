@@ -355,6 +355,9 @@ internal sealed class LarpLauncher {
         add("LARP_BYTE_VIEWS","Buffer views",new[]{"Runtime default|","Use element offsets|0"});
         add("LARP_TEXTURE_AT_CACHE","Cache texture address lookups",new[]{"Runtime default|","On|1","Off|0"});
         add("LARP_SKIP_BINK","Startup videos",new[]{"Play|0","Skip|1"});
+        // The SWAR index packing writes the same blocks as the table path, so the
+        // default leaves the variable unset and the runtime's own default (on) applies.
+        add("LARP_BCPACK_SWAR","Texture unpack acceleration",new[]{"Runtime default|","On|1","Off|0"});
         filter.TextChanged+=(s,e)=>{foreach(var row in entries)row.Value.Visibility=row.Key.IndexOf(filter.Text.Trim(),StringComparison.OrdinalIgnoreCase)>=0?Visibility.Visible:Visibility.Collapsed;};
     }
     void TransferBindings(bool import) {
@@ -966,6 +969,12 @@ internal sealed class LarpLauncher {
             ApplySettings(XElement.Parse("<profile><setting key='LARP_NO_TEARING'>1</setting></profile>"));
             if(Env.Of(Plan(false), "LARP_NO_TEARING")!="1")throw new Exception("Saved tearing preference was not respected");
             Set("LARP_NO_TEARING","");
+            // Texture unpack acceleration: the default leaves the variable unset so the
+            // runtime's own default (on) applies, and an explicit choice reaches both plans.
+            if(Env.Of(stock, "LARP_BCPACK_SWAR")!=null)throw new Exception("Texture unpack acceleration must default to the runtime's, with no variable set");
+            Set("LARP_BCPACK_SWAR","0");
+            if(Env.Of(Plan(false), "LARP_BCPACK_SWAR")!="0"||Env.Of(Plan(true), "LARP_BCPACK_SWAR")!="0")throw new Exception("Texture unpack choice did not reach both plans");
+            Set("LARP_BCPACK_SWAR","");
             if(!FirstRun()||Env.Of(play, "LARP_TEXTURE_DETAIL")!="1"||Env.Of(warm, "LARP_BYTE_VIEWS")!="0"||Env.Of(play, "LARP_CONTROLS_INI")!=Path.Combine(Session(),"controls.ini"))throw new Exception("First-run, Expert or bindings plan mismatch");
             if(Get("LARP_RESOLUTION")!="1440p" || Env.Of(play, "VICTORY_WATER_LIGHT")!=null || Env.Of(play, "LARP_PRELOAD")!=null || Env.Of(warm, "LARP_PRELOAD")!="1" || Env.Of(play, "LARP_UPSCALER_SCALE")!=null || !play.Arguments.Contains("--console series-x --execute --stream-budget 3000"))throw new Exception("Quality launch plan mismatch");
             foreach(string k in play.EnvironmentVariables.Keys)if(k.StartsWith("LARP_")&&Env.Of(play, k)!=Env.Of(warm, k))throw new Exception("Prepare and Play diverge: "+k);

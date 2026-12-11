@@ -14,6 +14,7 @@
 
 use std::cell::RefCell;
 use std::fmt;
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
@@ -686,12 +687,78 @@ fn bc5_residual(t: &Tables, s: &[u8]) -> Plain {
 const BC1_CODE: [u32; 4] = [0, 2, 3, 1];
 const BC4_CODE: [u64; 8] = [0, 2, 3, 4, 5, 6, 7, 1];
 
+/// Whether the packed index codes are turned with SWAR arithmetic rather than
+/// one table lookup per index (Night Drive).
+///
+/// On by default. `LARP_BCPACK_SWAR=0` (or `off`) takes the table path, which
+/// writes the same bytes: a speed switch, not a behaviour switch. The two are
+/// held to each other by [`tests::swar_matches_the_table_path`].
+fn swar_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_BCPACK_SWAR").is_none_or(|v| {
+            let v = v.to_string_lossy();
+            let v = v.trim();
+            v != "0" && !v.eq_ignore_ascii_case("off")
+        })
+    })
+}
+
+/// Masks for 16 packed 3-bit lanes in a `u64`: the low two bits of each lane,
+/// the high one, and bit 0 of each.
+const M3_LO2: u64 = 0o3333_3333_3333_3333;
+const M3_HI1: u64 = 0o4444_4444_4444_4444;
+const M3_LSB: u64 = 0o1111_1111_1111_1111;
+
+/// The first 16 of `ix`, already masked to `bits` wide, packed one per lane.
+#[inline]
+fn pack_lanes(ix: &[u8], bits: u32) -> u64 {
+    let mut packed = 0u64;
+    let mask = ((1u32 << bits) - 1) as u8;
+    for (p, &v) in ix.iter().take(16).enumerate() {
+        packed |= u64::from(v & mask) << (bits as usize * p);
+    }
+    packed
+}
+
+/// The sixteen 2-bit lanes as BC1's codes, 0, 2, 3, 1, in place.
+///
+/// Each lane maps to `(i >> 1) | ((i ^ i << 1) & 2)`: the low bit becomes the
+/// high one and the two are swapped, which is the 0, 2, 3, 1 order, for all
+/// sixteen lanes at once.
+#[inline]
+fn swar_bc1_code(ix: u32) -> u32 {
+    (ix >> 1) & 0x5555_5555 | (ix ^ ix << 1) & 0xaaaa_aaaa
+}
+
+/// Sixteen packed 3-bit lanes added modulo 8, without carrying between lanes.
+#[inline]
+fn swar_add3(a: u64, b: u64) -> u64 {
+    ((a & M3_LO2) + (b & M3_LO2)) ^ ((a ^ b) & M3_HI1)
+}
+
+/// The sixteen 3-bit lanes as BC4's codes, 0, 2, 3, 4, 5, 6, 7, 1.
+///
+/// Every lane but 0 has 1 added, and 7 has one more: 7 + 2 = 9 reads back as 1
+/// modulo 8. `nonzero` marks the lanes with any bit set, `seven` those with all
+/// three set.
+#[inline]
+fn swar_bc4_code(ix: u64) -> u64 {
+    let nonzero = (ix | ix >> 1 | ix >> 2) & M3_LSB;
+    let seven = (ix & ix >> 1 & ix >> 2) & M3_LSB;
+    swar_add3(ix, nonzero + seven)
+}
+
 fn bc1_color(ep: &[u8], ix: &[u8], out: &mut [u8]) {
     let c0 = u16::from(ep[0]) << 11 | u16::from(ep[1]) << 5 | u16::from(ep[2]);
     let c1 = u16::from(ep[3]) << 11 | u16::from(ep[4]) << 5 | u16::from(ep[5]);
-    let bits = (0..16).fold(0, |acc, p| {
-        acc | BC1_CODE[usize::from(ix[p] & 3)] << (2 * p)
-    });
+    let bits = if swar_on() {
+        swar_bc1_code(pack_lanes(ix, 2) as u32)
+    } else {
+        (0..16).fold(0, |acc, p| {
+            acc | BC1_CODE[usize::from(ix[p] & 3)] << (2 * p)
+        })
+    };
     out[..2].copy_from_slice(&c0.to_le_bytes());
     out[2..4].copy_from_slice(&c1.to_le_bytes());
     out[4..8].copy_from_slice(&bits.to_le_bytes());
@@ -699,9 +766,14 @@ fn bc1_color(ep: &[u8], ix: &[u8], out: &mut [u8]) {
 
 /// BC4 half: endpoints are kept 128 below their stored value.
 fn bc4_alpha(e0: u8, e1: u8, ix: &[u8], out: &mut [u8]) {
-    let bits = (0..16).fold(0u64, |acc, p| {
-        acc | BC4_CODE[usize::from(ix[p] & 7)] << (16 + 3 * p)
-    });
+    let bits = if swar_on() {
+        // The codes in the low 48 bits; the endpoints are written under them.
+        swar_bc4_code(pack_lanes(ix, 3)) << 16
+    } else {
+        (0..16).fold(0u64, |acc, p| {
+            acc | BC4_CODE[usize::from(ix[p] & 7)] << (16 + 3 * p)
+        })
+    };
     let v = u64::from(e0 ^ 0x80) | u64::from(e1 ^ 0x80) << 8 | bits;
     out[..8].copy_from_slice(&v.to_le_bytes());
 }
@@ -1236,6 +1308,43 @@ fn bc6<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The SWAR code paths write exactly what the table paths write, so
+    /// `LARP_BCPACK_SWAR` is a speed switch and not a behaviour switch.
+    ///
+    /// Covers 4096 pseudorandom index patterns plus every uniform pattern, for
+    /// both the 2-bit (BC1) and 3-bit (BC4) permutations.
+    #[test]
+    fn swar_matches_the_table_path() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut ix = [0u8; 32];
+        for round in 0..4096 {
+            for v in ix.iter_mut() {
+                *v = next() as u8;
+            }
+            let table = (0..16).fold(0u32, |acc, p| {
+                acc | BC1_CODE[usize::from(ix[p] & 3)] << (2 * p)
+            });
+            assert_eq!(table, swar_bc1_code(pack_lanes(&ix, 2) as u32), "round {round}: BC1");
+
+            let table = (0..16).fold(0u64, |acc, p| {
+                acc | BC4_CODE[usize::from(ix[p] & 7)] << (16 + 3 * p)
+            });
+            assert_eq!(table, swar_bc4_code(pack_lanes(&ix, 3)) << 16, "round {round}: BC4");        }
+        for v in 0..8u8 {
+            ix[..16].fill(v);
+            let table = (0..16).fold(0u64, |acc, p| {
+                acc | BC4_CODE[usize::from(ix[p] & 7)] << (16 + 3 * p)
+            });
+            assert_eq!(table, swar_bc4_code(pack_lanes(&ix, 3)) << 16, "uniform {v}");
+        }
+    }
 
     /// The BC7 dictionary as the console's decoder reads it: the word after
     /// the widths is pixel 0's index (the widths again in all entries but the
