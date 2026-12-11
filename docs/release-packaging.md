@@ -6,7 +6,7 @@ Night Drive forked directly from Marvisak’s original VIctory project. Its Wind
 
 ## Build the runtime
 
-The [larp runtime source in this repository](../vendor/larp) is based on [larp `v1.3.0`](https://github.com/larpcity/larp/tree/f2d29fea48a920b608c2e750d25ebfe06e0288c2) with [upstream `main`](https://github.com/larpcity/larp/tree/14bd1def88ef495f4ecf000cbee1b0f1259baf42) merged on top, and a set of unmerged upstream pull requests carried as well, the correctness set from earlier releases plus a performance set ([#1509, #2088, #2774, #3092, #4448, #3753, #1025, #1555, #1209, #716, #2165, #2252, #2420, #3043, #3100, #3362, #3527, #3582, #3867, #3899, #3756, #3629, #2458, #666](../vendor/larp-upstream.md); the merge is recorded in `vendor/larp` itself, which is authoritative). Four have landed upstream since being carried (#3062, #3772, #4477, #5664). #5664 merged after this pin, so the port in the tree is what this release ships. It already includes Night Drive’s [runtime integration patch](../tools/launcher/larp-preparation.patch.txt); do not apply it again. Follow larp’s Windows build requirements and use its Cargo workspace:
+The [vendored larp runtime](../vendor/larp) incorporates [upstream `2447376c`](https://github.com/larpcity/larp/tree/2447376c3800e553599b5b6ec4f2ad8c5fa2e3d9) along with Night Drive’s integration and [carried patches](../vendor/larp-upstream.md). The vendored tree is authoritative and already includes the integration; do not reapply the historical preparation patch. Follow larp’s Windows build requirements and use its Cargo workspace:
 
 ```powershell
 cargo build --manifest-path vendor/larp/Cargo.toml --locked --release -p larp

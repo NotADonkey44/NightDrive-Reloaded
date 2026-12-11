@@ -123,7 +123,7 @@ These are Night Drive's own interface, captured from the launcher itself. No gam
 - [Community compatibility and rights notice](COMMUNITY-POLICY.md)
 - [Launcher guide](tools/launcher/README.md)
 - [Build and package Night Drive](docs/release-packaging.md)
-- [larp runtime settings](https://github.com/larpcity/larp/blob/14bd1def88ef495f4ecf000cbee1b0f1259baf42/docs/environment-variables.md)
+- [larp runtime settings](https://github.com/larpcity/larp/blob/2447376c3800e553599b5b6ec4f2ad8c5fa2e3d9/docs/environment-variables.md)
 - [Asset policy](docs/asset-policy.md)
 
 ## Credits
@@ -154,14 +154,9 @@ its measured effect in [vendor/larp-upstream.md](vendor/larp-upstream.md).
 
 | Pull request | Author | What it does |
 |---|---|---|
-| [#666](https://github.com/larpcity/larp/pull/666) | [snakeed](https://github.com/snakeed) | BCPack SWAR block rebuild and per-thread history rings on top of #1881 |
-| [#716](https://github.com/larpcity/larp/pull/716) | [java1202](https://github.com/java1202) | Indirect-light gather split four ways instead of two, so 4K at Ultra Quality or Native no longer leaves stale tiles |
-| [#1025](https://github.com/larpcity/larp/pull/1025) | [SteamEngineAmur](https://github.com/SteamEngineAmur) | Scoped eviction replaces the whole-set retain scan, with one batched lock instead of a per-entry one |
 | [#1209](https://github.com/larpcity/larp/pull/1209) | [vanya890](https://github.com/vanya890) | Avoids duplicate View keys in the descriptor index |
 | [#1509](https://github.com/larpcity/larp/pull/1509) | [yarraklar](https://github.com/yarraklar) | Coalesces contiguous rawBufferLoad.f32 and folds provably bounded UMin clamps — exact and vendor-agnostic |
 | [#1555](https://github.com/larpcity/larp/pull/1555) | [eyyun](https://github.com/eyyun) | TLS cache for large-buffer shadows, a lock-free by_object counting filter and an O(1) full-buffer skip |
-| [#1881](https://github.com/larpcity/larp/pull/1881) | [scratchyone](https://github.com/scratchyone) | AVX2 SIMD rANS BCPack decompression |
-| [#2088](https://github.com/larpcity/larp/pull/2088) | [Yoshi-233](https://github.com/Yoshi-233) | Initialises shader decode slots only as control flow reaches them |
 | [#2165](https://github.com/larpcity/larp/pull/2165) | [vanya890](https://github.com/vanya890) | Removes a per-draw heap allocation on the rectangle path |
 | [#2252](https://github.com/larpcity/larp/pull/2252) | [Kisanae](https://github.com/Kisanae) | Indexes the recording watch set with 1 MiB spatial buckets: 15.7 ms to 2.07 ms per frame |
 | [#2420](https://github.com/larpcity/larp/pull/2420) | [BrandonCasa](https://github.com/BrandonCasa) | Backs the depth UAV allocation on first use, reclaiming 193 MiB |
@@ -174,17 +169,12 @@ its measured effect in [vendor/larp-upstream.md](vendor/larp-upstream.md).
 | [#3527](https://github.com/larpcity/larp/pull/3527) | [BeegSchmooze](https://github.com/BeegSchmooze) | Releases fire and aim when the button-up went to another window |
 | [#3582](https://github.com/larpcity/larp/pull/3582) | [BeegSchmooze](https://github.com/BeegSchmooze) | Keeps the object-detail hold following the object_detail_distance setting |
 | [#3629](https://github.com/larpcity/larp/pull/3629) | [byburak3525](https://github.com/byburak3525) | Keeps zlib-only DirectStorage results in the decoded-result store instead of inflating again |
-| [#3756](https://github.com/larpcity/larp/pull/3756) | [Altroo](https://github.com/Altroo) | Removes temporary allocations from FSR and DittoSR dispatch bookkeeping |
 | [#3867](https://github.com/larpcity/larp/pull/3867) | [BeegSchmooze](https://github.com/BeegSchmooze) | The frame-generation size warning names a resolution LARP_RESOLUTION accepts |
-| [#3899](https://github.com/larpcity/larp/pull/3899) | [BeegSchmooze](https://github.com/BeegSchmooze) | Keeps the warm manifest when larp’s own folder variables change |
 | [#4212](https://github.com/larpcity/larp/pull/4212) | [sagita88123](https://github.com/sagita88123) | Inlines the 4-byte `TableSlab` allocator in `draw::State`, removing a per-draw allocation |
 | [#4234](https://github.com/larpcity/larp/pull/4234) | [sagita88123](https://github.com/sagita88123) | Pre-casts pipeline `IUnknown` holds and batches `HostList::keep`: 147.8 to 31.4 us per list |
 | [#4241](https://github.com/larpcity/larp/pull/4241) | [sagita88123](https://github.com/sagita88123) | Deduplicates and batches read-only texture `SHADER_READ` transitions: 19.1 to 5.8 ns per read |
 | [#4316](https://github.com/larpcity/larp/pull/4316) | [ilovetoscam](https://github.com/ilovetoscam) | Writes DXIL bitcode straight to bytes instead of through a temporary buffer |
 | [#4404](https://github.com/larpcity/larp/pull/4404) | [RodriMora](https://github.com/RodriMora) | O(1) `seen` lookup and wave-batched barriers in `Host::mips_send`, plus two mips correctness fixes |
-| [#4448](https://github.com/larpcity/larp/pull/4448) | [owsware](https://github.com/owsware) | Releases the mip lock before reading upload memory |
-| [#4914](https://github.com/larpcity/larp/pull/4914) | [tevanc14](https://github.com/tevanc14) | Intermediate command-list scratch chunk: 56.1 to 43.9 MiB of scratch |
-| [#5664](https://github.com/larpcity/larp/pull/5664) | [kdima8398-ctrl](https://github.com/kdima8398-ctrl) | Claims the heap-pass frame before `WHOLE_PASS` so sibling recording threads stop stalling. Upstream merged it after this pin, so our port is what ships |
 
 A pull request is removed from this list once upstream merges it, because from then on the
 credit belongs in the upstream project. If you authored one of these and would rather not be

@@ -6,6 +6,14 @@ The runtime workspace in `larp/` is based on [larp `v1.3.0`](https://github.com/
 
 ## Current pin
 
+The cumulative test branch uses larp [`2447376c`](https://github.com/larpcity/larp/tree/2447376c3800e553599b5b6ec4f2ad8c5fa2e3d9), 127 commits beyond the matched A baseline. The vendored tree remains the source of record.
+
+- Upstream provides `#2088` (decode-slot allocation), `#3756` (stack dispatch tables), `#4448` (mip lock release), `#1642` (same-frame pipeline waits) and `#1945` (mapped catalogs).
+- `#4764` supplies the CPU-dispatched BCPack decoder and scalar fallback. The earlier local BC1/BC4 packing variant remains on the A baseline; it is not layered over this decoder.
+- Night Drive retains the descriptor slab reservation fix, the content-based shader replacement identity, private and portable recipe transfer, and upload heap pre-reservation. Upstream demand allocations retain the new out-of-memory cooldown and retry behavior.
+
+## Previous pin: `e04f8f0a`
+
 The vendored runtime includes larp `main` through [`e04f8f0a`](https://github.com/larpcity/larp/tree/e04f8f0a108ae3a6e666ea76eb5fa9ef39d7bfad), applied to the Night Drive tree previously based on `14bd1def`. The committed vendored tree is the cumulative source; this is not a stock larp build.
 
 - `#716`, `#1025`, `#3899` and `#5664` are included upstream at this pin. Night Drive's additional path-independent shader replacement and pipeline manifest identity remains separate.

@@ -280,6 +280,87 @@ class AnalyzeTests(unittest.TestCase):
                 self.assertEqual(report["host"]["gpu"], gpu)
                 self.assertEqual(report["host"]["driver"], driver)
 
+    def test_w3_adapter_not_named_fallback_is_unknown(self):
+        # host.rs say_card's None path: larp says it does not know its card, so nvidia-smi's GPU must not
+        # be substituted for the (unknown) one larp ran on.
+        fallback = "gpu            the adapter of the host device is not named by the system\n"
+        nvidia = ("gpu            NVIDIA GeForce RTX 5060 Laptop GPU (vendor 0x10de, device 0x2d19), driver 32.0.15.9144 "
+                  "(NVIDIA 591.44), 7899 MB of its own memory\n")
+        code, report, _, _ = self.run_case(log_text=fallback + support.GOOD_LOG)
+        self.assertEqual(code, 0)
+        self.assertIsNone(report["host"]["gpu"])
+        self.assertIsNone(report["host"]["driver"])
+        self.assertEqual(analyze.parse_log_text(fallback)["card"], (None, None))
+        # Last gpu line wins, in either order.
+        _, report, _, _ = self.run_case(log_text=fallback + nvidia + support.GOOD_LOG)
+        self.assertEqual(report["host"]["gpu"], "NVIDIA GeForce RTX 5060 Laptop GPU")
+        _, report, _, _ = self.run_case(log_text=nvidia + fallback + support.GOOD_LOG)
+        self.assertIsNone(report["host"]["gpu"])
+        self.assertIsNone(report["host"]["driver"])
+
+    def test_w5_cp1251_russian_advisor_is_not_device_removed(self):
+        # Russian Windows writes the console code page (cp1251), not UTF-8 or cp1252: decoding it as cp1252
+        # mojibakes the [советник] tag, so the advisor's quoted 0x887A0005 reads as a real device removal.
+        ru = ("[советник] Shader heap NVIDIA стоит на 512 МиБ по умолчанию "
+              "(может вызвать вылет 0x887A0005 Device Lost).\n")
+        paths = support.write_run(self.dir, tag="cp1251")
+        paths["log"].write_bytes(ru.encode("cp1251") + support.GOOD_LOG.encode("ascii"))
+        self.assertIn("[советник]", analyze.read_text(paths["log"]))
+        code, report, _ = support.run_analyze(paths)
+        self.assertEqual(code, 0)
+        self.assertNotIn("device_removed", report["flags"])
+        # A Western cp1252 log still decodes as cp1252 (utf-8 first, cp1252 last), accents intact.
+        fr = "[advisor] Le tas de shaders NVIDIA est à 512 Mio par défaut (risque de plantage Device Lost 0x887A0005).\n"
+        paths = support.write_run(self.dir, tag="cp1252")
+        paths["log"].write_bytes(fr.encode("cp1252") + support.GOOD_LOG.encode("ascii"))
+        self.assertIn("à", analyze.read_text(paths["log"]))
+        code, report, _ = support.run_analyze(paths)
+        self.assertEqual(code, 0)
+        self.assertNotIn("device_removed", report["flags"])
+
+    def test_w4_wrapped_card_and_adapter_lines_are_rejoined(self):
+        import textwrap
+
+        card = ("gpu            NVIDIA GeForce RTX 5060 Laptop GPU (vendor 0x10de, device 0x2d19), driver 32.0.15.9144 "
+                "(NVIDIA 591.44), 7899 MB of its own memory, the system's budget for this process 7131 MB")
+        amd = ("gpu            AMD Radeon RX 7800 XT (vendor 0x1002, device 0x747e), driver 31.0.24033.1003, "
+               "16368 MB of its own memory, budget not given by the system")
+        adapter_line = ("2026-12-06T12:00:01Z INFO larp_gpu::host: host device: selected high-performance adapter "
+                        "adapter=AMD Radeon RX 7600 vendor=0x1002 vram_mb=8176")
+
+        def hard(line, width):
+            return [line[i:i + width] for i in range(0, len(line), width)]
+
+        def words(line, width):
+            return textwrap.wrap(line, width=width, break_long_words=True, break_on_hyphens=False)
+
+        for width in (120, 80):
+            for wrap in (hard, words):
+                with self.subTest(width=width, wrap=wrap.__name__):
+                    card_text = "\n".join(wrap(card, width)) + "\n"
+                    self.assertEqual(
+                        analyze.parse_log_text(card_text + support.GOOD_LOG)["card"],
+                        ("NVIDIA GeForce RTX 5060 Laptop GPU", "591.44"),
+                    )
+                    adapter_text = "\n".join(wrap(adapter_line, width)) + "\n"
+                    self.assertEqual(
+                        analyze.parse_log_text(adapter_text + support.GOOD_LOG)["adapter"],
+                        "AMD Radeon RX 7600",
+                    )
+        # Joining happens before last-wins selection, per logical line: the wrapped second card line wins.
+        wrapped_second = "\n".join(hard(card, 80)) + "\n"
+        self.assertEqual(
+            analyze.parse_log_text(amd + "\n" + wrapped_second + support.GOOD_LOG)["card"],
+            ("NVIDIA GeForce RTX 5060 Laptop GPU", "591.44"),
+        )
+        # Uppercase hex ids (the producer writes lowercase) and CR-only line endings, in the same hunk.
+        upper = card.replace("0x10de", "0x10DE").replace("0x2d19", "0x2D19")
+        cr_text = upper + "\r" + support.GOOD_LOG.replace("\n", "\r")
+        self.assertEqual(
+            analyze.parse_log_text(cr_text)["card"],
+            ("NVIDIA GeForce RTX 5060 Laptop GPU", "591.44"),
+        )
+
     # -- fail: crash / device removal ---------------------------------------
 
     def test_crash_in_log(self):

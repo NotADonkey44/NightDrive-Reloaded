@@ -39,7 +39,7 @@ $manifest=$rev+'.payload'
 try {
     $revision=git -C $root rev-parse --short=8 HEAD
     if($LASTEXITCODE){throw 'Cannot read launcher revision'}
-    [IO.File]::WriteAllText($rev,"$revision / larp v1.3.0+e04f8f0a")
+    [IO.File]::WriteAllText($rev,"$revision / larp 2447376c")
     $rows=Get-ChildItem -LiteralPath $bin -File -Recurse | Sort-Object FullName | ForEach-Object {
         (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash+' '+[IO.Path]::GetRelativePath($bin,$_.FullName).Replace('\','/')
     }

@@ -196,6 +196,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         "crates/victory-gpu/d3d12ma/D3D12MemAlloc.h" |
         "crates/victory-gpu/d3d12ma/shim.cpp");
     let allowed = launcher_source || allocator_source || larp_replacement
+        || path == "vendor/larp/tools/caps-probe/probe.cpp"
         || matches!(path, "vendor/larp/.larp-root" | "vendor/larp/.github/CODEOWNERS" | "vendor/larp/docs/controls.example.ini" | "vendor/larp/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp" | "vendor/larp/crates/larp-gpu/d3d12ma/D3D12MemAlloc.h" | "vendor/larp/crates/larp-gpu/d3d12ma/shim.cpp" | "vendor/larp/crates/larp-gpu/src/nis/NIS_Scaler.h")
         || (path.starts_with("vendor/larp/docs/launchers/") && ext.as_deref() == Some("bat"))
         // Upstream's CI test sources are Node scripts; binary checks still apply below.
