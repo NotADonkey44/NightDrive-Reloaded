@@ -6,6 +6,10 @@ The runtime workspace in `larp/` is based on [larp `v1.3.0`](https://github.com/
 
 ## Current pin
 
+The comparison branch includes larp [`3bd694ac`](https://github.com/larpcity/larp/tree/3bd694ac6c02faa6c41365a827ec89f997c7b80a). Upstream `#5951` replaces the local `#3867` warning; `#3330` splits submission scopes at terminal texture accesses while retaining Night Drive's on-demand depth UAV backing. The production lowering proposed by `#5518` is already present in the baseline through `eba0bf25`; no additional translator change is needed.
+
+## Previous pin: `2447376c`
+
 The cumulative test branch uses larp [`2447376c`](https://github.com/larpcity/larp/tree/2447376c3800e553599b5b6ec4f2ad8c5fa2e3d9), 127 commits beyond the matched A baseline. The vendored tree remains the source of record.
 
 - Upstream provides `#2088` (decode-slot allocation), `#3756` (stack dispatch tables), `#4448` (mip lock release), `#1642` (same-frame pipeline waits) and `#1945` (mapped catalogs).

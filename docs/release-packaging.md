@@ -6,7 +6,7 @@ Night Drive forked directly from Marvisak’s original VIctory project. Its Wind
 
 ## Build the runtime
 
-The [vendored larp runtime](../vendor/larp) incorporates [upstream `2447376c`](https://github.com/larpcity/larp/tree/2447376c3800e553599b5b6ec4f2ad8c5fa2e3d9) along with Night Drive’s integration and [carried patches](../vendor/larp-upstream.md). The vendored tree is authoritative and already includes the integration; do not reapply the historical preparation patch. Follow larp’s Windows build requirements and use its Cargo workspace:
+The [vendored larp runtime](../vendor/larp) incorporates [upstream `3bd694ac`](https://github.com/larpcity/larp/tree/3bd694ac6c02faa6c41365a827ec89f997c7b80a) along with Night Drive’s integration and [carried patches](../vendor/larp-upstream.md). The vendored tree is authoritative and already includes the integration; do not reapply the historical preparation patch. Follow larp’s Windows build requirements and use its Cargo workspace:
 
 ```powershell
 cargo build --manifest-path vendor/larp/Cargo.toml --locked --release -p larp

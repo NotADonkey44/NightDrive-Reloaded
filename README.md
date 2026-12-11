@@ -123,7 +123,7 @@ These are Night Drive's own interface, captured from the launcher itself. No gam
 - [Community compatibility and rights notice](COMMUNITY-POLICY.md)
 - [Launcher guide](tools/launcher/README.md)
 - [Build and package Night Drive](docs/release-packaging.md)
-- [larp runtime settings](https://github.com/larpcity/larp/blob/2447376c3800e553599b5b6ec4f2ad8c5fa2e3d9/docs/environment-variables.md)
+- [larp runtime settings](https://github.com/larpcity/larp/blob/3bd694ac6c02faa6c41365a827ec89f997c7b80a/docs/environment-variables.md)
 - [Asset policy](docs/asset-policy.md)
 
 ## Credits
@@ -169,7 +169,6 @@ its measured effect in [vendor/larp-upstream.md](vendor/larp-upstream.md).
 | [#3527](https://github.com/larpcity/larp/pull/3527) | [BeegSchmooze](https://github.com/BeegSchmooze) | Releases fire and aim when the button-up went to another window |
 | [#3582](https://github.com/larpcity/larp/pull/3582) | [BeegSchmooze](https://github.com/BeegSchmooze) | Keeps the object-detail hold following the object_detail_distance setting |
 | [#3629](https://github.com/larpcity/larp/pull/3629) | [byburak3525](https://github.com/byburak3525) | Keeps zlib-only DirectStorage results in the decoded-result store instead of inflating again |
-| [#3867](https://github.com/larpcity/larp/pull/3867) | [BeegSchmooze](https://github.com/BeegSchmooze) | The frame-generation size warning names a resolution LARP_RESOLUTION accepts |
 | [#4212](https://github.com/larpcity/larp/pull/4212) | [sagita88123](https://github.com/sagita88123) | Inlines the 4-byte `TableSlab` allocator in `draw::State`, removing a per-draw allocation |
 | [#4234](https://github.com/larpcity/larp/pull/4234) | [sagita88123](https://github.com/sagita88123) | Pre-casts pipeline `IUnknown` holds and batches `HostList::keep`: 147.8 to 31.4 us per list |
 | [#4241](https://github.com/larpcity/larp/pull/4241) | [sagita88123](https://github.com/sagita88123) | Deduplicates and batches read-only texture `SHADER_READ` transitions: 19.1 to 5.8 ns per read |
