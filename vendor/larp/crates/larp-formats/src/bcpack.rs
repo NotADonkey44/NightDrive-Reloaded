@@ -693,7 +693,10 @@ const BC4_CODE: [u64; 8] = [0, 2, 3, 4, 5, 6, 7, 1];
 /// On by default. `LARP_BCPACK_SWAR=0` (or `off`) takes the table path, which
 /// writes the same bytes: a speed switch, not a behaviour switch. The two are
 /// held to each other by [`tests::swar_matches_the_table_path`].
-fn swar_on() -> bool {
+///
+/// Public so the storage module can say in its log which path a run took, as it
+/// does for [`old_bc7_reading`]. This crate has no logging of its own.
+pub fn swar_packing() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var_os("LARP_BCPACK_SWAR").is_none_or(|v| {
@@ -752,7 +755,7 @@ fn swar_bc4_code(ix: u64) -> u64 {
 fn bc1_color(ep: &[u8], ix: &[u8], out: &mut [u8]) {
     let c0 = u16::from(ep[0]) << 11 | u16::from(ep[1]) << 5 | u16::from(ep[2]);
     let c1 = u16::from(ep[3]) << 11 | u16::from(ep[4]) << 5 | u16::from(ep[5]);
-    let bits = if swar_on() {
+    let bits = if swar_packing() {
         swar_bc1_code(pack_lanes(ix, 2) as u32)
     } else {
         (0..16).fold(0, |acc, p| {
@@ -766,7 +769,7 @@ fn bc1_color(ep: &[u8], ix: &[u8], out: &mut [u8]) {
 
 /// BC4 half: endpoints are kept 128 below their stored value.
 fn bc4_alpha(e0: u8, e1: u8, ix: &[u8], out: &mut [u8]) {
-    let bits = if swar_on() {
+    let bits = if swar_packing() {
         // The codes in the low 48 bits; the endpoints are written under them.
         swar_bc4_code(pack_lanes(ix, 3)) << 16
     } else {

@@ -1588,6 +1588,13 @@ static QUEUE_VTABLE: Methods<16> = Methods([
 ]);
 
 pub(crate) fn module() -> HleModule {
+    // Said once at registration rather than where the tables are parsed: a warm
+    // decoded store means no unpack runs, so the table load may never happen and
+    // a report would not say which index-packing path the run had.
+    tracing::info!(
+        swar = bcpack::swar_packing(),
+        "dstorage: BCPack index packing (LARP_BCPACK_SWAR)"
+    );
     HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
