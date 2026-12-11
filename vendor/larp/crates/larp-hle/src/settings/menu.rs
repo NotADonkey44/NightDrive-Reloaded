@@ -71,7 +71,9 @@ impl Swallow {
     }
 
     fn any_held(&self, held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
-        (held & self.actions) != 0
+        // Directions also come from the analog stick. Physical D-pad buttons
+        // and arrow keys are already tracked by their own bits and key codes.
+        (held & self.actions & !DIRECTIONS) != 0
             || (pad_buttons & self.pad_buttons) != 0
             || self.vks.iter().any(|vk| raw_vks.contains(vk))
     }
@@ -178,6 +180,11 @@ pub(super) struct Menu {
     values: Option<std::collections::BTreeMap<String, String>>,
     /// Where the cursor is in the new look.
     pub(super) look: super::look::Place,
+    /// The recommended settings for this PC, asked about (`super::recommend`):
+    /// while it is there the menu shows it and it takes every press.
+    pub(super) review: Option<super::recommend::Review>,
+    /// The first start's question waits for the title's first poll of its input.
+    pub(super) prompt_due: bool,
 }
 
 /// The menu's own file as it stands: read once, then as changed.
@@ -267,7 +274,7 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     // The first page ends with the menu's style (the way to the new look) and
     // the export and import of the settings.
     if page == TAB_PICTURE {
-        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW]);
+        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW, RECOMMEND_ROW]);
     }
     list
 }
@@ -277,10 +284,12 @@ const STYLE_ROW: usize = usize::MAX;
 /// The settings export and import, rows of the classic panel after the style.
 const EXPORT_ROW: usize = usize::MAX - 1;
 const IMPORT_ROW: usize = usize::MAX - 2;
+/// The recommended settings for this PC, reviewed before anything changes.
+const RECOMMEND_ROW: usize = usize::MAX - 3;
 
 /// Whether a row of a page is one of these and no option.
 fn special(o: usize) -> bool {
-    o >= IMPORT_ROW
+    o >= RECOMMEND_ROW
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -479,6 +488,20 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
     }
 
+    // The first start's question (`super::recommend::offer`): shown once the
+    // title polls its input, what is held now not taken as a press.
+    if s.menu.prompt_due && !s.menu.open {
+        s.menu.prompt_due = false;
+        if super::recommend::open(s, true) {
+            s.menu.open = true;
+            super::set_menu_open(true);
+            s.menu.swallow = None;
+            s.menu.held = held;
+            show(s);
+            return true;
+        }
+    }
+
     let pressed = held & !s.menu.held;
     s.menu.held = held;
     if pressed & FIRST_PERSON != 0
@@ -538,6 +561,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
+    s.menu.review = None;
     s.menu.look.choosing = None;
     super::set_menu_open(false);
     s.menu.edit = None;
@@ -568,6 +592,10 @@ fn keep_cursor_in_view(s: &mut State) {
 }
 
 fn act_on(s: &mut State, act: u32) {
+    if s.menu.review.is_some() {
+        super::recommend::act_on(s, act);
+        return;
+    }
     if !classic(s) {
         super::look::act_on(s, act);
         return;
@@ -591,6 +619,10 @@ fn act_on(s: &mut State, act: u32) {
     }
     if o == IMPORT_ROW && act & CONFIRM != 0 {
         s.menu.note = Some(share::start_import(s));
+        return;
+    }
+    if o == RECOMMEND_ROW && act & CONFIRM != 0 {
+        super::recommend::open(s, false);
         return;
     }
     if let Some(e) = s.menu.edit.filter(|_| !special(o)) {
@@ -805,8 +837,7 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
     }
 }
 
-/// Changes keyboard driving from either menu style. The hook reads this
-/// preference at title startup, so the row is marked as restart-required.
+/// Changes keyboard driving from either menu style. It applies at once.
 pub(super) fn set_keyboard_driving(s: &mut State, on: bool) {
     apply_control_edit(s, ControlRow::KeyboardDriving, usize::from(on));
 }
@@ -916,7 +947,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = vec![String::new()];
     let mut col = 0usize;
     let mut is_first_word = true;
@@ -1083,11 +1114,8 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
         ControlRow::KeyboardDriving => (
             larp_core::i18n::text("controls.keyboard_driving.label"),
             larp_core::i18n::text(if mouse::keyboard_driving_wanted() { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
-            if mouse::keyboard_driving_wanted() == crate::vehicle::keyboard_driving() {
-                "now"
-            } else {
-                "restart"
-            },
+            // (Never "restart": it applies at once, or this build of the title does not have it.)
+            "now",
             larp_core::i18n::text("controls.about.keyboard_driving"),
         ),
         ControlRow::Bind(i) => {
@@ -1235,7 +1263,11 @@ fn show_controls(s: &State) {
 
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
-fn show(s: &State) {
+fn show(s: &mut State) {
+    if s.menu.review.is_some() {
+        super::recommend::show(s);
+        return;
+    }
     if !classic(s) && super::look::show(s) {
         return;
     }
@@ -1277,6 +1309,7 @@ fn show_classic(s: &State) {
             let (label, value, when) = match o {
                 STYLE_ROW => ("look.menu_style.label", "look.menu_style.classic", "menu.when.now"),
                 EXPORT_ROW => ("look.share.export.label", "look.share.export.value", "menu.when.now"),
+                RECOMMEND_ROW => ("recommend.row.label", "recommend.row.value", "menu.when.now"),
                 _ => ("look.share.import.label", "look.share.import.value", "menu.when.now"),
             };
             rows.push(row(
@@ -1336,6 +1369,7 @@ fn show_classic(s: &State) {
         (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
         (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
         (None, Some(EXPORT_ROW)) => wrap(&larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
+        (None, Some(RECOMMEND_ROW)) => wrap(larp_core::i18n::text("recommend.row.about"), (COLUMNS - 2) as usize),
         (None, Some(_)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
         (None, None) => Vec::new(),
     };
@@ -1544,6 +1578,7 @@ mod dialog_cap_tests {
     /// a new press.
     #[test]
     fn a_key_still_held_when_the_dialog_wait_hits_its_cap_does_not_fire() {
+        let _held = super::super::test_globals();
         for (action, vks) in [(TOGGLE, &[0x79u8][..]), (CONFIRM, &[0x0Du8][..])] {
             let mut menu = Menu::default();
             let now = Instant::now();

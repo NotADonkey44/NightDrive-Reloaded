@@ -1241,6 +1241,104 @@ fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(S
     None
 }
 
+/// From 4× up (three or more pictures waiting), shifting every pending
+/// deadline can consume the entire gap before the next render. Fit them
+/// between the first generated frame and the original title-frame deadline
+/// instead. The title frame never moves later: when the first generated frame
+/// is ready only after its deadline, the generated ones are clamped to it and
+/// `take_due` skips them. 2× and 3× keep the uniform shift.
+fn anchor_deadlines(waiting: &mut VecDeque<(Instant, Shown)>, start: Instant, shift: Duration) {
+    let n = waiting.len() as u32;
+    if n >= 3 {
+        let last = waiting.back().unwrap().0;
+        let first = (start + shift).min(last);
+        let span = last.saturating_duration_since(first);
+        for (i, (at, _)) in waiting.iter_mut().enumerate() {
+            *at = first + span * (i as u32 + 1) / n;
+        }
+    } else {
+        for (at, _) in waiting {
+            *at += shift;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn four_x_anchor_preserves_the_title_deadline() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let times = |q: &VecDeque<(Instant, Shown)>| q.iter().map(|(at, _)| *at).collect::<Vec<_>>();
+    let mut pending = VecDeque::from([
+        (at(8), Shown::Generated(1)),
+        (at(16), Shown::Generated(2)),
+        (at(24), Shown::Kept),
+    ]);
+    anchor_deadlines(&mut pending, start, Duration::from_millis(6));
+    assert_eq!(times(&pending), [at(12), at(18), at(24)]);
+
+    // 5× and 6×: the title's own deadline stays, the generated ones are fitted before it.
+    let mut five_x = VecDeque::from([
+        (at(10), Shown::Generated(1)),
+        (at(20), Shown::Generated(2)),
+        (at(30), Shown::Generated(3)),
+        (at(40), Shown::Kept),
+    ]);
+    anchor_deadlines(&mut five_x, start, Duration::from_millis(8));
+    assert_eq!(times(&five_x), [at(16), at(24), at(32), at(40)]);
+    let mut six_x = VecDeque::from([
+        (at(8), Shown::Generated(1)),
+        (at(16), Shown::Generated(2)),
+        (at(24), Shown::Generated(3)),
+        (at(32), Shown::Generated(4)),
+        (at(40), Shown::Kept),
+    ]);
+    anchor_deadlines(&mut six_x, start, Duration::from_millis(5));
+    assert_eq!(times(&six_x), [at(12), at(19), at(26), at(33), at(40)]);
+
+    // 2× and 3× keep the uniform shift.
+    let mut two_x = VecDeque::from([(at(16), Shown::Kept)]);
+    anchor_deadlines(&mut two_x, start, Duration::from_millis(6));
+    assert_eq!(times(&two_x), [at(22)]);
+    let mut three_x = VecDeque::from([(at(10), Shown::Generated(1)), (at(20), Shown::Kept)]);
+    anchor_deadlines(&mut three_x, start, Duration::from_millis(6));
+    assert_eq!(times(&three_x), [at(16), at(26)]);
+
+    // A first frame made after the title's deadline keeps the title at 24 ms;
+    // the late generated frames are clamped to it and skipped.
+    let mut late = VecDeque::from([
+        (at(8), Shown::Generated(1)),
+        (at(16), Shown::Generated(2)),
+        (at(24), Shown::Kept),
+    ]);
+    anchor_deadlines(&mut late, start, Duration::from_millis(30));
+    assert_eq!(times(&late), [at(24), at(24), at(24)]);
+    assert!(take_due(&mut late, at(24)) == Some((Shown::Kept, 2)));
+    assert!(late.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn four_x_wake_past_the_cap_keeps_the_title_deadline() {
+    // The pacer's own path at 4x: a 32 ms title interval, a fence wake at
+    // 25 ms, the shift capped by `anchor_wait_cap` (7 ms).
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let most = anchor_wait_cap(Duration::from_millis(32), 3);
+    assert_eq!(most, Duration::from_millis(7));
+    let took = Duration::from_millis(25);
+    let mut pending = VecDeque::from([
+        (at(8), Shown::Generated(1)),
+        (at(16), Shown::Generated(2)),
+        (at(24), Shown::Kept),
+    ]);
+    anchor_deadlines(&mut pending, start, took.min(most));
+    assert_eq!(pending.back().map(|&(at, _)| at), Some(at(24)));
+    // A uniform shift would leave `Kept` due at 31 ms and show `Generated(2)` at 25.
+    assert!(take_due(&mut pending, start + took) == Some((Shown::Kept, 2)));
+    assert!(pending.is_empty());
+}
+
 #[cfg(test)]
 #[test]
 fn late_pacer_skips_only_superseded_generated_pictures() {
@@ -1641,14 +1739,16 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present();
+            self.present(host);
         }
     }
 
-    fn present(&self) {
+    fn present(&self, host: &Host) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        // Serialize Present against concurrent GRAPHICS queue submissions
+        // (`Host::graphics_queue_lock`) to avoid driver-internal queue races
+        // (`nvwgf2umx.dll` crash #4785 / #2568).
+        crate::host::presented(host.present_swap_chain(&self.swap_chain));
         PRESENTED.fetch_add(1, Relaxed);
     }
 
@@ -2635,6 +2735,17 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
     slot.saturating_sub(margin)
 }
 
+/// Safety fallback deadline for midframe-paced `Kept(N)` once `Gen(N)` completes
+/// on the GPU at `since + took` (`took >= step / 2`).
+///
+/// While GPU-bound, `graphics_submitted()` normally injects `Kept(N)` earlier at
+/// the 50% command-list mark of frame N+1. If the CPU stalls before reaching that
+/// mark, holding `Kept(N)` past `Gen_completed + step` (`since + took + step`)
+/// cannot improve pacing and only leaves the GPU idle until the stall clears.
+fn midframe_safety_deadline(since: Instant, took: Duration, step: Duration) -> Instant {
+    since + took + step
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
@@ -2654,6 +2765,8 @@ fn pacer() {
         // (`interval / (each + 1) - margin`), so the title's own picture
         // (`Kept`, queued at `interval * each / (each + 1)`) always stays
         // strictly ahead of its next present across 2x, 3x, and 4x.
+        // From 4x up, `anchor_deadlines` keeps `Kept` at its own time
+        // and fits the generated pictures before it.
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
@@ -2676,17 +2789,15 @@ fn pacer() {
                     } else {
                         // Deep GPU queue (GPU-bound): keep midframe injection armed so
                         // `graphics_submitted` inserts `Kept` at the 50% GPU-work mark;
-                        // push timer deadline out as a pause/stall safety net only.
-                        let safety = since + p.interval.mul_f32(1.5);
+                        // bound the fallback timer to `Gen_completed + step` so a CPU
+                        // hitch before the 50% mark never leaves the GPU sitting idle.
+                        let safety = midframe_safety_deadline(since, took, step);
                         for (at, _) in p.waiting.iter_mut() {
                             *at = safety;
                         }
                     }
                 } else {
-                    let shift = took.min(most);
-                    for (at, _) in p.waiting.iter_mut() {
-                        *at += shift;
-                    }
+                    anchor_deadlines(&mut p.waiting, since, took.min(most));
                 }
             } else {
                 presenting = WAITING
@@ -3201,7 +3312,7 @@ mod streamline_camera_tests {
 
 #[cfg(test)]
 mod pacing_tests {
-    use super::{Duration, anchor_wait_cap, clamp_step};
+    use super::{Duration, Instant, anchor_wait_cap, clamp_step, midframe_safety_deadline};
 
     #[test]
     fn clamp_step_bounds_low_fps_and_spikes() {
@@ -3237,6 +3348,19 @@ mod pacing_tests {
         assert_eq!(anchor_wait_cap(Duration::from_millis(34), 1), Duration::from_millis(16));
         // At 4x (each=3), cap stays below 1/4 interval so 4x never overflows the next present.
         assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
+    }
+
+    #[test]
+    fn midframe_safety_deadline_matches_gen_completed_plus_step() {
+        let since = Instant::now();
+        let interval = Duration::from_millis(30);
+        let step = interval / 2; // 15 ms
+        // Borderline CPU/GPU case: Gen(N) finishes after 10 ms (took >= step/2).
+        // Safety deadline must be Gen_completed + step (25 ms), not 1.5 * interval (45 ms).
+        let took = Duration::from_millis(10);
+        let deadline = midframe_safety_deadline(since, took, step);
+        assert_eq!(deadline.duration_since(since), Duration::from_millis(25));
+        assert!(deadline < since + interval.mul_f32(1.5));
     }
 }
 

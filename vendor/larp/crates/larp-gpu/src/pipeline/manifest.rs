@@ -75,13 +75,12 @@ const RUNTIME_ONLY: [&str; 19] = [
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
 /// Nor do these folders and files, which say where larp keeps or finds
-/// things outside the title's pipelines, or where the prepared pipelines
-/// themselves live: its data, cache and pipeline cache, captures, the input
-/// script, controls, the shader replacements, and the upscaler, frame
-/// generation and pad libraries. Moving one, or writing it with quotes, kept
-/// no manifest before. The paths are what is left out; what the files
-/// contain is hashed where it can change a description, so a different
-/// `LARP_SHADER_REPLACE` folder or a replaced file still changes the
+/// things outside the title's pipelines: its data, cache and pipeline cache,
+/// captures, the input script, controls, the shader replacements, and the
+/// upscaler, frame generation and pad libraries. Moving one, or writing it
+/// with quotes, kept no manifest before. The paths are what is left out; what
+/// the files contain is hashed where it can change a description, so a
+/// different `LARP_SHADER_REPLACE` folder or a replaced file still changes the
 /// identity through [`crate::shader_replace::identity`], which reads the
 /// folder's contents. Not `LARP_GAME_DIR`, the title itself.
 const PLACES: [&str; 13] = [
@@ -217,7 +216,7 @@ pub(crate) fn load() {
         tracing::info!(
             ?mode,
             ms,
-            "pipeline warm manifest: made under another build, driver or LARP_* variables that change a pipeline; not used, written anew"
+            "pipeline warm manifest: made under another build, driver or another setting a pipeline depends on; not used, written anew"
         );
     } else {
         tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
@@ -434,12 +433,12 @@ impl Parts {
             hash.update(bytes);
         };
         part(VERSION);
-        // `dir` is deliberately not hashed. It is the blob folder's full path, and a
-        // launcher that keeps each runtime build in its own folder moves it on every
-        // update: the manifest was then thrown away and every pipeline re-prepared,
-        // while the blobs beside it stayed valid under the same names. What the folder
-        // distinguishes is the adapter, driver and PIX mode, and those are already
-        // hashed below from the same sources the folder name is built from.
+        // Not `self.dir`: the blobs' folder lives under whatever app data folder the
+        // launcher picked, and a launcher that keeps each runtime build in its own
+        // folder moves it on every update. Hashing it discarded the manifest and
+        // re-prepared every pipeline, while the blobs beside it stayed valid under the
+        // same names. What actually varies between folders is the adapter, driver and
+        // PIX mode, which are hashed on their own.
         part(&self.exe);
         part(&self.translation);
         part(&[u8::from(self.diagnostics)]);
@@ -702,48 +701,17 @@ mod tests {
     }
 
     #[test]
-    fn moving_the_blob_folder_keeps_the_identity() {
-        // The blobs' folder is a path under whatever app data folder the launcher chose,
-        // and a launcher that keeps each runtime build in its own folder moves it on every
-        // update. Hashing it threw the manifest away and re-prepared every pipeline, while
-        // the blobs beside it stayed valid under the same names. What actually varies
-        // between folders is the adapter, driver and PIX mode, which are hashed on their own.
-        let mut moved = parts();
-        moved.dir = b"D:/somewhere else entirely/pipelines/blobs-windows-v1-y".to_vec();
-        assert_eq!(parts().identity(), moved.identity(), "the folder's path changed the identity");
-    }
-
-    #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "larp_log", "PATH", "LARPX",
-            "LARP_SHADER_REPLACE", "LARP_PIPELINE_CACHE_DIR", "LARP_CACHE_DIR", "LARP_DATA_DIR",
             "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
         assert_eq!(names, [&b"LARP_PRELOADX"[..], b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
-    }
-
-    /// Where the cache, the prepared pipelines and the replacement shaders live says
-    /// nothing about what a pipeline is, and a launcher that keeps each build in its own
-    /// folder moves all three on every update. Excluding them is what lets a build reuse
-    /// the pipelines the last one prepared. Their contents still count: the replacements
-    /// are hashed by their own files, and a moved cache is the same cache.
-    #[test]
-    fn moving_the_cache_or_the_replacements_keeps_the_identity() {
-        let with = |vars: &[(&str, &str)]| {
-            let mut p = parts();
-            p.env = blob_env(vars.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))));
-            p.identity()
-        };
-        let base = with(&[]);
-        for key in ["LARP_PIPELINE_CACHE_DIR", "LARP_CACHE_DIR", "LARP_DATA_DIR", "LARP_SHADER_REPLACE"] {
-            assert_eq!(base, with(&[(key, "D:/a build somewhere/else")]), "{key} changed the identity");
-        }
     }
 
     #[test]
@@ -785,11 +753,8 @@ mod tests {
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a
-    /// variable a blob's name follows from: the translator's switches, or the
-    /// blobs' own switch. The replacement shaders' *folder* is a place, left
-    /// out like the cache, because a build in another folder points at its own
-    /// copy of the same files; their contents are hashed by
-    /// [`crate::shader_replace::identity`].
+    /// variable a blob's name follows from: the translator's switches, the
+    /// shader replacements, or the blobs' own switch.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
         let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_PIPELINE_BLOBS"]);
@@ -803,6 +768,9 @@ mod tests {
         for place in PLACES {
             assert!(!affects_blobs(OsStr::new(place)), "{place}");
         }
+        // Whole names only: a longer name that starts with one still counts.
+        assert!(affects_blobs(OsStr::new("LARP_INPUT_SCRIPT_2")));
+        assert!(affects_blobs(OsStr::new("LARP_CAPTURE_WORLD")));
     }
 
     /// A run with its data, captures and input script somewhere else (as a
@@ -827,20 +795,31 @@ mod tests {
         // So does a shader replacement folder elsewhere: it is a place, and the files
         // inside it are what a description follows from, not where they sit.
         let mut replaced = base.clone();
-        replaced.env.extend(blob_env([(OsString::from("LARP_SHADER_REPLACE"), OsString::from("D:\\r"))].into_iter()));
+        replaced.env.extend(blob_env([(OsString::from("LARP_SHADER_REPLACE"), OsString::from(r"D:\r"))].into_iter()));
         let entries = decode(&bytes, &replaced.identity()).expect("a replacement folder invalidated the manifest");
         assert_eq!(entries.get(&name(1)), Some(&name(2)));
         // The prepared pipelines' own folder and the cache move with the build too.
         let mut cache = base.clone();
         cache.env.extend(blob_env(
             [
-                (OsString::from("LARP_PIPELINE_CACHE_DIR"), OsString::from("E:\\build 19\\cache\\pipelines")),
-                (OsString::from("LARP_CACHE_DIR"), OsString::from("E:\\build 19\\cache")),
+                (OsString::from("LARP_PIPELINE_CACHE_DIR"), OsString::from(r"E:\build 19\cache\pipelines")),
+                (OsString::from("LARP_CACHE_DIR"), OsString::from(r"E:\build 19\cache")),
             ]
             .into_iter(),
         ));
         let entries = decode(&bytes, &cache.identity()).expect("another build's cache invalidated the manifest");
         assert_eq!(entries.get(&name(1)), Some(&name(2)));
+    }
+
+    /// The blobs' folder moves whenever a launcher keeps each runtime build in its
+    /// own folder, so its path must not be part of the identity: a new build would
+    /// otherwise throw the manifest away and re-describe every pipeline, while the
+    /// blobs beside it stayed valid under the same names.
+    #[test]
+    fn moving_the_blob_folder_keeps_the_identity() {
+        let mut moved = parts();
+        moved.dir = b"D:/somewhere else entirely/pipelines/blobs-windows-v1-y".to_vec();
+        assert_eq!(parts().identity(), moved.identity(), "the folder's path changed the identity");
     }
 
     fn name(n: u8) -> [u8; 16] {

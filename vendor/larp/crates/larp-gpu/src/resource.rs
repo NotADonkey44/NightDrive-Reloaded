@@ -2331,6 +2331,15 @@ pub(crate) fn host_side(this: This, need_twin: bool) -> Option<Made> {
     hosted_with_twin(this, true, need_twin)
 }
 
+/// The host texture or twin of `this`, making a twin if it has none.
+///
+/// Kept for call sites that only need to name the backing resource and do not
+/// distinguish an on-demand twin ([`host_side`]): the twin is made here, as
+/// before Night Drive #2420 deferred it.
+pub(crate) fn host_backing(this: This) -> Option<Made> {
+    host_side(this, true)
+}
+
 /// Whether the host wrote texture `this` by a copy or resolve
 /// ([`Hosted::host_written`]). `this` is a live resource.
 pub(crate) fn host_wrote(this: This) -> bool {

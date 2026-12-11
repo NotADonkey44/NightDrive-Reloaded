@@ -29,15 +29,19 @@ macro_rules! assert_layout {
 }
 
 pub mod firstperson;
+pub mod fov;
 mod host;
 pub mod mousehook;
+pub mod screenfx;
 pub mod modules;
 pub mod inputnames;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod mapmouse;
+pub mod memcheck;
 pub mod settings;
+pub mod weather;
 pub mod spatial_fallback;
 pub mod vehicle;
 

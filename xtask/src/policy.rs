@@ -18,10 +18,15 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py",
+    // Upstream larp's own Linux development environment: a Nix flake, its
+    // devenv config, the direnv hook, and an example env file. Text config for
+    // building the runtime, no title content.
+    "nix", "env",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
     ".gitattributes",
+    ".envrc",
     ".editorconfig",
     ".victory-root",
     "pre-commit",

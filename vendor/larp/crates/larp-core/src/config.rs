@@ -86,7 +86,7 @@ pub fn env_path(name: &str) -> Option<PathBuf> {
 /// An environment value as a path: surrounding spaces and quotes go, as cmd
 /// keeps them (`set LARP_CACHE_DIR="D:\my cache"`); a value that is no
 /// Unicode is taken as it is. Empty after that, as unset.
-fn env_path_value(v: &OsStr) -> Option<PathBuf> {
+pub fn env_path_value(v: &OsStr) -> Option<PathBuf> {
     let v = v.to_str().map_or(v, |s| OsStr::new(unquoted(s)));
     if v.is_empty() { None } else { Some(PathBuf::from(v)) }
 }
@@ -271,6 +271,29 @@ mod tests {
         assert_eq!(
             default_base(env("/local"), env("/xdg"), home),
             Some(PathBuf::from("/local"))
+        );
+    }
+
+    /// Relative and drive-relative Windows paths are as unset, so defaults
+    /// never depend on the current folder.
+    #[cfg(windows)]
+    #[test]
+    fn windows_default_base_ignores_relative_paths_and_uses_priority_order() {
+        let home = env(r"C:\Users\u");
+        let home_cache = Some(PathBuf::from(r"C:\Users\u\.cache"));
+        assert_eq!(default_base(None, env("cache"), home), home_cache);
+        assert_eq!(default_base(None, env(r"E:xdg"), home), home_cache);
+        assert_eq!(
+            default_base(env("cache"), env(r"E:\xdg"), home),
+            Some(PathBuf::from(r"E:\xdg"))
+        );
+        assert_eq!(
+            default_base(None, env(r"E:\xdg"), home),
+            Some(PathBuf::from(r"E:\xdg"))
+        );
+        assert_eq!(
+            default_base(env(r"D:\local"), env(r"E:\xdg"), home),
+            Some(PathBuf::from(r"D:\local"))
         );
     }
 
