@@ -90,6 +90,8 @@ internal sealed class LarpLauncher {
     T Find<T>(string name) where T:FrameworkElement {return (T)view.FindName(name);}
 
     [STAThread] static int Main(string[] args) {
+        // This local comparison package always uses its own profile, saves and caches.
+        AppRoot=Path.Combine(AppContext.BaseDirectory,"qa-data");
         var app = new Application();
         if(args.Length==3 && args[0]=="--setup-runtime") {
             using(var log=new StreamWriter(args[2])) {
@@ -114,8 +116,6 @@ internal sealed class LarpLauncher {
                 return 0;
             }catch(Exception e){File.WriteAllText(args[4],e.ToString());return 1;}
         }
-        // This local comparison package always uses its own profile, saves and caches.
-        AppRoot=Path.Combine(AppContext.BaseDirectory,"qa-data");
         return app.Run(new LarpLauncher().view);
     }
     LarpLauncher() {
