@@ -111,7 +111,7 @@ struct Bc7Ix {
 /// fix (skip the word after the widths, 31 indices), for an A/B. Off by
 /// default: that reading differs from the console's decoder.
 pub fn old_bc7_reading() -> bool {
-    std::env::var_os("LARP_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
+    std::env::var_os("LARP_BCPACK_OLD_BC7").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1"))
 }
 
 /// The format's constant tables.

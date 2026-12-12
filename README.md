@@ -123,7 +123,7 @@ These are Night Drive's own interface, captured from the launcher itself. No gam
 - [Community compatibility and rights notice](COMMUNITY-POLICY.md)
 - [Launcher guide](tools/launcher/README.md)
 - [Build and package Night Drive](docs/release-packaging.md)
-- [larp runtime settings](https://github.com/larpcity/larp/blob/3bd694ac6c02faa6c41365a827ec89f997c7b80a/docs/environment-variables.md)
+- [larp runtime settings](https://github.com/larpcity/larp/blob/83dd1af615c19d35ec785069f89cf1d80f44560e/docs/environment-variables.md)
 - [Asset policy](docs/asset-policy.md)
 
 ## Credits
@@ -152,7 +152,7 @@ Night Drive carries the following `larp` patches separately from its upstream pi
 | Pull request | Author | What it does |
 |---|---|---|
 | [#1209](https://github.com/larpcity/larp/pull/1209) | [vanya890](https://github.com/vanya890) | Avoids duplicate View keys in the descriptor index |
-| [#1509](https://github.com/larpcity/larp/pull/1509) | [yarraklar](https://github.com/yarraklar) | Coalesces contiguous rawBufferLoad.f32 and folds provably bounded UMin clamps — exact and vendor-agnostic |
+
 | [#1555](https://github.com/larpcity/larp/pull/1555) | [eyyun](https://github.com/eyyun) | TLS cache for large-buffer shadows, a lock-free by_object counting filter and an O(1) full-buffer skip |
 | [#2165](https://github.com/larpcity/larp/pull/2165) | [vanya890](https://github.com/vanya890) | Removes a per-draw heap allocation on the rectangle path |
 | [#2252](https://github.com/larpcity/larp/pull/2252) | [Kisanae](https://github.com/Kisanae) | Indexes the recording watch set with 1 MiB spatial buckets: 15.7 ms to 2.07 ms per frame |
@@ -169,7 +169,7 @@ Night Drive carries the following `larp` patches separately from its upstream pi
 | [#4212](https://github.com/larpcity/larp/pull/4212) | [sagita88123](https://github.com/sagita88123) | Inlines the 4-byte `TableSlab` allocator in `draw::State`, removing a per-draw allocation |
 | [#4234](https://github.com/larpcity/larp/pull/4234) | [sagita88123](https://github.com/sagita88123) | Pre-casts pipeline `IUnknown` holds and batches `HostList::keep`: 147.8 to 31.4 us per list |
 | [#4241](https://github.com/larpcity/larp/pull/4241) | [sagita88123](https://github.com/sagita88123) | Deduplicates and batches read-only texture `SHADER_READ` transitions: 19.1 to 5.8 ns per read |
-| [#4316](https://github.com/larpcity/larp/pull/4316) | [ilovetoscam](https://github.com/ilovetoscam) | Writes DXIL bitcode straight to bytes instead of through a temporary buffer |
+
 | [#4404](https://github.com/larpcity/larp/pull/4404) | [RodriMora](https://github.com/RodriMora) | O(1) `seen` lookup and wave-batched barriers in `Host::mips_send`, plus two mips correctness fixes |
 
 A pull request is removed from this list once upstream merges it, because from then on the
