@@ -152,7 +152,6 @@ Night Drive carries the following `larp` patches separately from its upstream pi
 | Pull request | Author | What it does |
 |---|---|---|
 | [#1209](https://github.com/larpcity/larp/pull/1209) | [vanya890](https://github.com/vanya890) | Avoids duplicate View keys in the descriptor index |
-
 | [#1555](https://github.com/larpcity/larp/pull/1555) | [eyyun](https://github.com/eyyun) | TLS cache for large-buffer shadows, a lock-free by_object counting filter and an O(1) full-buffer skip |
 | [#2165](https://github.com/larpcity/larp/pull/2165) | [vanya890](https://github.com/vanya890) | Removes a per-draw heap allocation on the rectangle path |
 | [#2252](https://github.com/larpcity/larp/pull/2252) | [Kisanae](https://github.com/Kisanae) | Indexes the recording watch set with 1 MiB spatial buckets: 15.7 ms to 2.07 ms per frame |
@@ -169,12 +168,11 @@ Night Drive carries the following `larp` patches separately from its upstream pi
 | [#4212](https://github.com/larpcity/larp/pull/4212) | [sagita88123](https://github.com/sagita88123) | Inlines the 4-byte `TableSlab` allocator in `draw::State`, removing a per-draw allocation |
 | [#4234](https://github.com/larpcity/larp/pull/4234) | [sagita88123](https://github.com/sagita88123) | Pre-casts pipeline `IUnknown` holds and batches `HostList::keep`: 147.8 to 31.4 us per list |
 | [#4241](https://github.com/larpcity/larp/pull/4241) | [sagita88123](https://github.com/sagita88123) | Deduplicates and batches read-only texture `SHADER_READ` transitions: 19.1 to 5.8 ns per read |
-
 | [#4404](https://github.com/larpcity/larp/pull/4404) | [RodriMora](https://github.com/RodriMora) | O(1) `seen` lookup and wave-batched barriers in `Host::mips_send`, plus two mips correctness fixes |
 
-A pull request is removed from this list once upstream merges it, because from then on the
-credit belongs in the upstream project. If you authored one of these and would rather not be
-named, open an issue and it will be removed.
+This table lists patches carried separately, including closed PRs whose changes are still
+included here. Work supplied by the pinned larp revision is recorded in the upstream ledger.
+If you authored one of these and would rather not be named, open an issue and it will be removed.
 
 ### Earlier Night Drive builds
 
