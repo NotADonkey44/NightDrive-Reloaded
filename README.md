@@ -49,7 +49,7 @@ The title calls into `xgameruntime.dll`, `xmem.dll` and `d3d12_xs.dll`; the runt
 | **Settings** | Configure HDR, NVIDIA Reflex, streaming and GPU memory budgets, decompression workers, and input. Every option can go back to the build's recommended value on its own. |
 | **Controls** | Rebind the keyboard keys and mouse buttons the title uses. See [Controls](#controls) below. |
 | **Smoother play** | Build shaders from the installed title or an extracted folder. Choose **Known startup**, **Slow and known**, or **All recorded** pipelines. Play loads the selected list when available; **All recorded** requires successful preparation first. |
-| **Saves and profiles** | Copy an existing save without modifying the original. Import compatible display and input choices from older Night Drive profiles. Saves, profiles, and graphics caches are kept separately. |
+| **Saves and profiles** | In **Play → Saves**, back up your progress to a `.ndsave` file or restore it. Restore keeps the saves it replaces in a recovery backup in the session folder. You can still copy saves from an older session. Save backups don’t include profiles, settings, or graphics caches. |
 | **Activity** | Review everything this session has done, and open the session folder for logs. |
 
 DLSS, FSR, and DittoSR require their corresponding vendor components and compatible hardware. The title's own upscaler is also available. See the [launcher guide](tools/launcher/README.md) for setup and graphics preparation.

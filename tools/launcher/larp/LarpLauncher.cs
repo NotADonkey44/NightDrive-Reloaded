@@ -153,7 +153,10 @@ internal sealed class LarpLauncher {
         // the desktop compositor instead, which is one frame behind but whole.
         Choice("LARP_NO_TEARING","Screen tearing","Allow (lowest latency)|","Prevent (composited)|1");
         form.Children.Add(new TextBlock {Style=(Style)view.Resources["Hint"],Text="Preventing tearing asks Windows to compose each frame before it reaches the screen. That costs about one frame of latency, so leave it on Allow unless you can see tearing."});
-        var save=new WrapPanel();Button(save,"Choose save history…",ImportSaveHistory);Button(save,"Copy existing save…",ImportSave);form.Children.Add(save);
+        form=Card(Find<StackPanel>("Page0"));Heading("Saves");
+        form.Children.Add(new TextBlock{Style=(Style)view.Resources["Hint"],Text="Back up your progress to a file or restore it here. Restoring keeps a backup of the saves it replaces. Settings and graphics caches aren’t included."});
+        var save=new WrapPanel();Button(save,"Back up saves…",()=>TransferSaves(false));Button(save,"Restore saves…",()=>TransferSaves(true));form.Children.Add(save);
+        var history=new WrapPanel();Button(history,"Choose save history…",ImportSaveHistory);Button(history,"Copy existing save…",ImportSave);form.Children.Add(history);
 
         var settings=Find<StackPanel>("Page2");
         settings.Children.Remove(Find<StackPanel>("CustomRuntimeSettings"));
@@ -750,6 +753,37 @@ internal sealed class LarpLauncher {
             log.WriteLine("Older folder backup repaired a missing shader catalog; preparation checks pass");
         } finally {Directory.Delete(scratch,true);}
     }
+    async void TransferSaves(bool restore) {
+        if(busy)return;
+        bool started=false;
+        try {
+            string session=Session();
+            const string format="Night Drive save backup (*.ndsave)|*.ndsave";
+            Microsoft.Win32.FileDialog dialog=restore?(Microsoft.Win32.FileDialog)new Microsoft.Win32.OpenFileDialog():
+                new Microsoft.Win32.SaveFileDialog {FileName="Night Drive saves "+DateTime.Now.ToString("yyyy-MM-dd"),OverwritePrompt=true};
+            dialog.Filter=format;dialog.DefaultExt=".ndsave";dialog.Title=restore?"Restore saves":"Back up saves";
+            if(dialog.ShowDialog(view)!=true)return;
+            string file=dialog.FileName;
+            if(restore&&MessageBox.Show(view,"Restore these saves to the selected title folder’s launcher session? Current saves that would be replaced are backed up first.","Restore saves",MessageBoxButton.OKCancel,MessageBoxImage.Warning,MessageBoxResult.Cancel)!=MessageBoxResult.OK)return;
+            busy=started=true;
+            for(int i=0;i<3;i++)Find<StackPanel>("Page"+i).IsEnabled=false;
+            Find<Button>("Launch").IsEnabled=false;
+            status.Text=restore?"Restoring saves…":"Backing up saves…";
+            var result=await Task.Run(()=> {
+                using(Lease(session))return restore?LarpSaveBackup.Restore(session,file):(LarpSaveBackup.Export(session,file),(string)null);
+            });
+            RefreshGame();
+            status.Text=restore?$"Restored {result.Item1} save file(s)."+(result.Item2==null?"":" Previous saves backed up in the session folder."):$"Backed up {result.Item1} save file(s).";
+            Activity(status.Text+(result.Item2==null?"":" Recovery backup: "+result.Item2));
+        } catch(Exception ex) {status.Text=ex.Message;}
+        finally {
+            if(started) {
+                busy=false;
+                for(int i=0;i<3;i++)Find<StackPanel>("Page"+i).IsEnabled=true;
+                Find<Button>("Launch").IsEnabled=GameLocation.Valid(game.Text.Trim());
+            }
+        }
+    }
     void ImportSaveHistory() {
         string session=Session(),key=GameLocation.Key(game.Text.Trim()),sessions=Path.Combine(AppRoot,"sessions");
         if(Directory.Exists(Path.Combine(session,"data")))throw new IOException("This session already has a data folder. No saves were overwritten.");
@@ -927,6 +961,7 @@ internal sealed class LarpLauncher {
         try {
             AppRoot=Path.Combine(tmp,"app"); game.Text=tmp; File.WriteAllText(Path.Combine(tmp,"game_scarlett_master.exe"),"");
             TestRecovery(tmp);
+            LarpSaveBackup.Test(tmp);
             LarpRecipePack.Test(tmp);
             // Controls page: the tab and page must exist, the runtime must be handed
             // the session's controls.ini, and a rebind must survive a reload.

@@ -56,6 +56,7 @@
     <Compile Include="LarpSetup.cs" />
     <Compile Include="LarpRuntimeStore.cs" />
     <Compile Include="LarpRecipePack.cs" />
+    <Compile Include="LarpSaveBackup.cs" />
     <Compile Include="NvidiaShaderHeap.cs" />
     <Compile Include="NightDriveChrome.cs" />
     <Compile Include="ControlsPage.cs" />
