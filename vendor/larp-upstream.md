@@ -1,6 +1,6 @@
 # Vendored larp runtime
 
-Night Drive ships larp [`83dd1af6`](https://github.com/larpcity/larp/tree/83dd1af615c19d35ec785069f89cf1d80f44560e) with local integration and carried patches. The committed `vendor/larp` tree is the corresponding source; the historical preparation patch is not a full reconstruction of the cumulative tree.
+Night Drive uses larp [`1543b9a6`](https://github.com/larpcity/larp/tree/1543b9a650b677271908989c0639ca1138f5a687) with local integration and carried patches. The committed `vendor/larp` tree is the corresponding source; the historical preparation patch is not a full reconstruction of the cumulative tree.
 
 ## Carried separately
 
@@ -15,11 +15,13 @@ The [credits table](../README.md#upstream-pull-requests-carried-by-night-drive) 
 | `#3867` | Superseded by upstream `#5951`. |
 | `#3753` | Replaced by upstream `#936` (`60cf468e`). |
 | `#4914` | Replaced by upstream's aligned scratch allocator. Night Drive still reserves complete descriptor slabs before subdividing them. |
-| `#666` and `#1881` | Earlier BCPack variants are not shipped. Upstream `#4764` supplies CPU-dispatched vector decoding and a scalar fallback. |
+| `#666` and `#1881` | Earlier BCPack variants are not shipped. Upstream `#3784` replaces the `#4764` decoder with `fast-bcpack`; the earlier backend-specific tests no longer apply. |
 | `#5518` | The missing-page-only modulo is already present through `eba0bf25`. |
 | `#4316` | Supplied by upstream `f2cb0c1d`, with the nested-block byte-layout regression test. |
 | `#1509` | Upstream provides raw-load coalescing and bounded UMin folding. The previous pin retained only a local description of the optimizer flags; the current pin uses upstream's flag assignments. |
 
 Upstream `#3330` splits submissions at terminal texture accesses; Night Drive retains its on-demand depth UAV backing. Upload-heap pre-reservation preserves upstream's retry behavior. The launcher keeps recipe import and export independent of the preparation scope.
+
+The warm manifest fingerprints shader and pipeline sources and build configuration while remaining independent of cache and replacement folder locations. Rectangle expansion keeps precomputed input ranges and uses upstream's release-safe deferred reads. The descriptor index keeps one canonical copy of each view and uses upstream's second-chance eviction for ownerless views.
 
 The `v1.3.1` tag was reviewed separately. Its HDR warning and CPU recommendation patches are already present; its FOV controls, recommendations, residency priority, session diagnostics, shader-worker deduplication, and frame-generation warning are supplied by `main` in corresponding or newer forms. No separate release-branch patches were applied.

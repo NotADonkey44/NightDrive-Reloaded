@@ -217,7 +217,14 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     if !allowed {
         problems.push("file type not on the allowlist".to_owned());
     }
-    let file_size_limit = if larp_replacement && ext.as_deref() == Some("hlsl") { 4 * MAX_FILE_SIZE } else { MAX_FILE_SIZE };
+    let file_size_limit = if larp_replacement && ext.as_deref() == Some("hlsl") {
+        4 * MAX_FILE_SIZE
+    } else if matches!(path, "vendor/larp/crates/larp-gpu/src/host.rs" | "vendor/larp/crates/larp-shader/src/emit/lower.rs") {
+        // These two upstream Rust modules exceed 1 MiB; all other checks still apply.
+        MAX_FILE_SIZE + 128 * 1024
+    } else {
+        MAX_FILE_SIZE
+    };
     if content.len() > file_size_limit {
         problems.push(format!(
             "{} bytes exceeds the {file_size_limit}-byte limit",
