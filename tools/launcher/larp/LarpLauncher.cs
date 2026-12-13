@@ -72,6 +72,12 @@ internal sealed class LarpLauncher {
     // differs from this is a change the person has made but not kept: the bottom bar says
     // so, Apply commits it, and Play applies before launching so a change is never lost.
     Dictionary<string,string> applied;
+    // The cache folder is picked with a browser rather than a list, so it is tracked beside
+    // the choices instead of inside them: same applied/pending accounting, different control.
+    const string CacheKey="cache-folder";
+    string cacheFolder="",appliedCacheFolder="";
+    TextBox cacheShown;
+    TextBlock cacheUsage;
     // Whether this window has actually applied anything yet. Opening the launcher applies
     // nothing, so the bottom bar stays silent until a setting is changed or a commit
     // happens; saying "All settings applied" on startup would imply an action nobody took.
@@ -212,6 +218,9 @@ internal sealed class LarpLauncher {
         Button(actions,"Export recipes…",()=>TransferRecipePack(false));
         Button(actions,"Import recipes…",()=>TransferRecipePack(true));
         form.Children.Add(new TextBlock{Style=(Style)view.Resources["Hint"],Text="Play loads the selected list when available. All recorded requires successful pipeline preparation first."});
+        form=Card(prep);Heading("Cache folder");
+        form.Children.Add(new TextBlock{Style=(Style)view.Resources["Hint"],Text="Decoded textures and graphics caches can fill a drive. Choose another folder to keep them there; the folder is remembered per title, and moving an existing cache keeps what was already prepared."});
+        CacheFolderRow(form);
         Click("BrowseGame",BrowseGame);Click("NextStep",()=>{if(!GameLocation.Valid(game.Text.Trim()))BrowseGame();else if(FirstRun())Navigate(1);else Start(false);});
         Click("Launch",()=>Start(false));Click("HeroSecondary",()=>Navigate(1));
         Click("Logs",()=>Process.Start("explorer.exe",Quote(Directory.CreateDirectory(Session()).FullName)));
@@ -339,6 +348,7 @@ internal sealed class LarpLauncher {
         state.Text=valid?"Title found — Night Drive reads this folder without changing it.":"Choose the folder containing your title.";
         Find<TextBlock>("SharedState").Text=valid&&Directory.Exists(Path.Combine(Session(),"data"))?"This launcher’s saves are ready.":"";
         Find<Button>("Launch").IsEnabled=valid&&!busy;status.Text=valid?"Ready to play":"Choose your title folder";
+        RefreshCacheUsage();
     }
     bool FirstRun() {
         if(!GameLocation.Valid(game.Text.Trim()))return true;
@@ -398,6 +408,88 @@ internal sealed class LarpLauncher {
         using(var dialog=new Forms.FolderBrowserDialog {Description=tip,ShowNewFolderButton=false,SelectedPath=Directory.Exists(initial)?initial:""})
             return dialog.ShowDialog()==Forms.DialogResult.OK?dialog.SelectedPath:null;
     }
+    // The cache folder is shown in full because its path is the whole point of the setting:
+    // a truncating box would hide which drive the cache is on.
+    void CacheFolderRow(StackPanel body) {
+        titles[CacheKey]="Cache folder";
+        var row=new WrapPanel();
+        cacheShown=new TextBox {Text=LarpCacheLocation.Display(cacheFolder),IsReadOnly=true,Width=430,TextWrapping=TextWrapping.NoWrap,
+            ToolTip="Where this title\u2019s decoded textures and graphics caches are kept."};
+        System.Windows.Automation.AutomationProperties.SetName(cacheShown,"Cache folder");
+        row.Children.Add(cacheShown);
+        Button(row,"Change…",()=>ChooseCacheFolder());
+        Button(row,"Use default",()=>SetCacheFolder("",false));
+        body.Children.Add(row);
+        cacheUsage=new TextBlock {Style=(Style)view.Resources["Hint"],Text=""};
+        body.Children.Add(cacheUsage);
+        RefreshCacheUsage();
+    }
+    void RefreshCacheUsage() {
+        if(cacheUsage==null)return;
+        if(!GameLocation.Valid(game.Text.Trim())) {cacheUsage.Text="";return;}
+        string root;
+        try {root=CacheRoot(Session());} catch(Exception error) {cacheUsage.Text=error.Message;return;}
+        // The store holds six figures of files, so its size is measured off the UI thread.
+        // Until it arrives the row still says which folder is in use, which is the part
+        // that matters when the question is "which drive is this on".
+        string shown=root;
+        cacheUsage.Text="Using "+shown;
+        int generation=++cacheUsageGeneration;
+        Task.Run(()=>LarpCacheLocation.SizeOf(shown)).ContinueWith(task=>{
+            if(task.IsFaulted||generation!=cacheUsageGeneration||cacheUsage==null)return;
+            // Dispatched through the window so this also works before a message loop is
+            // running, which is the case in the self-test.
+            view.Dispatcher.BeginInvoke(new Action(()=>{
+                if(generation==cacheUsageGeneration&&cacheUsage!=null)cacheUsage.Text=$"Using {Group(task.Result)} in {shown}";
+            }));
+        });
+    }
+    int cacheUsageGeneration;
+    static string Group(long bytes) {
+        if(bytes<1024)return bytes+" bytes";
+        if(bytes<1024L*1024)return $"{bytes/1024.0:N0} KB";
+        if(bytes<1024L*1024*1024)return $"{bytes/(1024.0*1024):N1} MB";
+        return $"{bytes/(1024.0*1024*1024):N1} GB";
+    }
+    // Changing the folder is a settings change like any other, so it is stored and applied by
+    // the same path. An existing cache is offered for carrying over, because starting from an
+    // empty folder would rebuild everything that was already prepared.
+    void ChooseCacheFolder() {
+        if(!GameLocation.Valid(game.Text.Trim())) {status.Text="Select a title folder first.";return;}
+        string start=LarpCacheLocation.Folder(cacheFolder)??AppRoot;
+        string chosen=ChooseFolder("Select the folder to keep decoded textures and graphics caches in",start);
+        if(chosen==null)return;
+        SetCacheFolder(chosen,true);
+    }
+    void SetCacheFolder(string chosen,bool askAboutMove) {
+        string error=chosen.Length==0?null:LarpCacheLocation.Reject(chosen,AppRoot);
+        if(error!=null) {status.Text=error;return;}
+        string previous=CacheRoot(Session());
+        cacheFolder=chosen;
+        if(cacheShown!=null)cacheShown.Text=LarpCacheLocation.Display(cacheFolder);
+        string target=CacheRoot(Session());
+        SettingsEdited();
+        if(askAboutMove&&String.Equals(previous,target,StringComparison.OrdinalIgnoreCase)==false)OfferCacheMove(previous,target);
+        RefreshCacheUsage();
+    }
+    void OfferCacheMove(string from,string to) {
+        if(!Directory.Exists(from))return;
+        long size=LarpCacheLocation.SizeOf(from);
+        if(size==0)return;
+        long free=LarpCacheLocation.FreeBytes(to);
+        if(free>=0&&free<size) {
+            status.Text=$"Not enough space at {to}: {Group(size)} of cache but only {Group(free)} free. The cache stays where it is until you apply.";
+            return;
+        }
+        var answer=MessageBox.Show(view,
+            $"Carry the existing {Group(size)} of prepared graphics to the new folder?\n\n"+
+            "If you skip this, the new folder starts empty and the game rebuilds what it needs.",
+            "Move prepared graphics",MessageBoxButton.YesNo,MessageBoxImage.Question);
+        if(answer!=MessageBoxResult.Yes)return;
+        try {LarpCacheLocation.Move(from,to,line=>Activity(line));status.Text="Moved the prepared graphics to the new folder.";}
+        catch(Exception error) {status.Text="The cache could not be moved: "+error.Message;}
+        RefreshCacheUsage();
+    }
     void Heading(string text) { form.Children.Add(new TextBlock {Text=text,Style=(Style)view.Resources["Section"]}); }    void Row(string title,FrameworkElement control) {form.Children.Add(new TextBlock {Text=title,Foreground=(Brush)view.Resources["Muted"],TextWrapping=TextWrapping.Wrap});if(control is TextBox)control.Margin=new Thickness(0,4,0,12);System.Windows.Automation.AutomationProperties.SetName(control,title);form.Children.Add(control);}
     void Choice(string key,string title,params string[] options) {
         var box=new ComboBox();
@@ -424,6 +516,10 @@ internal sealed class LarpLauncher {
         try {
             foreach(var box in choices.Values)box.SelectedIndex=0;
             Set("LARP_RESOLUTION",balanced?"1080p":"1440p");Set("LARP_UPSCALER_SCALE",balanced?"balanced":"quality");
+            // A settings reset puts the cache back with the rest of the settings. The cache
+            // itself stays where it is on disk; only the choice is cleared.
+            cacheFolder="";
+            if(cacheShown!=null)cacheShown.Text=LarpCacheLocation.Display(cacheFolder);
         } finally {restoring=false;}
     }
     // The keys whose current value differs from the last applied one, in the order the
@@ -431,7 +527,9 @@ internal sealed class LarpLauncher {
     // or preset actually changed.
     List<string> Pending() {
         if(applied==null)return new List<string>();
-        return choices.Keys.Where(k=>applied.TryGetValue(k,out var was)?was!=Get(k):true).ToList();
+        var changed=choices.Keys.Where(k=>applied.TryGetValue(k,out var was)?was!=Get(k):true).ToList();
+        if(!String.Equals(appliedCacheFolder,cacheFolder,StringComparison.OrdinalIgnoreCase))changed.Add(CacheKey);
+        return changed;
     }
     string Names(IEnumerable<string> keys) {
         var listed=keys.Select(k=>titles.TryGetValue(k,out var t)?t:k).ToList();
@@ -469,6 +567,7 @@ internal sealed class LarpLauncher {
     // Records what is in use now. Called after stores and after anything that applies.
     void MarkApplied() {
         applied=choices.Keys.ToDictionary(k=>k,Get);
+        appliedCacheFolder=cacheFolder;
         SettingsEdited();
     }
     // Commits the current controls, the same store the "Save settings" button and closing
@@ -511,7 +610,8 @@ internal sealed class LarpLauncher {
             foreach(var setting in profile.Elements("setting")) {
                 string key=(string)setting.Attribute("key")??"";
                 IntChoice spec;
-                if(numericChoices.TryGetValue(key,out spec))RestoreNumericChoice(key,spec,setting.Value);
+                if(key==CacheKey) {cacheFolder=(setting.Value??"").Trim();if(cacheShown!=null)cacheShown.Text=LarpCacheLocation.Display(cacheFolder);}
+                else if(numericChoices.TryGetValue(key,out spec))RestoreNumericChoice(key,spec,setting.Value);
                 else if(choices.ContainsKey(key))Set(key,setting.Value);
             }
         } finally {restoring=false;}
@@ -529,7 +629,8 @@ internal sealed class LarpLauncher {
         box.Items.Add(custom);box.SelectedItem=custom;
     }
     IEnumerable<XElement> Settings() {
-        return choices.Keys.Select(k=>new XElement("setting",new XAttribute("key",k),Get(k)));
+        return choices.Keys.Select(k=>new XElement("setting",new XAttribute("key",k),Get(k)))
+            .Concat(new[]{new XElement("setting",new XAttribute("key",CacheKey),cacheFolder)});
     }
     void SaveProfile() {
         Directory.CreateDirectory(AppRoot);
@@ -544,6 +645,13 @@ internal sealed class LarpLauncher {
         try{profile.Save(temp);if(File.Exists(file))File.Replace(temp,file,null);else File.Move(temp,file);}finally{if(File.Exists(temp))File.Delete(temp);}
     }
     string Session() {if(!GameLocation.Valid(game.Text.Trim()))throw new IOException("Select a title folder first.");return Path.Combine(AppRoot,"sessions","larp-19d6bdbc",GameLocation.Key(game.Text.Trim()));}
+    // Derived data goes under the session unless a folder was chosen. The runtime treats
+    // LARP_CACHE_DIR as a runtime-only path, so a cache kept elsewhere still counts as the
+    // same warm cache rather than a new one.
+    string CacheRoot(string session) {
+        string chosen=LarpCacheLocation.Root(cacheFolder,GameLocation.Key(game.Text.Trim()));
+        return chosen??Path.Combine(session,"cache");
+    }
     static string Quote(string value) {return "\""+value+"\"";}
     // Shader heap feedback goes to the same Activity log the rest of the launcher writes to,
     // so a fix applied from Settings leaves a trace next to the game's own output.
@@ -575,8 +683,9 @@ internal sealed class LarpLauncher {
         foreach(var key in p.EnvironmentVariables.Keys.Cast<string>().Where(k=>k.StartsWith("VICTORY_",StringComparison.OrdinalIgnoreCase)||k.StartsWith("LARP_",StringComparison.OrdinalIgnoreCase)).ToArray())p.EnvironmentVariables.Remove(key);
         foreach(var key in choices.Keys.Where(k=>k.StartsWith("LARP_"))) {string value=Get(key);if(value!=""&&!(up=="off"&&key=="LARP_UPSCALER_SCALE"))p.EnvironmentVariables[key]=value;}
         foreach(var key in new[]{"--stream-budget","--card-budget"}) {string value=Get(key);if(value!="")p.Arguments+=" "+key+" "+value;}
-        p.EnvironmentVariables["LARP_CACHE_DIR"]=Path.Combine(session,"cache");
-        p.EnvironmentVariables["LARP_PIPELINE_CACHE_DIR"]=Path.Combine(session,"cache","pipelines");
+        string cache=CacheRoot(session);
+        p.EnvironmentVariables["LARP_CACHE_DIR"]=cache;
+        p.EnvironmentVariables["LARP_PIPELINE_CACHE_DIR"]=Path.Combine(cache,"pipelines");
         p.EnvironmentVariables["LARP_GAME_DIR"]=game.Text.Trim();p.EnvironmentVariables["LARP_DATA_DIR"]=Path.Combine(session,"data");
         p.EnvironmentVariables["LARP_SHADER_REPLACE"]=Path.Combine(runtimeDir,"shader-replace");p.EnvironmentVariables["LARP_PREWARM_LIST_ONLY"]="1";
         // The vendor components load from the shared folder, not this build's copy.
@@ -596,7 +705,7 @@ internal sealed class LarpLauncher {
             if(shaders)p.EnvironmentVariables["LARP_NIGHTDRIVE_SHADERS_ONLY"]="1";
             else p.EnvironmentVariables["LARP_PRELOAD"]="1";
             string scope=Get("pipeline-scope");
-            if(scope!="known")p.EnvironmentVariables["LARP_NIGHTDRIVE_PIPELINE_LIST"]=Path.Combine(session,"cache","pipelines",scope+"-pipelines.bin");
+            if(scope!="known")p.EnvironmentVariables["LARP_NIGHTDRIVE_PIPELINE_LIST"]=Path.Combine(cache,"pipelines",scope+"-pipelines.bin");
         } else if(Get("pipeline-scope")!="known") {
             string scope=Get("pipeline-scope");
             string pipelines=Env.Of(p, "LARP_PIPELINE_CACHE_DIR");
@@ -626,7 +735,7 @@ internal sealed class LarpLauncher {
     IDisposable Lease(string session) {Directory.CreateDirectory(session);return new FileStream(Path.Combine(session,"launcher.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);}
     void InspectQueue() {
         string scope=Get("pipeline-scope");
-        string file=Path.Combine(Session(),"cache","pipelines",scope=="known"?Catalog[0]:scope+"-pipelines.bin");
+        string file=Path.Combine(CacheRoot(Session()),"pipelines",scope=="known"?Catalog[0]:scope+"-pipelines.bin");
         using(var input=new BinaryReader(File.OpenRead(file))) {
             if(System.Text.Encoding.ASCII.GetString(input.ReadBytes(8))!="VICPSOS1")throw new IOException("Unrecognized larp pipeline catalog.");
             int entries=0;
@@ -664,9 +773,10 @@ internal sealed class LarpLauncher {
             for(int i=0;i<3;i++)Find<StackPanel>("Page"+i).IsEnabled=false;
             Find<Button>("Launch").IsEnabled=false;
             status.Text=import?"Importing recipes…":"Exporting recipes…";
+            string catalogFolder=Path.Combine(CacheRoot(session),"pipelines");
             await Task.Run(()=> {
                 using(Lease(session)) {
-                    string catalog=Path.Combine(session,"cache","pipelines");
+                    string catalog=catalogFolder;
                     if(!import) {
                         if(privateBackup)LarpRecipePack.ExportPrivate(catalog,title,file);
                         else LarpRecipePack.Export(catalog,title,file);
@@ -675,7 +785,7 @@ internal sealed class LarpLauncher {
                     ImportRecipePack(AppRoot,session,gameFolder,title,catalog,file);
                 }
             });
-            status.Text=import?RecipeImportStatus(Path.Combine(session,"cache","pipelines")):
+            status.Text=import?RecipeImportStatus(catalogFolder):
                 privateBackup?"Private backup saved. Do not share it: it contains shader inputs.":"Shareable recipes saved without shader files.";
         } catch(Exception ex) {status.Text=ex.Message;}
         finally {
@@ -971,6 +1081,7 @@ internal sealed class LarpLauncher {
             AppRoot=Path.Combine(tmp,"app"); game.Text=tmp; File.WriteAllText(Path.Combine(tmp,"game_scarlett_master.exe"),"");
             TestRecovery(tmp);
             LarpSaveBackup.Test(tmp);
+            LarpCacheLocation.Test(AppRoot);
             LarpRecipePack.Test(tmp);
             // Controls page: the tab and page must exist, the runtime must be handed
             // the session's controls.ini, and a rebind must survive a reload.

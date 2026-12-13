@@ -205,7 +205,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         || (path.starts_with("vendor/larp/docs/launchers/") && ext.as_deref() == Some("bat"))
         // Upstream's CI test sources are Node scripts; binary checks still apply below.
         || (path.starts_with("vendor/larp/.github/tests/") && ext.as_deref() == Some("cjs"))
-        || matches!(path, "tools/launcher/larp/LarpLauncher.cs" | "tools/launcher/larp/LarpRuntimeStore.cs" | "tools/launcher/larp/LarpSetup.cs" | "tools/launcher/larp/LarpRecipePack.cs" | "tools/launcher/larp/LarpSaveBackup.cs" | "tools/launcher/larp/NvidiaShaderHeap.cs" | "tools/launcher/larp/ControlsPage.cs" | "tools/launcher/larp/KeyBindings.cs" | "tools/launcher/larp/NightDriveChrome.cs" | "tools/launcher/larp/NightDriveLauncher.csproj")
+        || matches!(path, "tools/launcher/larp/LarpLauncher.cs" | "tools/launcher/larp/LarpRuntimeStore.cs" | "tools/launcher/larp/LarpSetup.cs" | "tools/launcher/larp/LarpRecipePack.cs" | "tools/launcher/larp/LarpSaveBackup.cs" | "tools/launcher/larp/LarpCacheLocation.cs" | "tools/launcher/larp/NvidiaShaderHeap.cs" | "tools/launcher/larp/ControlsPage.cs" | "tools/launcher/larp/KeyBindings.cs" | "tools/launcher/larp/NightDriveChrome.cs" | "tools/launcher/larp/NightDriveLauncher.csproj")
         // Launcher screenshots for README.md: our own UI, exact paths only.
         // These stay inside `check`, unlike the EXCEPTIONS list, so the
         // forbidden-magic tests below still run against them.
@@ -363,6 +363,8 @@ mod tests {
         assert!(!check("tools/launcher/larp/backup.ndsave", b"PK\x03\x04").is_empty());
         assert!(check("tools/launcher/larp/NightDriveChrome.cs", b"internal static class NightDriveChrome {}").is_empty());
         assert!(!check("tools/launcher/larp/NightDriveChrome.cs", b"DXBC\0").is_empty());
+        assert!(check("tools/launcher/larp/LarpCacheLocation.cs", b"internal static class LarpCacheLocation {}").is_empty());
+        assert!(!check("tools/launcher/larp/LarpCacheLocation.cs", b"DXBC\0").is_empty());
         assert!(check("tools/launcher/larp/ControlsPage.cs", b"class ControlsPage {}").is_empty());
         assert!(!check("tools/launcher/larp/ControlsPage.cs", b"DXBC\0").is_empty());
         assert!(check("tools/launcher/larp/KeyBindings.cs", b"class KeyBindings {}").is_empty());
