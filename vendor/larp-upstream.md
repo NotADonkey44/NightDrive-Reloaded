@@ -4,7 +4,7 @@ Night Drive uses larp [`27febd26`](https://github.com/larpcity/larp/tree/27febd2
 
 ## Carried separately
 
-The [credits table](../README.md#upstream-pull-requests-carried-by-night-drive) lists the carried patches and their authors: `#1209`, `#1555`, `#2165`, `#2252`, `#2420`, `#2458`, `#2774`, `#3043`, `#3092`, `#3100`, `#3362`, `#3527`, `#3582`, `#3629`, `#4212`, `#4234`, `#4241`, `#6457`, `#6458`.
+The [credits table](../README.md#upstream-pull-requests-carried-by-night-drive) lists the carried patches and their authors: `#1209`, `#1555`, `#2165`, `#2252`, `#2420`, `#2458`, `#2774`, `#3043`, `#3092`, `#3100`, `#3362`, `#3527`, `#3582`, `#3629`, `#4212`, `#4234`, `#4241`, `#5404`, `#6086`, `#6390`, `#6458`, `#6482`, `#6555`.
 
 ## Supplied by upstream or replaced
 

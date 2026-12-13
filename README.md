@@ -168,8 +168,12 @@ Night Drive carries the following `larp` patches separately from its upstream pi
 | [#4212](https://github.com/larpcity/larp/pull/4212) | [sagita88123](https://github.com/sagita88123) | Inlines the 4-byte `TableSlab` allocator in `draw::State`, removing a per-draw allocation |
 | [#4234](https://github.com/larpcity/larp/pull/4234) | [sagita88123](https://github.com/sagita88123) | Pre-casts pipeline `IUnknown` holds and batches `HostList::keep`: 147.8 to 31.4 us per list |
 | [#4241](https://github.com/larpcity/larp/pull/4241) | [sagita88123](https://github.com/sagita88123) | Deduplicates and batches read-only texture `SHADER_READ` transitions: 19.1 to 5.8 ns per read |
-| [#6457](https://github.com/larpcity/larp/pull/6457) | [aptenstudio](https://github.com/aptenstudio) | Makes mip handles’ textures ahead of the drain, off the submitting thread, and reports the drain work a submission waited for |
 | [#6458](https://github.com/larpcity/larp/pull/6458) | [aptenstudio](https://github.com/aptenstudio) | Keeps the world’s load pipelines by default, as many as commit headroom allows |
+| [#6390](https://github.com/larpcity/larp/pull/6390) | [Yahiake](https://github.com/Yahiake) | Caps the in-play pipeline-compiler workers at 2 and retires the excess on a phase transition |
+| [#6555](https://github.com/larpcity/larp/pull/6555) | [vanya890](https://github.com/vanya890) | Reads unsent mip upload memory with AVX2, outside the mips lock |
+| [#5404](https://github.com/larpcity/larp/pull/5404) | [snakeed](https://github.com/snakeed) | Places the buffers a copy passes through in a reused 128 MiB heap instead of committing one per copy |
+| [#6482](https://github.com/larpcity/larp/pull/6482) | [mihalij](https://github.com/mihalij) | Keeps the shader-dump path out of the warm manifest’s identity |
+| [#6086](https://github.com/larpcity/larp/pull/6086) | [RedactedMule](https://github.com/RedactedMule) | Gates residency priority on the local memory budget: on at 7 GiB and above, off below |
 
 This table lists patches carried separately, including closed PRs whose changes are still
 included here. Work supplied by the pinned larp revision is recorded in the upstream ledger.
