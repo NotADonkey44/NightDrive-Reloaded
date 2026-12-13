@@ -858,8 +858,8 @@ internal sealed class LarpLauncher {
                 if(!warm&&Get("pipeline-scope")=="all"&&selected==null)
                     updates.Enqueue("Using Known startup. Prepare All recorded for these settings to load that list at startup.");
                 int exit=await Task.Run(()=>Run(plan,log,setup,updates.Enqueue));
-                bool prepared=warm&&exit==0&&File.ReadLines(log).Any(shaders?(Func<string,bool>)(l=>l.Contains(shaderSource==null?"Night Drive: shader preparation finished":"Night Drive: shader folder preparation finished")):WarmComplete);
-                if(prepared&&!shaders&&Get("pipeline-scope")=="all"&&File.ReadLines(log).Any(WarmListComplete))
+                bool prepared=warm&&exit==0&&(shaders?File.ReadLines(log).Any(l=>l.Contains(shaderSource==null?"Night Drive: shader preparation finished":"Night Drive: shader folder preparation finished")):PipelinePreparationComplete(File.ReadLines(log)));
+                if(prepared&&!shaders&&Get("pipeline-scope")=="all")
                     WriteProfile(AllReceipt(plan),AllPreparation(plan,selected));
                 string kind=shaders?"Shader":"Pipeline";
                 if((prepared&&!shaders)||(!warm&&(exit==0||File.ReadLines(log).Any(line=>line.Contains("the title gets its input"))))) {
@@ -876,6 +876,15 @@ internal sealed class LarpLauncher {
                 Guard(()=>Process.Start(VendorSetup.VisualCppHelp));
         }catch(Exception e){status.Text=e.Message;updates.Enqueue(e.Message);}
         finally{timer.Stop();flush();busy=false;for(int i=0;i<3;i++)Find<StackPanel>("Page"+i).IsEnabled=true;Find<Button>("Launch").IsEnabled=GameLocation.Valid(game.Text.Trim());}
+    }
+    static bool PipelinePreparationComplete(IEnumerable<string> lines) {
+        bool finished=false, listComplete=false;
+        foreach(string line in lines) {
+            if(line.StartsWith("SAFE MODE",StringComparison.Ordinal))return false;
+            if(WarmComplete(line))finished=true;
+            if(WarmListComplete(line))listComplete=true;
+        }
+        return finished&&listComplete;
     }
     static bool WarmComplete(string line) {
         string clean=System.Text.RegularExpressions.Regex.Replace(line,"\u001b\\[[0-?]*[ -/]*[@-~]","");
@@ -1009,6 +1018,11 @@ internal sealed class LarpLauncher {
             string testCatalog=Env.Of(play, "LARP_PIPELINE_CACHE_DIR");
             string testSlow=Path.Combine(testCatalog,"slow-pipelines.bin");
             const string pipelineList="LARP_NIGHTDRIVE_PIPELINE_LIST";
+            const string done="pipelines: preload done, leaving made=7 blobs_not_written=0";
+            const string complete="pipelines: those of the title's creations in earlier runs are queued without_a_stored_shader=0";
+            if(!PipelinePreparationComplete(new[]{complete,done})||PipelinePreparationComplete(new[]{done})||
+               PipelinePreparationComplete(new[]{"SAFE MODE: crash-recovery overrides for this run only",complete,done})||
+               PipelinePreparationComplete(new[]{complete.Replace("shader=0","shader=2"),done}))throw new Exception("Pipeline preparation accepted an incomplete or Safe Mode run");
             Set("pipeline-scope","slow");
             if(Env.Of(Plan(false), pipelineList)!=null)throw new Exception("Play must fall back when the slow catalog is missing");
             Directory.CreateDirectory(testCatalog);File.WriteAllText(testSlow,"VICPSOS1");

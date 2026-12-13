@@ -201,6 +201,13 @@ pub struct CrashMarker {
 }
 
 impl CrashMarker {
+    /// The Play crash marker is neither read nor armed by preparation jobs.
+    /// They can exit directly from a worker; a real Play crash should still
+    /// be available to the next interactive launch.
+    pub(crate) fn for_execution(cache_dir: &Path, exe: &Path, execute: bool, preparing: bool) -> Option<Self> {
+        if execute && !preparing { Self::new(cache_dir, exe) } else { None }
+    }
+
     /// The marker for `exe` under `cache_dir`; `None` when the executable
     /// cannot be identified (the run then starts without one).
     pub fn new(cache_dir: &Path, exe: &Path) -> Option<Self> {
@@ -688,6 +695,20 @@ mod tests {
             !marker.take_previous(),
             "nothing is left to ask for safe mode"
         );
+    }
+
+    #[test]
+    fn background_preparation_leaves_play_crash_recovery_for_play() {
+        let dir = Scratch::new("background-marker");
+        let exe = std::env::current_exe().unwrap();
+        let play = CrashMarker::for_execution(dir.path(), &exe, true, false).unwrap();
+        play.arm();
+        assert!(play.path.is_file());
+        assert!(CrashMarker::for_execution(dir.path(), &exe, true, true).is_none());
+        assert!(play.take_previous());
+        assert!(!play.take_previous());
+        assert!(CrashMarker::for_execution(dir.path(), &exe, true, true).is_none());
+        assert!(!play.path.exists());
     }
 
     #[test]

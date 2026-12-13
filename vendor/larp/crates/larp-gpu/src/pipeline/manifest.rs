@@ -53,6 +53,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// run), logging, stall and crash diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
     "LARP_PRELOAD",
+    "LARP_NIGHTDRIVE_BACKGROUND_PREP",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
@@ -855,6 +856,7 @@ mod tests {
         let vars = [
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
+            "LARP_NIGHTDRIVE_BACKGROUND_PREP",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_INPUT_SCRIPT", "LARP_WARM_MANIFEST", "LARP_DSP_REVERB",
             "LARP_SUBRENDER_WORKERS", "larp_log", "PATH", "LARPX",

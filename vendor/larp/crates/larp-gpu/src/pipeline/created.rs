@@ -688,10 +688,10 @@ fn container_bytes_in(dir: &Path) -> io::Result<Vec<u8>> {
     read_or_empty(&dir.join(SHADERS_FILE))
 }
 
-/// The stored containers of the pipeline cache, empty when there is none
-/// (Night Drive reads them directly for a shader-only preparation).
-pub(crate) fn container_bytes() -> Vec<u8> {
-    super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok()).unwrap_or_default()
+/// Reads the stored shader containers for preparation of a selected recipe list.
+pub(crate) fn container_bytes() -> io::Result<Vec<u8>> {
+    let dir = super::blobs::dir().ok_or_else(|| io::Error::other("pipeline cache folder is not configured"))?;
+    std::fs::read(dir.join(SHADERS_FILE))
 }
 
 /// The list of saved creations, before a pipeline is queued (Night Drive

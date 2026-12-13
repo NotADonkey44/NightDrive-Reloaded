@@ -366,9 +366,9 @@ fn main() -> Result<()> {
             // this exact executable. A marker from another build, or a
             // truncated/corrupt one, is cleared and does not.
             let cache_dir = larp_core::Config::load()?.cache_dir;
-            let marker = execute
-                .then(|| safe_mode::CrashMarker::new(&cache_dir, &exe))
-                .flatten();
+            let marker = safe_mode::CrashMarker::for_execution(
+                &cache_dir, &exe, execute, larp_core::switch::background_preparation(),
+            );
             let previous_crash = marker
                 .as_ref()
                 .is_some_and(safe_mode::CrashMarker::take_previous);

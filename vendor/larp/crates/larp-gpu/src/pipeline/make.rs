@@ -2186,11 +2186,13 @@ fn listed() {
                 }
             }
         }
+        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
         let with_variant = super::created::quads();
         let [mut queued, mut variants] = [0u64; 2];
+        let mut selected_without_shader = 0;
         let selected = std::env::var_os("LARP_NIGHTDRIVE_PIPELINE_LIST");
         let shaders_only = preload_asked(std::env::var("LARP_NIGHTDRIVE_SHADERS_ONLY").ok().as_deref());
         if selected.is_some() || shaders_only {
@@ -2206,7 +2208,16 @@ fn listed() {
                 },
                 None => super::created::list_bytes(),
             };
-            let bytes = super::created::container_bytes();
+            let bytes = match super::created::container_bytes() {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    tracing::error!(%error, "pipeline preparation: cannot read created-shaders.bin");
+                    if preload || shaders_only {
+                        std::process::exit(1);
+                    }
+                    Vec::new()
+                }
+            };
             if shaders_only {
                 let (mut stored, _) = super::created::ListedShaders::new(&bytes);
                 let mut shaders = std::collections::HashSet::new();
@@ -2250,7 +2261,7 @@ fn listed() {
                         .map(|&(stage, hash)| stored.resolve(stage, hash))
                         .collect();
                     let Some(shaders) = shaders else {
-                        queued += 1;
+                        selected_without_shader += 1;
                         return;
                     };
                     let (graphics, described) = listed.graphics_cached(&mut states);
@@ -2304,10 +2315,14 @@ fn listed() {
             }
             Some(Err(e)) => {
                 tracing::warn!(error = %e, "pipelines: the listed creations could not be read");
+                if preload {
+                    std::process::exit(1);
+                }
                 (0, 0, false)
             }
             None => (0, 0, false),
         };
+        let without_shader = without_shader + selected_without_shader;
         let (peak_private, peak_working) = peak_memory().unwrap_or((0, 0));
         tracing::info!(
             catalog_bytes,
@@ -2323,15 +2338,21 @@ fn listed() {
         );
         // Finish submitting the list before a button can take the title
         // to the barrier. Its wait still covers every outstanding compile.
-        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
+        if preload && without_shader != 0 {
+            tracing::error!(without_shader, "pipeline preparation: recipes are missing shader inputs; import a matching recipe pack and retry");
+            std::process::exit(1);
+        }
         if INPUT.give_early(PHASES_HOOKED.load(Ordering::Acquire), preload) {
             tracing::info!(waiting = WAITING.load(Ordering::Relaxed), "pipelines: the title gets its input during warmup");
         }
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
+            std::process::exit(1);
+        }
+        LISTED_QUEUED.store(true, Ordering::Release);
     }
     progress();
 }
@@ -2613,6 +2634,9 @@ fn progress() {
                     }
                 }
             }
+            // Acquire pairs with the listing worker's publication before we
+            // sample the queue. A zero from before publication cannot finish a run.
+            let listed = LISTED_QUEUED.load(Ordering::Acquire);
             let waiting = WAITING.load(Ordering::Relaxed);
             let finished = FINISHED.load(Ordering::Relaxed);
             let made = finished.saturating_sub(batch_from);
@@ -2629,7 +2653,6 @@ fn progress() {
                 started.elapsed() >= WARM_EVERY,
                 |at| at.elapsed() >= WARM_EVERY,
             );
-            let listed = LISTED_QUEUED.load(Ordering::Relaxed);
             if should_say_warm_start(hold, made, listed, due, drained, warm_at.is_some()) {
                 warm_at = Some(Instant::now());
                 let report = WarmReport::new(
@@ -2646,9 +2669,9 @@ fn progress() {
                     report.message()
                 );
             }
-            if waiting == 0 {
+            if listed && waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                if hold && since.elapsed() >= HOLD_EMPTY {
                     let released = end_hold();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
