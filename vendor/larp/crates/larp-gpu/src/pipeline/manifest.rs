@@ -57,7 +57,7 @@ const STALE: &str = "another build's, replaced at the next save";
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
-/// run), logging, stall and crash diagnostics, and this switch itself.
+/// run), logging, shader dumps, stall and crash diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
     "LARP_PRELOAD",
     "LARP_NIGHTDRIVE_BACKGROUND_PREP",
@@ -99,6 +99,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
+    // Shader dump output only; the saved containers are not inputs to a pipeline.
+    "LARP_SHADER_SAVE",
     // Where some render targets' memory comes from (#3285, `placedrt`): a
     // texture is made with the same description either way, so no
     // pipeline's description or translation follows from it.

@@ -25,8 +25,11 @@
 //! Note: D3D12 requires `SetResidencyPriority` to be called on committed
 //! resources or on the owning `ID3D12Heap` (never on placed resources).
 //!
-//! Enabled by default; set `LARP_RESIDENCY_PRIORITY=0` (or `off`/`false`/`no`)
-//! to disable for A/B testing.
+//! Enabled by default only when the effective DXGI local-memory budget is at
+//! least 7 GiB. Set `LARP_RESIDENCY_PRIORITY` to an on word (`1`, `on`,
+//! `true`, `yes`) to force it on, or an off word (`0`, `off`, `false`, `no`)
+//! to force it off for A/B testing; any other non-empty value warns and
+//! leaves the budget default in effect.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -94,13 +97,51 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         })
 }
 
-/// Whether WDDM residency priority tagging is active (`LARP_RESIDENCY_PRIORITY`, default on).
+const MIN_DEFAULT_LOCAL_BUDGET_BYTES: u64 = 7 << 30;
+
+/// The explicit `LARP_RESIDENCY_PRIORITY` override, read once through
+/// the shared three-state switch parser (`larp_core::switch::asked`):
+/// on/off words are `Some`, unset/empty/unknown (a typo included) and
+/// non-text values are `None`, so the budget default stays in effect
+/// rather than an unrecognized word forcing residency on below the
+/// gate. Cached here because `enabled` may be asked before the host
+/// (and the budget) exists, and the shared reader warns per call.
+fn residency_override() -> Option<bool> {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| larp_core::switch::asked("LARP_RESIDENCY_PRIORITY"))
+}
+
+fn default_enabled_for_local_budget(budget: Option<u64>) -> bool {
+    budget.is_some_and(|budget| budget >= MIN_DEFAULT_LOCAL_BUDGET_BYTES)
+}
+
+fn enabled_for_local_budget(budget: Option<u64>, override_setting: Option<bool>) -> bool {
+    override_setting.unwrap_or_else(|| default_enabled_for_local_budget(budget))
+}
+
+/// Whether WDDM residency priority tagging is active. The default uses the
+/// effective DXGI local budget (including `--card-budget`), not nominal VRAM.
 #[inline]
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(on) = ON.get() {
+        return *on;
+    }
+    let override_setting = residency_override();
+    // Do not cache a pre-host answer: the budget is not available until the
+    // D3D12 host is published. Unknown budget defaults conservatively to off.
+    if crate::host::host_if_initialized().is_none() {
+        return override_setting.unwrap_or(false);
+    }
+    let budget = crate::cardmem::residency_budget();
+    let on = enabled_for_local_budget(budget, override_setting);
     *ON.get_or_init(|| {
-        let on = flag_on(std::env::var_os("LARP_RESIDENCY_PRIORITY").as_deref());
-        tracing::info!(on, "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY)");
+        tracing::info!(
+            on,
+            local_budget_mib = ?budget.map(|bytes| bytes >> 20),
+            override_setting = ?override_setting,
+            "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY)"
+        );
         on
     })
 }
@@ -122,12 +163,16 @@ pub(crate) fn enabled() -> bool {
 /// 7.7 with the wait for the card at 98 ms, with it 26.5 fps fell only to
 /// 18 to 20 with the wait at 3 to 15 ms.
 pub(crate) fn alias_pool() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = enabled() && flag_on(std::env::var_os("LARP_RESIDENCY_ALIAS_POOL").as_deref());
-        tracing::info!(on, "residency: the shared alias pool's heaps at the render targets' priority (LARP_RESIDENCY_ALIAS_POOL)");
-        on
-    })
+    // Only the env flag is cached: `enabled()` is asked each time, so a
+    // call made before the host (and its budget) exists cannot latch the
+    // pool off for the rest of the run.
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    enabled()
+        && *FLAG.get_or_init(|| {
+            let flag = flag_on(std::env::var_os("LARP_RESIDENCY_ALIAS_POOL").as_deref());
+            tracing::info!(flag, "residency: the shared alias pool's heaps at the render targets' priority (LARP_RESIDENCY_ALIAS_POOL)");
+            flag
+        })
 }
 
 /// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a
@@ -227,22 +272,35 @@ mod tests {
         D3D12_RESIDENCY_PRIORITY_NORMAL, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12CreateDevice, ID3D12Device,
-        ID3D12Heap, ID3D12Resource,
+        ID3D12Heap, ID3D12Pageable, ID3D12Resource,
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{Priority, counts, flag_on, for_texture_flags, set_heap, set_resource};
+    use super::{
+        Priority, counts, enabled_for_local_budget, flag_on, for_texture_flags, set_pageable,
+    };
+    use windows::core::Interface;
 
     #[test]
-    fn env_flag_defaults_on_and_respects_disable_values() {
-        assert!(flag_on(None));
-        assert!(flag_on(Some(OsStr::new(""))));
-        assert!(flag_on(Some(OsStr::new("1"))));
-        assert!(flag_on(Some(OsStr::new("on"))));
-        assert!(flag_on(Some(OsStr::new("true"))));
+    fn env_flag_parses_explicit_overrides_and_empty_means_default() {
+        // Through the shared three-state reader (`asked_in`): on/off
+        // words are explicit, unset/empty/unknown are the budget default.
+        let setting = |v: Option<&str>| {
+            larp_core::switch::asked_in("LARP_RESIDENCY_PRIORITY", v.map(OsStr::new))
+        };
+        assert_eq!(setting(None), None);
+        assert_eq!(setting(Some("")), None);
+        assert_eq!(setting(Some("  ")), None);
+        assert_eq!(setting(Some("1")), Some(true));
+        assert_eq!(setting(Some("on")), Some(true));
+        assert_eq!(setting(Some("true")), Some(true));
+        assert_eq!(setting(Some("\"off\"")), Some(false));
         for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", "off\r\n", "\tfalse "] {
-            assert!(!flag_on(Some(OsStr::new(off))), "{off:?} should disable residency priorities");
+            assert_eq!(setting(Some(off)), Some(false), "{off:?} should disable residency priorities");
         }
+        // An unrecognized word is not an override: the budget gate keeps
+        // deciding instead of a typo forcing residency on.
+        assert_eq!(setting(Some("treu")), None);
     }
 
     #[test]
@@ -255,6 +313,18 @@ mod tests {
         for off in ["0", "off", "OFF", "false", "no", " 0 ", "0\r\n"] {
             assert!(!flag_on(Some(OsStr::new(off))), "{off:?} should leave the alias pool's priority alone");
         }
+    }
+
+    #[test]
+    fn low_effective_budget_defaults_to_normal_but_explicit_override_wins() {
+        const GIB: u64 = 1 << 30;
+        assert!(!enabled_for_local_budget(None, None));
+        assert!(!enabled_for_local_budget(Some(6 * GIB + (800 << 20)), None));
+        assert!(!enabled_for_local_budget(Some(7 * GIB - 1), None));
+        assert!(enabled_for_local_budget(Some(7 * GIB), None));
+        assert!(enabled_for_local_budget(Some(8 * GIB), None));
+        assert!(enabled_for_local_budget(Some(6 * GIB), Some(true)));
+        assert!(!enabled_for_local_budget(Some(12 * GIB), Some(false)));
     }
 
     #[test]
@@ -327,7 +397,15 @@ mod tests {
             )
         }
         .expect("CreateCommittedResource (default) failed");
-        set_resource(&device, uav_buf.as_ref().unwrap(), Priority::Elevated);
+        // Bypass `enabled()`/`set_resource` on purpose: this test creates a
+        // standalone device without the host, so the policy gate would no-op
+        // every call; what is under test is the COM call itself.
+        let uav_pageable = uav_buf
+            .as_ref()
+            .unwrap()
+            .cast::<ID3D12Pageable>()
+            .expect("resource is pageable");
+        set_pageable(&device, &uav_pageable, Priority::Elevated);
 
         // 2. Committed UPLOAD buffer -> Low.
         let upload_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
@@ -345,7 +423,12 @@ mod tests {
             )
         }
         .expect("CreateCommittedResource (upload) failed");
-        set_resource(&device, upload_buf.as_ref().unwrap(), Priority::Low);
+        let upload_pageable = upload_buf
+            .as_ref()
+            .unwrap()
+            .cast::<ID3D12Pageable>()
+            .expect("resource is pageable");
+        set_pageable(&device, &upload_pageable, Priority::Low);
 
         // 3. Card ID3D12Heap -> Critical.
         let heap_desc = D3D12_HEAP_DESC {
@@ -357,7 +440,12 @@ mod tests {
         let mut card_heap: Option<ID3D12Heap> = None;
         // SAFETY: plain heap creation.
         unsafe { device.CreateHeap(&heap_desc, &mut card_heap) }.expect("CreateHeap failed");
-        set_heap(&device, card_heap.as_ref().unwrap(), Priority::Critical);
+        let heap_pageable = card_heap
+            .as_ref()
+            .unwrap()
+            .cast::<ID3D12Pageable>()
+            .expect("heap is pageable");
+        set_pageable(&device, &heap_pageable, Priority::Critical);
 
         let after = counts();
         assert_eq!(after[0] - before[0], 1, "Critical heap priority should succeed");
