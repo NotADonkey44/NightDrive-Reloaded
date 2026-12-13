@@ -32,4 +32,6 @@ To verify the launcher without starting the game, run `VictoryLauncher.exe --sel
 
 Keep the launcher, its matching runtime and applicable licence notices together. Name the release assets `VictoryLauncher-NightDrive.zip` and `VictoryLauncher-NightDrive-source.zip`. The companion source archive must contain the exact launcher and runtime source, including the corresponding source for any bundled replacement shaders. Provide the source archive checksum in `SOURCE.txt` and the launcher payload checksums in `SHA256SUMS.txt`.
 
+Include the licence and third-party notices from the locked [`fast-bcpack` dependency](https://crates.io/crates/fast-bcpack) in the launcher archive. The version and source checksum are recorded in `vendor/larp/Cargo.lock`.
+
 Never package game executables, title DLLs, archives or assets, original game shader containers, translated game shader caches, driver pipeline caches, private recipe backups, personal profiles, saves, screenshots, or logs. See the [asset policy](asset-policy.md) for the source repository’s rules.
