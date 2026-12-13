@@ -195,10 +195,13 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         "crates/victory-gpu/d3d12ma/D3D12MemAlloc.cpp" |
         "crates/victory-gpu/d3d12ma/D3D12MemAlloc.h" |
         "crates/victory-gpu/d3d12ma/shim.cpp");
+    // `test_shim.cpp` is upstream's D3D12MA test-only helper (heaps on virtual blocks);
+    // the crate's dev-dependency compiles it, no shipped build holds it, and like the
+    // two allocator files below it is upstream source, not title material.
     let allowed = launcher_source || allocator_source || larp_replacement
         || path == "vendor/larp/tools/caps-probe/probe.cpp"
         || matches!(path, "vendor/larp/docs/options-16gb-8gb.example.ini" | "vendor/larp/docs/settings-16gb-8gb.example.ini")
-        || matches!(path, "vendor/larp/.larp-root" | "vendor/larp/.github/CODEOWNERS" | "vendor/larp/docs/controls.example.ini" | "vendor/larp/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp" | "vendor/larp/crates/larp-gpu/d3d12ma/D3D12MemAlloc.h" | "vendor/larp/crates/larp-gpu/d3d12ma/shim.cpp" | "vendor/larp/crates/larp-gpu/src/nis/NIS_Scaler.h")
+        || matches!(path, "vendor/larp/.larp-root" | "vendor/larp/.github/CODEOWNERS" | "vendor/larp/docs/controls.example.ini" | "vendor/larp/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp" | "vendor/larp/crates/larp-gpu/d3d12ma/D3D12MemAlloc.h" | "vendor/larp/crates/larp-gpu/d3d12ma/shim.cpp" | "vendor/larp/crates/larp-gpu/d3d12ma/test_shim.cpp" | "vendor/larp/crates/larp-gpu/src/nis/NIS_Scaler.h")
         || (path.starts_with("vendor/larp/docs/launchers/") && ext.as_deref() == Some("bat"))
         // Upstream's CI test sources are Node scripts; binary checks still apply below.
         || (path.starts_with("vendor/larp/.github/tests/") && ext.as_deref() == Some("cjs"))
