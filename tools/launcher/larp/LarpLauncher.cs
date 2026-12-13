@@ -6,6 +6,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -420,6 +421,20 @@ internal sealed class LarpLauncher {
         Button(row,"Change…",()=>ChooseCacheFolder());
         Button(row,"Use default",()=>SetCacheFolder("",false));
         body.Children.Add(row);
+        // A multi-gigabyte copy reports here, with a way out, so moving the cache never
+        // looks like a frozen window.
+        cacheProgress=new ProgressBar {Minimum=0,Maximum=1,Value=0,Height=6,Margin=new Thickness(0,4,0,2),
+            Visibility=Visibility.Collapsed,Foreground=(Brush)view.Resources["Accent"]};
+        System.Windows.Automation.AutomationProperties.SetName(cacheProgress,"Cache copy progress");
+        body.Children.Add(cacheProgress);
+        var bar=new WrapPanel();
+        cacheCancelButton=new Button {Content="Stop copying",Margin=new Thickness(0,4,6,4),Padding=new Thickness(10,4,10,4),
+            Visibility=Visibility.Collapsed};
+        cacheCancelButton.Click+=(s,e)=>Guard(CancelCacheMove);
+        System.Windows.Automation.AutomationProperties.SetHelpText(cacheCancelButton,
+            "Stop the copy. The cache stays in its current folder, and the setting goes back to it.");
+        bar.Children.Add(cacheCancelButton);
+        body.Children.Add(bar);
         cacheUsage=new TextBlock {Style=(Style)view.Resources["Hint"],Text=""};
         body.Children.Add(cacheUsage);
         RefreshCacheUsage();
@@ -464,32 +479,103 @@ internal sealed class LarpLauncher {
     void SetCacheFolder(string chosen,bool askAboutMove) {
         string error=chosen.Length==0?null:LarpCacheLocation.Reject(chosen,AppRoot);
         if(error!=null) {status.Text=error;return;}
-        string previous=CacheRoot(Session());
+        string previousStored=cacheFolder;
+        string previousRoot=CacheRoot(Session());
         cacheFolder=chosen;
         if(cacheShown!=null)cacheShown.Text=LarpCacheLocation.Display(cacheFolder);
         string target=CacheRoot(Session());
         SettingsEdited();
-        if(askAboutMove&&String.Equals(previous,target,StringComparison.OrdinalIgnoreCase)==false)OfferCacheMove(previous,target);
+        if(askAboutMove&&String.Equals(previousRoot,target,StringComparison.OrdinalIgnoreCase)==false)
+            MoveOrRevert(previousRoot,target,previousStored);
+        else RefreshCacheUsage();
+    }
+    // The choice only stands once the cache is actually there. A cancelled or failed move
+    // must not leave the setting pointing at a folder the game was never told about.
+    async void MoveOrRevert(string from,string to,string previousStored) {
+        bool moved;
+        try {moved=await OfferCacheMove(from,to);}
+        catch(Exception error) {
+            // The move continues after the click handler returns, so a failure here has no
+            // Guard above it any more and would otherwise surface as an unhandled exception.
+            status.Text="The cache could not be moved: "+error.Message;
+            moved=false;
+        }
+        if(!moved) {
+            cacheFolder=previousStored;
+            if(cacheShown!=null)cacheShown.Text=LarpCacheLocation.Display(cacheFolder);
+            SettingsEdited();
+        }
         RefreshCacheUsage();
     }
-    void OfferCacheMove(string from,string to) {
-        if(!Directory.Exists(from))return;
-        long size=LarpCacheLocation.SizeOf(from);
-        if(size==0)return;
+    // Returns true when the cache is at the new folder (moved, or nothing to move), and
+    // false when the person backed out and the setting should stay where it was.
+    async Task<bool> OfferCacheMove(string from,string to) {
+        if(!Directory.Exists(from))return true;
+        long size=await Task.Run(()=>LarpCacheLocation.SizeOf(from));
+        if(size==0)return true;
         long free=LarpCacheLocation.FreeBytes(to);
         if(free>=0&&free<size) {
             status.Text=$"Not enough space at {to}: {Group(size)} of cache but only {Group(free)} free. The cache stays where it is until you apply.";
-            return;
+            return false;
         }
         var answer=MessageBox.Show(view,
             $"Carry the existing {Group(size)} of prepared graphics to the new folder?\n\n"+
             "If you skip this, the new folder starts empty and the game rebuilds what it needs.",
             "Move prepared graphics",MessageBoxButton.YesNo,MessageBoxImage.Question);
-        if(answer!=MessageBoxResult.Yes)return;
-        try {LarpCacheLocation.Move(from,to,line=>Activity(line));status.Text="Moved the prepared graphics to the new folder.";}
-        catch(Exception error) {status.Text="The cache could not be moved: "+error.Message;}
-        RefreshCacheUsage();
+        if(answer!=MessageBoxResult.Yes)return false;
+        return await RunCacheMove(from,to,size)==CacheMoveOutcome.Moved;
     }
+    enum CacheMoveOutcome { Moved,Cancelled,Failed }
+    // The copy itself runs off the UI thread with a visible bar and a way out, so a
+    // multi-gigabyte move never looks like the window has stopped responding.
+    async Task<CacheMoveOutcome> RunCacheMove(string from,string to,long size) {
+        using(var cancel=new CancellationTokenSource()) {
+            cacheCancel=cancel;
+            if(cacheProgress!=null) {
+                cacheProgress.Visibility=Visibility.Visible;
+                cacheProgress.Minimum=0;cacheProgress.Maximum=1;cacheProgress.Value=0;
+            }
+            if(cacheCancelButton!=null)cacheCancelButton.Visibility=Visibility.Visible;
+            Find<Button>("Launch").IsEnabled=false;
+            status.Text=$"Moving {Group(size)} of prepared graphics…";
+            string lastUpdate="";
+            IProgress<(long Done,long Total)> progress=new Progress<(long Done,long Total)>(report=>{
+                if(cacheProgress!=null) {
+                    cacheProgress.Maximum=Math.Max(1,report.Total);
+                    cacheProgress.Value=Math.Min(report.Done,report.Total);
+                }
+                string now=$"{Group(report.Done)} of {Group(report.Total)}";
+                if(now!=lastUpdate) {lastUpdate=now;status.Text=$"Moving prepared graphics — {now}";}
+            });
+            try {
+                var token=cancel.Token;
+                await Task.Run(()=>LarpCacheLocation.Move(from,to,(done,total)=>progress.Report((done,total)),token),token);
+                Activity($"{Group(size)} of prepared graphics moved to {to}");
+                status.Text="Moved the prepared graphics to the new folder.";
+                return CacheMoveOutcome.Moved;
+            } catch(OperationCanceledException) {
+                status.Text="Copy stopped. The cache stays where it was.";
+                return CacheMoveOutcome.Cancelled;
+            } catch(Exception error) {
+                status.Text="The cache could not be moved: "+error.Message;
+                return CacheMoveOutcome.Failed;
+            } finally {
+                cacheCancel=null;
+                if(cacheProgress!=null)cacheProgress.Visibility=Visibility.Collapsed;
+                if(cacheCancelButton!=null)cacheCancelButton.Visibility=Visibility.Collapsed;
+                Find<Button>("Launch").IsEnabled=GameLocation.Valid(game.Text.Trim())&&!busy;
+            }
+        }
+    }
+    void CancelCacheMove() {
+        var cancel=cacheCancel;
+        if(cancel==null)return;
+        status.Text="Stopping the copy…";
+        try {cancel.Cancel();} catch(ObjectDisposedException) {}
+    }
+    CancellationTokenSource cacheCancel;
+    ProgressBar cacheProgress;
+    Button cacheCancelButton;
     void Heading(string text) { form.Children.Add(new TextBlock {Text=text,Style=(Style)view.Resources["Section"]}); }    void Row(string title,FrameworkElement control) {form.Children.Add(new TextBlock {Text=title,Foreground=(Brush)view.Resources["Muted"],TextWrapping=TextWrapping.Wrap});if(control is TextBox)control.Margin=new Thickness(0,4,0,12);System.Windows.Automation.AutomationProperties.SetName(control,title);form.Children.Add(control);}
     void Choice(string key,string title,params string[] options) {
         var box=new ComboBox();

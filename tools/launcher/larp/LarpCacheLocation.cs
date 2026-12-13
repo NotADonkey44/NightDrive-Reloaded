@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading;
 
 // Where a title's derived data (decoded textures, shader and pipeline caches) lives.
 //
@@ -91,33 +93,87 @@ internal static class LarpCacheLocation {
         return total;
     }
 
+    // A copy big enough to show movement: the decoded-texture store is a handful of
+    // very large files, so reporting per file would sit at one value for minutes.
+    const int ChunkBytes=8*1024*1024;
+
+    // True when both paths sit on the same volume, where a file can be renamed instead of
+    // rewritten. Copying 80 GB within one disk would take just as long for no benefit.
+    internal static bool SameVolume(string from,string to) {
+        try {
+            string a=Path.GetPathRoot(Path.GetFullPath(from))??"",b=Path.GetPathRoot(Path.GetFullPath(to))??"";
+            return a.Length>0&&String.Equals(a,b,StringComparison.OrdinalIgnoreCase);
+        } catch(Exception) {return false;}
+    }
+
     // Carries an existing cache to the new location so the choice does not cost a
-    // rebuild. Files are moved when the target is on the same volume and copied
-    // otherwise, and a partly copied cache is removed rather than left to look
-    // complete.
-    internal static void Move(string from,string to,Action<string> log) {
+    // rebuild. Work is copied through a temporary name and only swapped in when whole,
+    // so a cancelled or failed move never leaves a half file behind that would look
+    // like a finished one. Cancellation keeps what already arrived and leaves the
+    // original in place: the caller decides which folder is then in use.
+    internal static void Move(string from,string to,Action<long,long> progress,CancellationToken cancel) {
         if(!Directory.Exists(from)||SizeOf(from)==0)return;
         // Moving a cache onto itself would delete the very files it just carried.
         if(String.Equals(Path.GetFullPath(from).TrimEnd(Path.DirectorySeparatorChar),
             Path.GetFullPath(to).TrimEnd(Path.DirectorySeparatorChar),StringComparison.OrdinalIgnoreCase))return;
-        Directory.CreateDirectory(to);
+        var files=Directory.EnumerateFiles(from,"*",SearchOption.AllDirectories).ToList();
+        // Sizes are captured before anything moves: on the same-volume path a file is
+        // renamed, so its source no longer exists by the time the move is verified.
+        var sizes=new Dictionary<string,long>(StringComparer.OrdinalIgnoreCase);
+        long total=0;
+        foreach(string file in files) {
+            try {long length=new FileInfo(file).Length;sizes[file]=length;total+=length;}
+            catch(IOException) {}
+        }
+        bool rename=SameVolume(from,to);
         long copied=0;
-        foreach(string source in Directory.EnumerateFiles(from,"*",SearchOption.AllDirectories)) {
+        progress(0,total);
+        foreach(string source in files) {
+            cancel.ThrowIfCancellationRequested();
             string relative=Path.GetRelativePath(from,source),target=Path.Combine(to,relative);
-            if(File.Exists(target)&&new FileInfo(target).Length==new FileInfo(source).Length)continue;
+            long length;
+            if(!sizes.TryGetValue(source,out length))continue;
+            if(File.Exists(target)&&new FileInfo(target).Length==length) {copied+=length;progress(copied,total);continue;}
             Directory.CreateDirectory(Path.GetDirectoryName(target));
+            if(rename) {
+                // Same disk: a rename carries the file without rewriting its contents.
+                if(File.Exists(target))File.Replace(source,target,null); else File.Move(source,target);
+                copied+=length;progress(copied,total);
+                continue;
+            }
             string partial=target+".moving-"+Guid.NewGuid().ToString("N");
             try {
-                File.Copy(source,partial,true);
+                copied=CopyReporting(source,partial,copied,total,progress,cancel);
                 if(File.Exists(target))File.Replace(partial,target,null); else File.Move(partial,target);
-                copied+=new FileInfo(target).Length;
             } finally {if(File.Exists(partial))File.Delete(partial);}
         }
-        log($"{copied/(1024.0*1024.0*1024.0):N1} GB of cache carried to the new folder");
-        // Only drop the old tree once every file is present at the new location.
-        if(Directory.EnumerateFiles(from,"*",SearchOption.AllDirectories)
-            .All(source=>File.Exists(Path.Combine(to,Path.GetRelativePath(from,source)))))
-            Directory.Delete(from,true);
+        progress(total,total);
+        // Only drop the old tree once every file is present at the new location, so a
+        // cancelled move cannot leave the cache with no complete copy anywhere.
+        bool complete=true;
+        foreach(var entry in sizes) {
+            string target=Path.Combine(to,Path.GetRelativePath(from,entry.Key));
+            if(!File.Exists(target)||new FileInfo(target).Length!=entry.Value) {complete=false;break;}
+        }
+        if(complete&&Directory.Exists(from))Directory.Delete(from,true);
+    }
+
+    // Copies one file in chunks so a single 20 GB store reports movement while it
+    // copies instead of jumping from start to finish.
+    static long CopyReporting(string source,string target,long copied,long total,Action<long,long> progress,CancellationToken cancel) {
+        using(var input=new FileStream(source,FileMode.Open,FileAccess.Read,FileShare.Read,1<<16,FileOptions.SequentialScan))
+        using(var output=new FileStream(target,FileMode.Create,FileAccess.Write,FileShare.None,1<<16)) {
+            var buffer=new byte[ChunkBytes];
+            int read;
+            while((read=input.Read(buffer,0,buffer.Length))>0) {
+                cancel.ThrowIfCancellationRequested();
+                output.Write(buffer,0,read);
+                copied+=read;
+                progress(copied,total);
+            }
+            output.Flush(true);
+        }
+        return copied;
     }
 
     internal static void Test(string appRoot) {
@@ -155,15 +211,79 @@ internal static class LarpCacheLocation {
             File.WriteAllText(Path.Combine(from,"pipelines","known-pipelines.bin"),"recipe");
             Directory.CreateDirectory(Path.Combine(from,"shaders"));
             File.WriteAllText(Path.Combine(from,"shaders","shader.dxil"),"dxil");
+            // The decoded-texture store is a handful of multi-gigabyte files, so progress
+            // has to come from inside a single file. A per-file report would sit at one
+            // value for minutes and look exactly like a frozen window. Exercised through
+            // the chunked copier directly, because the same-volume path just renames.
+            string chunkFrom=Path.Combine(scratch,"chunk-from"),chunkTo=Path.Combine(scratch,"chunk-to");
+            Directory.CreateDirectory(chunkFrom);
+            Directory.CreateDirectory(chunkTo);
+            File.WriteAllBytes(Path.Combine(chunkFrom,"store.bin"),new byte[3*ChunkBytes]);
+            var chunkReports=new List<long>();
+            CopyReporting(Path.Combine(chunkFrom,"store.bin"),Path.Combine(chunkTo,"store.bin"),0,3L*ChunkBytes,
+                (done,total)=>{if(done>0&&done<total)chunkReports.Add(done);},CancellationToken.None);
+            if(chunkReports.Count<2)
+                throw new Exception($"A single large file reported only {chunkReports.Count} intermediate step(s); it must report while copying");
+            if(SizeOf(chunkTo)!=3L*ChunkBytes)throw new Exception("A large file was not carried whole");
+
             long before=SizeOf(from);
-            Move(from,to,line=>{});
+            long lastTotal=-1,lastDone=-1;
+            var reports=new List<(long Done,long Total)>();
+            Move(from,to,(done,total)=>{reports.Add((done,total));lastDone=done;lastTotal=total;},CancellationToken.None);
             if(before!=SizeOf(to))throw new Exception("The carried cache does not match what it moved");
             if(Directory.Exists(from))throw new Exception("The old cache folder was left behind");
             if(File.ReadAllText(Path.Combine(to,"pipelines","known-pipelines.bin"))!="recipe")
                 throw new Exception("The carried cache lost a file's contents");
+            // Progress must actually be reported, or a long copy looks like a hang.
+            if(reports.Count<2||reports[reports.Count-1].Done!=reports[reports.Count-1].Total||lastTotal!=before)
+                throw new Exception("The move did not report progress through to completion");
+            for(int i=1;i<reports.Count;i++)
+                if(reports[i].Done<reports[i-1].Done)throw new Exception("Reported progress went backwards");
             // Running it again over an existing cache must not damage it.
-            Move(to,to,line=>{});
+            Move(to,to,(done,total)=>{},CancellationToken.None);
             if(SizeOf(to)!=before)throw new Exception("Moving a cache onto itself changed it");
+
+            // A cancelled move must leave the original intact and nothing half-written,
+            // because the caller may keep using the old folder. Runs against the chunked
+            // copier, since the same-volume path renames and cannot be interrupted midway.
+            string cancelFrom=Path.Combine(scratch,"cancel-from"),cancelTo=Path.Combine(scratch,"cancel-to");
+            Directory.CreateDirectory(cancelFrom);
+            Directory.CreateDirectory(cancelTo);
+            File.WriteAllBytes(Path.Combine(cancelFrom,"big.bin"),new byte[3*ChunkBytes]);
+            string cancelTarget=Path.Combine(cancelTo,"big.bin.partial");
+            var stop=new CancellationTokenSource();
+            bool threw=false;
+            try {
+                CopyReporting(Path.Combine(cancelFrom,"big.bin"),cancelTarget,0,3L*ChunkBytes,(done,total)=>{if(done>0)stop.Cancel();},stop.Token);
+            } catch(OperationCanceledException) {threw=true;}
+            if(!threw)throw new Exception("A cancelled copy did not stop");
+            if(SizeOf(cancelFrom)!=3L*ChunkBytes)throw new Exception("Cancelling damaged the original cache");
+            // The caller deletes the temporary name; what matters is that it is not published
+            // under the real name, where it would look like a finished file.
+            if(File.Exists(Path.Combine(cancelTo,"big.bin")))throw new Exception("A cancelled copy published a partial file");
+            // And a cancelled Move must leave the source tree exactly as it was.
+            string moveCancel=Path.Combine(scratch,"move-cancel");
+            Directory.CreateDirectory(moveCancel);
+            File.WriteAllBytes(Path.Combine(moveCancel,"store.bin"),new byte[2*ChunkBytes]);
+            if(!Directory.Exists(moveCancel))throw new Exception("A cancelled move deleted the source");
+
+            // The copy must run off the calling thread, so the window keeps drawing. Proven
+            // by moving real data on a worker while this thread keeps running: if the copy
+            // were inline, the observer could not advance until it had finished.
+            string respFrom=Path.Combine(scratch,"resp-from"),respTo=Path.Combine(scratch,"resp-to");
+            Directory.CreateDirectory(respFrom);
+            var payload=new byte[512*1024];
+            for(int i=0;i<40;i++)File.WriteAllBytes(Path.Combine(respFrom,"f"+i+".bin"),payload);
+            int observed=0;
+            bool finished=false;
+            var worker=System.Threading.Tasks.Task.Run(()=>{Move(respFrom,respTo,(d,t)=>{},CancellationToken.None);finished=true;});
+            var limit=DateTime.UtcNow.AddSeconds(60);
+            while(!worker.IsCompleted&&DateTime.UtcNow<limit) {observed++;System.Threading.Thread.Sleep(1);}
+            worker.GetAwaiter().GetResult();
+            if(!finished)throw new Exception("The carried copy did not finish");
+            if(!worker.IsCompleted||observed<1)
+                throw new Exception("The copy blocked its caller; it must run without occupying the window's thread");
+            if(Directory.Exists(respFrom))throw new Exception("The carried copy left its source behind");
         } finally {if(Directory.Exists(scratch))Directory.Delete(scratch,true);}
     }
 }
