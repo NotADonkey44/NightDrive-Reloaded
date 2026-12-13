@@ -123,7 +123,7 @@ These are Night Drive's own interface, captured from the launcher itself. No gam
 - [Community compatibility and rights notice](COMMUNITY-POLICY.md)
 - [Launcher guide](tools/launcher/README.md)
 - [Build and package Night Drive](docs/release-packaging.md)
-- [larp runtime settings](https://github.com/larpcity/larp/blob/1543b9a650b677271908989c0639ca1138f5a687/docs/environment-variables.md)
+- [larp runtime settings](https://github.com/larpcity/larp/blob/27febd26a6027ed87ce4e0f976f8abca6831ce92/docs/environment-variables.md)
 - [Asset policy](docs/asset-policy.md)
 
 ## Credits
@@ -168,7 +168,8 @@ Night Drive carries the following `larp` patches separately from its upstream pi
 | [#4212](https://github.com/larpcity/larp/pull/4212) | [sagita88123](https://github.com/sagita88123) | Inlines the 4-byte `TableSlab` allocator in `draw::State`, removing a per-draw allocation |
 | [#4234](https://github.com/larpcity/larp/pull/4234) | [sagita88123](https://github.com/sagita88123) | Pre-casts pipeline `IUnknown` holds and batches `HostList::keep`: 147.8 to 31.4 us per list |
 | [#4241](https://github.com/larpcity/larp/pull/4241) | [sagita88123](https://github.com/sagita88123) | Deduplicates and batches read-only texture `SHADER_READ` transitions: 19.1 to 5.8 ns per read |
-| [#4404](https://github.com/larpcity/larp/pull/4404) | [RodriMora](https://github.com/RodriMora) | O(1) `seen` lookup and wave-batched barriers in `Host::mips_send`, plus two mips correctness fixes |
+| [#6457](https://github.com/larpcity/larp/pull/6457) | [aptenstudio](https://github.com/aptenstudio) | Makes mip handles’ textures ahead of the drain, off the submitting thread, and reports the drain work a submission waited for |
+| [#6458](https://github.com/larpcity/larp/pull/6458) | [aptenstudio](https://github.com/aptenstudio) | Keeps the world’s load pipelines by default, as many as commit headroom allows |
 
 This table lists patches carried separately, including closed PRs whose changes are still
 included here. Work supplied by the pinned larp revision is recorded in the upstream ledger.

@@ -1,16 +1,17 @@
 # Vendored larp runtime
 
-Night Drive uses larp [`1543b9a6`](https://github.com/larpcity/larp/tree/1543b9a650b677271908989c0639ca1138f5a687) with local integration and carried patches. The committed `vendor/larp` tree is the corresponding source; the historical preparation patch is not a full reconstruction of the cumulative tree.
+Night Drive uses larp [`27febd26`](https://github.com/larpcity/larp/tree/27febd26a6027ed87ce4e0f976f8abca6831ce92) with local integration and carried patches. The committed `vendor/larp` tree is the corresponding source; the historical preparation patch is not a full reconstruction of the cumulative tree.
 
 ## Carried separately
 
-The [credits table](../README.md#upstream-pull-requests-carried-by-night-drive) lists the carried patches and their authors: `#1209`, `#1555`, `#2165`, `#2252`, `#2420`, `#2458`, `#2774`, `#3043`, `#3092`, `#3100`, `#3362`, `#3527`, `#3582`, `#3629`, `#4212`, `#4234`, `#4241`, `#4404`.
+The [credits table](../README.md#upstream-pull-requests-carried-by-night-drive) lists the carried patches and their authors: `#1209`, `#1555`, `#2165`, `#2252`, `#2420`, `#2458`, `#2774`, `#3043`, `#3092`, `#3100`, `#3362`, `#3527`, `#3582`, `#3629`, `#4212`, `#4234`, `#4241`, `#6457`, `#6458`.
 
 ## Supplied by upstream or replaced
 
 | Work | Disposition at this pin |
 | --- | --- |
 | `#716`, `#1025`, `#3062`, `#3772`, `#3899`, `#4477`, `#5664` | Supplied by larp. Night Drive retains its additional path-independent shader replacement and pipeline manifest identity. |
+| `#4404` | Supplied by upstream `4321006b`. Our `MipsStep`/`emit_mips_waves` rewrite, the linear-scan threshold and the wave batching are upstream’s now; Night Drive carries no local copy of it. Upstream also added an empty-steps guard and its own tests. |
 | `#2088`, `#3756`, `#4448` | Supplied by `59c31ead`, `d5d83e63`, and `13d9b4f1`, respectively. |
 | `#3867` | Superseded by upstream `#5951`. |
 | `#3753` | Replaced by upstream `#936` (`60cf468e`). |
