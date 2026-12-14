@@ -123,7 +123,7 @@ These are Night Drive's own interface, captured from the launcher itself. No gam
 - [Community compatibility and rights notice](COMMUNITY-POLICY.md)
 - [Launcher guide](tools/launcher/README.md)
 - [Build and package Night Drive](docs/release-packaging.md)
-- [larp runtime settings](https://github.com/larpcity/larp/blob/27febd26a6027ed87ce4e0f976f8abca6831ce92/docs/environment-variables.md)
+- [larp runtime settings](https://github.com/larpcity/larp/blob/86f734ef4fbc96583625a0e398184dc37151bd66/docs/environment-variables.md)
 - [Asset policy](docs/asset-policy.md)
 
 ## Credits
@@ -159,7 +159,6 @@ Night Drive carries the following `larp` patches separately from its upstream pi
 | [#2458](https://github.com/larpcity/larp/pull/2458) | [larping-clanker](https://github.com/larping-clanker) | Splits XMA audio decoding across two workers partitioned by slot index |
 | [#2774](https://github.com/larpcity/larp/pull/2774) | [Luislariosss](https://github.com/Luislariosss) | Makes upload heaps ahead of the scene, so a 128 MiB CreateHeap never lands mid-frame |
 | [#3043](https://github.com/larpcity/larp/pull/3043) | [lixonik](https://github.com/lixonik) | Removes about 6,000 COM AddRef/Release pairs and four GetGPUVirtualAddress calls per frame |
-| [#3092](https://github.com/larpcity/larp/pull/3092) | [muffincobra](https://github.com/muffincobra) | Makes each mip handle’s host texture ahead of use, on its own thread |
 | [#3100](https://github.com/larpcity/larp/pull/3100) | [vanya890](https://github.com/vanya890) | Caps idle draw-state retention at 128 instead of 1024 |
 | [#3362](https://github.com/larpcity/larp/pull/3362) | [moistman7](https://github.com/moistman7) | Removes the title’s camera turn limit, which starved motion vectors during fast turns |
 | [#3527](https://github.com/larpcity/larp/pull/3527) | [BeegSchmooze](https://github.com/BeegSchmooze) | Releases fire and aim when the button-up went to another window |
@@ -168,12 +167,12 @@ Night Drive carries the following `larp` patches separately from its upstream pi
 | [#4212](https://github.com/larpcity/larp/pull/4212) | [sagita88123](https://github.com/sagita88123) | Inlines the 4-byte `TableSlab` allocator in `draw::State`, removing a per-draw allocation |
 | [#4234](https://github.com/larpcity/larp/pull/4234) | [sagita88123](https://github.com/sagita88123) | Pre-casts pipeline `IUnknown` holds and batches `HostList::keep`: 147.8 to 31.4 us per list |
 | [#4241](https://github.com/larpcity/larp/pull/4241) | [sagita88123](https://github.com/sagita88123) | Deduplicates and batches read-only texture `SHADER_READ` transitions: 19.1 to 5.8 ns per read |
-| [#6458](https://github.com/larpcity/larp/pull/6458) | [aptenstudio](https://github.com/aptenstudio) | Keeps the world’s load pipelines by default, as many as commit headroom allows |
 | [#6390](https://github.com/larpcity/larp/pull/6390) | [Yahiake](https://github.com/Yahiake) | Caps the in-play pipeline-compiler workers at 2 and retires the excess on a phase transition |
-| [#6555](https://github.com/larpcity/larp/pull/6555) | [vanya890](https://github.com/vanya890) | Reads unsent mip upload memory with AVX2, outside the mips lock |
 | [#5404](https://github.com/larpcity/larp/pull/5404) | [snakeed](https://github.com/snakeed) | Places the buffers a copy passes through in a reused 128 MiB heap instead of committing one per copy |
-| [#6482](https://github.com/larpcity/larp/pull/6482) | [mihalij](https://github.com/mihalij) | Keeps the shader-dump path out of the warm manifest’s identity |
+| [#6472](https://github.com/larpcity/larp/pull/6472) | [mihalij](https://github.com/mihalij) | Shares exact packed-index decodes within a ray-tracing batch |
 | [#6086](https://github.com/larpcity/larp/pull/6086) | [RedactedMule](https://github.com/RedactedMule) | Gates residency priority on the local memory budget: on at 7 GiB and above, off below |
+
+Upstream #6457 now makes mip handles' textures ahead on its own thread, replacing #3092's mechanism; #3092's byte budget on what waits to be made is still carried and is recorded in the [upstream ledger](vendor/larp-upstream.md).
 
 This table lists patches carried separately, including closed PRs whose changes are still
 included here. Work supplied by the pinned larp revision is recorded in the upstream ledger.

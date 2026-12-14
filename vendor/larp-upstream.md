@@ -1,16 +1,17 @@
 # Vendored larp runtime
 
-Night Drive uses larp [`27febd26`](https://github.com/larpcity/larp/tree/27febd26a6027ed87ce4e0f976f8abca6831ce92) with local integration and carried patches. The committed `vendor/larp` tree is the corresponding source; the historical preparation patch is not a full reconstruction of the cumulative tree.
+Night Drive uses larp [`86f734ef`](https://github.com/larpcity/larp/tree/86f734ef4fbc96583625a0e398184dc37151bd66) with local integration and carried patches. The committed `vendor/larp` tree is the corresponding source; the historical preparation patch is not a full reconstruction of the cumulative tree.
 
 ## Carried separately
 
-The [credits table](../README.md#upstream-pull-requests-carried-by-night-drive) lists the carried patches and their authors: `#1209`, `#1555`, `#2165`, `#2252`, `#2420`, `#2458`, `#2774`, `#3043`, `#3092`, `#3100`, `#3362`, `#3527`, `#3582`, `#3629`, `#4212`, `#4234`, `#4241`, `#5404`, `#6086`, `#6390`, `#6458`, `#6482`, `#6555`.
+The [credits table](../README.md#upstream-pull-requests-carried-by-night-drive) lists the carried patches and their authors: `#1209`, `#1555`, `#2165`, `#2252`, `#2420`, `#2458`, `#2774`, `#3043`, `#3100`, `#3362`, `#3527`, `#3582`, `#3629`, `#4212`, `#4234`, `#4241`, `#5404`, `#6086`, `#6390`, `#6472`.
 
 ## Supplied by upstream or replaced
 
 | Work | Disposition at this pin |
 | --- | --- |
 | `#716`, `#1025`, `#3062`, `#3772`, `#3899`, `#4477`, `#5664` | Supplied by larp. Night Drive retains its additional path-independent shader replacement and pipeline manifest identity. |
+| `#6458`, `#6555`, `#6482` | Supplied upstream with this pin (`41ad499`, `fad4e5d`, `485281a`). Night Drive carries no local copy of them. |
 | `#4404` | Supplied by upstream `4321006b`. Our `MipsStep`/`emit_mips_waves` rewrite, the linear-scan threshold and the wave batching are upstream’s now; Night Drive carries no local copy of it. Upstream also added an empty-steps guard and its own tests. |
 | `#2088`, `#3756`, `#4448` | Supplied by `59c31ead`, `d5d83e63`, and `13d9b4f1`, respectively. |
 | `#3867` | Superseded by upstream `#5951`. |
@@ -20,6 +21,7 @@ The [credits table](../README.md#upstream-pull-requests-carried-by-night-drive) 
 | `#5518` | The missing-page-only modulo is already present through `eba0bf25`. |
 | `#4316` | Supplied by upstream `f2cb0c1d`, with the nested-block byte-layout regression test. |
 | `#1509` | Upstream provides raw-load coalescing and bounded UMin folding. The previous pin retained only a local description of the optimizer flags; the current pin uses upstream's flag assignments. |
+| `#6457` | Supplied by upstream `3bb6c42`. It makes mip handles' textures ahead of the drain on its own thread, replacing #3092's mechanism. Night Drive still carries #3092's byte budget on top: upstream's queue is counted in slots (`AHEAD_PLACES`), so `mips::ahead` reserves against 256 waiting textures and 64 MiB before handing one over. |
 
 Upstream `#3330` splits submissions at terminal texture accesses; Night Drive retains its on-demand depth UAV backing. Upload-heap pre-reservation preserves upstream's retry behavior. The launcher keeps recipe import and export independent of the preparation scope.
 
