@@ -228,7 +228,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -508,6 +508,9 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
+    // Before the lock: the thread that makes textures ahead is started by
+    // the run's first call here, not under the locks at its first texture.
+    ahead_thread();
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(Mips::default))
 }
@@ -536,7 +539,156 @@ unsafe impl Send for Op {}
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    put(&mut OPS.lock().unwrap_or_else(|e| e.into_inner()), ops);
+}
+
+/// Puts `ops` on the queue `queued` (under its lock) and hands the
+/// textures they copy into or show to the thread that makes them ahead
+/// of the drain ([`ahead`]).
+fn put(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
+    let from = queued.len();
+    queued.extend(ops);
+    let mut last: Option<&Arc<Hosted>> = None;
+    for op in &queued[from..] {
+        let hosted = match op {
+            Op::Upload { into, .. } | Op::Copy { into, .. } => into,
+            Op::Shows { hosted, .. } => hosted,
+        };
+        // (A change's upload or copies and its showing name one texture.)
+        if last.is_none_or(|l| !Arc::ptr_eq(l, hosted)) {
+            ahead(hosted);
+        }
+        last = Some(hosted);
+    }
+}
+
+/// Places held for the thread that makes textures ahead.
+const AHEAD_PLACES: usize = 16384;
+
+/// Has the thread `larp-mips-ahead` make `hosted`'s texture before the
+/// drain that sends its copies needs it, so the submitting thread finds it
+/// made (`Host::mips_send`). Does not wait for a place in the thread's
+/// queue, nor for the thread to make anything: with no place left
+/// (diagnostics builds count the missed queue slot), or no thread, the drain
+/// makes it as
+/// before. The hand-over itself is the channel's (`try_send`): it shares
+/// the channel's synchronization with the thread's receive and wakes the
+/// thread if it sleeps, so it is short, not free. It is sent as a `Weak`,
+/// so a texture let go before the thread reaches it is not made and lives
+/// no longer.
+///
+/// Lock order: called under the handles' lock and the queue's ([`OPS`]);
+/// the channel is used last and only for the hand-over. The thread takes
+/// neither the handles' lock nor the queue's: it holds no lock of this
+/// module while it makes a texture.
+fn ahead(hosted: &Arc<Hosted>) {
+    if hosted.settled() {
+        return;
+    }
+    // Night Drive #3092's bound, kept on top of upstream #6457's thread: the
+    // queue is counted in slots, so without this the 16,384 it holds could be
+    // large textures whatever they take of the card. Reserved before the
+    // hand-over and released when it is made, so the bound is on what is
+    // waiting to be made. A texture whose size the host will not say is left
+    // to the drain rather than made ahead unbounded.
+    let Some(bytes) = hosted.bytes_estimate() else { return };
+    if !ahead_reserve(bytes) {
+        #[cfg(feature = "diagnostics")]
+        AHEAD_NO_PLACE.fetch_add(1, Relaxed);
+        return;
+    }
+    let sent = ahead_thread()
+        .is_some_and(|send| send.try_send((Arc::downgrade(hosted), bytes)).is_ok());
+    if !sent {
+        ahead_release(bytes);
+        #[cfg(feature = "diagnostics")]
+        AHEAD_NO_PLACE.fetch_add(1, Relaxed);
+    }
+}
+
+/// The hand-over to the thread `larp-mips-ahead` ([`ahead`]), which the
+/// first call starts: `None` when it could not be started. [`with_mips`]
+/// calls it ahead of the handles' lock, so the start (once a run) is paid
+/// by the run's first call into this module, with no lock of it held, and
+/// [`ahead`] finds the thread there.
+fn ahead_thread() -> Option<&'static std::sync::mpsc::SyncSender<(Weak<Hosted>, u64)>> {
+    static THREAD: OnceLock<Option<std::sync::mpsc::SyncSender<(Weak<Hosted>, u64)>>> = OnceLock::new();
+    let thread = THREAD.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::sync_channel::<(Weak<Hosted>, u64)>(AHEAD_PLACES);
+        let work = move || {
+            crate::host::frame_thread();
+            for (hosted, bytes) in receive {
+                make_ahead_of(&hosted, Hosted::settled, Hosted::make_ahead);
+                // The reservation is while it waits to be made, not while
+                // it waits for its drain: the drain has the bytes on the
+                // card either way.
+                ahead_release(bytes);
+            }
+        };
+        match std::thread::Builder::new().name("larp-mips-ahead".into()).spawn(work) {
+            Ok(_) => Some(send),
+            Err(e) => {
+                tracing::warn!("mip handles: no thread to make textures ahead, the drains make them: {e}");
+                None
+            }
+        }
+    });
+    thread.as_ref()
+}
+
+/// What the textures waiting to be made ahead take, and how many, against
+/// [`EARLY_MOST`] and [`EARLY_BYTES_MOST`]: Night Drive #3092's bound, kept
+/// on top of upstream #6457's slot-counted queue. One lock rather than two
+/// counters, so the pair is taken and given back as one.
+static AHEAD_HELD: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+/// Takes `bytes` of [`EARLY_BYTES_MOST`] for a texture to be made ahead:
+/// `false` when that would exceed the count or the bytes.
+fn ahead_reserve(bytes: u64) -> bool {
+    let mut held = AHEAD_HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if held.1 >= EARLY_MOST || held.0.saturating_add(bytes) > EARLY_BYTES_MOST {
+        return false;
+    }
+    held.0 += bytes;
+    held.1 += 1;
+    true
+}
+
+/// Gives back what [`ahead_reserve`] took.
+fn ahead_release(bytes: u64) {
+    let mut held = AHEAD_HELD.lock().unwrap_or_else(|e| e.into_inner());
+    held.0 = held.0.saturating_sub(bytes);
+    held.1 = held.1.saturating_sub(1);
+}
+
+/// Textures left to the drain because the queue of the thread that makes
+/// them ahead had no place ([`ahead`]). Written under the queue's lock
+/// ([`OPS`]), so by one thread at a time; in diagnostics builds, for the drain
+/// line (`crate::texevents::DrainStats`).
+#[cfg(feature = "diagnostics")]
+/// Textures left to the drain because the queue of the thread that makes
+/// them ahead had no place ([`ahead`]). Written under the queue's lock
+/// ([`OPS`]), so by one thread at a time; in diagnostics builds, for the drain
+/// line (`crate::texevents::DrainStats`).
+#[cfg(feature = "diagnostics")]
+static AHEAD_NO_PLACE: AtomicU64 = AtomicU64::new(0);
+
+/// [`AHEAD_NO_PLACE`] since the start.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn ahead_no_place() -> u64 {
+    AHEAD_NO_PLACE.load(Relaxed)
+}
+
+/// One texture for the thread that makes textures ahead: made with `make`
+/// if it still lives and `settled` says none made it yet. Whether `make`
+/// ran.
+fn make_ahead_of<T>(item: &Weak<T>, settled: impl FnOnce(&T) -> bool, make: impl FnOnce(&T)) -> bool {
+    let Some(item) = item.upgrade() else { return false };
+    if settled(&item) {
+        return false;
+    }
+    make(&item);
+    true
 }
 
 /// What waits for the submission about to start, in order.
@@ -1086,7 +1238,7 @@ pub fn landed(into: Destination, ok: bool) {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
             if d.upload.is_some() {
-                made_ahead(&hosted);
+                ahead(&hosted);
             }
             (id, d, shape, new, origin)
         }
@@ -1133,144 +1285,16 @@ pub fn landed(into: Destination, ok: bool) {
     });
 }
 
-/// Has `hosted`'s host texture made ahead of the drain that records its
-/// upload (`Host::mips_send`), which would otherwise make it on the submit
-/// thread in the middle of recording its list: tens of microseconds each,
-/// thousands at once while the city streams in. Made on one thread of its
-/// own ([`Ahead`]), not here: the threads that detile reads are the
-/// storage threads, sixteen of them, and all making textures at once they
-/// wait on the allocator's lock (`crate::texheap`) about five times as
-/// long as one alone.
-///
-/// Each is given once, and at most [`EARLY_MOST`] wait to be made, or
-/// wait for their drain once made early; past that, and if there is no
-/// thread, it is left to the drain. One not made yet when the drain needs
-/// it is made (or waited for) there, as before. A making early that the
-/// host has no memory for is not kept: the drain tries again.
-fn made_ahead(hosted: &Arc<Hosted>) {
-    if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
-        return;
-    }
-    static MAKER: OnceLock<Option<Ahead<Arc<Hosted>>>> = OnceLock::new();
-    let maker = MAKER.get_or_init(|| Ahead::start("larp-mips-textures", EARLY_MOST as usize, make_early));
-    let given = maker.as_ref().map_or(Given::Stopped, |maker| maker.give(hosted.clone()));
-    if given != Given::Queued {
-        add(if given == Given::Full { EARLY_FULL } else { EARLY_NO_THREAD }, 1);
-        hosted.not_given_early();
-    }
-}
-
-/// Makes the texture of one given to [`made_ahead`], on its thread.
-fn make_early(hosted: Arc<Hosted>) {
-    use crate::texevents::MadeEarly;
-    // (Given once, the queue held one reference: one no change or op holds
-    // any more needs none.)
-    if Arc::strong_count(&hosted) <= 1 {
-        add(EARLY_UNHELD, 1);
-        hosted.early_dealt_with();
-        return;
-    }
-    // (As many, or as many bytes, made early wait for their drain already,
-    // or its size is not known: the drain makes this one, as it would
-    // with none made early. Only this thread adds to them: what it lets
-    // in stays within both.)
-    let room = hosted
-        .bytes_estimate()
-        .is_some_and(|bytes| crate::texevents::early_has_room(bytes, EARLY_MOST, EARLY_BYTES_MOST));
-    if !room {
-        let full = crate::texevents::early_undrained().count >= EARLY_MOST;
-        add(if full { EARLY_HELD_BACK } else { EARLY_HELD_BYTES }, 1);
-        hosted.not_given_early();
-        return;
-    }
-    let made = hosted.make_early();
-    add(
-        match made {
-            MadeEarly::Made => EARLY_MADE,
-            MadeEarly::NotMade => EARLY_NOT_MADE,
-            MadeEarly::Already => EARLY_ALREADY,
-        },
-        1,
-    );
-    hosted.early_dealt_with();
-}
-
-/// Textures that wait to be made early, or made early wait for their
-/// drain, at most ([`made_ahead`]): bounds what making early puts on the
-/// card ahead of the drain. The drive that streamed the city in drained
-/// about 56 a frame.
+/// Textures made early and waiting for their drain, at most ([`ahead`]):
+/// bounds what making early puts on the card ahead of the drain.
 const EARLY_MOST: u64 = 256;
 
 /// Bytes of textures made early and waiting for their drain, at most
-/// ([`made_ahead`]): what making early may put on the card ahead of the
-/// drain, whatever their sizes (the count above alone would let 256 large
-/// ones through). Under 1% of a card of 8 GB.
+/// ([`ahead`]): what making early may put on the card ahead of the drain,
+/// whatever their sizes (the count above alone would let 256 large ones
+/// through). Night Drive #3092's bound, kept on top of upstream #6457's
+/// slot-counted queue. Under 1% of a card of 8 GB.
 const EARLY_BYTES_MOST: u64 = 64 << 20;
-
-/// What [`Ahead::give`] did with a thing.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Given {
-    /// It is done after what was given before it.
-    Queued,
-    /// As many as the queue holds wait already: not taken.
-    Full,
-    /// The thread is not running: not taken.
-    Stopped,
-}
-
-/// Work given from any thread and done on one thread of its own, in the
-/// order given, with at most a set number waiting ([`made_ahead`]).
-struct Ahead<T> {
-    to: std::sync::mpsc::SyncSender<T>,
-    name: &'static str,
-    /// It was said that the thread stopped.
-    stop_said: std::sync::atomic::AtomicBool,
-}
-
-impl<T: Send + 'static> Ahead<T> {
-    /// The thread, named `name`, doing `work` with each thing given, at
-    /// most `most` waiting; `None`, said once, if it could not be started.
-    /// A panic in `work` is said once and counted, and the thread goes on
-    /// to the next thing.
-    fn start(name: &'static str, most: usize, work: impl Fn(T) + Send + 'static) -> Option<Ahead<T>> {
-        let (to, from) = std::sync::mpsc::sync_channel::<T>(most);
-        let run = move || {
-            larp_tracy::thread_name(name);
-            let mut panics = 0u64;
-            while let Ok(thing) = from.recv() {
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(thing))).is_err() {
-                    panics += 1;
-                    if panics == 1 {
-                        tracing::error!("{name}: its work panicked; it goes on with the next (said once; counted)");
-                    }
-                    add(EARLY_PANICKED, 1);
-                }
-            }
-        };
-        match std::thread::Builder::new().name(name.into()).spawn(run) {
-            Ok(_) => Some(Ahead { to, name, stop_said: Default::default() }),
-            Err(e) => {
-                tracing::warn!(error = %e, "{name}: no thread of its own: its work is left undone");
-                None
-            }
-        }
-    }
-
-    /// `thing` is done after what was given before it, if it was taken.
-    fn give(&self, thing: T) -> Given {
-        match self.to.try_send(thing) {
-            Ok(()) => Given::Queued,
-            Err(std::sync::mpsc::TrySendError::Full(_)) => Given::Full,
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                if !self.stop_said.swap(true, Relaxed) {
-                    let name = self.name;
-                    tracing::error!("{name}: its thread stopped: its work is left undone from here on (said once)");
-                }
-                Given::Stopped
-            }
-        }
-    }
-}
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
@@ -1677,7 +1701,7 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
-    queued.extend(ops);
+    put(&mut queued, ops);
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -1920,102 +1944,6 @@ fn kept_cap() -> Option<u64> {
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     let mb: u64 = value?.trim().parse().ok()?;
     Some(mb.min(1 << 20) << 20)
-}
-
-#[cfg(test)]
-mod ahead_tests {
-    use super::{Ahead, Given};
-    use std::sync::{Arc, Mutex, mpsc};
-
-    /// What threads give is done on the one thread, each giver's in the
-    /// order it gave them, none lost: the storage threads hand the mip
-    /// handles' textures to be made there, off the allocator's lock they
-    /// would otherwise all wait on at once.
-    #[test]
-    fn work_given_from_many_threads_is_done_on_one_in_each_givers_order() {
-        let done: Arc<Mutex<Vec<(std::thread::ThreadId, usize, usize)>>> = Arc::default();
-        let (finished, all_done) = mpsc::channel();
-        let ahead = {
-            let done = done.clone();
-            Ahead::start("ahead-test", 16 * 500, move |(giver, n): (usize, usize)| {
-                let mut done = done.lock().unwrap();
-                done.push((std::thread::current().id(), giver, n));
-                if done.len() == 16 * 500 {
-                    finished.send(()).unwrap();
-                }
-            })
-            .expect("a thread")
-        };
-        let ahead = Arc::new(ahead);
-        let givers: Vec<_> = (0..16)
-            .map(|giver| {
-                let ahead = ahead.clone();
-                std::thread::spawn(move || {
-                    for n in 0..500 {
-                        assert_eq!(ahead.give((giver, n)), Given::Queued);
-                    }
-                    std::thread::current().id()
-                })
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|t| t.join().unwrap())
-            .collect();
-        all_done.recv_timeout(std::time::Duration::from_secs(10)).expect("all done");
-        let done = done.lock().unwrap();
-        assert_eq!(done.len(), 16 * 500);
-        let worker = done[0].0;
-        assert!(done.iter().all(|&(t, _, _)| t == worker), "all on one thread");
-        assert!(!givers.contains(&worker) && worker != std::thread::current().id(), "not a giver's thread");
-        for giver in 0..16 {
-            let order: Vec<usize> = done.iter().filter(|d| d.1 == giver).map(|d| d.2).collect();
-            assert_eq!(order, (0..500).collect::<Vec<_>>(), "giver {giver} in order");
-        }
-    }
-
-    /// No more than the most given wait: past that a thing is not taken
-    /// (the drain makes its texture), and what was taken is still done.
-    #[test]
-    fn past_the_most_waiting_a_thing_is_not_taken() {
-        let (go, wait) = mpsc::channel::<()>();
-        let wait = Mutex::new(wait);
-        let (done, all_done) = mpsc::channel();
-        let ahead = Ahead::start("ahead-test-most", 2, move |n: u32| {
-            wait.lock().unwrap().recv().unwrap();
-            done.send(n).unwrap();
-        })
-        .expect("a thread");
-        let given: Vec<Given> = (0..8).map(|n| ahead.give(n)).collect();
-        // One may be taken off the queue already: at most 3 in all.
-        let queued = given.iter().filter(|&&g| g == Given::Queued).count();
-        assert!((2..=3).contains(&queued), "{given:?}");
-        assert!(given[queued..].iter().all(|&g| g == Given::Full), "{given:?}");
-        for _ in 0..queued {
-            go.send(()).unwrap();
-        }
-        let ten = std::time::Duration::from_secs(10);
-        let got: Vec<u32> = (0..queued).map(|_| all_done.recv_timeout(ten).unwrap()).collect();
-        assert_eq!(got, (0..queued as u32).collect::<Vec<_>>());
-    }
-
-    /// A panic in the work is not the thread's end: it goes on with the
-    /// next thing, and takes more.
-    #[test]
-    fn a_panic_in_the_work_does_not_stop_the_thread() {
-        let (done, all_done) = mpsc::channel();
-        let ahead = Ahead::start("ahead-test-panic", 4, move |n: u32| {
-            if n == 0 {
-                panic!("the work panics");
-            }
-            done.send(n).unwrap();
-        })
-        .expect("a thread");
-        assert_eq!(ahead.give(0), Given::Queued);
-        assert_eq!(ahead.give(1), Given::Queued);
-        assert_eq!(all_done.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), 1);
-        assert_eq!(ahead.give(2), Given::Queued);
-        assert_eq!(all_done.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), 2);
-    }
 }
 
 #[cfg(test)]
@@ -2292,7 +2220,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
             if d.upload.is_some() {
-                made_ahead(hosted);
+                ahead(hosted);
             }
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
@@ -2335,7 +2263,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             *h = handle;
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
-            queued.extend(ops);
+            put(&mut queued, ops);
         }
         handle
     });
@@ -3156,16 +3084,7 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const EARLY_MADE: usize = 44;
-const EARLY_NOT_MADE: usize = 45;
-const EARLY_ALREADY: usize = 46;
-const EARLY_UNHELD: usize = 47;
-const EARLY_HELD_BACK: usize = 48;
-const EARLY_FULL: usize = 49;
-const EARLY_NO_THREAD: usize = 50;
-const EARLY_PANICKED: usize = 51;
-const EARLY_HELD_BYTES: usize = 52;
-const COUNTS: usize = 53;
+const COUNTS: usize = 44;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -3237,32 +3156,18 @@ pub(crate) fn line(frames: f64) {
                 c[NOTES_UNUSED],
             );
         }
-        let [waits, wait_ns, wait_most_ns] = crate::texevents::early_waits();
-        if (EARLY_MADE..=EARLY_HELD_BYTES).any(|i| c[i] > 0.0) || waits > 0 {
-            let u = crate::texevents::early_undrained();
+        // Night Drive: the bound on what is made ahead is by bytes as well as
+        // by count ([`ahead_reserve`]), so the line reports the reservation and
+        // what the queue refused, not the per-making counters upstream removed.
+        let (held_bytes, held) = { *AHEAD_HELD.lock().unwrap_or_else(|e| e.into_inner()) };
+        let no_place = AHEAD_NO_PLACE.swap(0, Relaxed);
+        if held > 0 || no_place > 0 {
             tracing::debug!(
-                "mip handles' textures made early per frame: made {:.2}, the host had no memory for {:.2} (left to the \
-                 drain), made already {:.2}, held by nothing {:.2}; not made early: {EARLY_MOST} made early waiting \
-                 for their drain {:.2}, {} MB of them {:.2}, the queue full {:.2}, no thread {:.2}; panics {:.2}; made \
-                 early and not drained now {} ({:.1} MB), at most {} and {:.1} MB; drains that waited for one being \
-                 made early {:.3} ({waits} in all, {:.1} us each, at most {:.1} us)",
-                c[EARLY_MADE],
-                c[EARLY_NOT_MADE],
-                c[EARLY_ALREADY],
-                c[EARLY_UNHELD],
-                c[EARLY_HELD_BACK],
+                "mip handles' textures to be made ahead: {} waiting, {} MB of them (at most {EARLY_MOST} and {} MB; \
+                 Night Drive #3092's bound on #6457's thread); left to the drain this frame: {no_place}",
+                held,
+                held_bytes as f64 / 1048576.0,
                 EARLY_BYTES_MOST >> 20,
-                c[EARLY_HELD_BYTES],
-                c[EARLY_FULL],
-                c[EARLY_NO_THREAD],
-                c[EARLY_PANICKED],
-                u.count,
-                u.bytes as f64 / 1048576.0,
-                u.count_most,
-                u.bytes_most as f64 / 1048576.0,
-                waits as f64 / frames,
-                wait_ns as f64 / 1e3 / waits.max(1) as f64,
-                wait_most_ns as f64 / 1e3,
             );
         }
         let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()));
@@ -3320,5 +3225,49 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod make_ahead_tests {
+    use std::cell::Cell;
+    use std::sync::{Arc, Weak};
+
+    use super::make_ahead_of;
+
+    #[test]
+    fn makes_a_live_unsettled_texture_once() {
+        let live = Arc::new(5u32);
+        let made = Cell::new(Vec::new());
+        let ran = make_ahead_of(&Arc::downgrade(&live), |_| false, |v| made.set(vec![*v]));
+        assert!(ran);
+        assert_eq!(made.take(), vec![5]);
+    }
+
+    #[test]
+    fn skips_a_texture_let_go_or_already_settled() {
+        let calls = Cell::new(0);
+        // Let go before the thread reached it: not upgraded, not made.
+        let gone = Arc::downgrade(&Arc::new(1u32));
+        assert!(!make_ahead_of(&gone, |_| false, |_| calls.set(calls.get() + 1)));
+        let never: Weak<u32> = Weak::new();
+        assert!(!make_ahead_of(&never, |_| false, |_| calls.set(calls.get() + 1)));
+        // Made (or settled unmade) by another maker first.
+        let settled = Arc::new(2u32);
+        assert!(!make_ahead_of(&Arc::downgrade(&settled), |_| true, |_| calls.set(calls.get() + 1)));
+        assert_eq!(calls.get(), 0);
+        // Positive control: the same calls on a live, unsettled one make it.
+        let live = Arc::new(3u32);
+        assert!(make_ahead_of(&Arc::downgrade(&live), |v| *v != 3, |_| calls.set(calls.get() + 1)));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn a_weak_does_not_keep_the_texture_alive() {
+        let strong = Arc::new(4u32);
+        let weak = Arc::downgrade(&strong);
+        drop(strong);
+        assert_eq!(weak.strong_count(), 0);
+        assert!(!make_ahead_of(&weak, |_| false, |_| panic!("a texture let go is never made")));
     }
 }

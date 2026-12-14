@@ -205,6 +205,9 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         || (path.starts_with("vendor/larp/docs/launchers/") && ext.as_deref() == Some("bat"))
         // Upstream's CI test sources are Node scripts; binary checks still apply below.
         || (path.starts_with("vendor/larp/.github/tests/") && ext.as_deref() == Some("cjs"))
+        // Upstream's HLE keymap tables: its own input-mapping data (context to
+        // action), compiled into the runtime and no title material.
+        || (path.starts_with("vendor/larp/crates/larp-hle/src/") && ext.as_deref() == Some("tsv"))
         || matches!(path, "tools/launcher/larp/LarpLauncher.cs" | "tools/launcher/larp/LarpRuntimeStore.cs" | "tools/launcher/larp/LarpSetup.cs" | "tools/launcher/larp/LarpRecipePack.cs" | "tools/launcher/larp/LarpSaveBackup.cs" | "tools/launcher/larp/LarpCacheLocation.cs" | "tools/launcher/larp/NvidiaShaderHeap.cs" | "tools/launcher/larp/ControlsPage.cs" | "tools/launcher/larp/KeyBindings.cs" | "tools/launcher/larp/NightDriveChrome.cs" | "tools/launcher/larp/NightDriveLauncher.csproj")
         // Launcher screenshots for README.md: our own UI, exact paths only.
         // These stay inside `check`, unlike the EXCEPTIONS list, so the
@@ -220,7 +223,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     if !allowed {
         problems.push("file type not on the allowlist".to_owned());
     }
-    let file_size_limit = if larp_replacement && ext.as_deref() == Some("hlsl") {
+    let file_size_limit = if larp_replacement && matches!(ext.as_deref(), Some("hlsl" | "hlsli")) {
         4 * MAX_FILE_SIZE
     } else if matches!(path, "vendor/larp/crates/larp-gpu/src/host.rs" | "vendor/larp/crates/larp-shader/src/emit/lower.rs") {
         // These two upstream Rust modules exceed 1 MiB; all other checks still apply.
@@ -398,6 +401,43 @@ mod tests {
         assert!(
             !check("a.rs", &vec![b'a'; 600 * 1024]).is_empty(),
             "too big"
+        );
+    }
+
+    /// Upstream's replacement interfaces pass 1 MiB, and only there: the same
+    /// bytes at another path, or at another extension, are still refused, and
+    /// binary data is refused at the replacement paths too.
+    #[test]
+    fn the_replacement_size_relaxation_is_scoped_and_still_refuses_binary() {
+        let big = "#define ONE 1
+".repeat(200_000); // ~2.4 MB of HLSL
+        let bytes = big.as_bytes();
+        assert!(check("vendor/larp/shaders/replace/1250dc0656b3c091.unshared.hlsli", bytes).is_empty());
+        assert!(check("vendor/larp/shaders/replace/abcd.compute.hlsl", bytes).is_empty());
+        // The same size outside the replacement set is refused.
+        assert!(!check("docs/notes.md", bytes).is_empty());
+        // A type the replacement set does not carry stays refused.
+        assert!(!check("vendor/larp/shaders/replace/thing.bin", bytes).is_empty());
+        // Binary data is refused even where the size is relaxed.
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend(synthetic(8192).map(|b| b as u8));
+        assert!(!check("vendor/larp/shaders/replace/abcd.compute.hlsl", &png).is_empty());
+    }
+
+    /// Upstream's HLE keymap tables are allowed; binary data at the same
+    /// path, and `.tsv` outside it, are not.
+    #[test]
+    fn the_keymap_table_allowance_is_scoped_and_still_refuses_binary() {
+        let table = "context	action
+menu	confirm
+".repeat(40);
+        assert!(check("vendor/larp/crates/larp-hle/src/keymap_context_actions.tsv", table.as_bytes()).is_empty());
+        assert!(!check("docs/other.tsv", table.as_bytes()).is_empty());
+        let mut bin = vec![0x7F, b'E', b'L', b'F'];
+        bin.extend(synthetic(4096).map(|b| b as u8));
+        assert!(
+            !check("vendor/larp/crates/larp-hle/src/keymap_context_actions.tsv", &bin).is_empty(),
+            "an ELF at the keymap path passed"
         );
     }
 
