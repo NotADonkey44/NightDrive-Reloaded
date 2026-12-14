@@ -167,6 +167,7 @@ Night Drive carries the following `larp` patches separately from its upstream pi
 | [#4212](https://github.com/larpcity/larp/pull/4212) | [sagita88123](https://github.com/sagita88123) | Inlines the 4-byte `TableSlab` allocator in `draw::State`, removing a per-draw allocation |
 | [#4234](https://github.com/larpcity/larp/pull/4234) | [sagita88123](https://github.com/sagita88123) | Pre-casts pipeline `IUnknown` holds and batches `HostList::keep`: 147.8 to 31.4 us per list |
 | [#4241](https://github.com/larpcity/larp/pull/4241) | [sagita88123](https://github.com/sagita88123) | Deduplicates and batches read-only texture `SHADER_READ` transitions: 19.1 to 5.8 ns per read |
+| [#3092](https://github.com/larpcity/larp/pull/3092) | [muffincobra](https://github.com/muffincobra) | Bounds the textures made ahead of the mip drain by count and size, so a burst of large streamed textures is not queued whole |
 | [#6390](https://github.com/larpcity/larp/pull/6390) | [Yahiake](https://github.com/Yahiake) | Caps the in-play pipeline-compiler workers at 2 and retires the excess on a phase transition |
 | [#5404](https://github.com/larpcity/larp/pull/5404) | [snakeed](https://github.com/snakeed) | Places the buffers a copy passes through in a reused 128 MiB heap instead of committing one per copy |
 | [#6472](https://github.com/larpcity/larp/pull/6472) | [mihalij](https://github.com/mihalij) | Shares exact packed-index decodes within a ray-tracing batch |
