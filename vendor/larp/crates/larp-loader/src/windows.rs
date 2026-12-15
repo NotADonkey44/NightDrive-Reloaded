@@ -1000,6 +1000,7 @@ mod tests {
         std::fs::write(title.join("own.dll"), b"MZ").expect("write own.dll");
         std::fs::write(outside.join("evil.dll"), b"MZ").expect("write evil.dll");
         // What the entry points hand to `map_dll`.
+        let own_target = title.join("own.dll");
         let title = canonical_title_dir(&title);
 
         // A plain file in the folder is a title DLL.
@@ -1022,8 +1023,9 @@ mod tests {
         // A link in the folder whose target is outside it is skipped.
         assert_eq!(title_dll_file(&title, "evil.dll").expect("evil.dll"), None);
 
-        // A link that stays inside the folder is still a title DLL.
-        file_symlink(&title.join("own.dll"), &title.join("alias.dll")).expect("inner link");
+        // Use a normal path for the stored target; the loader still receives
+        // the canonical directory, just as it does for the outside link.
+        file_symlink(&own_target, &title.join("alias.dll")).expect("inner link");
         let alias = title_dll_file(&title, "alias.dll").expect("alias.dll");
         assert_eq!(alias, Some(title.join("alias.dll")));
     }
