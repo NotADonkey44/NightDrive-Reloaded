@@ -1,6 +1,6 @@
 # Night Drive
 
-Night Drive is a Windows launcher for the [larp](https://github.com/larpcity/larp) compatibility layer. It pairs an easy setup and settings interface with the runtime, so an Xbox Series title runs natively on Windows from files you supply.
+Night Drive is a Windows launcher for the [larp](https://git.larpcity.xyz/larpcity/larp) compatibility layer. It pairs an easy setup and settings interface with the runtime, so an Xbox Series title runs natively on Windows from files you supply.
 
 larp is not an Xbox 360-style emulator and it does not recompile the title ahead of time. It runs the console executable directly and supplies the Xbox system API surface the title imports — `xgameruntime.dll`, `xmem.dll` and `d3d12_xs.dll` — on top of Direct3D 12, translating the console's **D3D12** command stream, shaders and memory model to their PC equivalents. The launcher handles setup, profiles, display settings, upscaler and frame-generation choices, and graphics preparation so a first launch does not stall on shader and pipeline compilation.
 
@@ -123,7 +123,7 @@ These are Night Drive's own interface, captured from the launcher itself. No gam
 - [Community compatibility and rights notice](COMMUNITY-POLICY.md)
 - [Launcher guide](tools/launcher/README.md)
 - [Build and package Night Drive](docs/release-packaging.md)
-- [larp runtime settings](https://github.com/larpcity/larp/blob/4096bfc23225f20c51b97a58b992bf9e5167be9e/docs/environment-variables.md)
+- [larp runtime settings](https://git.larpcity.xyz/larpcity/larp/src/commit/9704be8d66cbc15bfb3ba912ead25ba76dc3dad1/docs/environment-variables.md)
 - [Asset policy](docs/asset-policy.md)
 
 ## Credits
@@ -133,7 +133,7 @@ These are Night Drive's own interface, captured from the launcher itself. No gam
 - **CNF** (`larp` commit `1c2a608`, `GPL-3.0-or-later`) — the original `larp` base, preserved
   untouched by larp on its [`stock-original`](https://github.com/larpcity/larp/tree/stock-original)
   branch. Night Drive’s runtime lineage begins here.
-- **[larp](https://github.com/larpcity/larp)** and its contributors (`GPL-3.0-or-later`) — the renderer,
+- **[larp](https://git.larpcity.xyz/larpcity/larp)** and its contributors (`GPL-3.0-or-later`) — the renderer,
   shader compiler, ray-tracing implementation, frame-generation integration and upscaler
   support that Night Drive runs on. Night Drive tracks upstream `main` and carries a small
   integration patch on top, recorded in [vendor/larp-upstream.md](vendor/larp-upstream.md).
