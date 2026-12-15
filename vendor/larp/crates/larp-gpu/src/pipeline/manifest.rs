@@ -1374,7 +1374,7 @@ mod tests {
         }
         let mut changed = base.clone();
         changed.env.extend(blob_env(
-            [("LARP_SHADER_REPLACE", "1")].into_iter().map(|(k, v)| (OsString::from(k), OsString::from(v))),
+            [("LARP_PIPELINE_BLOBS", "0")].into_iter().map(|(k, v)| (OsString::from(k), OsString::from(v))),
         ));
         assert!(decode(&bytes, &changed.identity()).is_none());
     }

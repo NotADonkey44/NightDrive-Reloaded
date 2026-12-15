@@ -24,7 +24,7 @@ The [credits table](../README.md#upstream-pull-requests-carried-by-night-drive) 
 | `#4316` | Supplied by upstream `f2cb0c1d`, with the nested-block byte-layout regression test. |
 | `#1509` | Upstream provides raw-load coalescing and bounded UMin folding. The previous pin retained only a local description of the optimizer flags; the current pin uses upstream's flag assignments. |
 | `#6457`, `#6797` | Upstream's mip worker pool replaces the original single worker. Night Drive retains #3092's reservation for up to 256 textures and 64 MiB of work queued or being prepared. |
-| `#6604` | Supplied by upstream `d0457dd`; no separate Night Drive port. |
+| `#6604` | Included in the upstream pin at `d0457dd`, but reverted locally to retain the copy-based zero-fill for pooled UAV textures. |
 
 Upstream `#3330` splits submissions at terminal texture accesses; Night Drive retains its on-demand depth UAV backing. Upload-heap pre-reservation preserves upstream's retry behavior. The launcher keeps recipe import and export independent of the preparation scope.
 
