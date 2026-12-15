@@ -2006,9 +2006,13 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    // The imported list is the only speculative work in this mode.
-    // `ready` still requests and waits for any pipeline actually used.
-    if prewarm_list_only() {
+    // Keep the fixed startup list and only queue future creations once
+    // the initial world load has completed. Preparation always stays fixed.
+    if prewarm_list_only() && !queue_after_startup(
+        larp_core::switch::background_preparation(),
+        PHASES_DONE.load(Ordering::Acquire),
+        early_play_queue(),
+    ) {
         return p;
     }
     // The world's load (after the menu's hold, before the render phases):
@@ -2059,6 +2063,15 @@ pub(super) fn prewarm_list_only() -> bool {
         }
         enabled
     })
+}
+
+fn early_play_queue() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| larp_core::switch::on("LARP_NIGHTDRIVE_EARLY_PLAY_QUEUE"))
+}
+
+fn queue_after_startup(preparing: bool, phases_done: bool, enabled: bool) -> bool {
+    phases_done && enabled && !preparing
 }
 
 /// Pipelines made and kept because the title created them during its
@@ -5531,6 +5544,15 @@ mod tests {
         assert_eq!(flush_limit_s(Some("30")), 30);
         assert_eq!(flush_limit_s(Some("30 ")), 30);
         assert_eq!(flush_limit_s(Some("soon")), PRELOAD_FLUSH_S);
+    }
+
+    #[test]
+    fn early_play_queue_does_not_expand_initial_load_or_preparation() {
+        assert!(!queue_after_startup(false, false, true));
+        assert!(queue_after_startup(false, true, true));
+        assert!(!queue_after_startup(true, true, true));
+        assert!(!queue_after_startup(false, true, false));
+        assert!(!super::super::manifest::affects_blobs(std::ffi::OsStr::new("LARP_NIGHTDRIVE_EARLY_PLAY_QUEUE")));
     }
 
     #[test]

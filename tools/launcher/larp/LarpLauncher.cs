@@ -78,6 +78,7 @@ internal sealed class LarpLauncher {
     const string CacheKey="cache-folder";
     const string PlayPipelineQueue="play-pipeline-queue";
     const string ListOnlySwitch="LARP_PREWARM_LIST_ONLY";
+    const string EarlyPlaySwitch="LARP_NIGHTDRIVE_EARLY_PLAY_QUEUE";
     string cacheFolder="",appliedCacheFolder="";
     TextBox cacheShown;
     TextBlock cacheUsage;
@@ -218,7 +219,7 @@ internal sealed class LarpLauncher {
         Choice("LARP_PRELOAD_THREADS","Pipeline compiler threads","Automatic|","Low|low","Medium|medium","High|high","Maximum|max");
         Choice("pipeline-scope","Preparation scope","Known startup pipelines|known","Slow and known pipelines|slow","All recorded pipelines|all");
         Choice(PlayPipelineQueue,"New pipelines during Play","Compile when first needed (default)|on-demand","Queue when created|early");
-        form.Children.Add(new TextBlock{Style=(Style)view.Resources["Hint"],Text="Queue when created gives the compiler a head start, but may do more work while you play. It does not change Prepare pipelines."});
+        form.Children.Add(new TextBlock{Style=(Style)view.Resources["Hint"],Text="Queue when created gives the compiler a head start after the initial world load. It may do more work while you play, but does not change startup or Prepare pipelines."});
         var actions=new WrapPanel();Button(actions,"Prepare pipelines",()=>Start(true));Button(actions,"Build shaders only",()=>Start(true,true));Button(actions,"Check queue size",InspectQueue);form.Children.Add(actions);
         Button(actions,"Export recipes…",()=>TransferRecipePack(false));
         Button(actions,"Import recipes…",()=>TransferRecipePack(true));
@@ -778,7 +779,8 @@ internal sealed class LarpLauncher {
         p.EnvironmentVariables["LARP_PIPELINE_CACHE_DIR"]=Path.Combine(cache,"pipelines");
         p.EnvironmentVariables["LARP_GAME_DIR"]=game.Text.Trim();p.EnvironmentVariables["LARP_DATA_DIR"]=Path.Combine(session,"data");
         p.EnvironmentVariables["LARP_SHADER_REPLACE"]=Path.Combine(runtimeDir,"shader-replace");
-        p.EnvironmentVariables[ListOnlySwitch]=warm||Get(PlayPipelineQueue)!="early"?"1":"0";
+        p.EnvironmentVariables[ListOnlySwitch]="1";
+        if(!warm&&Get(PlayPipelineQueue)=="early")p.EnvironmentVariables[EarlyPlaySwitch]="1";
         // The vendor components load from the shared folder, not this build's copy.
         string vendor=LarpRuntimeStore.VendorRoot(AppRoot);
         p.EnvironmentVariables["LARP_DLSS_PATH"]=Path.Combine(vendor,"dlss");
@@ -812,10 +814,8 @@ internal sealed class LarpLauncher {
             Func<string,string> hash=path=>{using(var file=File.OpenRead(path))return Convert.ToBase64String(sha.ComputeHash(file));};
             return new XElement("prepared",new XAttribute("version",1),new XAttribute("runtime",Path.GetFileName(Path.GetDirectoryName(plan.FileName))),
                 new XElement("arguments",plan.Arguments),new XElement("catalog",hash(list)),new XElement("inputs",hash(Path.Combine(Path.GetDirectoryName(list),Catalog[1]))),
-                plan.EnvironmentVariables.Keys.Cast<string>().Where(k=>k.StartsWith("LARP_")&&k!="LARP_PRELOAD"&&k!="LARP_NIGHTDRIVE_PIPELINE_LIST"&&k!="LARP_NIGHTDRIVE_BACKGROUND_PREP")
-                    // This affects scheduling during Play, not the prepared pipeline identity.
-                    // Keep the existing receipt format and its Prepare value for older receipts.
-                    .OrderBy(k=>k,StringComparer.Ordinal).Select(k=>new XElement("setting",new XAttribute("key",k),k==ListOnlySwitch?"1":Env.Of(plan, k))));
+                plan.EnvironmentVariables.Keys.Cast<string>().Where(k=>k.StartsWith("LARP_")&&k!="LARP_PRELOAD"&&k!="LARP_NIGHTDRIVE_PIPELINE_LIST"&&k!="LARP_NIGHTDRIVE_BACKGROUND_PREP"&&k!=EarlyPlaySwitch)
+                    .OrderBy(k=>k,StringComparer.Ordinal).Select(k=>new XElement("setting",new XAttribute("key",k),Env.Of(plan, k))));
         }
     }
     static bool HasPreparedAll(ProcessStartInfo plan,string list) {
@@ -1205,7 +1205,7 @@ internal sealed class LarpLauncher {
             Set("--stream-budget","3000");Set("--card-budget","8192");Set("LARP_DSTORAGE_WORKERS","64");Set("LARP_DSTORAGE_STAGING_MB","128");
             Set("LARP_TEXTURE_DETAIL","1");Set("LARP_BYTE_VIEWS","0");
             var play=Plan(false);var warm=Plan(true);
-            if(Env.Of(play,ListOnlySwitch)!="1"||Env.Of(warm,ListOnlySwitch)!="1")throw new Exception("List-only default changed");
+            if(Env.Of(play,ListOnlySwitch)!="1"||Env.Of(warm,ListOnlySwitch)!="1"||Env.Of(play,EarlyPlaySwitch)!=null)throw new Exception("List-only default changed");
             if(Env.Of(play, "LARP_NIGHTDRIVE_BACKGROUND_PREP")!=null||Env.Of(warm, "LARP_NIGHTDRIVE_BACKGROUND_PREP")!="1"||Env.Of(Plan(true,true), "LARP_NIGHTDRIVE_BACKGROUND_PREP")!="1"||Env.Of(Plan(true,true,tmp), "LARP_NIGHTDRIVE_BACKGROUND_PREP")!="1")throw new Exception("Background preparation mode mismatch");
             if(Env.Of(play, "LARP_FRAME_RATE")!="1000"||Env.Of(play, "LARP_PERF_OVERLAY")!="off"||Env.Of(play, "LARP_NIGHTDRIVE_DISABLE_DXR")!="1")throw new Exception("Display choices did not reach the runtime");
             // Tearing: Allow is larp's own default and must leave the variable unset, because
@@ -1250,17 +1250,16 @@ internal sealed class LarpLauncher {
             if(Env.Of(Plan(false), pipelineList)!=testAll||Env.Of(Plan(false), "LARP_PRELOAD")!=null)throw new Exception("Prepared all-recorded list was not selected for Play");
             Set(PlayPipelineQueue,"early");
             var earlyPlay=Plan(false);
-            if(Env.Of(earlyPlay,ListOnlySwitch)!="0"||Env.Of(earlyPlay,pipelineList)!=testAll||
-               Env.Of(Plan(true),ListOnlySwitch)!="1"||Env.Of(Plan(true,true),ListOnlySwitch)!="1"||
-               Env.Of(Plan(true,true,tmp),ListOnlySwitch)!="1")throw new Exception("Early Play queue changed preparation or lost the prepared catalog");
+            if(Env.Of(earlyPlay,ListOnlySwitch)!="1"||Env.Of(earlyPlay,EarlyPlaySwitch)!="1"||Env.Of(earlyPlay,pipelineList)!=testAll||
+               new[]{Plan(true),Plan(true,true),Plan(true,true,tmp)}.Any(p=>Env.Of(p,ListOnlySwitch)!="1"||Env.Of(p,EarlyPlaySwitch)!=null))throw new Exception("Early Play queue changed preparation or lost the prepared catalog");
             Set(PlayPipelineQueue,"on-demand");var defaultPlay=Plan(false);Set(PlayPipelineQueue,"early");
             if(earlyPlay.Arguments!=defaultPlay.Arguments||earlyPlay.WorkingDirectory!=defaultPlay.WorkingDirectory||
                earlyPlay.EnvironmentVariables.Keys.Cast<string>().Union(defaultPlay.EnvironmentVariables.Keys.Cast<string>())
-                   .Any(k=>k!=ListOnlySwitch&&Env.Of(earlyPlay,k)!=Env.Of(defaultPlay,k)))throw new Exception("Early Play queue changed unrelated launch inputs");
+                   .Any(k=>k!=EarlyPlaySwitch&&Env.Of(earlyPlay,k)!=Env.Of(defaultPlay,k)))throw new Exception("Early Play queue changed unrelated launch inputs");
             File.AppendAllText(testAll,"changed");
             if(Env.Of(Plan(false), pipelineList)!=null)throw new Exception("Changed catalog accepted an old preparation record");
             var saved=new XElement("larp-profile",Settings());Defaults(false);ApplySettings(saved);
-            if(Get(PlayPipelineQueue)!="early"||Env.Of(Plan(false),ListOnlySwitch)!="0"||Get("pipeline-scope")!="all"||Get("LARP_DISPLAY_MODE")!="borderless"||Get("LARP_FRAME_RATE")!="1000"||Get("LARP_PERF_OVERLAY")!="off"||Get("LARP_NIGHTDRIVE_DISABLE_DXR")!="1")throw new Exception("Custom profile did not round trip");
+            if(Get(PlayPipelineQueue)!="early"||Env.Of(Plan(false),EarlyPlaySwitch)!="1"||Get("pipeline-scope")!="all"||Get("LARP_DISPLAY_MODE")!="borderless"||Get("LARP_FRAME_RATE")!="1000"||Get("LARP_PERF_OVERLAY")!="off"||Get("LARP_NIGHTDRIVE_DISABLE_DXR")!="1")throw new Exception("Custom profile did not round trip");
             ApplyLegacy(XElement.Parse("<profile><console>series-s</console><res>1080p to 1440p</res><dlss>balanced</dlss><fullscreen>false</fullscreen><fg>2x</fg><prompts>gamepad</prompts></profile>"));
             if(Get("console")!="series-s"||Get("LARP_DISPLAY_MODE")!="windowed"||Get("LARP_RESOLUTION")!="1440p"||Get("LARP_UPSCALER_SCALE")!="balanced"||Get("LARP_FRAME_GENERATION")!="2x"||Get("LARP_PROMPTS")!="xbox")throw new Exception("Legacy settings were not imported");
             var scan=Plan(true,true,tmp);

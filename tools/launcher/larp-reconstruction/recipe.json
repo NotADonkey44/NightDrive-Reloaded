@@ -4,6 +4,7 @@
   "layers": [
     {"patch": "01-pr6852.patch.txt", "tree": "5446fbb0a2fbe8d04c6189279005fc0c39af2c38"},
     {"patch": "02-cumulative.patch.txt", "tree": "d4ae81e672c191a1db156bdff505c9ff14827658"},
-    {"patch": "03-pr5631.patch.txt", "tree": "9c056fb07a8818cfd9cbc82ed95c986c04f8a4db"}
+    {"patch": "03-pr5631.patch.txt", "tree": "9c056fb07a8818cfd9cbc82ed95c986c04f8a4db"},
+    {"patch": "04-early-play.patch.txt", "tree": "eb4f251cce047aa1f0e88b4cfb4512238d7cfc39"}
   ]
 }

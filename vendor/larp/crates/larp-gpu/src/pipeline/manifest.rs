@@ -59,6 +59,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, shader dumps, stall and crash diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    "LARP_NIGHTDRIVE_EARLY_PLAY_QUEUE",
     "LARP_PRELOAD",
     "LARP_NIGHTDRIVE_BACKGROUND_PREP",
     "LARP_KEEP_GRAPHICS_PIPELINES",

@@ -18,6 +18,9 @@ slow_catalog = Path(sys.argv[5]).resolve() if len(sys.argv) == 6 else None
 scratch.mkdir()
 profile = xml.Element('profile')
 xml.SubElement(profile, 'setting', key='LARP_UPSCALER').text = 'dlss'
+early_queue = os.environ.get('ND_SMOKE_EARLY_PLAY_QUEUE') == '1'
+if early_queue:
+    xml.SubElement(profile, 'setting', key='play-pipeline-queue').text = 'early'
 if slow_catalog is not None:
     xml.SubElement(profile, 'setting', key='pipeline-scope').text = 'slow'
 xml.ElementTree(profile).write(scratch / 'launcher-larp.xml', encoding='utf-8')
@@ -78,7 +81,11 @@ assert warm_windows and not any(visible for _, visible in warm_windows), f'Expec
 print('Pipeline preparation completed without a visible game window.', flush=True)
 play, cwd2, env2 = plan('play')
 assert env['LARP_NIGHTDRIVE_BACKGROUND_PREP'] == '1'
-assert play == warm and cwd == cwd2 and {k:v for k,v in env.items() if k not in ('LARP_PRELOAD', 'LARP_NIGHTDRIVE_BACKGROUND_PREP')} == env2
+expected_play = {k:v for k,v in env.items() if k not in ('LARP_PRELOAD', 'LARP_NIGHTDRIVE_BACKGROUND_PREP')}
+assert expected_play['LARP_PREWARM_LIST_ONLY'] == '1'
+if early_queue:
+    expected_play['LARP_NIGHTDRIVE_EARLY_PLAY_QUEUE'] = '1'
+assert play == warm and cwd == cwd2 and expected_play == env2
 log = scratch / 'play.log'
 with log.open('wb') as sink, sp.Popen(play, cwd=cwd, env=env2, stdout=sink, stderr=sp.STDOUT, stdin=sp.DEVNULL) as proc:
     start = time.monotonic()
