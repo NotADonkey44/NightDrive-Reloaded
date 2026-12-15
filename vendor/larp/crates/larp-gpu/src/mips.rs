@@ -151,9 +151,9 @@
 //! slots, their holds and lingers) is the registry's, by handle.
 //!
 //! **The limit.** The kept textures are a cache of the card's budget
-//! (`crate::cardmem`): they may hold what the target leaves. While the
-//! card's use is far under the target nothing is dropped, and the host
-//! textures' heaps grow as they fill (`crate::texheap`). Near it they stop
+//! (`crate::cardmem`): they may hold what the target leaves, up to
+//! `kept_limit`. Far below the target only this ceiling applies, and the
+//! host textures' heaps grow as they fill (`crate::texheap`). Near it they stop
 //! growing, and the kept side is dropped least recently kept first until
 //! the heaps' free space is the budget's reserve and what the use is past
 //! the target less the reserve: `free >= use + reserve - target`, so that
@@ -167,11 +167,11 @@
 //! use does not fall at once, and dropping while it is above a limit
 //! emptied the store (in a driven run with a limit of 15 GB, 3.4 GB of kept
 //! textures went in six seconds with the use unchanged, and nothing was
-//! kept after). Looked
-//! at once a frame, where a texture is kept or a submission is sent
-//! ([`submission`]); the bytes dropped count as free until their textures
-//! can have gone. Nothing a user holds is dropped. The title's pool count never holds a kept texture: the release
-//! counts as before.
+//! kept after). The store checks the budget once a frame when a texture is
+//! kept or a submission is sent, and when [`submission`] resamples host
+//! memory. The bytes dropped count as free until their textures can have
+//! gone. Nothing a user holds is dropped. The title's pool count never
+//! holds a kept texture: the release counts as before.
 //!
 //! **Loaded handles.** A third kind beside the two above: a loaded
 //! texture's (one whose place constructor is `tex_init_loaded_q`, replaced
@@ -508,7 +508,7 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    // Before the lock: the thread that makes textures ahead is started by
+    // Before the lock: the worker pool that makes textures ahead is started by
     // the run's first call here, not under the locks at its first texture.
     ahead_thread();
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -523,8 +523,14 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 /// in the order queued.
 pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
-    /// footprint of its bytes in `buffer`.
-    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    /// footprint of its bytes in `buffer`, plus upload ring arena & pin.
+    Upload {
+        into: Arc<Hosted>,
+        buffer: ID3D12Resource,
+        copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        arena: Option<usize>,
+        pin: Option<crate::staging::Pin>,
+    },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
@@ -533,7 +539,7 @@ pub(crate) enum Op {
     /// showing the handle are made again after them.
     Shows { handle: u64, hosted: Arc<Hosted> },
 }
-// SAFETY: D3D12 resources are free-threaded.
+// SAFETY: D3D12 resources are free-threaded, and `Pin` is Send.
 unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
@@ -543,7 +549,7 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 }
 
 /// Puts `ops` on the queue `queued` (under its lock) and hands the
-/// textures they copy into or show to the thread that makes them ahead
+/// textures they copy into or show to the worker pool that makes them ahead
 /// of the drain ([`ahead`]).
 fn put(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
     let from = queued.len();
@@ -562,25 +568,26 @@ fn put(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
     }
 }
 
-/// Places held for the thread that makes textures ahead.
+/// Maximum workers in the [`ahead`] mip texture pre-creation pool.
+const AHEAD_MAX_WORKERS: usize = 4;
+/// Places held in the queue of the workers that make textures ahead.
 const AHEAD_PLACES: usize = 16384;
 
-/// Has the thread `larp-mips-ahead` make `hosted`'s texture before the
+/// Has the `larp-mips-ahead` worker pool make `hosted`'s texture before the
 /// drain that sends its copies needs it, so the submitting thread finds it
-/// made (`Host::mips_send`). Does not wait for a place in the thread's
-/// queue, nor for the thread to make anything: with no place left
-/// (diagnostics builds count the missed queue slot), or no thread, the drain
+/// made (`Host::mips_send`). Does not wait for a place in the workers'
+/// queue, nor for a worker to make anything: with no place left
+/// (diagnostics builds count the missed queue slot), or no pool, the drain
 /// makes it as
-/// before. The hand-over itself is the channel's (`try_send`): it shares
-/// the channel's synchronization with the thread's receive and wakes the
-/// thread if it sleeps, so it is short, not free. It is sent as a `Weak`,
-/// so a texture let go before the thread reaches it is not made and lives
-/// no longer.
+/// before. The hand-over itself pushes onto a shared queue: it shares the
+/// queue mutex with workers' pops and wakes a sleeping worker, so it is
+/// short, not free. It is sent as a `Weak`, so a texture let go before a
+/// worker reaches it is not made and lives no longer.
 ///
 /// Lock order: called under the handles' lock and the queue's ([`OPS`]);
-/// the channel is used last and only for the hand-over. The thread takes
-/// neither the handles' lock nor the queue's: it holds no lock of this
-/// module while it makes a texture.
+/// the work queue mutex is leaf-only and used only for the hand-over. The
+/// workers take neither the handles' lock nor `OPS`: they hold no lock of
+/// this module while making a texture.
 fn ahead(hosted: &Arc<Hosted>) {
     if hosted.settled() {
         return;
@@ -598,7 +605,7 @@ fn ahead(hosted: &Arc<Hosted>) {
         return;
     }
     let sent = ahead_thread()
-        .is_some_and(|send| send.try_send((Arc::downgrade(hosted), bytes)).is_ok());
+        .is_some_and(|queue| queue.push((Arc::downgrade(hosted), bytes)));
     if !sent {
         ahead_release(bytes);
         #[cfg(feature = "diagnostics")]
@@ -606,34 +613,32 @@ fn ahead(hosted: &Arc<Hosted>) {
     }
 }
 
-/// The hand-over to the thread `larp-mips-ahead` ([`ahead`]), which the
+type AheadQueue = std::sync::Arc<crate::work_queue::WorkQueue<(Weak<Hosted>, u64)>>;
+
+/// The hand-over to the `larp-mips-ahead` worker pool ([`ahead`]), which the
 /// first call starts: `None` when it could not be started. [`with_mips`]
 /// calls it ahead of the handles' lock, so the start (once a run) is paid
 /// by the run's first call into this module, with no lock of it held, and
-/// [`ahead`] finds the thread there.
-fn ahead_thread() -> Option<&'static std::sync::mpsc::SyncSender<(Weak<Hosted>, u64)>> {
-    static THREAD: OnceLock<Option<std::sync::mpsc::SyncSender<(Weak<Hosted>, u64)>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::sync_channel::<(Weak<Hosted>, u64)>(AHEAD_PLACES);
-        let work = move || {
-            crate::host::frame_thread();
-            for (hosted, bytes) in receive {
+/// [`ahead`] finds the pool there.
+fn ahead_thread() -> Option<&'static AheadQueue> {
+    static POOL: OnceLock<Option<AheadQueue>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers = crate::work_queue::pool_workers(
+            crate::work_queue::available_parallelism(),
+            AHEAD_MAX_WORKERS,
+        );
+        crate::work_queue::spawn_pool(
+            "larp-mips-ahead",
+            workers,
+            Some(AHEAD_PLACES),
+            crate::host::frame_thread,
+            |(hosted, bytes): (Weak<Hosted>, u64)| {
                 make_ahead_of(&hosted, Hosted::settled, Hosted::make_ahead);
-                // The reservation is while it waits to be made, not while
-                // it waits for its drain: the drain has the bytes on the
-                // card either way.
                 ahead_release(bytes);
-            }
-        };
-        match std::thread::Builder::new().name("larp-mips-ahead".into()).spawn(work) {
-            Ok(_) => Some(send),
-            Err(e) => {
-                tracing::warn!("mip handles: no thread to make textures ahead, the drains make them: {e}");
-                None
-            }
-        }
-    });
-    thread.as_ref()
+            },
+        )
+    })
+    .as_ref()
 }
 
 /// What the textures waiting to be made ahead take, and how many, against
@@ -661,12 +666,7 @@ fn ahead_release(bytes: u64) {
     held.1 = held.1.saturating_sub(1);
 }
 
-/// Textures left to the drain because the queue of the thread that makes
-/// them ahead had no place ([`ahead`]). Written under the queue's lock
-/// ([`OPS`]), so by one thread at a time; in diagnostics builds, for the drain
-/// line (`crate::texevents::DrainStats`).
-#[cfg(feature = "diagnostics")]
-/// Textures left to the drain because the queue of the thread that makes
+/// Textures left to the drain because the queue of the worker pool that makes
 /// them ahead had no place ([`ahead`]). Written under the queue's lock
 /// ([`OPS`]), so by one thread at a time; in diagnostics builds, for the drain
 /// line (`crate::texevents::DrainStats`).
@@ -679,7 +679,7 @@ pub(crate) fn ahead_no_place() -> u64 {
     AHEAD_NO_PLACE.load(Relaxed)
 }
 
-/// One texture for the thread that makes textures ahead: made with `make`
+/// One texture for the worker pool that makes textures ahead: made with `make`
 /// if it still lives and `settled` says none made it yet. Whether `make`
 /// ran.
 fn make_ahead_of<T>(item: &Weak<T>, settled: impl FnOnce(&T) -> bool, make: impl FnOnce(&T)) -> bool {
@@ -1417,6 +1417,21 @@ fn relocated(
     r
 }
 
+/// Places `footprint` at `total` aligned to [`PLACEMENT`] and returns the new
+/// upload end covering both `min_bytes` and `part_slice_bytes`.
+fn place_detile_part(
+    total: u64,
+    footprint: &mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: u32,
+    min_bytes: u64,
+) -> Option<u64> {
+    let aligned = total.checked_next_multiple_of(PLACEMENT)?;
+    let part_bytes = crate::texture::part_slice_bytes(footprint, rows)?.max(min_bytes);
+    let end = aligned.checked_add(part_bytes)?;
+    footprint.Offset = aligned;
+    Some(end)
+}
+
 /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
 /// range's image from `offset` (`bytes`) into upload memory, as uploads into
 /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
@@ -1494,15 +1509,17 @@ fn detile(
             d.misplaced = true;
             continue;
         };
-        total = total.next_multiple_of(PLACEMENT);
-        f.Offset = total;
-        total += n;
+        let Some(next_total) = place_detile_part(total, &mut f, rows, n) else {
+            d.misplaced = true;
+            continue;
+        };
+        total = next_total;
         parts.push((level, slice, sub, f, rows, row_bytes));
     }
     if parts.is_empty() {
         return d;
     }
-    let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
+    let Some(cut) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
         return d;
     };
@@ -1526,7 +1543,7 @@ fn detile(
             .iter()
             .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
+        if !crate::texture::detile_into(r, bytes, cut.data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
@@ -1535,11 +1552,12 @@ fn detile(
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
                 // the detiling just now.
-                d.hashes.push(((level, slice), unsafe { piece_hash(data, &f, rows, row_bytes) }));
+                let hash = unsafe { piece_hash(cut.data, &f, rows, row_bytes) };
+                d.hashes.push(((level, slice), hash));
             }
             add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
             let mut f = f;
-            f.Offset += at;
+            f.Offset += cut.offset;
             copies.push((sub, f));
         }
         // The title's CPU reads level 0: a plain image of it, tight rows.
@@ -1554,8 +1572,14 @@ fn detile(
         }
     }
     if !copies.is_empty() {
-        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
-        d.base = data.wrapping_sub(at as usize).cast_const();
+        d.base = cut.data.wrapping_sub(cut.offset as usize).cast_const();
+        d.upload = Some(Op::Upload {
+            into: hosted.clone(),
+            buffer: cut.buffer,
+            copies,
+            arena: cut.arena,
+            pin: cut.pin,
+        });
     }
     d
 }
@@ -1769,8 +1793,14 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
-    /// The kept-side ceiling at that look (zero without a budget).
+    /// The kept-side ceiling at that look (zero without a budget or override).
     limit: u64,
+    /// Bytes still needed from later releases to satisfy that look's reserve.
+    pressure_need: u64,
+    /// Whether the higher automatic ceiling is still active.
+    high_tier: bool,
+    /// Last system reading from a submission, shared with releases under MIPS.
+    headroom: Option<MemoryHeadroom>,
 }
 
 impl Store {
@@ -1845,88 +1875,253 @@ impl Store {
         self.trim();
     }
 
+    fn update_headroom(&mut self, sample: Option<MemoryHeadroom>) {
+        self.headroom = sample;
+        // A release may already have checked the budget this frame.
+        self.looked = None;
+        self.pressure_need = 0;
+    }
+
     /// Drops kept textures, least recently kept first, until the host
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
-    /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. The card is queried once a frame. The ceiling is enforced
-    /// at every keep because a frame can release tens of textures.
+    /// not have gone yet count as free). With no budget reported, only an
+    /// explicit cap keeps anything. The ceiling is checked every time a
+    /// texture is kept because a frame can release tens of textures.
     fn trim(&mut self) {
-        if self.kept.is_empty() {
-            return;
-        }
         let frame = crate::frame::current();
+        let budget = || {
+            let _zone = larp_tracy::zone_fine!("mips: check card memory budget");
+            (crate::cardmem::figures(), kept_cap())
+        };
+        let heap_bytes = || {
+            let _zone = larp_tracy::zone_fine!("mips: check texture heap usage");
+            crate::texheap::bytes()
+        };
+        self.trim_with(frame, budget, crate::host::finished, heap_bytes, |store, why| store.drop_oldest(frame, why));
+    }
+
+    fn trim_with(
+        &mut self,
+        frame: u64,
+        budget: impl FnOnce() -> (Option<crate::cardmem::Figures>, Option<u64>),
+        finished: impl FnOnce() -> u64,
+        heap_bytes: impl FnOnce() -> Option<[u64; 2]>,
+        mut drop_oldest: impl FnMut(&mut Self, crate::cardmem::KeptDrop) -> Option<u64>,
+    ) {
         if self.looked == Some(frame) {
-            self.trim_to_limit(frame);
+            if !self.kept.is_empty() {
+                self.trim_to_limit(&mut drop_oldest);
+                if self.pressure_need > 0 {
+                    // The last look already credited all free and pending bytes.
+                    self.trim_for_pressure(Room { free: 0, asked: self.pressure_need }, drop_oldest);
+                }
+            }
             return;
         }
+        // Even an empty submission must cache the ceiling and any deficit
+        // so later releases don't have to query the card on a worker.
+        let (figures, cap) = budget();
+        (self.limit, self.high_tier) =
+            kept_limit(figures.map(|f| f.target()), self.headroom, self.high_tier, cap);
         self.looked = Some(frame);
-        let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let figures = {
-            let _zone = larp_tracy::zone_fine!("mips: check card memory budget");
-            crate::cardmem::figures()
-        };
+        self.pressure_need = 0;
+        // With a zero ceiling every release adds a drop and leaves kept empty.
+        if !self.going.is_empty() {
+            let finished = finished();
+            self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        }
+        let had_kept = !self.kept.is_empty();
+        if had_kept {
+            self.trim_to_limit(&mut drop_oldest);
+        }
         let Some(f) = figures else {
-            premise(KEPT_NO_BUDGET, || {
-                "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
-                    .into()
-            });
-            self.limit = kept_limit(None, kept_cap());
-            self.trim_to_limit(frame);
+            if had_kept {
+                premise(KEPT_NO_BUDGET, || {
+                    "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
+                        .into()
+                });
+            }
             return;
         };
-        self.limit = kept_limit(Some(f.target()), kept_cap());
-        self.trim_to_limit(frame);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
-        let heap_bytes = {
-            let _zone = larp_tracy::zone_fine!("mips: check texture heap usage");
-            crate::texheap::bytes()
-        };
-        let Some([heaps, taken]) = heap_bytes else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+        // Queued work can create the first texture after this submission's check.
+        let [heaps, taken] = heap_bytes().unwrap_or([0, 0]);
+        let going: u64 = self.going.iter().map(|g| g.2).sum();
+        let free = heaps.saturating_sub(taken).saturating_add(going);
+        self.trim_for_pressure(Room { free, asked }, drop_oldest);
+    }
+
+    fn trim_to_limit(&mut self, mut drop_oldest: impl FnMut(&mut Self, crate::cardmem::KeptDrop) -> Option<u64>) {
+        while let Some(why) = drop_reason(self.limit, self.kept_bytes, None) {
+            let Some(bytes) = drop_oldest(self, why) else { break };
+            // A fresh look counts these drops through going. Between looks
+            // they reduce the cached deficit directly.
+            self.pressure_need = self.pressure_need.saturating_sub(bytes);
         }
     }
 
-    fn trim_to_limit(&mut self, frame: u64) {
-        while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
-                break;
-            }
+    fn trim_for_pressure(
+        &mut self,
+        mut room: Room,
+        mut drop_oldest: impl FnMut(&mut Self, crate::cardmem::KeptDrop) -> Option<u64>,
+    ) {
+        while !self.kept.is_empty() {
+            let Some(why) = drop_reason(self.limit, self.kept_bytes, Some(room)) else { break };
+            let Some(bytes) = drop_oldest(self, why) else { break };
+            room.free = room.free.saturating_add(bytes);
         }
+        self.pressure_need = room.asked.saturating_sub(room.free);
     }
 
-    /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+    /// The least recently kept texture leaves the store (counted, for
+    /// `why`): its bytes, none with nothing kept.
+    fn drop_oldest(&mut self, frame: u64, why: crate::cardmem::KeptDrop) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
+        crate::cardmem::kept_dropped(why, s.bytes);
         Some(s.bytes)
     }
 }
 
-/// An explicit launch limit takes precedence over the target-based ceiling,
-/// with a budget for the card's memory (`target`) or without one (then
-/// nothing is kept unless the limit asks for it).
-fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
-    match (cap, target) {
-        (Some(cap), _) => cap,
-        (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
-        (None, None) => 0,
+/// The heaps' room at a look at the card ([`Store::trim`]): their free
+/// bytes (with those dropped that may not have gone yet) and the free bytes
+/// the card's target asks for.
+#[derive(Clone, Copy)]
+struct Room {
+    free: u64,
+    asked: u64,
+}
+
+/// Why the least recently kept texture leaves the store now, with the
+/// kept side's ceiling `limit` (zero: nothing is kept) and `kept` bytes
+/// kept, and the heaps' `room` at a look at the card; none: it stays. The
+/// ceiling is checked first, then any shortfall from the last look.
+fn drop_reason(limit: u64, kept: u64, room: Option<Room>) -> Option<crate::cardmem::KeptDrop> {
+    use crate::cardmem::KeptDrop;
+    if limit == 0 || kept > limit {
+        return Some(KeptDrop::Ceiling);
     }
+    room.filter(|r| r.free < r.asked).map(|_| KeptDrop::Target)
+}
+
+const MIN_RAM: u64 = 30 << 30;
+
+// Only Windows supplies host readings outside tests.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy)]
+struct MemoryHeadroom {
+    total_ram: u64,
+    avail_ram: u64,
+    commit_headroom: Option<u64>,
+}
+
+#[cfg(any(windows, test))]
+fn claim_headroom_sample(next: &AtomicU64, now_ms: u64) -> bool {
+    const INTERVAL_MS: u64 = 250;
+    // The deadline only elects a sampler. MIPS publishes the reading.
+    let due = next.load(Relaxed);
+    now_ms >= due && next.compare_exchange(due, now_ms + INTERVAL_MS, Relaxed, Relaxed).is_ok()
+}
+
+/// Before taking MIPS, skip an unchanged interval (None) or return a new
+/// reading, including a failed query (Some(None)) that revokes the higher tier.
+#[cfg(windows)]
+fn sample_headroom() -> Option<Option<MemoryHeadroom>> {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    static BELOW_MIN_RAM: AtomicBool = AtomicBool::new(false);
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    static NEXT_SAMPLE_MS: AtomicU64 = AtomicU64::new(0);
+
+    sample_headroom_with(
+        kept_cap(),
+        &BELOW_MIN_RAM,
+        &NEXT_SAMPLE_MS,
+        || EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64,
+        crate::host::physical_memory,
+        crate::host::system_commit,
+    )
+}
+
+#[cfg(any(windows, test))]
+fn sample_headroom_with(
+    cap: Option<u64>,
+    below_min_ram: &std::sync::atomic::AtomicBool,
+    next: &AtomicU64,
+    now_ms: impl FnOnce() -> u64,
+    physical_memory: impl FnOnce() -> Option<crate::host::PhysicalMemory>,
+    system_commit: impl FnOnce() -> Option<(u64, u64)>,
+) -> Option<Option<MemoryHeadroom>> {
+    if cap.is_some() || below_min_ram.load(Relaxed) || !claim_headroom_sample(next, now_ms()) {
+        return None;
+    }
+    let Some(ram) = physical_memory() else { return Some(None) };
+    if ram.total_bytes < MIN_RAM {
+        below_min_ram.store(true, Relaxed);
+        return Some(None);
+    }
+    Some(Some(MemoryHeadroom {
+        total_ram: ram.total_bytes,
+        avail_ram: ram.available_bytes,
+        commit_headroom: system_commit().map(|(used, limit)| limit.saturating_sub(used)),
+    }))
+}
+
+#[cfg(not(windows))]
+fn sample_headroom() -> Option<Option<MemoryHeadroom>> {
+    None
+}
+
+fn allows_high_tier(headroom: Option<MemoryHeadroom>, prev_high_tier: bool) -> bool {
+    const ENTER_AVAIL: u64 = 8 << 30;
+    const STAY_AVAIL: u64 = 6 << 30;
+    const ENTER_COMMIT: u64 = 512 << 20;
+    const STAY_COMMIT: u64 = 256 << 20;
+
+    // Windows can grow the page file in small steps even with ample free
+    // RAM. Use lower exit thresholds so each step need not flush the cache.
+    let (min_avail, min_commit) = if prev_high_tier {
+        (STAY_AVAIL, STAY_COMMIT)
+    } else {
+        (ENTER_AVAIL, ENTER_COMMIT)
+    };
+    headroom.is_some_and(|m| {
+        m.total_ram >= MIN_RAM && m.avail_ram >= min_avail && m.commit_headroom.is_some_and(|h| h >= min_commit)
+    })
+}
+
+/// The ceiling and whether the higher automatic tier is active. An explicit
+/// cap wins even without a budget. Card pressure can still evict earlier in
+/// [`Store::trim`], regardless of the ceiling.
+fn kept_limit(
+    target: Option<u64>,
+    headroom: Option<MemoryHeadroom>,
+    prev_high_tier: bool,
+    cap: Option<u64>,
+) -> (u64, bool) {
+    const SMALL_TARGET: u64 = 12 << 30;
+    const SMALL_CEILING: u64 = 512 << 20;
+    const MAX_CEILING: u64 = 2048 << 20;
+
+    if let Some(cap) = cap {
+        return (cap, false);
+    }
+    let Some(target) = target else { return (0, false) };
+    if target <= SMALL_TARGET || !allows_high_tier(headroom, prev_high_tier) {
+        return ((target / 24).clamp(128 << 20, SMALL_CEILING), false);
+    }
+    // Reach 10% at 15 GiB without a jump as the budget crosses 12 GiB.
+    let ramp = SMALL_CEILING + (target - SMALL_TARGET) / 3;
+    (ramp.min(target / 10).min(MAX_CEILING), true)
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -1948,23 +2143,486 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{AtomicU64, MemoryHeadroom, Mips, Mutex, Name, Store, kept_limit, parse_kept_cap};
+    use std::sync::atomic::AtomicBool;
+
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    const HEALTHY: MemoryHeadroom = MemoryHeadroom {
+        total_ram: 30 * GIB,
+        avail_ram: 8 * GIB,
+        commit_headroom: Some(512 * MIB),
+    };
+
+    #[derive(Default)]
+    struct FrozenFrame {
+        mips: Mutex<Option<Mips>>,
+        trimmed: AtomicU64,
+        next: AtomicU64,
+        below_min_ram: AtomicBool,
+        ram_queries: usize,
+        commit_queries: usize,
+        figures_queries: usize,
+        locks: usize,
+    }
+
+    impl FrozenFrame {
+        // The title frame stays fixed while submission time advances.
+        const FRAME: u64 = 3;
+
+        fn store(&mut self) -> &mut Store {
+            &mut self.mips.get_mut().unwrap().get_or_insert_with(Mips::default).store
+        }
+
+        // Stand in for four 512 MiB textures without allocating GPU resources.
+        fn fill(&mut self) {
+            let store = self.store();
+            for index in 1..=4 {
+                store.kept.insert(u64::from(index), Name { path: 0, index, first: 0 });
+            }
+            store.kept_bytes = 2 * GIB;
+        }
+
+        fn trim(store: &mut Store, cap: Option<u64>, figures_queries: &mut usize) {
+            let budget = || {
+                *figures_queries += 1;
+                let figures = crate::cardmem::Figures { budget: 24 * GIB, system: 24 * GIB, used: 0 };
+                (Some(figures), cap)
+            };
+            store.trim_with(Self::FRAME, budget, || 0, || panic!("no card pressure"), |s, _| drop_texture(s, Self::FRAME));
+        }
+
+        fn submit(&mut self, now_ms: u64, reading: MemoryHeadroom, cap: Option<u64>) {
+            let sample = || super::sample_headroom_with(
+                cap,
+                &self.below_min_ram,
+                &self.next,
+                || now_ms,
+                || {
+                    self.ram_queries += 1;
+                    Some(crate::host::PhysicalMemory {
+                        total_bytes: reading.total_ram,
+                        available_bytes: reading.avail_ram,
+                    })
+                },
+                || {
+                    self.commit_queries += 1;
+                    reading.commit_headroom.map(|free| (GIB, GIB + free))
+                },
+            );
+            let recheck = || {
+                // This frame recheck happens once per lock, even if the trim is skipped.
+                self.locks += 1;
+                Self::FRAME
+            };
+            let trim = |store: &mut Store| Self::trim(store, cap, &mut self.figures_queries);
+            super::submission_with(&self.trimmed, Self::FRAME, sample, |sample| {
+                super::trim_store_for_submission(&self.mips, &self.trimmed, sample, recheck, trim);
+            });
+        }
+    }
 
     #[test]
-    fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(Some(0), None), 128 << 20);
-        assert_eq!(kept_limit(Some(7680 << 20), None), 320 << 20);
-        assert_eq!(kept_limit(Some(u64::MAX), None), 512 << 20);
-        assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
-        assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
+    fn empty_submission_checks_an_unseen_frame_without_a_host_sample() {
+        let mut frame = FrozenFrame::default();
+        frame.submit(0, HEALTHY, Some(GIB));
+        assert_eq!((frame.ram_queries, frame.commit_queries, frame.figures_queries), (0, 0, 1));
+        let store = frame.store();
+        assert_eq!((store.limit, store.looked), (GIB, Some(FrozenFrame::FRAME)));
+    }
+
+    // Model the kept side and pending drops without allocating GPU textures.
+    fn drop_texture(store: &mut Store, frame: u64) -> Option<u64> {
+        store.kept.pop_first()?;
+        store.kept_bytes -= 512 * MIB;
+        store.going.push_back((frame, frame, 512 * MIB));
+        Some(512 * MIB)
+    }
+
+    fn keep_texture(store: &mut Store, index: u32) {
+        store.kept.insert(u64::from(index), Name { path: 0, index, first: 0 });
+        store.kept_bytes += 512 * MIB;
+    }
+
+    fn worker_release(store: &mut Store, frame: u64, index: u32) {
+        keep_texture(store, index);
+        store.trim_with(
+            frame,
+            || panic!("worker queried the card budget"),
+            || panic!("worker checked finished submissions"),
+            || panic!("worker queried the texture heaps"),
+            |s, _| drop_texture(s, frame),
+        );
+    }
+
+    #[test]
+    fn empty_submission_expires_completed_drops_with_a_zero_limit() {
+        let mut store = Store::default();
+        let figures = crate::cardmem::Figures { budget: 8 * GIB, system: 8 * GIB, used: 0 };
+        for frame in 1..=2 * super::GOING_FRAMES {
+            assert!(store.kept.is_empty());
+            store.trim_with(
+                frame,
+                || (Some(figures), Some(0)),
+                || frame - 1,
+                || panic!("no card pressure"),
+                |s, _| drop_texture(s, frame),
+            );
+            worker_release(&mut store, frame, 1);
+            assert!(store.kept.is_empty());
+            assert_eq!(store.going.len() as u64, frame.min(super::GOING_FRAMES), "frame {frame}");
+            assert_eq!(store.going.back(), Some(&(frame, frame, 512 * MIB)));
+        }
+    }
+
+    #[test]
+    fn no_budget_is_reported_only_when_there_was_something_to_trim() {
+        // The premise counter is process-wide. Only the child reads or increments it.
+        const CHILD: &str = "LARP_TEST_MIP_BUDGET_CHILD";
+        const NAME: &str = "mips::kept_cap_tests::no_budget_is_reported_only_when_there_was_something_to_trim";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                .args(["--exact", NAME])
+                .env(CHILD, "1")
+                .output()
+                .expect("the test binary started again");
+            let report = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && report.contains("test result: ok. 1 passed;"),
+                "{report}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        for had_kept in [false, true] {
+            let mut store = Store::default();
+            if had_kept {
+                keep_texture(&mut store, 1);
+            }
+            store.trim_with(1, || (None, None), || 0, || panic!("no card budget"), |s, _| drop_texture(s, 1));
+            assert!(store.kept.is_empty());
+            assert_eq!(super::WRONG[super::KEPT_NO_BUDGET].load(super::Relaxed), u64::from(had_kept));
+        }
+    }
+
+    #[test]
+    fn empty_submission_carries_card_pressure_into_worker_releases() {
+        let frame = FrozenFrame::FRAME;
+        let figures = crate::cardmem::Figures { budget: 8 * GIB, system: 8 * GIB, used: 8 * GIB };
+        for heaps in [Some([0, 0]), None] {
+            let mut store = Store::default();
+            let mut heap_queries = 0;
+            store.trim_with(
+                frame,
+                || (Some(figures), Some(GIB)),
+                || 0,
+                || {
+                    heap_queries += 1;
+                    heaps
+                },
+                |s, _| drop_texture(s, frame),
+            );
+            assert_eq!(store.limit, GIB);
+            // The 256 MiB margin plus 512 MiB reserve needs two 512 MiB drops.
+            worker_release(&mut store, frame, 1);
+            assert_eq!((store.going.len(), store.kept_bytes), (1, 0), "heaps: {heaps:?}");
+            worker_release(&mut store, frame, 2);
+            assert_eq!((store.going.len(), store.kept_bytes), (2, 0), "heaps: {heaps:?}");
+            worker_release(&mut store, frame, 3);
+            assert_eq!((store.going.len(), store.kept_bytes), (2, 512 * MIB), "heaps: {heaps:?}");
+            assert_eq!(heap_queries, 1);
+        }
+    }
+
+    #[test]
+    fn fresh_and_cached_drops_distinguish_the_ceiling_from_the_target() {
+        use crate::cardmem::KeptDrop;
+
+        let figures = crate::cardmem::Figures { budget: 8 * GIB, system: 8 * GIB, used: 8 * GIB };
+        for (cap, expected) in [(256 * MIB, KeptDrop::Ceiling), (GIB, KeptDrop::Target)] {
+            let mut store = Store::default();
+            let mut reasons = Vec::new();
+            // The first drop leaves 256 MiB of pressure for the next release.
+            for index in 1..=2 {
+                keep_texture(&mut store, index);
+                store.trim_with(
+                    1,
+                    || {
+                        assert_eq!(index, 1, "same-frame release queried the card");
+                        (Some(figures), Some(cap))
+                    },
+                    || 0,
+                    || Some([0, 0]),
+                    |s, why| {
+                        let bytes = drop_texture(s, 1)?;
+                        reasons.push(why);
+                        Some(bytes)
+                    },
+                );
+            }
+            assert_eq!(reasons, [expected, expected]);
+            assert_eq!(store.pressure_need, 0);
+        }
+    }
+
+    #[test]
+    fn ceiling_drops_count_once_against_fresh_and_cached_pressure() {
+        let frame = FrozenFrame::FRAME;
+        let figures = crate::cardmem::Figures { budget: 8 * GIB, system: 8 * GIB, used: 8 * GIB };
+        for already_kept in [true, false] {
+            let mut store = Store::default();
+            if already_kept {
+                keep_texture(&mut store, 1);
+            }
+            store.trim_with(
+                frame,
+                || (Some(figures), Some(256 * MIB)),
+                || 0,
+                || Some([0, 0]),
+                |s, _| drop_texture(s, frame),
+            );
+            if !already_kept {
+                worker_release(&mut store, frame, 1);
+            }
+            assert_eq!(store.going.len(), 1);
+            assert_eq!(store.pressure_need, 256 * MIB, "already kept: {already_kept}");
+
+            // A new frame with no pressure cancels the unsatisfied balance.
+            store.trim_with(
+                frame + 1,
+                || (Some(crate::cardmem::Figures { used: 0, ..figures }), Some(GIB)),
+                || frame,
+                || panic!("no card pressure"),
+                |s, _| drop_texture(s, frame + 1),
+            );
+            worker_release(&mut store, frame + 1, 2);
+            assert_eq!(store.kept_bytes, 512 * MIB);
+        }
+    }
+
+    #[test]
+    fn empty_submission_refreshes_the_limit_before_same_frame_releases() {
+        let mut frame = FrozenFrame::default();
+        frame.fill();
+        frame.submit(0, HEALTHY, None);
+        let store = frame.store();
+        assert_eq!((store.high_tier, store.limit, store.looked), (true, 2 * GIB, Some(FrozenFrame::FRAME)));
+        store.kept.clear();
+        store.kept_bytes = 0;
+
+        frame.submit(250, MemoryHeadroom { avail_ram: 5 * GIB, ..HEALTHY }, None);
+        let store = frame.store();
+        let submitted = (store.high_tier, store.limit, store.looked);
+
+        // Model the kept side after each worker release, without a GPU.
+        for index in 1..=2 {
+            worker_release(store, FrozenFrame::FRAME, index);
+            assert_eq!(store.kept_bytes, 512 * MIB);
+        }
+        assert_eq!(submitted, (false, 512 * MIB, Some(FrozenFrame::FRAME)));
+        assert_eq!(frame.figures_queries, 2);
+    }
+
+    #[test]
+    fn frozen_frame_revokes_the_high_tier_on_the_next_due_submission() {
+        let mut frame = FrozenFrame::default();
+        for (start, pressure) in [
+            (0, MemoryHeadroom { avail_ram: 5 * GIB, ..HEALTHY }),
+            (500, MemoryHeadroom { commit_headroom: Some(255 * MIB), ..HEALTHY }),
+        ] {
+            frame.fill();
+            frame.submit(start, HEALTHY, None);
+            let store = frame.store();
+            assert!(store.high_tier);
+            assert_eq!(store.limit, 2 * GIB);
+            assert_eq!(store.kept.len(), 4);
+            frame.submit(start + 249, pressure, None);
+            assert_eq!(frame.store().kept_bytes, 2 * GIB);
+            frame.submit(start + 250, pressure, None);
+            let store = frame.store();
+            assert!(!store.high_tier, "pressure at {} ms", start + 250);
+            assert_eq!(store.limit, 512 * MIB);
+            assert_eq!(store.kept_bytes, 512 * MIB);
+            assert_eq!(store.kept.keys().copied().collect::<Vec<_>>(), [4]);
+        }
+        assert_eq!((frame.ram_queries, frame.commit_queries, frame.locks), (4, 4, 4));
+    }
+
+    #[test]
+    fn frozen_frame_override_skips_queries_and_repeated_locks() {
+        let mut frame = FrozenFrame::default();
+        frame.fill();
+        let cap = parse_kept_cap(Some("1024"));
+        for ms in [0, 1, 250, 500] {
+            frame.submit(ms, HEALTHY, cap);
+        }
+        assert_eq!((frame.ram_queries, frame.commit_queries, frame.locks), (0, 0, 1));
+        assert_eq!(frame.store().limit, GIB);
+        assert_eq!(frame.store().kept_bytes, GIB);
+    }
+
+    #[test]
+    fn frozen_frame_before_deadline_skips_queries_and_locks() {
+        let mut frame = FrozenFrame::default();
+        frame.fill();
+        frame.submit(0, HEALTHY, None);
+        assert_eq!((frame.ram_queries, frame.commit_queries, frame.locks), (1, 1, 1));
+        for ms in [0, 1, 125, 249] {
+            frame.submit(ms, HEALTHY, None);
+        }
+        assert_eq!((frame.ram_queries, frame.commit_queries, frame.locks), (1, 1, 1));
+    }
+
+    #[test]
+    fn frozen_frame_below_minimum_ram_stops_sampling() {
+        let mut frame = FrozenFrame::default();
+        frame.fill();
+        for ms in [0, 250, 500] {
+            frame.submit(ms, MemoryHeadroom { total_ram: 16 * GIB, ..HEALTHY }, None);
+        }
+        assert_eq!((frame.ram_queries, frame.commit_queries, frame.locks), (1, 0, 1));
+        assert_eq!(frame.store().kept_bytes, 512 * MIB);
+    }
+
+    #[test]
+    fn a_late_sample_reaches_the_store_after_another_submission_trimmed() {
+        let mips = super::Mutex::new(None);
+        let trimmed = super::AtomicU64::new(0);
+        let mut checks = 0;
+        super::trim_store_for_submission(&mips, &trimmed, None, || 7, |store| {
+            store.looked = Some(7);
+            checks += 1;
+        });
+        super::trim_store_for_submission(&mips, &trimmed, Some(Some(HEALTHY)), || 7, |store| {
+            assert_eq!(store.looked, None);
+            assert_eq!(store.headroom.map(|m| m.avail_ram), Some(8 * GIB));
+            checks += 1;
+        });
+        assert_eq!(checks, 2);
+    }
+
+    #[test]
+    fn idle_store_preserves_the_high_tier_only_while_headroom_holds() {
+        let stay = MemoryHeadroom { total_ram: 64 * GIB, avail_ram: 16 * GIB, commit_headroom: Some(300 * MIB) };
+        for pressure in [
+            None,
+            Some(MemoryHeadroom { total_ram: 30 * GIB - 1, ..stay }),
+            Some(MemoryHeadroom { avail_ram: 6 * GIB - 1, ..stay }),
+            Some(MemoryHeadroom { commit_headroom: Some(256 * MIB - 1), ..stay }),
+            Some(MemoryHeadroom { commit_headroom: None, ..stay }),
+        ] {
+            let mut store = Store { high_tier: true, ..Store::default() };
+            let mut queries = 0;
+            let mut submit = |store: &mut Store, sample| {
+                store.update_headroom(sample);
+                FrozenFrame::trim(store, None, &mut queries);
+            };
+            submit(&mut store, Some(stay));
+            assert!(store.high_tier);
+            submit(&mut store, pressure);
+            assert!(!store.high_tier);
+            assert_eq!(store.looked, Some(FrozenFrame::FRAME));
+            submit(&mut store, Some(stay));
+            assert!(!store.high_tier);
+            assert_eq!(queries, 3);
+        }
+    }
+
+    #[test]
+    fn fresh_headroom_invalidates_a_limit_checked_earlier_this_frame() {
+        // Neither the automatic ceiling nor a parsed override can reach this sentinel.
+        let mut store = Store {
+            looked: Some(crate::frame::current()),
+            limit: u64::MAX,
+            pressure_need: GIB,
+            ..Store::default()
+        };
+        store.kept.insert(1, Name { path: 0, index: 0, first: 0 });
+        store.update_headroom(Some(HEALTHY));
+        assert_eq!(store.looked, None);
+        assert_eq!(store.pressure_need, 0);
+        store.trim();
+        assert_ne!(store.limit, u64::MAX);
+    }
+
+    #[test]
+    fn small_targets_keep_the_same_limit_regardless_of_ram() {
+        for sample in [None, Some(HEALTHY)] {
+            assert_eq!(kept_limit(Some(0), sample, false, None), (128 * MIB, false));
+            assert_eq!(kept_limit(Some(7680 * MIB), sample, false, None), (320 * MIB, false));
+            assert_eq!(kept_limit(Some(8 * GIB), sample, false, None), (357_913_941, false));
+            assert_eq!(kept_limit(Some(12 * GIB), sample, true, None), (512 * MIB, false));
+        }
+    }
+
+    #[test]
+    fn insufficient_ram_or_missing_readings_disable_the_high_tier() {
+        for sample in [
+            None,
+            Some(MemoryHeadroom { total_ram: 30 * GIB - 1, ..HEALTHY }),
+            Some(MemoryHeadroom { commit_headroom: None, ..HEALTHY }),
+        ] {
+            for prev in [false, true] {
+                assert_eq!(kept_limit(Some(24 * GIB), sample, prev, None), (512 * MIB, false));
+            }
+        }
+    }
+
+    #[test]
+    fn with_at_least_30_gib_of_ram_large_targets_ramp_to_ten_percent_up_to_two_gib() {
+        for total_ram in [30 * GIB, 64 * GIB] {
+            let sample = Some(MemoryHeadroom { total_ram, ..HEALTHY });
+            let limit = |target| kept_limit(Some(target), sample, false, None);
+            assert_eq!(limit(12 * GIB + 1), (512 * MIB, true));
+            assert_eq!(limit(13 * GIB), (894_784_853, true));
+            assert_eq!(limit(15 * GIB), (1536 * MIB, true));
+            assert_eq!(limit(16 * GIB), (1_717_986_918, true));
+            assert_eq!(limit(20 * GIB), (2048 * MIB, true));
+            assert_eq!(limit(24 * GIB), (2048 * MIB, true));
+            assert_eq!(limit(u64::MAX), (2048 * MIB, true));
+        }
+    }
+
+    #[test]
+    fn ram_and_commit_pressure_each_require_recovery_before_reentering_the_high_tier() {
+        let mut high = false;
+        let mut check = |avail_ram, commit, expected| {
+            let sample = MemoryHeadroom { total_ram: 64 * GIB, avail_ram, commit_headroom: Some(commit) };
+            let result = kept_limit(Some(24 * GIB), Some(sample), high, None);
+            assert_eq!(result, expected, "available {avail_ram}, commit headroom {commit}, previously high {high}");
+            high = result.1;
+        };
+        let enabled = (2048 * MIB, true);
+        let disabled = (512 * MIB, false);
+        check(16 * GIB, 18 * GIB, enabled);
+        check(16 * GIB, 298 * MIB, enabled);
+        check(6 * GIB, 256 * MIB, enabled);
+        check(6 * GIB - 1, 512 * MIB, disabled);
+        check(8 * GIB - 1, 512 * MIB, disabled);
+        check(8 * GIB, 512 * MIB, enabled);
+        check(8 * GIB, 256 * MIB - 1, disabled);
+        check(8 * GIB, 512 * MIB - 1, disabled);
+        check(8 * GIB, 512 * MIB, enabled);
+    }
+
+    #[test]
+    fn explicit_limits_override_both_automatic_ceilings() {
+        let tight = MemoryHeadroom { avail_ram: GIB, commit_headroom: Some(64 * MIB), ..HEALTHY };
+        for sample in [None, Some(tight), Some(HEALTHY)] {
+            for target in [8 * GIB, 12 * GIB, 16 * GIB, 24 * GIB] {
+                for cap in [0, 256 * MIB, 1024 * MIB, 3072 * MIB] {
+                    assert_eq!(kept_limit(Some(target), sample, true, Some(cap)), (cap, false));
+                }
+            }
+        }
     }
 
     #[test]
     fn with_no_card_budget_only_an_explicit_limit_keeps_anything() {
-        assert_eq!(kept_limit(None, None), 0);
-        // LARP_KEPT_MIPS_MB still takes precedence (#2470 item 7).
-        assert_eq!(kept_limit(None, Some(256 << 20)), 256 << 20);
-        assert_eq!(kept_limit(None, Some(0)), 0);
+        assert_eq!(kept_limit(None, Some(HEALTHY), true, None), (0, false));
+        assert_eq!(kept_limit(None, None, false, Some(256 * MIB)), (256 * MIB, false));
+        assert_eq!(kept_limit(None, None, false, Some(0)), (0, false));
     }
 
     #[test]
@@ -1979,6 +2637,39 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }
 }
+
+#[cfg(test)]
+mod kept_drop_tests {
+    use super::{Room, drop_reason};
+    use crate::cardmem::KeptDrop;
+
+    const MB: u64 = 1 << 20;
+
+    /// A drop over the kept side's own ceiling is the ceiling's, also at a
+    /// look at the card where the heaps are short (the ceiling goes first):
+    /// only a kept side under its ceiling drops for the card's target.
+    #[test]
+    fn a_drop_is_the_ceilings_when_over_it_and_the_targets_only_under_it() {
+        let short = Some(Room { free: 10 * MB, asked: 50 * MB });
+        assert_eq!(drop_reason(320 * MB, 400 * MB, None), Some(KeptDrop::Ceiling));
+        assert_eq!(drop_reason(320 * MB, 400 * MB, short), Some(KeptDrop::Ceiling));
+        assert_eq!(drop_reason(320 * MB, 200 * MB, short), Some(KeptDrop::Target));
+        // No budget: the ceiling is zero and nothing is kept, whatever the
+        // heaps' room.
+        let roomy = Some(Room { free: 100 * MB, asked: 0 });
+        assert_eq!(drop_reason(0, 0, roomy), Some(KeptDrop::Ceiling));
+    }
+
+    /// Under the ceiling, with no look or with the room the target asks
+    /// for, nothing is dropped; at the ceiling is not over it.
+    #[test]
+    fn a_kept_side_under_its_ceiling_with_room_stays() {
+        assert_eq!(drop_reason(320 * MB, 200 * MB, None), None);
+        assert_eq!(drop_reason(320 * MB, 320 * MB, None), None);
+        assert_eq!(drop_reason(320 * MB, 200 * MB, Some(Room { free: 50 * MB, asked: 50 * MB })), None);
+    }
+}
+
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {
@@ -1989,18 +2680,31 @@ pub(crate) fn kept_bytes() -> u64 {
 /// no submission has checked the store yet.
 static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
 
-/// Check the store at the first submission of each title frame. New kept
-/// textures enforce the same limit in `Store::release`. The caller holds
-/// the host submission lock, so repeated submissions take the fast path.
+/// Check the store once per title frame and whenever host headroom is
+/// resampled. Releases enforce the latest limit without sampling the host.
 pub(crate) fn submission() {
-    if SUBMISSION_TRIMMED.load(Relaxed) <= crate::frame::current() {
-        trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, crate::frame::current, Store::trim);
+    submission_with(&SUBMISSION_TRIMMED, crate::frame::current(), sample_headroom, |sample| {
+        trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, sample, crate::frame::current, Store::trim);
+    });
+}
+
+fn submission_with(
+    trimmed: &AtomicU64,
+    frame: u64,
+    sample_headroom: impl FnOnce() -> Option<Option<MemoryHeadroom>>,
+    trim: impl FnOnce(Option<Option<MemoryHeadroom>>),
+) {
+    // A load can keep submitting for seconds without advancing the title frame.
+    let sample = sample_headroom();
+    if sample.is_some() || trimmed.load(Relaxed) <= frame {
+        trim(sample);
     }
 }
 
 fn trim_store_for_submission(
     mips: &Mutex<Option<Mips>>,
     trimmed: &AtomicU64,
+    sample: Option<Option<MemoryHeadroom>>,
     frame: impl FnOnce() -> u64,
     trim: impl FnOnce(&mut Store),
 ) {
@@ -2010,11 +2714,16 @@ fn trim_store_for_submission(
     };
     // The frame may have advanced while we waited for the store.
     let checked = frame() + 1;
-    if trimmed.load(Relaxed) < checked {
-        let store = &mut mips.get_or_insert_with(Mips::default).store;
+    let store = &mut mips.get_or_insert_with(Mips::default).store;
+    if let Some(reading) = sample {
+        store.update_headroom(reading);
+    }
+    // A competing submission may have trimmed with the previous reading.
+    let previous = trimmed.load(Relaxed);
+    if previous < checked || sample.is_some() {
         let _zone = larp_tracy::zone_fine!("mips: trim retained textures for submission");
         trim(store);
-        trimmed.store(checked, Relaxed);
+        trimmed.store(previous.max(checked), Relaxed);
     }
 }
 
@@ -2024,7 +2733,7 @@ fn mip_submissions_in_the_same_title_frame_skip_rechecking_the_store() {
     let trimmed = AtomicU64::new(0);
     let mut checks = 0;
     for frame in [0, 0, 0, 1, 1, 3, 2, 3] {
-        trim_store_for_submission(&mips, &trimmed, || frame, |_| checks += 1);
+        trim_store_for_submission(&mips, &trimmed, None, || frame, |_| checks += 1);
     }
     assert_eq!(checks, 3);
 }
@@ -2045,7 +2754,7 @@ fn concurrent_mip_submissions_recheck_under_the_store_lock() {
                 assert!(trimmed.load(Relaxed) <= frame.load(Relaxed));
                 ready.wait();
                 wait.wait();
-                trim_store_for_submission(&mips, &trimmed, || frame.load(Relaxed), |_| {
+                trim_store_for_submission(&mips, &trimmed, None, || frame.load(Relaxed), |_| {
                     checks.fetch_add(1, Relaxed);
                 });
             });
@@ -2154,9 +2863,11 @@ struct Unsent {
     /// The mapping's start: the footprints' offsets are from there.
     base: *const u8,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    _pin: Option<crate::staging::Pin>,
 }
 // SAFETY: detiling finishes before publication. The upload allocation is
-// dedicated or cut from an append-only arena, and the card only reads it.
+// dedicated or kept alive in its arena by `_pin` until `Unsent` (and any
+// `Got::Upload` cloned from it) drops, and the card only reads it.
 unsafe impl Send for Unsent {}
 
 thread_local! {
@@ -2234,10 +2945,15 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                     )
                 });
             }
-            if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
+            if let Some(Op::Upload { buffer, copies, pin, .. }) = &d.upload
                 && let Some(loading) = record.loaded.as_mut()
             {
-                loading.unsent = Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+                loading.unsent = Some(Unsent {
+                    buffer: buffer.clone(),
+                    base: d.base,
+                    copies: copies.clone(),
+                    _pin: pin.clone(),
+                });
             }
             ops.extend(d.upload);
             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
@@ -2526,7 +3242,7 @@ pub(crate) fn sent(handle: u64) {
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let _zone = larp_tracy::zone!("mips: a loaded level's image");
     enum Got {
-        Upload(ID3D12Resource, *const u8, Plan),
+        Upload(ID3D12Resource, *const u8, Option<crate::staging::Pin>, Plan),
         Card(Arc<Hosted>, Plan),
     }
     let got = with_mips(|m| {
@@ -2564,7 +3280,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                     });
                     return None;
                 }
-                Some(Got::Upload(u.buffer.clone(), u.base, plan))
+                Some(Got::Upload(u.buffer.clone(), u.base, u._pin.clone(), plan))
             }
             None if l.sent => Some(Got::Card(hosted, plan)),
             None => {
@@ -2574,12 +3290,12 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         }
     })?;
     let (hosted, plan) = match got {
-        Got::Upload(buffer, base, plan) => {
-            // SAFETY: the cloned resource keeps the mapping alive even if
-            // the handle is sent or released. The footprints name an
-            // immutable upload cut; the drain can read it concurrently.
+        Got::Upload(buffer, base, pin, plan) => {
+            // SAFETY: the cloned resource and pin keep the mapping and arena
+            // cut alive even if the handle is sent or released. The footprints
+            // name an immutable upload cut; the drain can read it concurrently.
             let bytes = unsafe { tight_upload(base, &plan.parts, plan.rows, plan.row_bytes) };
-            drop(buffer);
+            drop((buffer, pin));
             add(IMAGES_UPLOAD, 1);
             return Some(plan.image(bytes));
         }
@@ -2897,6 +3613,33 @@ mod upload_image_tests {
         let image = unsafe { tight(mapped.as_ptr(), &level, 2, 2) };
         assert_eq!(image, [11, 12, 13, 14, 21, 22, 23, 24]);
         assert_eq!(upload_footprints(&mut level, &copies[..1]), Err(2));
+    }
+
+    #[test]
+    fn detile_part_placement_covers_padded_last_row_and_rejects_overflow() {
+        let footprint = |offset, pitch, depth| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: offset,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                RowPitch: pitch,
+                Depth: depth,
+                ..Default::default()
+            },
+        };
+        let mut one_by_one = footprint(99, 256, 1);
+        assert_eq!(place_detile_part(0, &mut one_by_one, 1, 4), Some(256));
+        assert_eq!(one_by_one.Offset, 0);
+
+        let mut tex_32 = footprint(0, 256, 1);
+        assert_eq!(place_detile_part(256, &mut tex_32, 32, 8_064), Some(512 + 8_192));
+        assert_eq!(tex_32.Offset, 512);
+
+        let mut overflow = footprint(7, u32::MAX, 2);
+        assert_eq!(place_detile_part(0, &mut overflow, u32::MAX, 4), None);
+        assert_eq!(overflow.Offset, 7);
+
+        let mut align_overflow = tex_32;
+        assert_eq!(place_detile_part(u64::MAX - 1, &mut align_overflow, 1, 4), None);
+        assert_eq!(place_detile_part(u64::MAX - 10, &mut align_overflow, 32, 8_064), None);
     }
 }
 
@@ -3247,7 +3990,7 @@ mod make_ahead_tests {
     #[test]
     fn skips_a_texture_let_go_or_already_settled() {
         let calls = Cell::new(0);
-        // Let go before the thread reached it: not upgraded, not made.
+        // Let go before a worker reached it: not upgraded, not made.
         let gone = Arc::downgrade(&Arc::new(1u32));
         assert!(!make_ahead_of(&gone, |_| false, |_| calls.set(calls.get() + 1)));
         let never: Weak<u32> = Weak::new();

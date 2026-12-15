@@ -225,8 +225,10 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     }
     let file_size_limit = if larp_replacement && matches!(ext.as_deref(), Some("hlsl" | "hlsli")) {
         4 * MAX_FILE_SIZE
-    } else if matches!(path, "vendor/larp/crates/larp-gpu/src/host.rs" | "vendor/larp/crates/larp-shader/src/emit/lower.rs") {
-        // These two upstream Rust modules exceed 1 MiB; all other checks still apply.
+    } else if path == "vendor/larp/crates/larp-gpu/src/host.rs" {
+        // The vendored host module exceeds 1152 KiB; all other checks still apply.
+        MAX_FILE_SIZE + 192 * 1024
+    } else if path == "vendor/larp/crates/larp-shader/src/emit/lower.rs" {
         MAX_FILE_SIZE + 128 * 1024
     } else {
         MAX_FILE_SIZE

@@ -713,7 +713,7 @@ fn with_rect_fallback<T>(
         return Fallback::PassedOver;
     }
     let (made, gs) = match made {
-        Err(_) if gs => {
+        Err(ref e) if gs && !super::blobs::device_lost(e.code()) => {
             retrying();
             (make(false), false)
         }
@@ -1122,6 +1122,7 @@ impl HostPipeline {
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
             let made = super::blobs::pipeline(
+                device,
                 &name,
                 "compute",
                 // SAFETY: the description points at live data; the cached
@@ -1314,6 +1315,7 @@ impl HostPipeline {
                 return graphics_depth_bounds_pipeline(device, &root, desc, g.depth1(), name);
             }
             super::blobs::pipeline(
+                device,
                 name,
                 "graphics",
                 // SAFETY: the description points at live data; the cached
@@ -1468,7 +1470,7 @@ fn stream_pipeline<S>(
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
     let cast;
-    let device = match device2(device) {
+    let device2 = match device2(device) {
         Some(device) => device,
         None => {
             cast = device.cast::<ID3D12Device2>()?;
@@ -1476,11 +1478,12 @@ fn stream_pipeline<S>(
         }
     };
     super::blobs::pipeline(
+        device,
         name,
         kind,
         |cached| match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device.CreatePipelineState(&desc) },
+            None => unsafe { device2.CreatePipelineState(&desc) },
             Some(_) => {
                 let mut with = Cached {
                     // SAFETY: subobjects of plain data and borrowed
@@ -1493,7 +1496,7 @@ fn stream_pipeline<S>(
                     pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                 };
                 // SAFETY: as above; the cached blob outlives the call.
-                unsafe { device.CreatePipelineState(&desc) }
+                unsafe { device2.CreatePipelineState(&desc) }
             }
         },
     )
