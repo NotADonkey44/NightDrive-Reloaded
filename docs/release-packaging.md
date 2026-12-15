@@ -2,7 +2,7 @@
 
 ## Source lineage
 
-Night Drive forked directly from Marvisak’s original VIctory project. Its Windows launcher uses the [larp runtime](https://github.com/larpcity/larp). Earlier Night Drive versions incorporated work from VIctory-NVIDIA, VIctory-SandBar, VIctory-Hydra, and Darner. See the [credits](../README.md#credits) for attribution.
+Night Drive forked directly from Marvisak’s original VIctory project. Its Windows launcher uses the [larp runtime](https://git.larpcity.xyz/larpcity/larp). Earlier Night Drive versions incorporated work from VIctory-NVIDIA, VIctory-SandBar, VIctory-Hydra, and Darner. See the [credits](../README.md#credits) for attribution.
 
 ## Build the runtime
 
@@ -30,7 +30,7 @@ To verify the launcher without starting the game, run `VictoryLauncher.exe --sel
 
 ## Distribute the package
 
-Keep the launcher, its matching runtime and applicable licence notices together. Name the release assets `VictoryLauncher-NightDrive.zip` and `VictoryLauncher-NightDrive-source.zip`. The companion source archive must contain the exact launcher and runtime source, including the corresponding source for any bundled replacement shaders. Provide the source archive checksum in `SOURCE.txt` and the launcher payload checksums in `SHA256SUMS.txt`.
+Keep the launcher, its matching runtime and applicable licence notices together. Name the release assets `NightDrive-Reloaded-launcher.zip` and `NightDrive-Reloaded-launcher-source.zip`. The companion source archive must contain the exact launcher and runtime source, including the corresponding source for any bundled replacement shaders. Provide the source archive checksum in `SOURCE.txt` and the launcher payload checksums in `SHA256SUMS.txt`.
 
 Include the licence and third-party notices from the locked [`fast-bcpack` dependency](https://crates.io/crates/fast-bcpack) in the launcher archive. The version and source checksum are recorded in `vendor/larp/Cargo.lock`.
 
