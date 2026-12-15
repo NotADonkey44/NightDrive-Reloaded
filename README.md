@@ -173,6 +173,7 @@ Night Drive carries the following `larp` patches separately from its upstream pi
 | [#6472](https://github.com/larpcity/larp/pull/6472) | [mihalij](https://github.com/mihalij) | Shares exact packed-index decodes within a ray-tracing batch |
 | [#6086](https://github.com/larpcity/larp/pull/6086) | [RedactedMule](https://github.com/RedactedMule) | Gates residency priority on the local memory budget: on at 7 GiB and above, off below |
 | [#6852](https://github.com/larpcity/larp/pull/6852) | [ExzoTikStyle](https://github.com/ExzoTikStyle) | Scales the kept-mip ceiling with available system and graphics memory |
+| [#5631](https://git.larpcity.xyz/larpcity/larp/pulls/5631) | [vezlin1](https://github.com/vezlin1) | Prioritizes ray traversal speed when building static bottom-level acceleration structures |
 
 Upstream's mip worker pool replaces #3092's original worker; #3092's separate queue budget is still carried and is recorded in the [upstream ledger](vendor/larp-upstream.md).
 
