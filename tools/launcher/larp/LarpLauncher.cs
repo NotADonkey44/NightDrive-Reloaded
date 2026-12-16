@@ -261,8 +261,7 @@ internal sealed class LarpLauncher {
         string name=(string)preset.SelectedItem;
         if(!ConfirmDiscard("\""+name+"\"")) {preset.SelectedIndex=appliedPreset;return;}
         var before=Snapshot();
-        Defaults(preset.SelectedIndex==1);
-        if(preset.SelectedIndex==2){Set("console","series-s");Set("LARP_RESOLUTION","1080p");}
+        Defaults(preset.SelectedIndex==1, lowerMemory:preset.SelectedIndex==2);
         SaveProfile();appliedPreset=preset.SelectedIndex;
         appliedSomething=true;
         ReportChange("\""+name+"\" applied",before);
@@ -380,7 +379,7 @@ internal sealed class LarpLauncher {
         add("LARP_BYTE_VIEWS","Buffer views",new[]{"Runtime default|","Use element offsets|0"});
         add("LARP_TEXTURE_AT_CACHE","Cache texture address lookups",new[]{"Runtime default|","On|1","Off|0"});
         add("LARP_NIGHTDRIVE_MIPS_READ_POOL","Reuse streamed texture read buffers",new[]{"Runtime default|","On|1","Off|0"});
-        add(AsyncResidencySwitch,"Async texture residency (experimental)",new[]{"Off (default)|0","On|1"});
+        add(AsyncResidencySwitch,"Async texture residency (experimental)",new[]{"Off|0","On|1"});
         add("LARP_NIGHTDRIVE_MIPS_KEEP_REUSED","Prefer keeping frequently reloaded textures",new[]{"Runtime default|","On|1","Off|0"});
         add("LARP_SKIP_BINK","Startup videos",new[]{"Play|0","Skip|1"});
         filter.TextChanged+=(s,e)=>{foreach(var row in entries)row.Value.Visibility=row.Key.IndexOf(filter.Text.Trim(),StringComparison.OrdinalIgnoreCase)>=0?Visibility.Visible:Visibility.Collapsed;};
@@ -606,11 +605,20 @@ internal sealed class LarpLauncher {
     void Guard(Action action) {try{action();}catch(Exception e){status.Text=e.Message;}}
     void Set(string key,string value) {var box=choices[key];foreach(ComboBoxItem item in box.Items)if((string)item.Tag==value){box.SelectedItem=item;break;}}
     string Get(string key) {return (string)((ComboBoxItem)choices[key].SelectedItem).Tag;}
-    void Defaults(bool balanced) {
+    void Defaults(bool balanced, bool lowerMemory=false) {
         restoring=true;
         try {
             foreach(var box in choices.Values)box.SelectedIndex=0;
-            Set("LARP_RESOLUTION",balanced?"1080p":"1440p");Set("LARP_UPSCALER_SCALE",balanced?"balanced":"quality");
+            Set("LARP_RESOLUTION",balanced||lowerMemory?"1080p":"4k");Set("LARP_UPSCALER_SCALE",balanced?"balanced":"quality");
+            if(lowerMemory)Set("console","series-s");
+            if(!balanced&&!lowerMemory) {
+                Set("LARP_FRAME_RATE","120");Set("LARP_DISPLAY_MODE","borderless");Set("LARP_HDR","1");
+                Set("LARP_DSTORAGE_STAGING_MB","384"); // Decompression threads stay automatic (unset).
+                Set("LARP_CONTROLS","pad");Set("LARP_PROMPTS","xbox");
+                Set("LARP_TEXTURE_DETAIL","full");Set("LARP_BYTE_VIEWS","0");Set("LARP_TEXTURE_AT_CACHE","1");
+                Set("LARP_NIGHTDRIVE_MIPS_READ_POOL","1");Set("LARP_NIGHTDRIVE_MIPS_KEEP_REUSED","1");Set(AsyncResidencySwitch,"1");
+                Set("pipeline-scope","slow");
+            }
             // A settings reset puts the cache back with the rest of the settings. The cache
             // itself stays where it is on disk; only the choice is cleared.
             cacheFolder="";
@@ -1197,25 +1205,28 @@ internal sealed class LarpLauncher {
             if(KeyBindings.Parse(KeyBindings.ToIni(0x05))!=0x05)throw new Exception("Mouse buttons do not round-trip");
             if(Env.Of(Plan(false), "LARP_CONTROLS_INI")!=Path.Combine(Session(),"controls.ini"))throw new Exception("Play does not use the edited bindings");
             Environment.SetEnvironmentVariable("VICTORY_WATER_LIGHT","1");Environment.SetEnvironmentVariable("LARP_PRELOAD","1");
-            foreach(bool balanced in new[]{false,true}) {
-                Defaults(balanced);
-                if(Get("LARP_UPSCALER")!="dittosr"||Env.Of(Plan(false),EarlyPlaySwitch)!="1"||Env.Of(Plan(true),EarlyPlaySwitch)!=null)throw new Exception("Preset pipeline or upscaler default mismatch");
+            for(int i=0;i<3;i++) {
+                Defaults(i==1, lowerMemory:i==2);
+                var plan=Plan(false);
+                var preparation=Plan(true);
+                if(Get("LARP_UPSCALER")!="dittosr"||Env.Of(plan,EarlyPlaySwitch)!="1"||Env.Of(preparation,EarlyPlaySwitch)!=null)throw new Exception("Preset pipeline or upscaler default mismatch");
+                if(Get("console")!=(i==2?"series-s":"series-x")||Get("LARP_RESOLUTION")!=(i==0?"4k":"1080p")||Get("LARP_UPSCALER_SCALE")!=(i==1?"balanced":"quality")||Env.Of(plan,"LARP_DSTORAGE_WORKERS")!=null||Env.Of(preparation,"LARP_DSTORAGE_WORKERS")!=null)throw new Exception("Preset display or decompression default mismatch");
+                if(Get("pipeline-scope")!=(i==0?"slow":"known")||Env.Of(plan,AsyncResidencySwitch)!=(i==0?"1":"0")||Env.Of(preparation,AsyncResidencySwitch)!=Env.Of(plan,AsyncResidencySwitch)||Env.Of(plan,"LARP_DSTORAGE_STAGING_MB")!=(i==0?"384":null))throw new Exception("Preset preparation or streaming default mismatch");
+                if(i==0&&(!new[]{"LARP_NIGHTDRIVE_MIPS_READ_POOL","LARP_NIGHTDRIVE_MIPS_KEEP_REUSED","LARP_TEXTURE_AT_CACHE","LARP_HDR"}.All(key=>Env.Of(plan,key)=="1")||Env.Of(plan,"LARP_DISPLAY_MODE")!="borderless"||Env.Of(plan,"LARP_TEXTURE_DETAIL")!="full"||Env.Of(plan,"LARP_BYTE_VIEWS")!="0"||Env.Of(plan,"LARP_CONTROLS")!="pad"||Env.Of(plan,"LARP_PROMPTS")!="xbox"||Path.GetFileName(Env.Of(preparation,"LARP_NIGHTDRIVE_PIPELINE_LIST"))!="slow-pipelines.bin"))throw new Exception("Quality Expert, display, input or recipe defaults did not reach the runtime");
             }
-            Defaults(false); Set("LARP_UPSCALER","off");Set(PlayPipelineQueue,"on-demand");
+            Defaults(false); Set("LARP_UPSCALER","off");Set(PlayPipelineQueue,"on-demand");Set("pipeline-scope","known");
             var stock=Plan(false);
             if(Env.Of(stock, "LARP_SKIP_BINK")!="0"||Env.Of(Plan(true), "LARP_SKIP_BINK")!="0")throw new Exception("Video playback must be on by default");
             ApplySettings(XElement.Parse("<profile><setting key='LARP_SKIP_BINK'>1</setting></profile>"));
             if(Env.Of(Plan(false), "LARP_SKIP_BINK")!="1")throw new Exception("Saved video preference was not respected");
             Set("LARP_SKIP_BINK","0");
-            if(Env.Of(stock, "LARP_PERF_OVERLAY")!="mini"||Env.Of(stock, "LARP_FRAME_RATE")!=null||Env.Of(stock, "LARP_NIGHTDRIVE_DISABLE_DXR")!=null)throw new Exception("Display controls did not start at the expected defaults");
+            if(Env.Of(stock, "LARP_PERF_OVERLAY")!="mini"||Env.Of(stock, "LARP_FRAME_RATE")!="120"||Env.Of(stock, "LARP_NIGHTDRIVE_DISABLE_DXR")!=null)throw new Exception("Display controls did not start at the expected defaults");
             Set("LARP_FRAME_RATE","1000");Set("LARP_PERF_OVERLAY","off");Set("LARP_NIGHTDRIVE_DISABLE_DXR","1");
-            if(numericChoices.Count!=4||numericChoices.Keys.Any(k=>choices[k].IsEditable||Get(k)!=""||stock.Arguments.Contains(k)||Env.Of(stock, k)!=null))throw new Exception("Memory controls did not start at runtime defaults");
+            if(numericChoices.Count!=4||numericChoices.Keys.Any(k=>choices[k].IsEditable||Get(k)!=(k=="LARP_DSTORAGE_STAGING_MB"?"384":"")||stock.Arguments.Contains(k)||Env.Of(stock, k)!=(k=="LARP_DSTORAGE_STAGING_MB"?"384":null)))throw new Exception("Memory controls did not start at the expected defaults");
             Set("--stream-budget","3000");Set("--card-budget","8192");Set("LARP_DSTORAGE_WORKERS","64");Set("LARP_DSTORAGE_STAGING_MB","128");
             Set("LARP_TEXTURE_DETAIL","1");Set("LARP_BYTE_VIEWS","0");
-            if(Env.Of(Plan(false),AsyncResidencySwitch)!="0")throw new Exception("Async residency must default to off");
-            Set(AsyncResidencySwitch,"1");
-            if(Env.Of(Plan(false),AsyncResidencySwitch)!="1"||Env.Of(Plan(true),AsyncResidencySwitch)!="1")throw new Exception("Async residency did not reach the runtime");
             Set(AsyncResidencySwitch,"0");
+            if(Env.Of(Plan(false),AsyncResidencySwitch)!="0"||Env.Of(Plan(true),AsyncResidencySwitch)!="0")throw new Exception("Async residency override did not reach the runtime");
             var play=Plan(false);var warm=Plan(true);
             if(Env.Of(play,ListOnlySwitch)!="1"||Env.Of(warm,ListOnlySwitch)!="1"||Env.Of(play,EarlyPlaySwitch)!=null)throw new Exception("List-only default changed");
             if(Env.Of(play, "LARP_NIGHTDRIVE_BACKGROUND_PREP")!=null||Env.Of(warm, "LARP_NIGHTDRIVE_BACKGROUND_PREP")!="1"||Env.Of(Plan(true,true), "LARP_NIGHTDRIVE_BACKGROUND_PREP")!="1"||Env.Of(Plan(true,true,tmp), "LARP_NIGHTDRIVE_BACKGROUND_PREP")!="1")throw new Exception("Background preparation mode mismatch");
@@ -1229,7 +1240,7 @@ internal sealed class LarpLauncher {
             if(Env.Of(Plan(false), "LARP_NO_TEARING")!="1")throw new Exception("Saved tearing preference was not respected");
             Set("LARP_NO_TEARING","");
             if(!FirstRun()||Env.Of(play, "LARP_TEXTURE_DETAIL")!="1"||Env.Of(warm, "LARP_BYTE_VIEWS")!="0"||Env.Of(play, "LARP_CONTROLS_INI")!=Path.Combine(Session(),"controls.ini"))throw new Exception("First-run, Expert or bindings plan mismatch");
-            if(Get("LARP_RESOLUTION")!="1440p" || Env.Of(play, "VICTORY_WATER_LIGHT")!=null || Env.Of(play, "LARP_PRELOAD")!=null || Env.Of(warm, "LARP_PRELOAD")!="1" || Env.Of(play, "LARP_UPSCALER_SCALE")!=null || !play.Arguments.Contains("--console series-x --execute --stream-budget 3000"))throw new Exception("Quality launch plan mismatch");
+            if(Get("LARP_RESOLUTION")!="4k" || Env.Of(play, "VICTORY_WATER_LIGHT")!=null || Env.Of(play, "LARP_PRELOAD")!=null || Env.Of(warm, "LARP_PRELOAD")!="1" || Env.Of(play, "LARP_UPSCALER_SCALE")!=null || !play.Arguments.Contains("--console series-x --execute --stream-budget 3000"))throw new Exception("Quality launch plan mismatch");
             foreach(string k in play.EnvironmentVariables.Keys)if(k.StartsWith("LARP_")&&Env.Of(play, k)!=Env.Of(warm, k))throw new Exception("Prepare and Play diverge: "+k);
             if(play.Arguments!=warm.Arguments||!play.Arguments.Contains("--card-budget 8192")||Env.Of(play, "LARP_DSTORAGE_WORKERS")!="64"||Env.Of(play, "LARP_DSTORAGE_STAGING_MB")!="128")throw new Exception("Memory choices did not reach the runtime");
             string testCatalog=Env.Of(play, "LARP_PIPELINE_CACHE_DIR");
