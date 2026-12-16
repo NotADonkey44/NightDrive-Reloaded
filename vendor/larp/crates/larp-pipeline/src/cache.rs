@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
@@ -58,11 +59,12 @@ struct CacheInner {
     root: PathBuf,
     pending: Arc<Mutex<Pending>>,
     writer: OnceLock<Option<SyncSender<WriteJob>>>,
+    unqueued_writes: AtomicU64,
 }
 
 impl CacheInner {
     fn new(root: PathBuf) -> Self {
-        Self { root, pending: Arc::default(), writer: OnceLock::new() }
+        Self { root, pending: Arc::default(), writer: OnceLock::new(), unqueued_writes: AtomicU64::new(0) }
     }
 }
 
@@ -183,9 +185,17 @@ impl Cache {
     }
 
     fn enqueue_write(&self, path: PathBuf, output: Vec<u8>, replace: bool) {
-        let Some(sender) = self.inner.writer.get_or_init(|| spawn_writer(&self.inner)) else { return };
+        let Some(sender) = self.inner.writer.get_or_init(|| spawn_writer(&self.inner)) else {
+            self.note_unqueued_write("writer unavailable");
+            return;
+        };
         let mut pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if output.len() > PENDING_BYTES - pending.bytes || pending.entries.contains_key(&path) {
+        if pending.entries.contains_key(&path) {
+            return;
+        }
+        if output.len() > PENDING_BYTES - pending.bytes {
+            drop(pending);
+            self.note_unqueued_write("pending byte budget");
             return;
         }
         // The retained slice has exactly output.len() bytes, regardless of Vec capacity.
@@ -194,6 +204,16 @@ impl Cache {
         if sender.try_send(job).is_ok() {
             pending.bytes += bytes.len();
             pending.entries.insert(path, bytes);
+        } else {
+            drop(pending);
+            self.note_unqueued_write("writer queue full or closed");
+        }
+    }
+
+    fn note_unqueued_write(&self, reason: &'static str) {
+        let total = self.inner.unqueued_writes.fetch_add(1, Ordering::Relaxed) + 1;
+        if total.is_power_of_two() {
+            tracing::warn!(reason, total, "cache: background entries not queued");
         }
     }
 
@@ -312,7 +332,10 @@ fn write_entry(path: &Path, output: &[u8], replace: bool) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     };
-    let written = file.write_all(output).and_then(|()| file.sync_all());
+    // These background entries are disposable and checked by the caller's
+    // decoder on read. Publish atomically, without a disk-wide flush for
+    // each entry; the synchronous get_or_convert still requires durability.
+    let written = file.write_all(output);
     drop(file);
     let published = written.and_then(|()| std::fs::rename(&tmp, path));
     if published.is_err() {
@@ -611,6 +634,19 @@ mod tests {
             CacheKey::from_parts(&KeyHelper, &[b"", b"abc", b"", b"def"]),
             CacheKey::new(&KeyHelper, b"abcdef")
         );
+    }
+
+    #[test]
+    fn oversized_background_write_counts_as_not_queued() {
+        let dir = TestDir::new();
+        let cache = &dir.0;
+        let key = CacheKey::new(&KeyHelper, b"over budget");
+        let path = cache.path_for(&key);
+        cache.enqueue_write(path.clone(), vec![0; super::PENDING_BYTES + 1], false);
+        cache.wait_for_writes_for_test();
+        assert_eq!(cache.inner.unqueued_writes.load(Ordering::Relaxed), 1);
+        assert!(!path.exists());
+        assert_eq!(cache.inner.pending.lock().unwrap().bytes, 0);
     }
 
     #[test]
