@@ -165,6 +165,7 @@ pub(crate) fn note(reading: Reading) {
     };
     let was = CommitPressure::from_stored(stored);
     let now = CommitPressure::after(was, reading.headroom);
+    crate::pipeline::commit_pressure_changed();
     let bit = 1u8 << (now as u8);
     let first = now > was && WARNED.fetch_or(bit, Ordering::Relaxed) & bit == 0;
     if first {
@@ -188,6 +189,7 @@ pub(crate) fn note(reading: Reading) {
         );
     }
     if now > was {
+        crate::mips::trim_read_pool();
         crate::mips::trim_kept(now);
     }
 }

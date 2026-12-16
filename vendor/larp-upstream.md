@@ -8,6 +8,13 @@ The [credits table](../README.md#upstream-pull-requests-carried-by-night-drive) 
 
 LarpCity forge `#5631` (originally GitHub `#5498` by vezlin1) is carried from head `c4778cccdfb99db6aad15c0208e6d0395742bf56`.
 
+## Performance test branch
+
+- [LarpCity #6356](https://git.larpcity.xyz/larpcity/larp/issues/6356): pipeline admission under low commit headroom, adapted from [AMER `0bb8a92`](https://github.com/MorizBrasco/amer/commit/0bb8a92f1d593a83cd79d1cb9243d357c0495103). Uses larp's existing pressure signal and preserves the in-play worker limit.
+- [LarpCity #6355](https://git.larpcity.xyz/larpcity/larp/issues/6355): streamed read-buffer reuse, adapted from [AMER `83f6d1d`](https://github.com/MorizBrasco/amer/commit/83f6d1d5d3c3d1e81c41c523462b7e2f4f99bd02), which credits VODKA. The test setting preserves zero initialization and releases idle buffers under pressure.
+- [LarpCity #6358](https://git.larpcity.xyz/larpcity/larp/issues/6358): bounded eviction preference for re-requested textures, adapted from [AMER's `keptagain`](https://github.com/MorizBrasco/amer/blob/ba2798174330159677355362f2ca96ac16aa736a/crates/larp-gpu/src/keptagain.rs), derived from larp-dilih #61. The test setting does not change memory ceilings.
+- [LarpCity #6315](https://git.larpcity.xyz/larpcity/larp/issues/6315): independently implemented the background cache-write proposal by [AidenCB](https://github.com/AidenCB), retaining the existing queue and pending-byte limits.
+
 
 ## Supplied by upstream or replaced
 

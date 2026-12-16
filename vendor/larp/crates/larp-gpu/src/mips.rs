@@ -433,6 +433,48 @@ struct Buffer {
 struct Memory {
     at: *mut u8,
     len: usize,
+    allocation_len: usize,
+}
+
+const READ_POOL_MIN: usize = 4 << 10;
+const READ_POOL_MAX: usize = 8 << 20;
+const READ_POOL_LIMIT: usize = 32 << 20;
+
+#[derive(Default)]
+struct ReadPool {
+    bins: BTreeMap<usize, Vec<Box<[u8]>>>,
+    bytes: usize,
+}
+
+impl ReadPool {
+    fn take(&mut self, size: usize) -> Option<Box<[u8]>> {
+        let block = self.bins.get_mut(&size)?.pop()?;
+        self.bytes -= size;
+        Some(block)
+    }
+
+    fn give(&mut self, block: Box<[u8]>) -> Option<Box<[u8]>> {
+        if block.len() > READ_POOL_LIMIT - self.bytes {
+            return Some(block);
+        }
+        self.bytes += block.len();
+        self.bins.entry(block.len()).or_default().push(block);
+        None
+    }
+}
+
+static READ_POOL: std::sync::LazyLock<Mutex<ReadPool>> = std::sync::LazyLock::new(Mutex::default);
+
+fn read_pool_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| larp_core::switch::on("LARP_NIGHTDRIVE_MIPS_READ_POOL"))
+}
+
+pub(crate) fn trim_read_pool() {
+    if read_pool_enabled() {
+        let retired = std::mem::take(&mut *READ_POOL.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(retired);
+    }
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -445,7 +487,24 @@ impl Memory {
     /// `len` zeroed bytes.
     fn zeroed(len: usize) -> Arc<Memory> {
         let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+        Arc::new(Memory { at, len, allocation_len: len })
+    }
+
+    fn for_read(len: usize) -> Arc<Memory> {
+        if !read_pool_enabled() || len > READ_POOL_MAX
+            || crate::commit_pressure::current() != crate::commit_pressure::CommitPressure::Normal
+        {
+            return Self::zeroed(len);
+        }
+        let size = len.max(READ_POOL_MIN).next_power_of_two();
+        let reused = READ_POOL.lock().unwrap_or_else(|e| e.into_inner()).take(size);
+        let block = if let Some(block) = reused {
+            clear_reused_read(block, len)
+        } else {
+            vec![0u8; size].into_boxed_slice()
+        };
+        let at = Box::into_raw(block).cast::<u8>();
+        Arc::new(Memory { at, len, allocation_len: size })
     }
 
     /// The bytes, to read.
@@ -459,10 +518,50 @@ impl Memory {
     }
 }
 
+fn clear_reused_read(mut block: Box<[u8]>, len: usize) -> Box<[u8]> {
+    // Retain the original initialization guarantees on partial/error paths.
+    block[..len].fill(0);
+    block
+}
+
+#[test]
+fn mip_read_pool_bounds_idle_bytes_and_clears_recycled_reads() {
+    let mut pool = ReadPool::default();
+    let mut dirty = vec![0u8; READ_POOL_MAX].into_boxed_slice();
+    dirty[..4100].fill(0xa5);
+    assert!(pool.give(dirty).is_none());
+    for _ in 1..(READ_POOL_LIMIT / READ_POOL_MAX) {
+        assert!(pool.give(vec![0u8; READ_POOL_MAX].into_boxed_slice()).is_none());
+    }
+    assert!(pool.give(vec![0u8; READ_POOL_MIN].into_boxed_slice()).is_some());
+    for _ in 1..(READ_POOL_LIMIT / READ_POOL_MAX) {
+        assert!(pool.take(READ_POOL_MAX).is_some());
+    }
+    assert_eq!(pool.bytes, READ_POOL_MAX);
+    let reused = clear_reused_read(pool.take(READ_POOL_MAX).unwrap(), 4097);
+    assert_eq!(pool.bytes, 0);
+    assert!(reused[..4097].iter().all(|&byte| byte == 0));
+    assert_eq!(reused[4097], 0xa5, "padding is not part of the read");
+}
+
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: the box `zeroed` made, freed only here.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+        // SAFETY: reconstruct the original allocation only after all request
+        // and reader references have gone. Its length may exceed the read.
+        let block = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.allocation_len)) };
+        let block = if read_pool_enabled() && (READ_POOL_MIN..=READ_POOL_MAX).contains(&self.allocation_len)
+            && self.allocation_len.is_power_of_two()
+        {
+            let mut pool = READ_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if crate::commit_pressure::current() == crate::commit_pressure::CommitPressure::Normal {
+                pool.give(block)
+            } else {
+                Some(block)
+            }
+        } else {
+            Some(block)
+        };
+        drop(block);
     }
 }
 
@@ -883,7 +982,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     add(READ_BYTES, len);
     // Made (and zeroed) before the lock: every way through below keeps it,
     // and zeroing megabytes under `MIPS` held up the other threads.
-    let memory = Memory::zeroed(len as usize);
+    let memory = Memory::for_read(len as usize);
     with_mips(move |m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
@@ -1775,6 +1874,7 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    protected_until: Option<std::time::Instant>,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
@@ -1788,6 +1888,7 @@ struct Store {
     kept: BTreeMap<u64, Name>,
     tick: u64,
     kept_bytes: u64,
+    recently_dropped: HashMap<Name, std::time::Instant>,
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
@@ -1811,6 +1912,11 @@ struct Store {
 }
 
 impl Store {
+    fn protect_reused_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| larp_core::switch::on("LARP_NIGHTDRIVE_MIPS_KEEP_REUSED"))
+    }
+
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
@@ -1857,7 +1963,14 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        let protected_until = self.recently_dropped.remove(&name).and_then(|dropped| {
+            let now = std::time::Instant::now();
+            (now.duration_since(dropped) <= std::time::Duration::from_secs(60))
+                .then(|| now + std::time::Duration::from_secs(300))
+        });
+        self.by_name.insert(name, Stored {
+            hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, protected_until, hashes,
+        });
         true
     }
 
@@ -2031,14 +2144,34 @@ impl Store {
     /// The least recently kept texture leaves the store (counted, for
     /// `why`): its bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64, why: crate::cardmem::KeptDrop) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+        let protect = Self::protect_reused_enabled()
+            && crate::commit_pressure::current() == crate::commit_pressure::CommitPressure::Normal;
+        let (&oldest, _) = self.kept.first_key_value()?;
+        let slot = if protect { self.eviction_slot(oldest, std::time::Instant::now()) } else { oldest };
+        let name = self.kept.remove(&slot)?;
         let s = self.by_name.remove(&name)?;
+        if protect {
+            if self.recently_dropped.len() == 4096 {
+                self.recently_dropped.clear();
+            }
+            self.recently_dropped.insert(name, std::time::Instant::now());
+        }
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::kept_dropped(why, s.bytes);
         Some(s.bytes)
+    }
+
+    fn eviction_slot(&self, oldest: u64, now: std::time::Instant) -> u64 {
+        // Bound how far we look, and always evict something.
+        let look = (self.kept.len() / 2 + 1).min(8);
+        self.kept.iter().take(look).find_map(|(&slot, name)| {
+            let protected = self.by_name.get(name).and_then(|s| s.protected_until)
+                .is_some_and(|until| until > now);
+            (!protected).then_some(slot)
+        }).unwrap_or(oldest)
     }
 }
 
@@ -2877,7 +3010,7 @@ pub(crate) fn test_seed_kept(ceiling: u64, textures: Vec<(u32, Arc<Hosted>, u64)
         let name = Name { path: id, index: id, first: 0 };
         store.by_name.insert(
             name,
-            Stored { hosted, key: [0; 14], users: 0, since: store.tick, bytes, hashes: None },
+            Stored { hosted, key: [0; 14], users: 0, since: store.tick, bytes, protected_until: None, hashes: None },
         );
         store.kept.insert(store.tick, name);
         store.kept_bytes += bytes;
@@ -3052,6 +3185,7 @@ mod kept_pressure_tests {
             users,
             since,
             bytes,
+            protected_until: None,
             hashes: None,
         };
         for n in 0..kept {
@@ -3066,6 +3200,20 @@ mod kept_pressure_tests {
 
     fn handles(store: Store) -> Mutex<Option<Mips>> {
         Mutex::new(Some(Mips { store, ..Mips::default() }))
+    }
+
+    #[test]
+    fn eviction_passes_over_reused_textures_but_still_makes_progress() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut s = store(3);
+        let oldest = *s.kept.first_key_value().unwrap().0;
+        assert_eq!(s.eviction_slot(oldest, now), oldest);
+        s.by_name.get_mut(&name(0)).unwrap().protected_until = Some(now + Duration::from_secs(2));
+        assert_eq!(s.eviction_slot(oldest, now), oldest + 1);
+        s.by_name.get_mut(&name(1)).unwrap().protected_until = Some(now + Duration::from_secs(2));
+        assert_eq!(s.eviction_slot(oldest, now), oldest, "bounded scan falls back to oldest");
+        assert_eq!(s.eviction_slot(oldest, now + Duration::from_secs(3)), oldest);
     }
 
     /// The names left in the store, kept and shown, in order.
@@ -3146,6 +3294,7 @@ mod kept_pressure_tests {
             users: 0,
             since,
             bytes,
+            protected_until: None,
             hashes: None,
         };
         for n in 0..4 {

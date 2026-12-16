@@ -3386,7 +3386,12 @@ fn start(p: &Arc<Pending>, priority: u8) {
             PEAK.fetch_max(waiting, Ordering::Relaxed);
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
         }
-        AVAILABLE.notify_one();
+        if crate::commit_pressure::current() == crate::commit_pressure::CommitPressure::Normal {
+            AVAILABLE.notify_one();
+        } else {
+            // The selected waiter could be parked by commit pressure.
+            AVAILABLE.notify_all();
+        }
     }
 }
 
@@ -3429,8 +3434,41 @@ fn next(worker: usize, steady: usize, in_play: usize) -> Option<Arc<Pending>> {
         &QUEUE,
         &AVAILABLE,
         || leaves_for_phase(worker, steady, in_play, warming_up(), PHASES_DONE.load(Ordering::Acquire)),
-        |queue| queue.pop(worker),
+        |queue| {
+            if pressure_allows_claim(worker, crate::commit_pressure::current()) {
+                queue.pop(worker)
+            } else {
+                queue.done(worker);
+                None
+            }
+        },
     )
+}
+
+fn pressure_allows_claim(worker: usize, pressure: crate::commit_pressure::CommitPressure) -> bool {
+    use crate::commit_pressure::CommitPressure::*;
+    match pressure {
+        Normal => true,
+        Tight => worker < 2,
+        Critical => worker == 0,
+    }
+}
+
+/// Wake parked workers after the sampler publishes a new pressure level.
+pub(crate) fn commit_pressure_changed() {
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    AVAILABLE.notify_all();
+}
+
+#[test]
+fn commit_pressure_keeps_a_pipeline_worker_available() {
+    use crate::commit_pressure::CommitPressure::*;
+    for (pressure, claims) in [(Normal, 4), (Tight, 2), (Critical, 1)] {
+        assert_eq!((0..4).filter(|&i| pressure_allows_claim(i, pressure)).count(), claims);
+    }
+    assert_eq!(memory_cap(Some(12)), 3);
+    assert_eq!(memory_cap(Some(13)), 4);
+    assert_eq!(in_play_workers_for(memory_cap(Some(12))), 2);
 }
 
 /// The worker count one asked-for value names, on `logical` processors:
@@ -3606,6 +3644,7 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     // (A PC sold with n GiB reports a little under it: 31 for 32.)
     match ram_gib {
+        Some(gb) if gb <= 12 => 3,
         Some(gb) if gb <= 16 => 4,
         Some(gb) if gb <= 24 => 6,
         Some(gb) if gb <= 32 => 12,

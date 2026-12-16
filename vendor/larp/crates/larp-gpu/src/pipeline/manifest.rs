@@ -60,6 +60,8 @@ const STALE: &str = "another build's, replaced at the next save";
 /// run), logging, shader dumps, stall and crash diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
     "LARP_NIGHTDRIVE_EARLY_PLAY_QUEUE",
+    "LARP_NIGHTDRIVE_MIPS_READ_POOL",
+    "LARP_NIGHTDRIVE_MIPS_KEEP_REUSED",
     "LARP_PRELOAD",
     "LARP_NIGHTDRIVE_BACKGROUND_PREP",
     "LARP_KEEP_GRAPHICS_PIPELINES",

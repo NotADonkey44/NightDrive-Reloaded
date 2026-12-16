@@ -1148,6 +1148,7 @@ mod created;
 pub(crate) mod host;
 mod known;
 mod make;
+pub(crate) use make::commit_pressure_changed;
 mod manifest;
 pub(crate) use manifest::PIPELINE_SOURCES;
 
