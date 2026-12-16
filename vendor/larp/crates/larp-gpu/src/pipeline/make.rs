@@ -623,6 +623,12 @@ const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
 const DRAWN_RESUME_COMMIT_HEADROOM_BYTES: u64 = 6 << 30;
 const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
+/// How often the progress thread reads the system's commit for
+/// `crate::commit_pressure` when enabled (`LARP_COMMIT_PRESSURE`, off by
+/// default under Wine), whatever the retention settings: one
+/// `GlobalMemoryStatusEx` call on that thread, the page files' growth kept
+/// for [`COMMIT_SAMPLE_INTERVAL`] as for the guard.
+const PRESSURE_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 
 static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
@@ -735,6 +741,19 @@ fn apply_drawn_commit_guard(commit: &SystemCommit) {
             }
         );
     }
+}
+
+/// Moves `crate::commit_pressure`'s level by `commit`. Called from the
+/// progress thread alone, so the readings it is given are in order, and
+/// with no lock held: a rise of the level takes the mip handles' lock
+/// (`crate::mips::trim_kept`).
+fn note_commit_pressure(commit: &SystemCommit) {
+    crate::commit_pressure::note(crate::commit_pressure::Reading {
+        used: commit.used,
+        limit: commit.limit,
+        growth: commit.growable(),
+        headroom: commit.headroom(),
+    });
 }
 
 /// The keys of the graphics pipelines draws of earlier runs asked for
@@ -2753,29 +2772,54 @@ fn progress() {
         let started = Instant::now();
         let mut warm_at: Option<Instant> = None;
         let mut last_commit_sample = Instant::now();
+        let mut last_pressure_sample = Instant::now();
         let mut commit_warning_active = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let paused = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
-            if commit_sample_wanted(keep_graphics_pipelines(), keep_drawn_pipelines_enabled(), paused)
-                && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
-            {
-                last_commit_sample = Instant::now();
-                let _one = GUARD_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(commit) = SystemCommit::sample() {
-                    if keep_graphics_pipelines() {
-                        let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
-                        if low && !commit_warning_active {
-                            commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
+            let guard_due = commit_sample_wanted(keep_graphics_pipelines(), keep_drawn_pipelines_enabled(), paused)
+                && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL;
+            // Whatever the retention settings and whether pipelines are being
+            // made, when commit pressure is enabled: this thread runs for the
+            // whole session, so the level follows play.
+            let pressure_due = crate::commit_pressure::enabled()
+                && last_pressure_sample.elapsed() >= PRESSURE_SAMPLE_INTERVAL;
+            if guard_due || pressure_due {
+                // One reading for both when both are due.
+                let commit = {
+                    // The guard's reading is taken under its lock
+                    // ([`refresh_drawn_commit_guard`]); the pressure's alone
+                    // needs none.
+                    let _one = guard_due.then(|| GUARD_REFRESH.lock().unwrap_or_else(|e| e.into_inner()));
+                    let commit = SystemCommit::sample();
+                    if guard_due {
+                        last_commit_sample = Instant::now();
+                        if let Some(commit) = &commit {
+                            if keep_graphics_pipelines() {
+                                let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
+                                if low && !commit_warning_active {
+                                    commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
+                                }
+                                commit_warning_active = low;
+                            }
+                            // Every sample, not only a low one: a pause ends
+                            // once the headroom is back (#2446). A paused
+                            // guard is looked at whatever the settings: a
+                            // quad mask variant's worker pauses it with
+                            // drawn-pipeline retention off.
+                            if keep_drawn_pipelines_enabled() || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+                                apply_drawn_commit_guard(commit);
+                            }
                         }
-                        commit_warning_active = low;
                     }
-                    // Every sample, not only a low one: a pause ends once
-                    // the headroom is back (#2446). A paused guard is
-                    // looked at whatever the settings: a quad mask variant's
-                    // worker pauses it with drawn-pipeline retention off.
-                    if keep_drawn_pipelines_enabled() || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
-                        apply_drawn_commit_guard(&commit);
+                    commit
+                };
+                // The guard's lock is released: a rise of the level takes
+                // the mip handles' lock (`crate::mips::trim_kept`).
+                if pressure_due {
+                    last_pressure_sample = Instant::now();
+                    if let Some(commit) = &commit {
+                        note_commit_pressure(commit);
                     }
                 }
             }
@@ -4666,18 +4710,27 @@ pub fn on_preload_exit(hook: fn()) {
 pub fn preload_done(made: u64) -> ! {
     super::blobs::save_created();
     // The blobs are written by their own thread: until it has none left.
-    let limit = Duration::from_secs(flush_limit_s(std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref()));
+    let limit = Duration::from_secs(flush_limit_s(
+        std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref(),
+    ));
     let began = Instant::now();
-    while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
+    loop {
+        let queued = super::blobs::queued_writes();
+        if let Some(code) = preload_exit_code(queued, began.elapsed(), limit) {
+            tracing::info!(
+                made,
+                blobs_not_written = queued,
+                exit_code = code,
+                "pipelines: preload done, leaving"
+            );
+            // This exit skips the runner's cleanup after run() returns.
+            if let Some(hook) = PRELOAD_EXIT.get() {
+                hook();
+            }
+            std::process::exit(code);
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let not_written = super::blobs::queued_writes();
-    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
-    // This exit skips the runner's cleanup after run() returns.
-    if let Some(hook) = PRELOAD_EXIT.get() {
-        hook();
-    }
-    std::process::exit(0);
 }
 
 const PRELOAD_FLUSH_S: u64 = 120;
@@ -4696,11 +4749,14 @@ fn flush_limit_s(value: Option<&str>) -> u64 {
     value.and_then(|s| s.trim().parse().ok()).unwrap_or(PRELOAD_FLUSH_S)
 }
 
-/// Whether a preload run leaves: the blob writer has none queued (and had
-/// a moment to be handed the last), or `limit` has passed. With a fixed
+/// The preload exit code once the writer has drained or the deadline has
+/// passed. Allow a moment for the last jobs to reach the writer. With a fixed
 /// wait of 10 s a run of 12 workers left 5,722 of 74,632 blobs unwritten.
-fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
-    waited >= limit || (queued == 0 && waited >= Duration::from_secs(1).min(limit))
+fn preload_exit_code(queued: u64, waited: Duration, limit: Duration) -> Option<i32> {
+    if waited >= limit {
+        return Some(i32::from(queued != 0));
+    }
+    (queued == 0 && waited >= Duration::from_secs(1)).then_some(0)
 }
 
 /// For tests of [`since_report`] through the frame meter (`crate::host`'s
@@ -6122,15 +6178,16 @@ mod tests {
     }
 
     #[test]
-    fn a_preload_run_leaves_when_the_writer_has_none_queued_or_at_its_limit() {
+    fn preload_succeeds_when_the_queue_drains_and_fails_if_it_times_out_with_writes_pending() {
         let s = Duration::from_secs;
-        assert!(!flushed(5, s(0), s(120)));
-        assert!(!flushed(5, s(119), s(120)));
-        assert!(flushed(5, s(120), s(120)));
+        assert_eq!(preload_exit_code(5, s(0), s(120)), None);
+        assert_eq!(preload_exit_code(5, s(119), s(120)), None);
+        assert_eq!(preload_exit_code(5, s(120), s(120)), Some(1));
         // Not in its first second: the last blobs may not be queued yet.
-        assert!(!flushed(0, Duration::from_millis(500), s(120)));
-        assert!(flushed(0, s(1), s(120)));
-        assert!(flushed(0, s(0), s(0)));
+        assert_eq!(preload_exit_code(0, Duration::from_millis(500), s(120)), None);
+        assert_eq!(preload_exit_code(0, s(1), s(120)), Some(0));
+        assert_eq!(preload_exit_code(0, s(0), s(0)), Some(0));
+        assert_eq!(preload_exit_code(5, s(0), s(0)), Some(1));
     }
 
     #[test]

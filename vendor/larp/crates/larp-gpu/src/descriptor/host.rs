@@ -704,6 +704,52 @@ const UNCAPPED_VIEWS: u32 = 1 << 21;
 /// the world: a compute program read view slot 16,777,088 (0xffff80) of a
 /// heap of 1,507,328, past its end. Unclamped, that index is undefined on
 /// any host.
+fn view_heap_caps(device: &ID3D12Device) -> (Option<i32>, Option<u32>) {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    // SAFETY: options is the correctly sized writable options structure.
+    let reported = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    let mut limits = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+    // SAFETY: limits is the correctly sized writable options19 structure.
+    let limits_reported = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS19,
+            (&raw mut limits).cast(),
+            size_of_val(&limits) as u32,
+        )
+    };
+    (
+        reported.ok().map(|_| options.ResourceBindingTier.0),
+        limits_reported.ok().map(|_| limits.MaxViewDescriptorHeapSize),
+    )
+}
+
+/// Returns whether a shader-visible view heap of `wanted` descriptors can fit
+/// within the reported D3D12 caps before calling `CreateDescriptorHeap` (which
+/// emits D3D12 debug layer ID 645 on 1,000,000-capped adapters).
+fn wide_view_heap_fits_caps(
+    tier: Option<i32>,
+    max_view_descriptors: Option<u32>,
+    wanted: u32,
+) -> bool {
+    if let Some(max) = max_view_descriptors
+        && max > 0
+    {
+        return max >= wanted;
+    }
+    if let Some(t) = tier
+        && t < D3D12_RESOURCE_BINDING_TIER_3.0
+    {
+        return false;
+    }
+    true
+}
+
 pub(crate) fn probe_view_limit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -720,29 +766,12 @@ pub(crate) fn probe_view_limit() {
                     })
             };
             if let Err(error) = &made {
-                let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-                // SAFETY: options is the correctly sized writable options structure.
-                let reported = unsafe {
-                    host.device.CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                };
-                let mut limits = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
-                // SAFETY: limits is the correctly sized writable options19 structure.
-                let limits_reported = unsafe {
-                    host.device.CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS19,
-                        (&raw mut limits).cast(),
-                        size_of_val(&limits) as u32,
-                    )
-                };
+                let (resource_binding_tier, max_view_descriptors) = view_heap_caps(&host.device);
                 tracing::info!(
                     views = count,
                     hresult = format_args!("{:#010x}", error.code().0 as u32),
-                    resource_binding_tier = ?reported.ok().map(|_| options.ResourceBindingTier.0),
-                    max_view_descriptors = ?limits_reported.ok().map(|_| limits.MaxViewDescriptorHeapSize),
+                    resource_binding_tier = ?resource_binding_tier,
+                    max_view_descriptors = ?max_view_descriptors,
                     "host shader-visible descriptor heap allocation failed"
                 );
             }
@@ -766,9 +795,20 @@ pub(crate) fn probe_view_limit() {
             );
         }
         let (views, uncapped_probe_hresult) = if uncapped || wide_ok {
-            match fits(UNCAPPED_VIEWS) {
-                Ok(()) => (UNCAPPED_VIEWS, None),
-                Err(error) => (PORTABLE_VIEWS, Some(error.code())),
+            let (tier, max_view_descriptors) = view_heap_caps(&host.device);
+            if !wide_view_heap_fits_caps(tier, max_view_descriptors, UNCAPPED_VIEWS) {
+                tracing::info!(
+                    views = UNCAPPED_VIEWS,
+                    resource_binding_tier = ?tier,
+                    max_view_descriptors = ?max_view_descriptors,
+                    "host shader-visible descriptor heap capped below wide size; skipping wide probe"
+                );
+                (PORTABLE_VIEWS, None)
+            } else {
+                match fits(UNCAPPED_VIEWS) {
+                    Ok(()) => (UNCAPPED_VIEWS, None),
+                    Err(error) => (PORTABLE_VIEWS, Some(error.code())),
+                }
             }
         } else {
             (PORTABLE_VIEWS, None)
@@ -7195,6 +7235,61 @@ mod free_run_tests {
         assert_eq!(free_run(&ring("...."), 0, 5), None);
         assert_eq!(free_run(&ring("...."), 0, 0), None);
         assert_eq!(free_run(&ring("...."), 9, 4), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod view_limit_tests {
+    use super::{PORTABLE_VIEWS, UNCAPPED_VIEWS, wide_view_heap_fits_caps};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_BINDING_TIER_1, D3D12_RESOURCE_BINDING_TIER_2, D3D12_RESOURCE_BINDING_TIER_3,
+    };
+
+    #[test]
+    fn nvidia_tier3_one_million_cap_skips_wide_probe() {
+        assert!(!wide_view_heap_fits_caps(
+            Some(D3D12_RESOURCE_BINDING_TIER_3.0),
+            Some(PORTABLE_VIEWS),
+            UNCAPPED_VIEWS,
+        ));
+    }
+
+    #[test]
+    fn wide_tier3_cap_allows_wide_probe() {
+        assert!(wide_view_heap_fits_caps(
+            Some(D3D12_RESOURCE_BINDING_TIER_3.0),
+            Some(UNCAPPED_VIEWS),
+            UNCAPPED_VIEWS,
+        ));
+        assert!(wide_view_heap_fits_caps(
+            Some(D3D12_RESOURCE_BINDING_TIER_3.0),
+            Some(u32::MAX),
+            UNCAPPED_VIEWS,
+        ));
+    }
+
+    #[test]
+    fn tier1_and_tier2_skip_wide_probe_when_options19_unavailable() {
+        assert!(!wide_view_heap_fits_caps(
+            Some(D3D12_RESOURCE_BINDING_TIER_1.0),
+            None,
+            UNCAPPED_VIEWS,
+        ));
+        assert!(!wide_view_heap_fits_caps(
+            Some(D3D12_RESOURCE_BINDING_TIER_2.0),
+            Some(0),
+            UNCAPPED_VIEWS,
+        ));
+    }
+
+    #[test]
+    fn tier3_without_options19_keeps_fallback_probe() {
+        assert!(wide_view_heap_fits_caps(
+            Some(D3D12_RESOURCE_BINDING_TIER_3.0),
+            None,
+            UNCAPPED_VIEWS,
+        ));
+        assert!(wide_view_heap_fits_caps(None, Some(0), UNCAPPED_VIEWS));
     }
 }
 

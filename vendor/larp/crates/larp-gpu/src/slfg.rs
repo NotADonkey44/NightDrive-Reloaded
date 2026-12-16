@@ -946,6 +946,58 @@ struct State {
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
+    /// When the last present was made.
+    last_present: Option<std::time::Instant>,
+    /// Presents in a row that [`State::watch`] counted as stalled.
+    stalled: u32,
+    /// Restarts since a generated frame was last shown.
+    restarts: u32,
+    /// The next [`switch`] turns frame generation off for one present.
+    restart: bool,
+}
+
+/// So many presents in a row without a generated frame, with the game in front
+/// and DLSS-G's status 0: the generator has stopped and is restarted.
+const STALLED_PRESENTS: u32 = 90;
+/// Restarts tried until a generated frame is shown again.
+const MOST_RESTARTS: u32 = 3;
+/// After a longer gap between presents the last frame's history is not used.
+const HISTORY_GAP: std::time::Duration = std::time::Duration::from_millis(100);
+
+impl State {
+    /// The last usable present's sizes, for a present made at `now`: none after
+    /// a gap, so that DLSS-G is told to start its history anew.
+    fn take_previous(&mut self, now: std::time::Instant) -> Option<[[u32; 2]; 3]> {
+        let last = self.last_present.replace(now);
+        let late = last.is_some_and(|last| now.saturating_duration_since(last) > HISTORY_GAP);
+        self.previous_sizes.take().filter(|_| !late)
+    }
+
+    /// One present at which DLSS-G said `status` and `shown` frames. `counts`:
+    /// the game is in front (DLSS-G generates nothing behind other windows) and
+    /// the count is DLSS-G's own. True when it asks for a restart.
+    fn watch(&mut self, status: u32, shown: u32, counts: bool) -> bool {
+        if shown > 1 {
+            self.restarts = 0;
+        }
+        if shown > 1 || status != 0 || !counts || !self.on {
+            self.stalled = 0;
+            return false;
+        }
+        self.stalled = self.stalled.saturating_add(1);
+        if self.stalled < STALLED_PRESENTS || self.restarts >= MOST_RESTARTS {
+            return false;
+        }
+        self.stalled = 0;
+        self.restarts += 1;
+        self.restart = true;
+        true
+    }
+}
+
+/// Streamline did what was asked: its warning that memory runs low is no failure.
+fn accepted(code: i32) -> bool {
+    code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -1024,7 +1076,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
-    let previous_sizes = state.previous_sizes.take();
+    let previous_sizes = state.take_previous(std::time::Instant::now());
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
         if wanted != 0 {
@@ -1136,7 +1188,13 @@ fn kept_limit(swapchain_buffers: u32) -> usize {
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let on = on && wanted != 0;
+    if wanted == 0 {
+        state.restarts = 0;
+    }
+    // A restart is this present with frame generation off and its resources
+    // released; the next one turns it on again.
+    let restart = std::mem::take(&mut state.restart) && state.on;
+    let on = on && wanted != 0 && !restart;
     if on && state.native_most == 0 {
         crate::mfg::try_unlock_loaded_providers();
         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
@@ -1147,7 +1205,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         crate::mfg::try_unlock_loaded_providers();
-        let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
+        let native_most = if accepted(code) { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
         state.native_most = native_most;
         state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
         tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
@@ -1167,7 +1225,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     let try_set = |enable: bool, gen_count: u32| -> i32 {
         let mut options = abi::DlssgOptions::new(if enable { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         options.num_frames_to_generate = gen_count.max(1);
-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        options.flags = if restart { 0 } else { abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF };
         options.num_back_buffers = buffers();
         options.color_width = size[0];
         options.color_height = size[1];
@@ -1178,8 +1236,9 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     let was_on = state.on;
     let code = try_set(on, generated);
     tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
-    if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+    if accepted(code) {
         if on && !was_on {
+            state.stalled = 0;
             crate::mfg::try_unlock_loaded_providers();
         }
         state.on = on;
@@ -1217,7 +1276,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
                 result = abi::result_name(code),
                 "Streamline: slDLSSGSetOptions stepped down generated frames"
             );
-            if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+            if accepted(code) {
                 state.on = true;
                 state.generated = fallback;
                 state.most = state.most.min(fallback);
@@ -1267,7 +1326,7 @@ pub(crate) fn after_present() {
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-    if code != 0 {
+    if !accepted(code) {
         apply_after_present_state(&FG_PER, None);
         return;
     }
@@ -1288,6 +1347,17 @@ pub(crate) fn after_present() {
         tracing::warn!(
             status = format_args!("{:#x}", state.status),
             "Streamline: DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
+        );
+    }
+    let shown = state.num_frames_actually_presented;
+    let counts = shown <= 1 && crate::mfg::optiscaler().is_none() && crate::overlay::perf::in_front();
+    if let Some(s) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        && s.watch(state.status, shown, counts)
+    {
+        tracing::warn!(
+            attempt = s.restarts,
+            most = MOST_RESTARTS,
+            "Streamline: no generated frame shown for {STALLED_PRESENTS} presents: DLSS Frame Generation is turned off for one present and on again"
         );
     }
 }
@@ -1635,6 +1705,93 @@ pub(super) mod tests {
         assert_eq!(quiet_step(quiet, 3), (0, false));
         assert_eq!(quiet_step(QUIET_PRESENTS - 1, 1), (QUIET_PRESENTS, true));
         assert_eq!(quiet_step(u32::MAX, 1), (u32::MAX, false));
+    }
+
+    #[test]
+    fn a_stall_asks_for_a_restart_only_in_front_and_three_times_at_most() {
+        let mut state = State { on: true, generated: 1, ..State::default() };
+        let asked = |state: &mut State, presents: u32, status, shown, counts| {
+            (0..presents).filter(|_| state.watch(status, shown, counts)).count()
+        };
+        // Behind other windows, with OptiScaler, or with a status of its own: no stall.
+        assert_eq!(asked(&mut state, STALLED_PRESENTS * 5, 0, 1, false), 0);
+        assert_eq!(asked(&mut state, STALLED_PRESENTS * 5, 2, 1, true), 0);
+        // The presents must follow one another.
+        assert_eq!(asked(&mut state, STALLED_PRESENTS - 1, 0, 1, true), 0);
+        assert_eq!(asked(&mut state, 1, 0, 1, false), 0);
+        assert_eq!(asked(&mut state, STALLED_PRESENTS - 1, 0, 1, true), 0);
+        assert!(!state.restart);
+        assert_eq!(asked(&mut state, 1, 0, 1, true), 1);
+        assert!(state.restart);
+        assert_eq!(asked(&mut state, STALLED_PRESENTS * 10, 0, 1, true), 2);
+        // A generated frame gives the three back.
+        assert_eq!(asked(&mut state, 1, 0, 2, false), 0);
+        assert_eq!(asked(&mut state, STALLED_PRESENTS * 10, 0, 1, true), 3);
+        state.on = false;
+        state.restarts = 0;
+        assert_eq!(asked(&mut state, STALLED_PRESENTS * 5, 0, 1, true), 0);
+    }
+
+    #[test]
+    fn a_restart_is_one_present_with_the_resources_released() {
+        use std::cell::{Cell, RefCell};
+        thread_local! {
+            static CALLS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+            static ANSWER: Cell<i32> = const { Cell::new(abi::RESULT_OK) };
+        }
+        unsafe extern "C" fn set(_: *const abi::ViewportHandle, options: *const abi::DlssgOptions) -> i32 {
+            // SAFETY: `switch` passes filled options.
+            let options = unsafe { &*options };
+            CALLS.with_borrow_mut(|calls| calls.push((options.mode, options.flags)));
+            ANSWER.get()
+        }
+        const KEEP: u32 = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        let functions = Functions { dlssg_set_options: Some(set), ..Functions::default() };
+        let present = |state: &mut State, tagged, wanted, answer| {
+            ANSWER.set(answer);
+            switch(&functions, state, tagged, wanted, [1920, 1080]);
+            CALLS.take()
+        };
+        let mut state = State { native_most: 1, most: 1, ..State::default() };
+        assert_eq!(present(&mut state, true, 1, abi::RESULT_OK), [(abi::DLSSG_ON, KEEP)]);
+
+        // Off at one present, on at the next, then nothing more to say.
+        state.restart = true;
+        assert_eq!(present(&mut state, true, 1, abi::RESULT_OK), [(abi::DLSSG_OFF, 0)]);
+        assert!(!state.on);
+        assert_eq!(present(&mut state, true, 1, abi::RESULT_OK), [(abi::DLSSG_ON, KEEP)]);
+        assert!(state.on);
+        assert!(present(&mut state, true, 1, abi::RESULT_OK).is_empty());
+
+        // Refused: said once, not at every present; the watch may ask again.
+        state.restart = true;
+        assert_eq!(present(&mut state, true, 1, -1), [(abi::DLSSG_OFF, 0)]);
+        assert!(state.on);
+        assert!(present(&mut state, true, 1, -1).is_empty());
+
+        // A frame without inputs releases them too, and no second off follows.
+        state.restart = true;
+        assert_eq!(present(&mut state, false, 1, abi::RESULT_OK), [(abi::DLSSG_OFF, 0)]);
+        assert!(present(&mut state, false, 1, abi::RESULT_OK).is_empty());
+        assert_eq!(present(&mut state, true, 1, abi::RESULT_OK), [(abi::DLSSG_ON, KEEP)]);
+
+        // Off by the setting keeps the resources and gives the restarts back.
+        state.restarts = MOST_RESTARTS;
+        assert_eq!(present(&mut state, false, 0, abi::RESULT_OK), [(abi::DLSSG_OFF, KEEP)]);
+        assert_eq!(state.restarts, 0);
+    }
+
+    #[test]
+    fn history_starts_anew_after_a_gap() {
+        let sizes = Some([[1280, 720], [960, 540], [1920, 1080]]);
+        let start = std::time::Instant::now();
+        let mut state = State { previous_sizes: sizes, ..State::default() };
+        assert_eq!(state.take_previous(start), sizes);
+        assert_eq!(state.take_previous(start), None, "taken");
+        state.previous_sizes = sizes;
+        assert_eq!(state.take_previous(start + HISTORY_GAP), sizes);
+        state.previous_sizes = sizes;
+        assert_eq!(state.take_previous(start + HISTORY_GAP * 3), None);
     }
 
     #[test]

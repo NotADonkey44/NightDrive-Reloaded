@@ -679,11 +679,32 @@ static HEAP: Mutex<Option<HeapRead>> = Mutex::new(None);
 /// The shader heap as `larp run` read it at the start; said in the log, as
 /// device-removed reports need it (the driver's 512 MiB default is a known
 /// cause of 0x887A0005, #2925).
-pub fn shader_heap_is(read: Option<HeapRead>) {
+///
+/// `own_exe` is larp's executable as it was started (before any host-name
+/// alias), which the device-removal report names in its command.
+pub fn shader_heap_is(read: Option<HeapRead>, own_exe: Option<&std::path::Path>) {
     if let Some(line) = heap_line(read.as_ref().map(|r| r.mb)) {
         println!("nvidia         {line}");
     }
+    // The device-removal report names a heap left at the driver's default.
+    if let Some(read) = &read {
+        larp_gpu::nvheap::shader_heap_is(read.mb, removal_target(&read.target, own_exe));
+    }
     *HEAP.lock().unwrap_or_else(|e| e.into_inner()) = read;
+}
+
+/// The target as the device-removal report keeps it, which offers the plain
+/// `nv-profile --mb` only where it raises the heap, and through `own_exe`:
+/// the command writes for the name of the executable that runs it, so a
+/// renamed copy has to be the one named (as [`nv_heap_command`] has it).
+fn removal_target(target: &HeapTarget, own_exe: Option<&std::path::Path>) -> larp_gpu::nvheap::Target {
+    match target {
+        HeapTarget::Ours => larp_gpu::nvheap::Target::Ours(
+            own_exe.map(|path| powershell_invocation(&path.display().to_string())),
+        ),
+        HeapTarget::Existing(name) => larp_gpu::nvheap::Target::Existing(name.clone()),
+        HeapTarget::ByPath => larp_gpu::nvheap::Target::ByPath,
+    }
 }
 
 /// The log's line for the heap read at the start (`None`: no NVIDIA driver,
@@ -1076,6 +1097,40 @@ mod tests {
         let mut empty = None;
         settle(&mut empty, 1, 1024, Some(1));
         assert_eq!(empty, None);
+    }
+
+    /// The device-removal report keeps whose profile the heap is in, so it
+    /// offers the plain command only for larp's own.
+    #[test]
+    fn the_removal_report_keeps_the_heap_target() {
+        use larp_gpu::nvheap::Target;
+        let larp = std::path::Path::new(r"D:\Games\Larp\bin\larp.exe");
+        assert_eq!(
+            removal_target(&HeapTarget::Ours, Some(larp)),
+            Target::Ours(Some(r"D:\Games\Larp\bin\larp.exe".to_owned()))
+        );
+        assert_eq!(removal_target(&HeapTarget::Ours, None), Target::Ours(None));
+        assert_eq!(
+            removal_target(&HeapTarget::Existing("Some Other Game".to_owned()), Some(larp)),
+            Target::Existing("Some Other Game".to_owned())
+        );
+        assert_eq!(removal_target(&HeapTarget::ByPath, Some(larp)), Target::ByPath);
+    }
+
+    /// A renamed copy is named by its own path, in the words the advisor's
+    /// command starts with, so the two cannot name different executables:
+    /// `larp.exe` asking would write `larp.exe`'s profile and leave the
+    /// copy's name out.
+    #[test]
+    fn the_removal_report_names_the_started_executable_as_the_advisor_does() {
+        use larp_gpu::nvheap::Target;
+        for exe in [r"D:\Games\Larp\bin\unlisted.exe", r"C:\My Games\O'Neil\unlisted.exe"] {
+            let Target::Ours(Some(run)) = removal_target(&HeapTarget::Ours, Some(std::path::Path::new(exe))) else {
+                panic!("{exe}: no command");
+            };
+            assert!(run.contains("unlisted.exe") && !run.contains("larp.exe"), "{run}");
+            assert_eq!(format!("{run} nv-profile --mb 1024"), nv_heap_command(exe, 1024, false));
+        }
     }
 
     /// The menu starts `larp nv-profile` only when its write reaches the

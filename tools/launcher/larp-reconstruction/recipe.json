@@ -1,10 +1,8 @@
 {
-  "upstream": "76a835b554bca90ba966f02ad364af48cf74eea1",
-  "upstream_tree": "4636e5989b9f801bccc1e1deb270ce9fdbce0852",
+  "upstream": "45e647c04d8e3b5189309cc3b8ce9d0af6e5355e",
+  "upstream_tree": "a0eef6149fd05ee6b613b5571e986e7228e4da42",
   "layers": [
-    {"patch": "01-pr6852.patch.txt", "tree": "5446fbb0a2fbe8d04c6189279005fc0c39af2c38"},
-    {"patch": "02-cumulative.patch.txt", "tree": "d4ae81e672c191a1db156bdff505c9ff14827658"},
-    {"patch": "03-pr5631.patch.txt", "tree": "9c056fb07a8818cfd9cbc82ed95c986c04f8a4db"},
-    {"patch": "04-early-play.patch.txt", "tree": "eb4f251cce047aa1f0e88b4cfb4512238d7cfc39"}
+    {"patch": "03-pr5631.patch.txt", "tree": "312853244e84f2330fa19c723e83754050de5c50"},
+    {"patch": "05-cumulative-45e647c.patch.txt", "tree": "8469d3a2bac9392a90a2f3f563726d62b0fe23c9"}
   ]
 }

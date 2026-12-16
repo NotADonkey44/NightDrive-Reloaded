@@ -83,16 +83,20 @@ fn poll_key() {
     }
     LAST.store(now, Ordering::Relaxed);
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    if in_front() {
+        // SAFETY: a plain query of the key's state.
+        key(unsafe { GetAsyncKeyState(0x78) } as u16 & 0x8000 != 0);
+    }
+}
+
+/// Whether the foreground window is one of ours.
+pub(crate) fn in_front() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     let mut pid = 0u32;
-    // SAFETY: plain queries of the foreground window and the key's state.
-    let ours = unsafe {
+    // SAFETY: plain queries of the foreground window.
+    unsafe {
         let window = GetForegroundWindow();
         !window.is_invalid() && GetWindowThreadProcessId(window, Some(&mut pid)) != 0 && pid == std::process::id()
-    };
-    if ours {
-        // SAFETY: as above.
-        key(unsafe { GetAsyncKeyState(0x78) } as u16 & 0x8000 != 0);
     }
 }
 

@@ -206,12 +206,14 @@ const HELD: Duration = Duration::from_millis(50);
 
 /// The last look at the system: the frame and the time of it, what it
 /// gave, and the bytes of the streamed textures' heaps then.
+#[derive(Clone, Copy, Default)]
 struct Look {
     frame: u64,
     at: Option<Instant>,
     figures: Option<Snapshot>,
     heaps: u64,
     placed_look: u64,
+    room_look: u64,
 }
 
 static LOOK: Mutex<Look> = Mutex::new(Look {
@@ -220,6 +222,7 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     figures: None,
     heaps: 0,
     placed_look: 0,
+    room_look: 0,
 });
 
 /// The card's room under the target at the last look, with the count of
@@ -237,12 +240,16 @@ const NO_FIGURES: u32 = u32::MAX;
 
 /// A look that gave `room` (`None`: no figures), published in `word` in one
 /// store with the next count of looks (wrapping at 32 bits; a count is only
-/// compared with another for change).
-fn publish_room(word: &AtomicU64, room: Option<u64>) {
+/// compared with another for change). Returns the count just published.
+fn publish_room(word: &AtomicU64, room: Option<u64>) -> u64 {
     let units = room.map_or(NO_FIGURES, |r| (r / ROOM_UNIT).min(u64::from(NO_FIGURES - 1)) as u32);
+    let mut count = 0;
+    // Release pairs with read_room's Acquire load of the count and room.
     let _ = word.fetch_update(std::sync::atomic::Ordering::Release, Relaxed, |w| {
-        Some(((w >> 32).wrapping_add(1) & 0xFFFF_FFFF) << 32 | u64::from(units))
+        count = (w >> 32).wrapping_add(1) & 0xFFFF_FFFF;
+        Some(count << 32 | u64::from(units))
     });
+    count
 }
 
 /// The count of looks and the room (`None`: no figures) in `word`, both of
@@ -269,39 +276,38 @@ pub(crate) fn set_room(room: Option<u64>) {
     publish_room(&ROOM_LOOK, room);
 }
 
-/// The frame's sample, heap bytes and placement generation at that look.
+/// The frame's look state (sample, heap bytes, and look generations).
 /// The system is asked at the first call of a frame
-/// (and after [`HELD`] where none begins). `None`: the system reports none,
-/// or no host is made yet (the frame line's telemetry asks too, and must
-/// not make one).
-fn look_state() -> (Option<Snapshot>, u64, u64) {
+/// (and after [`HELD`] where none begins). `figures` is `None` when the
+/// system reports none or no host is made yet (the frame line's telemetry
+/// asks too, and must not make one).
+fn look_state() -> Look {
     // Before the look is kept: a later caller with a host gets its own.
     let Some(host) = crate::host::host_if_initialized() else {
-        return (
-            None,
-            0,
-            (PLACED_SINCE.load_acquire() >> PLACED_UNITS_BITS) & PLACED_LOOK_MASK,
-        );
+        return Look {
+            placed_look: (PLACED_SINCE.load_acquire() >> PLACED_UNITS_BITS) & PLACED_LOOK_MASK,
+            ..Look::default()
+        };
     };
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps, l.placed_look);
+        return *l;
     }
     let asked = ASKED.load(Relaxed);
     l.figures = host.video_memory().map(|v| Snapshot::from_video_memory(v, asked, host.uma_classification()));
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    publish_room(&ROOM_LOOK, l.figures.map(|s| s.local.target().saturating_sub(s.local.used)));
+    l.room_look = publish_room(&ROOM_LOOK, l.figures.map(|s| s.local.target().saturating_sub(s.local.used)));
     l.placed_look = reset_placed_word(&PLACED_SINCE);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|s| s.local.used > s.local.target()) {
         add(LOOKS_OVER, 1);
     }
-    let (figures, heaps, placed_look) = (l.figures, l.heaps, l.placed_look);
+    let reading = *l;
     drop(l);
-    crate::texheap::keep_empty(spare_bytes(figures, crate::texheap::empty_bytes()));
-    (figures, heaps, placed_look)
+    crate::texheap::keep_empty(spare_bytes(reading.figures, crate::texheap::empty_bytes()));
+    reading
 }
 
 /// The most bytes of empty heaps the streamed textures' pools keep
@@ -348,7 +354,7 @@ fn effective_budget(system: u64, asked: u64) -> u64 {
 
 /// Both DXGI segments from the same look, if the system reported them.
 pub(crate) fn snapshot() -> Option<Snapshot> {
-    look_state().0
+    look_state().figures
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -358,8 +364,15 @@ pub(crate) fn figures() -> Option<Figures> {
 }
 
 fn figures_with_look() -> (Option<Snapshot>, u64) {
-    let (figures, _, placed_look) = look_state();
-    (figures, placed_look)
+    let l = look_state();
+    (l.figures, l.placed_look)
+}
+
+/// The figures and the count published by the same look in [`room`], even
+/// when the system stopped reporting a budget.
+pub(crate) fn figures_with_room_look() -> (Option<Figures>, u64) {
+    let l = look_state();
+    (l.figures.map(|s| s.local), l.room_look)
 }
 
 /// Last available sample for logging. Calling look here could refresh the
@@ -606,9 +619,10 @@ pub fn texture_drop_status() -> String {
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(snapshot), at_look, _) = look_state() else { return true };
+    let l = look_state();
+    let Some(snapshot) = l.figures else { return true };
     let f = snapshot.local;
-    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
+    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(l.heaps));
     f.used + grown + bytes <= f.target()
 }
 
@@ -1455,19 +1469,19 @@ mod tests {
     fn a_look_is_read_with_its_own_room() {
         let word = AtomicU64::new(NO_FIGURES as u64);
         assert_eq!(read_room(&word), (0, None));
-        publish_room(&word, Some(300 << 20));
+        assert_eq!(publish_room(&word, Some(300 << 20)), 1);
         assert_eq!(read_room(&word), (1, Some(300 << 20)));
         // Rounded down to the pager's 64 KiB, never up past what was seen.
         publish_room(&word, Some((1 << 20) + 1));
         assert_eq!(read_room(&word), (2, Some(1 << 20)));
-        publish_room(&word, None);
+        assert_eq!(publish_room(&word, None), 3);
         assert_eq!(read_room(&word), (3, None));
         // More room than the word holds: the most it holds, still a room.
         publish_room(&word, Some(u64::MAX));
         assert_eq!(read_room(&word), (4, Some(u64::from(NO_FIGURES - 1) * ROOM_UNIT)));
         // The count wraps at 32 bits.
         word.store((0xFFFF_FFFF << 32) | u64::from(NO_FIGURES), Relaxed);
-        publish_room(&word, Some(ROOM_UNIT));
+        assert_eq!(publish_room(&word, Some(ROOM_UNIT)), 0);
         assert_eq!(read_room(&word), (0, Some(ROOM_UNIT)));
     }
 

@@ -6,7 +6,7 @@ Night Drive forked directly from Marvisak’s original VIctory project. Its Wind
 
 ## Build the runtime
 
-The [vendored larp runtime](../vendor/larp) incorporates [upstream `76a835b5`](https://git.larpcity.xyz/larpcity/larp/src/commit/76a835b554bca90ba966f02ad364af48cf74eea1) along with Night Drive’s integration and [carried patches](../vendor/larp-upstream.md). The vendored tree is authoritative and already includes the integration; do not apply any patches to it. To independently reproduce that tree, fetch the recorded upstream commit into the Night Drive checkout, then run `python tools/launcher/larp-reconstruction/verify.py`. The verifier applies the recorded layers in a temporary Git index and checks that every resulting tree matches, including file modes. The old preparation patch is a historical reference, not a reconstruction input.
+The [vendored larp runtime](../vendor/larp) incorporates [upstream `45e647c0`](https://git.larpcity.xyz/larpcity/larp/src/commit/45e647c04d8e3b5189309cc3b8ce9d0af6e5355e) along with Night Drive’s integration and [carried patches](../vendor/larp-upstream.md). The vendored tree is authoritative and already includes the integration; do not apply any patches to it. To independently reproduce that tree, fetch the recorded upstream commit into the Night Drive checkout, then run `python tools/launcher/larp-reconstruction/verify.py`. The verifier applies the recorded layers in a temporary Git index and checks that every resulting tree matches, including file modes. The old preparation patch is a historical reference, not a reconstruction input.
 
 Follow larp’s Windows build requirements and use its Cargo workspace:
 

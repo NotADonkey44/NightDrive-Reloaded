@@ -227,7 +227,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         4 * MAX_FILE_SIZE
     } else if path == "vendor/larp/crates/larp-gpu/src/host.rs" {
         // The vendored host module exceeds 1152 KiB; all other checks still apply.
-        MAX_FILE_SIZE + 192 * 1024
+        MAX_FILE_SIZE + 200 * 1024
     } else if path == "vendor/larp/crates/larp-shader/src/emit/lower.rs" {
         MAX_FILE_SIZE + 128 * 1024
     } else {

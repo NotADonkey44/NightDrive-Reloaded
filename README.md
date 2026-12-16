@@ -123,7 +123,7 @@ These are Night Drive's own interface, captured from the launcher itself. No gam
 - [Community compatibility and rights notice](COMMUNITY-POLICY.md)
 - [Launcher guide](tools/launcher/README.md)
 - [Build and package Night Drive](docs/release-packaging.md)
-- [larp runtime settings](https://git.larpcity.xyz/larpcity/larp/src/commit/76a835b554bca90ba966f02ad364af48cf74eea1/docs/environment-variables.md)
+- [larp runtime settings](https://git.larpcity.xyz/larpcity/larp/src/commit/45e647c04d8e3b5189309cc3b8ce9d0af6e5355e/docs/environment-variables.md)
 - [Asset policy](docs/asset-policy.md)
 
 ## Credits
@@ -172,7 +172,6 @@ Night Drive carries the following `larp` patches separately from its upstream pi
 | [#5404](https://github.com/larpcity/larp/pull/5404) | [snakeed](https://github.com/snakeed) | Places the buffers a copy passes through in a reused 128 MiB heap instead of committing one per copy |
 | [#6472](https://github.com/larpcity/larp/pull/6472) | [mihalij](https://github.com/mihalij) | Shares exact packed-index decodes within a ray-tracing batch |
 | [#6086](https://github.com/larpcity/larp/pull/6086) | [RedactedMule](https://github.com/RedactedMule) | Gates residency priority on the local memory budget: on at 7 GiB and above, off below |
-| [#6852](https://github.com/larpcity/larp/pull/6852) | [ExzoTikStyle](https://github.com/ExzoTikStyle) | Scales the kept-mip ceiling with available system and graphics memory |
 | [#5631](https://git.larpcity.xyz/larpcity/larp/pulls/5631) | [vezlin1](https://github.com/vezlin1) | Prioritizes ray traversal speed when building static bottom-level acceleration structures |
 
 Upstream's mip worker pool replaces #3092's original worker; #3092's separate queue budget is still carried and is recorded in the [upstream ledger](vendor/larp-upstream.md).

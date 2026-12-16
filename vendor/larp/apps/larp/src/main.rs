@@ -443,7 +443,7 @@ fn main() -> Result<()> {
             let read = nvprofile::startup_heap(own);
             #[cfg(not(windows))]
             let read: Option<larp_hle::settings::HeapRead> = None;
-            larp_hle::settings::shader_heap_is(read.clone());
+            larp_hle::settings::shader_heap_is(read.clone(), own_exe.as_deref());
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
