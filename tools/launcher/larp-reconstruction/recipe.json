@@ -2,7 +2,17 @@
   "upstream": "45e647c04d8e3b5189309cc3b8ce9d0af6e5355e",
   "upstream_tree": "a0eef6149fd05ee6b613b5571e986e7228e4da42",
   "layers": [
-    {"patch": "03-pr5631.patch.txt", "tree": "312853244e84f2330fa19c723e83754050de5c50"},
-    {"patch": "05-cumulative-45e647c.patch.txt", "tree": "8469d3a2bac9392a90a2f3f563726d62b0fe23c9"}
+    {
+      "patch": "03-pr5631.patch.txt",
+      "tree": "312853244e84f2330fa19c723e83754050de5c50"
+    },
+    {
+      "patch": "05-cumulative-45e647c.patch.txt",
+      "tree": "8469d3a2bac9392a90a2f3f563726d62b0fe23c9"
+    },
+    {
+      "patch": "06-p25-memory.patch.txt",
+      "tree": "5b41c3768ced671d3306670393fe9edda6c5b33f"
+    }
   ]
 }
