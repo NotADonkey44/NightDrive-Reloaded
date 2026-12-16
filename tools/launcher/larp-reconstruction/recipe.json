@@ -13,6 +13,10 @@
     {
       "patch": "06-p25-memory.patch.txt",
       "tree": "5b41c3768ced671d3306670393fe9edda6c5b33f"
+    },
+    {
+      "patch": "07-async-residency.patch.txt",
+      "tree": "e5d1d84c0748747755cb4c4e55c9bb80a53bc723"
     }
   ]
 }

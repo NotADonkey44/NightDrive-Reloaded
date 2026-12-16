@@ -1,0 +1,472 @@
+diff --git a/crates/larp-gpu/src/async_residency.rs b/crates/larp-gpu/src/async_residency.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d1f69de58788acbb5350d1b61186e1f4a84156df
+--- /dev/null
++++ b/crates/larp-gpu/src/async_residency.rs
+@@ -0,0 +1,241 @@
++//! Experimental committed-texture paging, adapted from AMER's async_residency
++//! (itself adapted from iPixzl/larp a0267cf). Placed heaps are not involved.
++
++use std::sync::{Mutex, OnceLock};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
++use std::time::Instant;
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::core::{IUnknown, Interface};
++
++struct Pending {
++    // Canonical COM identity. The retained child resource keeps its device live.
++    device: usize,
++    resource: ID3D12Resource,
++    fence: ID3D12Fence,
++    waited: Vec<ID3D12CommandQueue>,
++}
++
++static PAGING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
++static PENDING: AtomicBool = AtomicBool::new(false);
++// Synchronous creates/us, enqueue successes/fallbacks, queue waits, CPU waits/us.
++static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
++
++fn lock() -> std::sync::MutexGuard<'static, Vec<Pending>> {
++    PAGING.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++pub(crate) fn eligible(flags: D3D12_RESOURCE_FLAGS, clear: bool) -> bool {
++    !clear && (flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
++        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
++        | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER)).0 == 0
++}
++
++fn enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        let requested = larp_core::switch::on("LARP_NIGHTDRIVE_ASYNC_TEXTURE_RESIDENCY");
++        let enabled = requested && !crate::host::on_wine();
++        tracing::info!(requested, enabled, "committed texture async residency");
++        enabled
++    })
++}
++
++/// On failure, discard the unpublished texture and retry resident creation.
++pub(crate) fn create(
++    device: &ID3D12Device,
++    candidate: bool,
++    mut make: impl FnMut(D3D12_HEAP_FLAGS) -> windows::core::Result<Option<ID3D12Resource>>,
++) -> windows::core::Result<Option<ID3D12Resource>> {
++    if !candidate {
++        return make(D3D12_HEAP_FLAG_NONE);
++    }
++    if enabled() {
++        let result = (|| {
++            let paging = device.cast::<ID3D12Device3>()?;
++            let identity = device.cast::<IUnknown>()?;
++            let texture = make(D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT)?
++                .ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?;
++            enqueue(device, &paging, identity.as_raw() as usize, &texture)?;
++            Ok::<_, windows::core::Error>(texture)
++        })();
++        match result {
++            Ok(texture) => return Ok(Some(texture)),
++            Err(error) => {
++                if COUNTS[3].fetch_add(1, Relaxed) == 0 {
++                    tracing::warn!(%error, "async residency unavailable for a texture; retrying synchronously (said once)");
++                }
++            }
++        }
++    }
++    let start = Instant::now();
++    let result = make(D3D12_HEAP_FLAG_NONE);
++    COUNTS[0].fetch_add(1, Relaxed);
++    record_time(1, start);
++    result
++}
++
++fn enqueue(
++    device: &ID3D12Device,
++    paging: &ID3D12Device3,
++    identity: usize,
++    texture: &ID3D12Resource,
++) -> windows::core::Result<()> {
++    let pageable = texture.cast::<ID3D12Pageable>()?;
++    // A fence per request: independent enqueues need not complete in order.
++    // SAFETY: live device, local fence, and an unpublished committed texture.
++    let fence = unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }?;
++    unsafe { paging.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &[Some(pageable)], &fence, 1) }?;
++    let mut pending = lock();
++    pending.push(Pending { device: identity, resource: texture.clone(), fence, waited: Vec::new() });
++    PENDING.store(true, Release);
++    COUNTS[2].fetch_add(1, Relaxed);
++    Ok(())
++}
++
++fn snapshot<T>(read: impl FnOnce(&[Pending]) -> T) -> T {
++    let mut done = Vec::new();
++    let result = {
++        let mut pending = lock();
++        let mut i = 0;
++        while i < pending.len() {
++            // SAFETY: live fence; device removal also completes the lifetime
++            // of queued GPU work (GetCompletedValue returns UINT64_MAX).
++            if unsafe { pending[i].fence.GetCompletedValue() } >= 1 {
++                done.push(pending.swap_remove(i));
++            } else {
++                i += 1;
++            }
++        }
++        PENDING.store(!pending.is_empty(), Release);
++        read(&pending)
++    };
++    drop(done); // COM destruction must not run under the paging lock.
++    result
++}
++
++/// New submissions wait on their own device's outstanding paging fences.
++/// Previously submitted lists that observe descriptor rewrites use `settle`.
++/// SAFETY: callers must meet the usual ExecuteCommandLists contract.
++pub(crate) unsafe fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
++    if PENDING.load(Acquire) {
++        let mut device: Option<ID3D12Device> = None;
++        // SAFETY: live queue and an output owned by this call.
++        let identity = unsafe { queue.GetDevice(&mut device) }.ok()
++            .and_then(|()| device?.cast::<IUnknown>().ok()).map(|d| d.as_raw() as usize);
++        let waits = snapshot(|pending| pending.iter()
++            .filter(|p| identity.is_none_or(|device| device == p.device) && !p.waited.contains(queue))
++            .map(|p| p.fence.clone()).collect::<Vec<_>>());
++        for fence in waits {
++            // On an unknown queue identity or refused wait, finish paging on
++            // the CPU rather than submitting an unsafe or cross-device wait.
++            if identity.is_some() && unsafe { queue.Wait(&fence, 1) }.is_ok() {
++                // Publish only once Wait is in the queue. Concurrent callers
++                // may enqueue a redundant wait but cannot skip a required one.
++                if let Some(entry) = lock().iter_mut().find(|p| p.fence == fence) {
++                    if !entry.waited.contains(queue) {
++                        entry.waited.push(queue.clone());
++                    }
++                }
++                COUNTS[4].fetch_add(1, Relaxed);
++            } else {
++                wait_cpu(&fence);
++            }
++        }
++    }
++    // SAFETY: the caller supplied closed lists of this queue's type.
++    unsafe { queue.ExecuteCommandLists(lists) };
++}
++
++pub(crate) fn settle(texture: &ID3D12Resource) {
++    if PENDING.load(Acquire) {
++        let fence = snapshot(|pending| pending.iter().find(|p| p.resource == *texture).map(|p| p.fence.clone()));
++        if let Some(fence) = fence {
++            wait_cpu(&fence);
++        }
++    }
++}
++
++fn wait_cpu(fence: &ID3D12Fence) {
++    let start = Instant::now();
++    // SAFETY: null event requests a synchronous wait on the live fence.
++    if let Err(error) = unsafe { fence.SetEventOnCompletion(1, Default::default()) } {
++        crate::host::fail(format_args!("committed texture residency fence wait failed ({error})"));
++    }
++    COUNTS[5].fetch_add(1, Relaxed);
++    record_time(6, start);
++}
++
++fn record_time(index: usize, start: Instant) {
++    COUNTS[index].fetch_add(start.elapsed().as_micros() as u64, Relaxed);
++}
++
++pub(crate) fn report() {
++    if PENDING.load(Acquire) {
++        snapshot(|_| ());
++    }
++    let [sync, sync_us, enqueued, fallback, queue_waits, cpu_waits, cpu_us] = COUNTS.each_ref().map(|v| v.swap(0, Relaxed));
++    if sync != 0 || enqueued != 0 || fallback != 0 || queue_waits != 0 || cpu_waits != 0 {
++        tracing::info!(sync, sync_us, enqueued, fallback, queue_waits, cpu_waits, cpu_us, "committed texture residency since last report");
++    }
++}
++
++#[test]
++fn writable_and_cross_adapter_textures_are_not_candidates() {
++    assert!(eligible(D3D12_RESOURCE_FLAG_NONE, false));
++    assert!(!eligible(D3D12_RESOURCE_FLAG_NONE, true));
++    for flag in [D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
++        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
++        D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER] {
++        assert!(!eligible(flag, false));
++    }
++}
++
++#[test]
++#[cfg(windows)]
++#[ignore = "requires a native D3D12 adapter with enqueue residency support"]
++fn native_enqueue_and_queue_ordering() {
++    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
++    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
++
++    // SAFETY: command objects share one device and remain live through completion.
++    unsafe {
++        let mut device = None::<ID3D12Device>;
++        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
++        let device = device.unwrap();
++        let paging = device.cast::<ID3D12Device3>().unwrap();
++        let identity = device.cast::<IUnknown>().unwrap().as_raw() as usize;
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++            Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1,
++            Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            ..Default::default()
++        };
++        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
++        let mut texture = None;
++        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, &desc,
++            D3D12_RESOURCE_STATE_COMMON, None, &mut texture).unwrap();
++        let texture: ID3D12Resource = texture.unwrap();
++        enqueue(&device, &paging, identity, &texture).unwrap();
++        settle(&texture);
++        assert!(snapshot(|p| p.iter().all(|e| e.resource != texture)));
++
++        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
++        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
++        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
++            &allocator, None::<&ID3D12PipelineState>).unwrap();
++        list.Close().unwrap();
++        let held: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
++        let done: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
++        lock().push(Pending { resource: texture, device: identity, fence: held.clone(), waited: Vec::new() });
++        PENDING.store(true, Release);
++        let before = COUNTS[4].load(Relaxed);
++        execute(&queue, &[Some(list.cast().unwrap())]);
++        queue.Signal(&done, 1).unwrap();
++        let observed_wait = COUNTS[4].load(Relaxed) == before + 1;
++        let blocked = done.GetCompletedValue() == 0;
++        held.Signal(1).unwrap();
++        wait_cpu(&done);
++        assert!(observed_wait && blocked, "the queue must wait before executing");
++        assert!(snapshot(|p| p.is_empty()));
++    }
++}
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index a98db855a9634bc6b5dcd74d811636e8dbdd925a..184203462675fa2093273c5f297b75bdaaf72f28 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -4718,6 +4718,7 @@ fn make_with(
+                     return None;
+                 }
+                 // SAFETY: a live texture and a slot of our heap.
++                crate::async_residency::settle(texture);
+                 unsafe {
+                     device.CreateShaderResourceView(
+                         texture,
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index c3c666b25749774a32c4fa7639ad15e6d285e7f0..34ee94e608e92ac4b5bb17d354ceec329fbc0986 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -10814,7 +10814,7 @@ impl Host {
+                 crate::cardzones::layer_close(&list);
+                 crate::submitzones::host(|| -> windows::core::Result<()> {
+                     list.Close()?;
+-                    let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
++                    let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| crate::async_residency::execute(q, &[Some(cmd)]));
+                     Ok(())
+                 })?;
+                 Ok(())
+@@ -10901,7 +10901,7 @@ impl Host {
+                 crate::cardzones::layer_close(&list);
+                 crate::submitzones::host(|| -> windows::core::Result<()> {
+                     list.Close()?;
+-                    let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
++                    let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| crate::async_residency::execute(q, &[Some(cmd)]));
+                     Ok(())
+                 })?;
+                 Ok(())
+@@ -11056,7 +11056,7 @@ impl Host {
+                 // Under the graphics queue's lock, as every submission there
+                 // (the pacer thread presents on it).
+                 self.with_queue(crate::queues::GRAPHICS, |q| {
+-                    q.ExecuteCommandLists(&[Some(cmd)])
++                    crate::async_residency::execute(q, &[Some(cmd)])
+                 });
+                 Ok(())
+             })
+@@ -11128,7 +11128,7 @@ impl Host {
+                             emit_run(&list, r_idx, &mut local);
+                         }
+                         list.Close()?;
+-                        self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
++                        crate::async_residency::execute(&self.copy_queue, &[Some(list.cast()?)]);
+                         Ok(())
+                     })
+                 };
+@@ -11155,7 +11155,7 @@ impl Host {
+                 crate::submitzones::host(|| -> windows::core::Result<()> {
+                     emit_run(&list, r_idx, &mut local);
+                     list.Close()?;
+-                    self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
++                    crate::async_residency::execute(&self.copy_queue, &[Some(list.cast()?)]);
+                     Ok(())
+                 })
+             };
+@@ -11398,7 +11398,7 @@ impl Host {
+                     crate::cardzones::layer_close(&list);
+                     crate::submitzones::host(|| -> windows::core::Result<()> {
+                         list.Close()?;
+-                        let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
++                        let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| crate::async_residency::execute(q, &[Some(cmd)]));
+                         Ok(())
+                     })?;
+                     Ok(())
+@@ -11608,7 +11608,7 @@ impl Host {
+                 crate::cardzones::layer_close(&list);
+                 crate::submitzones::host(|| -> windows::core::Result<()> {
+                     list.Close()?;
+-                    let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
++                    let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| crate::async_residency::execute(q, &[Some(cmd)]));
+                     Ok(())
+                 })?;
+                 Ok(())
+@@ -11708,7 +11708,7 @@ impl Host {
+                 crate::cardzones::layer_close(&list);
+                 crate::submitzones::host(|| -> windows::core::Result<()> {
+                     list.Close()?;
+-                    let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
++                    let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| crate::async_residency::execute(q, &[Some(cmd)]));
+                     Ok(())
+                 })?;
+                 Ok(())
+@@ -12080,7 +12080,7 @@ impl Host {
+                     crate::cardzones::layer_close(list);
+                     crate::submitzones::host(|| -> windows::core::Result<()> {
+                         list.Close()?;
+-                        let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
++                        let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| crate::async_residency::execute(q, &[Some(cmd)]));
+                         Ok(())
+                     })?;
+                     Ok(())
+@@ -12118,7 +12118,7 @@ impl Host {
+                     crate::cardzones::layer_close(list);
+                     crate::submitzones::host(|| -> windows::core::Result<()> {
+                         list.Close()?;
+-                        let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
++                        let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| crate::async_residency::execute(q, &[Some(cmd)]));
+                         Ok(())
+                     })?;
+                     Ok(())
+@@ -12371,7 +12371,7 @@ impl Host {
+                 }
+                 list.Close()?;
+                 self.with_queue(crate::queues::GRAPHICS, |graphics| -> windows::core::Result<()> {
+-                    graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
++                    crate::async_residency::execute(graphics, &[Some(list.cast::<ID3D12CommandList>()?)]);
+                     graphics.Signal(fence, sent)
+                 })?;
+                 self.card_sent(crate::queues::GRAPHICS);
+@@ -12521,7 +12521,7 @@ impl Host {
+                     crate::queues::WHY_SEND,
+                 );
+                 self.with_queue(crate::queues::GRAPHICS, |graphics| -> windows::core::Result<()> {
+-                    graphics.ExecuteCommandLists(&lists);
++                    crate::async_residency::execute(graphics, &lists);
+                     graphics.Signal(&fence, sent)
+                 })?;
+                 {
+@@ -12960,7 +12960,7 @@ impl Host {
+                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
+                     }
+                     list.Close()?;
+-                    let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
++                    let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| crate::async_residency::execute(q, &[Some(cmd)]));
+                     self.card_sent(crate::queues::GRAPHICS);
+                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
+                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
+@@ -13157,7 +13157,7 @@ impl Host {
+     fn execute_scoped(&self, queue: usize, lists: &[Option<ID3D12CommandList>], scopes: &scopes::Scopes, base: usize) {
+         scopes.execute(lists, base, |call| {
+             // SAFETY: closed lists and our queue.
+-            self.with_queue(queue, |q| unsafe { q.ExecuteCommandLists(call) });
++            self.with_queue(queue, |q| unsafe { crate::async_residency::execute(q, call) });
+         });
+     }
+ 
+@@ -13692,7 +13692,7 @@ impl Host {
+             let event = unsafe { CreateEventW(None, false, false, None) }?;
+             // SAFETY: closed list and live caller fence on this graphics queue.
+             let signal = self.with_queue(graphics, |queue| unsafe {
+-                queue.ExecuteCommandLists(&[Some(cmd)]);
++                crate::async_residency::execute(queue, &[Some(cmd)]);
+                 queue.Signal(fence, value)
+             });
+             let completion = crate::reflex::before_fence(signal, reflex, |()| {
+@@ -13730,7 +13730,7 @@ impl Host {
+         // SAFETY: closed list, caller fence and host fence are live. Our turn
+         // excludes Present and higher queue marks without holding a mutex.
+         let (caller, host) = unsafe {
+-            queue.ExecuteCommandLists(&[Some(cmd)]);
++            crate::async_residency::execute(queue, &[Some(cmd)]);
+             let caller = queue.Signal(fence, value);
+             let host = queue.Signal(&self.fences[graphics], mark)
+                 .or_else(|_| queue.Signal(&self.fences[graphics], mark));
+@@ -18991,6 +18991,7 @@ impl Meter {
+                 larp_core::runinfo::set("card memory", line.trim_start());
+                 tracing::info!("{line}");
+             }
++            crate::async_residency::report();
+             crate::reflex::line();
+             if let Some(line) = pipelines_line(crate::pipeline::since_report()) {
+                 tracing::info!("{line}");
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 10139b3a08984f83a81a3204656b471f102d5add..64f03f2b03f897751f916084d098758095c2b045 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -45,6 +45,7 @@ mod affinity;
+ pub use affinity::set_preload_cores;
+ mod allocators;
+ mod askwhy;
++mod async_residency;
+ mod texheap;
+ mod barriers;
+ mod byteviews;
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 1058c340962e74f54bf9dd35790997b79268453a..e86b65abf597b9a1182f8962fa3e3597c1758641 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -61,6 +61,7 @@ const STALE: &str = "another build's, replaced at the next save";
+ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_NIGHTDRIVE_EARLY_PLAY_QUEUE",
+     "LARP_NIGHTDRIVE_MIPS_READ_POOL",
++    "LARP_NIGHTDRIVE_ASYNC_TEXTURE_RESIDENCY",
+     "LARP_NIGHTDRIVE_MIPS_KEEP_REUSED",
+     "LARP_PRELOAD",
+     "LARP_NIGHTDRIVE_BACKGROUND_PREP",
+diff --git a/crates/larp-gpu/src/resource.rs b/crates/larp-gpu/src/resource.rs
+index 61b7d53f337d7b5eff3a7f9cc3ef2b4c812238e8..5fffe9fbdb104f03439352c106deb133d1ff77ef 100644
+--- a/crates/larp-gpu/src/resource.rs
++++ b/crates/larp-gpu/src/resource.rs
+@@ -2808,22 +2808,23 @@ fn host_texture(
+             }
+         }
+         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
++        let candidate = crate::async_residency::eligible(desc1.Flags, clear_value.is_some());
+         // SAFETY: a description of the host's layout, a clear value of the
+         // same (format, then color or depth and stencil), the formats as
+         // many as given; the out pointer is ours.
+-        let made = unsafe {
++        crate::async_residency::create(&host.device, candidate, |flags| unsafe {
++            let mut texture: Option<ID3D12Resource> = None;
+             device.CreateCommittedResource3(
+                 &heap,
+-                D3D12_HEAP_FLAG_NONE,
++                flags,
+                 &desc1,
+                 D3D12_BARRIER_LAYOUT(state as i32),
+                 clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                 None::<&ID3D12ProtectedResourceSession>,
+                 (!formats.is_empty()).then_some(formats.as_slice()),
+                 &mut texture,
+-            )
+-        };
+-        made.map(|()| texture)
++            ).map(|()| texture)
++        })
+     };
+     let mut made = make(&casts);
+     if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
