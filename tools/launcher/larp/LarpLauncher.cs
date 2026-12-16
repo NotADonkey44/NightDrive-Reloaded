@@ -79,6 +79,7 @@ internal sealed class LarpLauncher {
     const string PlayPipelineQueue="play-pipeline-queue";
     const string ListOnlySwitch="LARP_PREWARM_LIST_ONLY";
     const string EarlyPlaySwitch="LARP_NIGHTDRIVE_EARLY_PLAY_QUEUE";
+    const string AsyncResidencySwitch="LARP_NIGHTDRIVE_ASYNC_TEXTURE_RESIDENCY";
     string cacheFolder="",appliedCacheFolder="";
     TextBox cacheShown;
     TextBlock cacheUsage;
@@ -379,6 +380,7 @@ internal sealed class LarpLauncher {
         add("LARP_BYTE_VIEWS","Buffer views",new[]{"Runtime default|","Use element offsets|0"});
         add("LARP_TEXTURE_AT_CACHE","Cache texture address lookups",new[]{"Runtime default|","On|1","Off|0"});
         add("LARP_NIGHTDRIVE_MIPS_READ_POOL","Reuse streamed texture read buffers",new[]{"Runtime default|","On|1","Off|0"});
+        add(AsyncResidencySwitch,"Async texture residency (experimental)",new[]{"Off (default)|0","On|1"});
         add("LARP_NIGHTDRIVE_MIPS_KEEP_REUSED","Prefer keeping frequently reloaded textures",new[]{"Runtime default|","On|1","Off|0"});
         add("LARP_SKIP_BINK","Startup videos",new[]{"Play|0","Skip|1"});
         filter.TextChanged+=(s,e)=>{foreach(var row in entries)row.Value.Visibility=row.Key.IndexOf(filter.Text.Trim(),StringComparison.OrdinalIgnoreCase)>=0?Visibility.Visible:Visibility.Collapsed;};
@@ -816,7 +818,7 @@ internal sealed class LarpLauncher {
             Func<string,string> hash=path=>{using(var file=File.OpenRead(path))return Convert.ToBase64String(sha.ComputeHash(file));};
             return new XElement("prepared",new XAttribute("version",1),new XAttribute("runtime",Path.GetFileName(Path.GetDirectoryName(plan.FileName))),
                 new XElement("arguments",plan.Arguments),new XElement("catalog",hash(list)),new XElement("inputs",hash(Path.Combine(Path.GetDirectoryName(list),Catalog[1]))),
-                plan.EnvironmentVariables.Keys.Cast<string>().Where(k=>k.StartsWith("LARP_")&&k!="LARP_PRELOAD"&&k!="LARP_NIGHTDRIVE_PIPELINE_LIST"&&k!="LARP_NIGHTDRIVE_BACKGROUND_PREP"&&k!=EarlyPlaySwitch)
+                plan.EnvironmentVariables.Keys.Cast<string>().Where(k=>k.StartsWith("LARP_")&&k!="LARP_PRELOAD"&&k!="LARP_NIGHTDRIVE_PIPELINE_LIST"&&k!="LARP_NIGHTDRIVE_BACKGROUND_PREP"&&k!=EarlyPlaySwitch&&k!=AsyncResidencySwitch)
                     .OrderBy(k=>k,StringComparer.Ordinal).Select(k=>new XElement("setting",new XAttribute("key",k),Env.Of(plan, k))));
         }
     }
@@ -1210,6 +1212,10 @@ internal sealed class LarpLauncher {
             if(numericChoices.Count!=4||numericChoices.Keys.Any(k=>choices[k].IsEditable||Get(k)!=""||stock.Arguments.Contains(k)||Env.Of(stock, k)!=null))throw new Exception("Memory controls did not start at runtime defaults");
             Set("--stream-budget","3000");Set("--card-budget","8192");Set("LARP_DSTORAGE_WORKERS","64");Set("LARP_DSTORAGE_STAGING_MB","128");
             Set("LARP_TEXTURE_DETAIL","1");Set("LARP_BYTE_VIEWS","0");
+            if(Env.Of(Plan(false),AsyncResidencySwitch)!="0")throw new Exception("Async residency must default to off");
+            Set(AsyncResidencySwitch,"1");
+            if(Env.Of(Plan(false),AsyncResidencySwitch)!="1"||Env.Of(Plan(true),AsyncResidencySwitch)!="1")throw new Exception("Async residency did not reach the runtime");
+            Set(AsyncResidencySwitch,"0");
             var play=Plan(false);var warm=Plan(true);
             if(Env.Of(play,ListOnlySwitch)!="1"||Env.Of(warm,ListOnlySwitch)!="1"||Env.Of(play,EarlyPlaySwitch)!=null)throw new Exception("List-only default changed");
             if(Env.Of(play, "LARP_NIGHTDRIVE_BACKGROUND_PREP")!=null||Env.Of(warm, "LARP_NIGHTDRIVE_BACKGROUND_PREP")!="1"||Env.Of(Plan(true,true), "LARP_NIGHTDRIVE_BACKGROUND_PREP")!="1"||Env.Of(Plan(true,true,tmp), "LARP_NIGHTDRIVE_BACKGROUND_PREP")!="1")throw new Exception("Background preparation mode mismatch");

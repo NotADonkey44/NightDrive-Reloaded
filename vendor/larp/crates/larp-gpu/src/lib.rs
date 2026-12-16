@@ -45,6 +45,7 @@ mod affinity;
 pub use affinity::set_preload_cores;
 mod allocators;
 mod askwhy;
+mod async_residency;
 mod texheap;
 mod barriers;
 mod byteviews;

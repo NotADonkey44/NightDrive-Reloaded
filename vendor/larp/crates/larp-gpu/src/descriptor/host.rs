@@ -4718,6 +4718,7 @@ fn make_with(
                     return None;
                 }
                 // SAFETY: a live texture and a slot of our heap.
+                crate::async_residency::settle(texture);
                 unsafe {
                     device.CreateShaderResourceView(
                         texture,
