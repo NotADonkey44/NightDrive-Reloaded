@@ -148,7 +148,7 @@ internal sealed class LarpLauncher {
         Heading("Display & graphics");
         Choice("console","Console model","Series X|series-x","Series S|series-s");
         Choice("LARP_RESOLUTION","Output resolution","Title default|","4K|4k","1440p|1440p","1080p|1080p","936p|936p","720p|720p");
-        Choice("LARP_UPSCALER","Upscaler","Automatic|","DLSS|dlss","FSR|fsr","DittoSR|dittosr","Title upscaler|off");
+        Choice("LARP_UPSCALER","Upscaler","DittoSR|dittosr","Automatic|","DLSS|dlss","FSR|fsr","Title upscaler|off");
         Choice("LARP_UPSCALER_SCALE","Render scale","Quality|quality","Balanced|balanced","Performance|performance","Ultra performance|ultra performance","Ultra quality|ultra quality","Native|native");
         Choice("LARP_FRAME_RATE","Frame rate target","Title default|","30 FPS|30","40 FPS|40","60 FPS|60","120 FPS|120","Effectively uncapped (1,000 FPS target)|1000");
         Choice("LARP_PERF_OVERLAY","FPS display","Compact|mini","Detailed|medium","Off|off");
@@ -218,7 +218,7 @@ internal sealed class LarpLauncher {
         form.Children.Add(new TextBlock{Style=(Style)view.Resources["Hint"],Text="Prepare pipelines from a local recipe list. New scenes can still need graphics to be built the first time you visit."});
         Choice("LARP_PRELOAD_THREADS","Pipeline compiler threads","Automatic|","Low|low","Medium|medium","High|high","Maximum|max");
         Choice("pipeline-scope","Preparation scope","Known startup pipelines|known","Slow and known pipelines|slow","All recorded pipelines|all");
-        Choice(PlayPipelineQueue,"New pipelines during Play","Compile when first needed (default)|on-demand","Queue when created|early");
+        Choice(PlayPipelineQueue,"New pipelines during Play","Queue when created (default)|early","Compile when first needed|on-demand");
         form.Children.Add(new TextBlock{Style=(Style)view.Resources["Hint"],Text="Queue when created gives the compiler a head start after the initial world load. It may do more work while you play, but does not change startup or Prepare pipelines."});
         var actions=new WrapPanel();Button(actions,"Prepare pipelines",()=>Start(true));Button(actions,"Build shaders only",()=>Start(true,true));Button(actions,"Check queue size",InspectQueue);form.Children.Add(actions);
         Button(actions,"Export recipes…",()=>TransferRecipePack(false));
@@ -1193,7 +1193,11 @@ internal sealed class LarpLauncher {
             if(KeyBindings.Parse(KeyBindings.ToIni(0x05))!=0x05)throw new Exception("Mouse buttons do not round-trip");
             if(Env.Of(Plan(false), "LARP_CONTROLS_INI")!=Path.Combine(Session(),"controls.ini"))throw new Exception("Play does not use the edited bindings");
             Environment.SetEnvironmentVariable("VICTORY_WATER_LIGHT","1");Environment.SetEnvironmentVariable("LARP_PRELOAD","1");
-            Defaults(false); Set("LARP_UPSCALER","off");
+            foreach(bool balanced in new[]{false,true}) {
+                Defaults(balanced);
+                if(Get("LARP_UPSCALER")!="dittosr"||Env.Of(Plan(false),EarlyPlaySwitch)!="1"||Env.Of(Plan(true),EarlyPlaySwitch)!=null)throw new Exception("Preset pipeline or upscaler default mismatch");
+            }
+            Defaults(false); Set("LARP_UPSCALER","off");Set(PlayPipelineQueue,"on-demand");
             var stock=Plan(false);
             if(Env.Of(stock, "LARP_SKIP_BINK")!="0"||Env.Of(Plan(true), "LARP_SKIP_BINK")!="0")throw new Exception("Video playback must be on by default");
             ApplySettings(XElement.Parse("<profile><setting key='LARP_SKIP_BINK'>1</setting></profile>"));

@@ -38,6 +38,8 @@ Use **Save profile…** and **Load profile…** to keep multiple configurations.
 
 ## Graphics preparation
 
+All built-in presets default to **DittoSR** and **New pipelines during Play → Queue when created**. Existing saved choices are respected. Early queueing starts after the initial world load and does not expand the startup preparation list.
+
 In **Smoother play → Graphics files**, use **Build from game files** or **Build from extracted folder…** to populate larp’s shader cache without a pipeline catalog.
 
 For a local recipe catalog, choose a **Preparation scope**:
