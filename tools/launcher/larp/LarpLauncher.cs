@@ -279,8 +279,12 @@ internal sealed class LarpLauncher {
         ReportChange("\""+name+"\" applied",before);
     }
     Dictionary<string,string> Snapshot() {return choices.Keys.ToDictionary(k=>k,Get);}
+    Dictionary<string,string> ProfileSnapshot() {
+        var values=Snapshot();values[CacheKey]=cacheFolder;return values;
+    }
     void ReportChange(string what,Dictionary<string,string> before) {
         var changed=choices.Keys.Where(k=>before.TryGetValue(k,out var was)&&was!=Get(k)).ToList();
+        if(before.TryGetValue(CacheKey,out var cache)&&!String.Equals(cache,cacheFolder,StringComparison.OrdinalIgnoreCase))changed.Add(CacheKey);
         status.Text=changed.Count==0
             ?what+" — your settings already matched it"
             :what+" — "+changed.Count+(changed.Count==1?" setting changed: ":" settings changed: ")+Names(changed);
@@ -293,7 +297,7 @@ internal sealed class LarpLauncher {
             if(profile.Name=="larp-profile"||(profile.Name=="profile"&&profile.Element("console")!=null)) {
                 string label=Path.GetFileNameWithoutExtension(dialog.FileName);
                 if(!ConfirmDiscard("\""+label+"\""))return;
-                var before=Snapshot();
+                var before=ProfileSnapshot();
                 Defaults(false);
                 if(profile.Name=="larp-profile")ApplySettings(profile);else ApplyLegacy(profile);
                 SaveProfile();appliedSomething=true;MarkApplied();
@@ -1382,7 +1386,10 @@ internal sealed class LarpLauncher {
     }
     void TestPresetSelection(string tmp) {
         string cache=Path.Combine(tmp,"relocated-cache");
+        var before=ProfileSnapshot();
         ApplySettings(new XElement("larp-profile",new XElement("setting",new XAttribute("key",CacheKey),cache)));
+        ReportChange("Profile loaded",before);
+        if(!status.Text.Contains("1 setting changed: Cache folder"))throw new Exception("Profile load did not report a cache-only change");
         Defaults(false);
         SaveProfile();
         for(int i=0;i<CustomPreset;i++) {
