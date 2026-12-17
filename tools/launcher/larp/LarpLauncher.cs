@@ -398,6 +398,11 @@ internal sealed class LarpLauncher {
         add(AsyncResidencySwitch,"Async texture residency (experimental)",new[]{"Off|0","On|1"});
         add("LARP_NIGHTDRIVE_MIPS_KEEP_REUSED","Prefer keeping frequently reloaded textures",new[]{"Runtime default|","On|1","Off|0"});
         add("LARP_SKIP_BINK","Startup videos",new[]{"Play|0","Skip|1"});
+        // Measurement only: these make the runtime log where a frame's time
+        // goes, and both cost frame time themselves, so they stay off unless
+        // asked for. LARP_CARD_TIMES also needs no extra build.
+        add("LARP_DRAW_TIMES","Log per-draw CPU timings",new[]{"Off|","On|1"});
+        add("LARP_CARD_TIMES","Log GPU time by kind of work",new[]{"Off|","On|1"});
         filter.TextChanged+=(s,e)=>{foreach(var row in entries)row.Value.Visibility=row.Key.IndexOf(filter.Text.Trim(),StringComparison.OrdinalIgnoreCase)>=0?Visibility.Visible:Visibility.Collapsed;};
     }
     void TransferBindings(bool import) {

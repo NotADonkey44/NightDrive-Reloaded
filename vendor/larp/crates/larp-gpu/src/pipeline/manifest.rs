@@ -83,6 +83,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_LOG",
     "LARP_CARD_TIMES",
     "LARP_CARD_SPLIT",
+    // Host-only per-draw CPU timing (crate::draw::drawtime): counts time a
+    // draw took on the CPU, changes no shader translation or PSO description.
+    "LARP_DRAW_TIMES",
     // Only sizes the host's own indirect clamp and command sequence.
     "LARP_INDIRECT_PARTS",
     "LARP_TRACY_FINE",
