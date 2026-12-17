@@ -1960,6 +1960,13 @@ pub(crate) mod drawtime {
     static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
     thread_local! {
         static LOCAL: [Cell<u64>; N] = const { [const { Cell::new(0) }; N] };
+        /// How many counted draws this thread is inside (its `CALLS` spans).
+        /// Only while one is open do the inner buckets add anything: a
+        /// compute or mesh dispatch calls the same `prepare_for` and `bind`
+        /// as a draw but is not counted in `CALLS`, and its time would
+        /// otherwise land in the draw buckets — which is how `bind` came out
+        /// larger than its parent `preparing` in the first live run.
+        static DRAWING: Cell<u32> = const { Cell::new(0) };
     }
     /// A moment to measure ticks against, for ticks to microseconds.
     static BASE: std::sync::OnceLock<(std::time::Instant, u64)> = std::sync::OnceLock::new();
@@ -2013,9 +2020,32 @@ pub(crate) mod drawtime {
     /// dropped. `None` when the switch is off.
     pub(crate) struct Span(usize, usize, u64);
 
+    /// Whether a span of bucket `count` may be recorded now: a draw's own
+    /// `CALLS` span always, an inner bucket only inside one. A compute or
+    /// mesh dispatch reaches the same `prepare_for` and `bind` as a draw but
+    /// is not counted in `CALLS`, so its time must not land in the draw
+    /// buckets — it made `bind` come out larger than its parent `preparing`
+    /// in the first live run.
+    #[inline]
+    fn gated(count: usize) -> bool {
+        count == CALLS || DRAWING.with(|d| d.get()) != 0
+    }
+
+    impl Span {
+        /// A span of bucket `count`, its ticks taken now. Opens the gate for
+        /// a `CALLS` span and leaves it open until the `Span` drops.
+        #[inline]
+        fn open(count: usize, time: usize) -> Span {
+            if count == CALLS {
+                DRAWING.with(|d| d.set(d.get() + 1));
+            }
+            Span(count, time, ticks())
+        }
+    }
+
     #[inline]
     pub(crate) fn span(count: usize, time: usize) -> Option<Span> {
-        on().then(|| Span(count, time, ticks()))
+        (on() && gated(count)).then(|| Span::open(count, time))
     }
 
     impl Drop for Span {
@@ -2023,8 +2053,11 @@ pub(crate) mod drawtime {
         fn drop(&mut self) {
             add(self.0, 1);
             add(self.1, ticks().wrapping_sub(self.2));
-            if self.0 == CALLS && LOCAL.with(|l| l[CALLS].get()) >= FLUSH_AT {
-                flush();
+            if self.0 == CALLS {
+                DRAWING.with(|d| d.set(d.get().saturating_sub(1)));
+                if LOCAL.with(|l| l[CALLS].get()) >= FLUSH_AT {
+                    flush();
+                }
             }
         }
     }
@@ -2211,6 +2244,43 @@ pub(crate) mod drawtime {
             }
             assert!(LOCAL.with(|l| l[BIND_T].get()) >= before);
             assert_eq!(LOCAL.with(|l| l[CALLS].get()), counted);
+        }
+
+        /// A compute or mesh dispatch calls the same `prepare_for` and `bind`
+        /// as a draw, but only a draw's own `CALLS` span counts. An inner
+        /// bucket taken outside one must be refused, or its time lands in the
+        /// draw buckets and a part can come out larger than its whole (as
+        /// `bind` did against its parent `preparing` in the first live run).
+        #[test]
+        fn an_inner_bucket_counts_only_inside_a_draws_own_span() {
+            DRAWING.with(|d| d.set(0));
+            assert!(gated(CALLS), "a draw's own span always counts");
+            assert!(!gated(PREPARE_T), "preparing outside a draw's span");
+            assert!(!gated(BIND_T), "bind outside a draw's span");
+            assert!(!gated(TABLES_T), "tables outside a draw's span");
+            // Inside a draw: the same buckets are taken.
+            DRAWING.with(|d| d.set(1));
+            assert!(gated(PREPARE_T));
+            assert!(gated(BIND_T));
+            assert!(gated(TABLES_T));
+            DRAWING.with(|d| d.set(0));
+        }
+
+        #[test]
+        fn a_draws_span_opens_and_closes_the_gate() {
+            // A `CALLS` span opens the gate on creation and closes it when it
+            // drops, so an inner bucket is taken only while a draw's own span
+            // is alive. (`Span::open` is used rather than `span`, which also
+            // reads the switch; the open and close are what is checked.)
+            DRAWING.with(|d| d.set(0));
+            {
+                let _draw = Span::open(CALLS, CALL_T);
+                assert!(gated(BIND_T), "open inside the draw's span");
+                assert!(gated(TABLES_T), "and for every inner bucket");
+            }
+            assert!(!gated(BIND_T), "closed again once the draw's span drops");
+            assert!(!gated(PREPARE_T), "and for every inner bucket");
+            assert_eq!(DRAWING.with(|d| d.get()), 0, "the gate left closed");
         }
 
         #[test]
