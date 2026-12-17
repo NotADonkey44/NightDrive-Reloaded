@@ -262,6 +262,7 @@ fn quad_report(frames: f64) {
 pub(crate) fn window_report(frames: f64) {
     split_report(frames);
     quad_report(frames);
+    order_report(frames);
     let views = UPLOAD_VIEWS[0].swap(0, Ordering::Relaxed);
     let bytes = UPLOAD_VIEWS[1].swap(0, Ordering::Relaxed);
     if views > 0 {
@@ -441,6 +442,10 @@ pub(crate) struct State {
     /// ([`State::note_views`]).
     #[cfg(feature = "diagnostics")]
     views: Views,
+    /// Diagnostics: the last draw recorded ([`Order`]), for what a batching
+    /// pass could share ([`order_report`]).
+    #[cfg(feature = "diagnostics")]
+    order: Order,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Last observed `HostList::rests()` count (`crate::mesh_rest`).
@@ -2459,6 +2464,86 @@ pub(crate) fn input_report(frames: f64) {
         n(0),
         n(1)
     );
+}
+
+/// Of the draws recorded on a list, those that had the pipeline the draw
+/// before them on that list had, and of those the ones that had its targets
+/// too ([`Order`]): what a batching pass (merging draws of one pipeline state
+/// into a multi-draw or an indirect execution) could reach at most. Nothing
+/// else records this, and the per-draw cost is linear in the draws a frame
+/// issues, so it is the first number to read before any such pass.
+#[cfg(feature = "diagnostics")]
+static ORDER: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// The last draw noted on a list: the list, its host pipeline and its
+/// targets' key.
+#[cfg(any(test, feature = "diagnostics"))]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[derive(Clone, Copy, Default)]
+struct Order {
+    list: u64,
+    pipeline: usize,
+    targets: u64,
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+impl Order {
+    /// Notes a draw of `pipeline` into `targets` on `list`, answering what it
+    /// has in common with the draw before it on that list: 0 nothing (or no
+    /// draw before it there), 1 its pipeline, 2 its pipeline and its targets.
+    fn note(&mut self, list: u64, pipeline: usize, targets: u64) -> u8 {
+        let same_list = self.list == list;
+        let same_pipeline = same_list && self.pipeline == pipeline;
+        let same_targets = same_pipeline && self.targets == targets;
+        *self = Order { list, pipeline, targets };
+        if same_targets {
+            2
+        } else if same_pipeline {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+/// The diagnostics report's line of [`ORDER`].
+#[cfg(feature = "diagnostics")]
+fn order_report(frames: f64) {
+    let n = |k: usize| ORDER[k].swap(0, Ordering::Relaxed) as f64 / frames;
+    let (apart, pipeline, both) = (n(0), n(1), n(2));
+    let draws = apart + pipeline + both;
+    if draws <= 0.0 {
+        return;
+    }
+    tracing::debug!(
+        "draws in a row on a list per frame: {draws:.0} draws, {apart:.0} with another pipeline than the draw before \
+         them, {pipeline:.0} with its pipeline ({:.0}%) and other targets, {both:.0} with its pipeline and its \
+         targets too ({:.0}%)",
+        100.0 * pipeline / draws,
+        100.0 * both / draws,
+    );
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::Order;
+
+    #[test]
+    fn a_draw_shares_what_the_draw_before_it_on_its_list_had() {
+        let mut order = Order::default();
+        // No draw before it on the list.
+        assert_eq!(order.note(1, 0xAA, 0x10), 0);
+        // Same pipeline, same targets.
+        assert_eq!(order.note(1, 0xAA, 0x10), 2);
+        // Same pipeline, other targets.
+        assert_eq!(order.note(1, 0xAA, 0x20), 1);
+        // Another pipeline.
+        assert_eq!(order.note(1, 0xBB, 0x20), 0);
+        // Another list: nothing shared with the draw before it there.
+        assert_eq!(order.note(2, 0xBB, 0x20), 0);
+        assert_eq!(order.note(2, 0xBB, 0x20), 2);
+    }
 }
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
@@ -4583,6 +4668,17 @@ impl State {
         self.recycled_clean = false;
     }
 
+    /// Diagnostics: a draw was recorded into `list` with the host pipeline and
+    /// the targets the list now has; counts what it shares with the draw
+    /// before it on that list ([`order_report`]). The pipeline is the one the
+    /// host list was last given (`host_pipeline`), set by the bind that ran
+    /// for this draw; the targets are the set the title bound (`targets_key`).
+    #[cfg(feature = "diagnostics")]
+    fn note_order(&mut self, list: &HostList) {
+        let shared = self.order.note(list.id(), self.host_pipeline, self.targets_key);
+        ORDER[usize::from(shared)].fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Clears this state for `SPARE_STATES` reuse and marks it clean so an
     /// untouched [`Self::reset`] avoids a duplicate [`Self::clear`].
     pub(crate) fn clear_for_recycle(&mut self) {
@@ -4632,6 +4728,8 @@ impl State {
             quad_unused,
             #[cfg(feature = "diagnostics")]
             views,
+            #[cfg(feature = "diagnostics")]
+            order,
             host_pipeline,
             host_rests,
             host_roots,
@@ -4704,6 +4802,10 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         views.reuse();
+        #[cfg(feature = "diagnostics")]
+        {
+            *order = Order::default();
+        }
         *host_pipeline = 0;
         *host_rests = 0;
         *host_roots = [0; 2];
@@ -7638,6 +7740,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             list.draw_counts.drew();
+            #[cfg(feature = "diagnostics")]
+            self.note_order(list);
             self.gbuffer_drawn(list, x != 0);
             true
         } else {
@@ -9199,6 +9303,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             list.draw_counts.drew();
+            #[cfg(feature = "diagnostics")]
+            self.note_order(list);
             self.gbuffer_drawn(list, count != 0 && instances != 0);
         }
         self.queried(list, ran);
@@ -9489,6 +9595,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             list.draw_counts.drew();
+            #[cfg(feature = "diagnostics")]
+            self.note_order(list);
             self.gbuffer_drawn(list, indices != 0 && instances != 0);
         }
         self.queried(list, ran);
@@ -9760,6 +9868,8 @@ impl State {
             list.draw_counts.dispatched();
         } else {
             list.draw_counts.drew();
+            #[cfg(feature = "diagnostics")]
+            self.note_order(list);
             // How many records the card takes from a counter is not known
             // here, and may be none: the bind waits for a draw that is
             // certain.
