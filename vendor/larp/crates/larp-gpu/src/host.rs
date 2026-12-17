@@ -2819,9 +2819,13 @@ const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 /// waits for it may not go on growing in the card's memory.
 const REAPER_RELAY_BYTE_LIMIT: usize = 4 * REAPER_BYTE_BUDGET;
 const REAPER_ENTRY_BUDGET: usize = 4096;
-/// Objects [`bury_within`] released itself since the last [`reaper_line`], the
-/// reaper having no room for them.
+/// Objects [`bury_within`] and [`reap_now`] released themselves since the
+/// last [`reaper_line`], the reaper having no room for them.
 static REAPER_NO_ROOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The microseconds those releases took, since the last [`reaper_line`]:
+/// the cost the reaper's budget spares the releasing thread when it has
+/// room, and charges it when it has none.
+static REAPER_INLINE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const MIN_ENTRY_BYTES: usize = 4096;
 // Allow at most two 32-item descriptor bursts across queued and in-flight
 // work within the shared budget (a landing may queue more). Charging 1 MiB per
@@ -2882,10 +2886,11 @@ fn reaper_line() {
         return;
     }
     let now = reaper_stats();
+    let inline_ms = REAPER_INLINE_US.swap(0, Ordering::Relaxed) as f64 / 1000.0;
     tracing::info!(
-        "host objects let go: {objects} since the last line released by the thread that finished their submission, as \
-         the releasing thread had no room; waiting for that thread now: {} objects charged {} MB, the oldest for {} ms \
-         (at most {} objects, {} MB and {} ms so far)",
+        "host objects let go: {objects} since the last line released by the thread that had them, as the reaper had no \
+         room; those releases took {inline_ms:.1} ms on the releasing threads; waiting for the reaper now: {} objects \
+         charged {} MB, the oldest for {} ms (at most {} objects, {} MB and {} ms so far)",
         now.queued_entries,
         now.accounted_bytes >> 20,
         now.oldest_age_ms,
@@ -3195,8 +3200,9 @@ thread_local! {
     static REAPER_SPLIT_STAMPS: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
 }
 
-/// Drops `excess`, which the reaper had no room for, on this thread, and
-/// counts it ([`REAPER_NO_ROOM`]). Called with no lock held.
+/// Drops `excess`, which the reaper had no room for, on this thread, counts
+/// it ([`REAPER_NO_ROOM`]) and counts what the drops took ([`REAPER_INLINE_US`]).
+/// Called with no lock held.
 fn drop_excess(excess: &mut Vec<ReleaseEntry>) {
     if excess.is_empty() {
         return;
@@ -3204,7 +3210,12 @@ fn drop_excess(excess: &mut Vec<ReleaseEntry>) {
     let objects = excess.iter().map(|entry| entry.entries).sum::<usize>();
     REAPER_NO_ROOM.fetch_add(objects as u64, Ordering::Relaxed);
     let _zone = larp_tracy::zone_fine!("bury: releases without room in the reaper dropped here", "{objects} objects");
+    // The drops are COM releases and frees, on this thread, with the
+    // submission lock held when a submission made them: the time they cost
+    // is what a reaper with room would have spared it.
+    let started = std::time::Instant::now();
     excess.clear();
+    REAPER_INLINE_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 /// Hands `release_done` to the reaper behind `tx` as far as its charge stays
@@ -3322,6 +3333,7 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: Vec<T>) {
         return;
     }
     let Some(tx) = reaper_tx() else { return };
+    let total = object.len();
     let mut pending = REAPER_PENDING_TIMESTAMPS.lock().unwrap_or_else(|e| e.into_inner());
     let free_entries = REAPER_ENTRY_BUDGET.saturating_sub(REAPER_ENTRIES.load(Ordering::Acquire));
     let free_bytes = REAPER_BYTE_BUDGET.saturating_sub(REAPER_BYTES.load(Ordering::Acquire));
@@ -3330,23 +3342,61 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: Vec<T>) {
     let unit = if bytes == 0 { UNKNOWN_ENTRY_BYTES } else { MIN_ENTRY_BYTES };
     let entries = object.len().min(free_entries).min(free_bytes / unit);
     if entries == 0 || bytes > free_bytes {
+        // No room at all: the batch is released here, on the thread that had
+        // it, which may be the one preparing a submission (`Host::sweep`).
+        drop(pending);
+        let _inline = InlineRelease::new(total);
+        drop(object);
         return;
     }
     let (_, charged_bytes) = reaper_entry_charge(entries, bytes);
     // Move only the bounded prefix, never copy or shift a large excess tail.
-    let mut excess;
+    let mut excess: Option<std::vec::IntoIter<T>> = None;
     let prefix = if entries == object.len() {
         object
     } else {
-        excess = object.into_iter();
-        excess.by_ref().take(entries).collect()
+        let mut rest = object.into_iter();
+        let prefix: Vec<T> = rest.by_ref().take(entries).collect();
+        excess = Some(rest);
+        prefix
     };
     let entry = ReleaseEntry { at: 0, entries, bytes, object: Box::new(prefix.into_iter()) };
     let result =
         reaper_try_enqueue_locked(tx, &mut pending, vec![entry], entries, charged_bytes, REAPER_BYTE_BUDGET);
     drop(pending);
-    // Channel rejection and excess items must run destructors outside the lock.
+    // Channel rejection and excess items must run destructors outside the
+    // lock, on this thread: the reaper had no room for them.
+    let rejected = match &result {
+        EnqueueResult::Queued => 0,
+        EnqueueResult::OverBudget(items) | EnqueueResult::ChannelRejected(items) => {
+            items.iter().map(|entry| entry.entries).sum()
+        }
+    };
+    let inline = total - entries + rejected;
+    // Nothing inline (every item was queued): no clock read, no counter.
+    let _inline = (inline > 0).then(|| InlineRelease::new(inline));
     drop(result);
+    drop(excess);
+}
+
+/// Counts a batch the reaper had no room for, released on this thread, and
+/// what the release took ([`REAPER_NO_ROOM`], [`REAPER_INLINE_US`]). The
+/// drops it is declared before are the ones it spans.
+struct InlineRelease {
+    started: std::time::Instant,
+}
+
+impl InlineRelease {
+    fn new(objects: usize) -> Self {
+        REAPER_NO_ROOM.fetch_add(objects as u64, Ordering::Relaxed);
+        Self { started: std::time::Instant::now() }
+    }
+}
+
+impl Drop for InlineRelease {
+    fn drop(&mut self) {
+        REAPER_INLINE_US.fetch_add(self.started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -3540,11 +3590,169 @@ pub fn log_removal_context() {
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// The stages of a submission's preparing window ([`SUBMISSION_US[0]`]),
+/// timed in every build so that the frame-rate line's "ms preparing" can be
+/// broken down from a release log. The profiler's zones name the same
+/// stages ([`crate::submitzones`]), which exist only in a build with them.
+const PREP_STAGES: usize = 15;
+const PREP_STAGE_NAMES: [&str; PREP_STAGES] = [
+    "sweep",
+    "lock wait",
+    "plan",
+    "settle for flights",
+    "make waiting",
+    "one write-watch asking",
+    "steps",
+    "preludes",
+    "flushes",
+    "snapshots",
+    "pieces send",
+    "texture send",
+    "small send",
+    "card copies up",
+    "the flight's touch",
+];
+/// The stage of the flight's touch, which has no place of its own in
+/// [`crate::submitzones`]: it is the work between the card's copies and the
+/// end of the preparing window ([`Touch::of`], the other queue's waits).
+const PREP_STAGE_TOUCH: usize = 14;
+/// The sweep and the submission lock's wait, which `send_late` opens the
+/// window with (`Host::send_late`).
+const PREP_STAGE_SWEEP: usize = 0;
+const PREP_STAGE_LOCK: usize = 1;
+/// Microseconds of the preparing window spent in each [`PREP_STAGES`] stage
+/// since the last frame-rate line, with the relay waits that fell inside a
+/// stage taken out: the same arithmetic as [`SubmissionPrep::preparing_us`],
+/// per stage.
+static PREP_STAGE_US: [std::sync::atomic::AtomicU64; PREP_STAGES] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; PREP_STAGES];
+
 thread_local! {
     // Relay waits are charged to the GPU. Each preparation snapshots this
     // thread's total so waits between groups never count against either.
     static RELAY_WAIT_TIME: std::cell::Cell<std::time::Duration> =
         const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    // The submitting thread's current preparing stage: its index, when the
+    // stage began and this thread's relay-wait total then. `None` between
+    // preparations.
+    static STAGE_MARK: std::cell::Cell<Option<(usize, std::time::Instant, std::time::Duration)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The index of `place` in [`PREP_STAGE_NAMES`], for the places that are
+/// stages of the preparing window; `None` for the rest.
+fn prep_stage_index(place: crate::submitzones::Place) -> Option<usize> {
+    use crate::submitzones::Place as P;
+    Some(match place {
+        P::Sweep => 0,
+        P::Lock => 1,
+        P::Plan => 2,
+        P::Blocked => 3,
+        P::Begin => 4,
+        P::AskOnce => 5,
+        P::Steps => 6,
+        P::Preludes => 7,
+        P::Flush => 8,
+        P::Snapshots => 9,
+        P::PiecesSend => 10,
+        P::TextureSend => 11,
+        P::SmallSend => 12,
+        P::CardBefore => 13,
+        _ => return None,
+    })
+}
+
+/// The microseconds a stage that ran from `at` to `now` is charged, given
+/// this thread's relay-wait total when it began (`before`) and now
+/// (`waited`): the waits inside it are left out, as
+/// [`SubmissionPrep::preparing_us`] leaves out the waits inside a preparing
+/// window.
+fn prep_stage_us(
+    at: std::time::Instant,
+    now: std::time::Instant,
+    before: std::time::Duration,
+    waited: std::time::Duration,
+) -> u64 {
+    let inside = waited.saturating_sub(before);
+    now.saturating_duration_since(at).saturating_sub(inside).as_micros() as u64
+}
+
+/// Charges the preparing stage that is running to now, with the relay waits
+/// that fell inside it left out, and starts `next` (if any).
+fn prep_stage_charge(next: Option<usize>) {
+    let now = std::time::Instant::now();
+    let waited = RELAY_WAIT_TIME.get();
+    STAGE_MARK.with(|mark| match (mark.get(), next) {
+        (Some((index, at, before)), next) => {
+            PREP_STAGE_US[index].fetch_add(prep_stage_us(at, now, before, waited), Ordering::Relaxed);
+            mark.set(next.map(|index| (index, now, waited)));
+        }
+        (None, Some(index)) => mark.set(Some((index, now, waited))),
+        (None, None) => {}
+    });
+}
+
+/// The submitting thread enters the preparing stage `place`: marks the
+/// profiler's zone for it and charges the stage that has just ended. Places
+/// that are not stages of the preparing window end the one running.
+fn prep_stage(place: crate::submitzones::Place) {
+    crate::submitzones::to(place);
+    prep_stage_charge(prep_stage_index(place));
+}
+
+/// Preparing a submission begins: the next stage mark starts a new window.
+fn prep_stage_begin() {
+    STAGE_MARK.with(|mark| mark.set(None));
+}
+
+/// Preparing a submission ends: the stage that was running is counted.
+fn prep_stage_end() {
+    prep_stage_charge(None);
+}
+
+/// A preparing window on this thread. The window is ended where the
+/// submission takes its preparing figure; this closes it on any other way
+/// out, so a submission that returns early leaves no stage running into the
+/// next one.
+struct PrepWindow;
+
+impl PrepWindow {
+    fn open() -> Self {
+        prep_stage_begin();
+        Self
+    }
+}
+
+impl Drop for PrepWindow {
+    fn drop(&mut self) {
+        prep_stage_end();
+    }
+}
+
+/// For the frame-rate line: the preparing window's stages per frame, over
+/// the frames since the last line, where any of them took time. What the
+/// frame line's "ms preparing" is made of, in a build without the profiler's
+/// zones; relay waits are left out, as the frame line leaves them out.
+fn preparing_line(frames: f64) {
+    let frames = frames.max(1.0);
+    let all: Vec<f64> = PREP_STAGE_US
+        .iter()
+        .map(|us| us.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames)
+        .collect();
+    let total: f64 = all.iter().sum();
+    let stages: Vec<String> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, ms)| **ms >= 0.05)
+        .map(|(i, ms)| format!("{ms:.1} ms {}", PREP_STAGE_NAMES[i]))
+        .collect();
+    if stages.is_empty() {
+        return;
+    }
+    tracing::info!(
+        "  preparing a submission per frame: {total:.1} ms by stage, relay waits left out: {}",
+        stages.join(", ")
+    );
 }
 
 struct LockedSubmission<'a> {
@@ -3564,6 +3772,9 @@ struct SubmissionPrep {
 
 impl SubmissionPrep {
     fn new(called: std::time::Instant) -> Self {
+        // A preparing window opens on this thread: the stages before this
+        // one's first mark count to no stage.
+        prep_stage_begin();
         Self {
             called,
             waited_at_start: RELAY_WAIT_TIME.get(),
@@ -15541,14 +15752,17 @@ impl Host {
     /// Keep a split submission atomic. Frame generation may submit again,
     /// so report the total only once the submission lock has been released.
     fn send_late(&self, queue: usize, send: impl FnOnce(&mut LockedSubmission<'_>) -> usize) {
+        let _window = PrepWindow::open();
         let prep = SubmissionPrep::new(std::time::Instant::now());
         // Zones of their own, each ended before the next: the stages of the
         // submissions `send` makes are not inside them.
+        prep_stage_charge(Some(PREP_STAGE_SWEEP));
         {
             let _zone = crate::submitzones::enter(crate::submitzones::Place::Sweep);
             let _tracy = larp_tracy::zone_fine!("send_late: sweep");
             self.sweep(true);
         }
+        prep_stage_charge(Some(PREP_STAGE_LOCK));
         let mut submitted = {
             let _zone = crate::submitzones::enter(crate::submitzones::Place::Lock);
             let _tracy = larp_tracy::zone_fine!("send_late: the submission lock");
@@ -15999,10 +16213,11 @@ impl Host {
         reflex: Option<&mut crate::reflex::Presentation<'_>>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         let _zones = crate::submitzones::submission();
+        let _window = PrepWindow::open();
         let prep = SubmissionPrep::new(std::time::Instant::now());
-        crate::submitzones::to(crate::submitzones::Place::Sweep);
+        prep_stage(crate::submitzones::Place::Sweep);
         self.sweep(late);
-        crate::submitzones::to(crate::submitzones::Place::Lock);
+        prep_stage(crate::submitzones::Place::Lock);
         let mut submission = self.lock_submission(prep);
         if first_duplicate_run(runs).is_some() {
             debug_assert!(!late, "late callers split duplicate runs before Host::submit");
@@ -16071,7 +16286,7 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        crate::submitzones::to(crate::submitzones::Place::Plan);
+        prep_stage(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
         // Both slot remakes settle before taking a making stripe. The
@@ -16101,7 +16316,7 @@ impl Host {
         } else {
             PLANNED.with(|p| p.borrow_mut().clear());
         }
-        crate::submitzones::to(crate::submitzones::Place::Blocked);
+        prep_stage(crate::submitzones::Place::Blocked);
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if let Some(why) = late_blocked(runs) {
@@ -16117,7 +16332,7 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
-        crate::submitzones::to(crate::submitzones::Place::Begin);
+        prep_stage(crate::submitzones::Place::Begin);
         // Behind the waits for flights ahead of it, which are not this
         // frame's work. The first queue call emits the marker after its turn wait.
         let _start = SubmitStartPending::enter();
@@ -16192,7 +16407,7 @@ impl Host {
             static BATCH_POOL: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
         }
         let mut batch = BATCH_POOL.with(|b| std::mem::take(&mut *b.borrow_mut()));
-        crate::submitzones::to(crate::submitzones::Place::AskOnce);
+        prep_stage(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
         // (`crate::watch::ask_once`): per copy, the span of its refreshed
@@ -16285,7 +16500,7 @@ impl Host {
             if timed {
                 scopes.end();
             }
-            crate::submitzones::to(crate::submitzones::Place::Steps);
+            prep_stage(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
@@ -16311,7 +16526,7 @@ impl Host {
                 }
             }
             let had_deferred = list.run_deferred(&mut batch);
-            crate::submitzones::to(crate::submitzones::Place::Preludes);
+            prep_stage(crate::submitzones::Place::Preludes);
             let first = lists.len();
             firsts.push(first);
             let repeat = list.repeat();
@@ -16395,12 +16610,12 @@ impl Host {
         if !own && let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
             scopes.copyback(&mut lists, Some(behind.list), &behind.sources);
         }
-        crate::submitzones::to(crate::submitzones::Place::Flush);
+        prep_stage(crate::submitzones::Place::Flush);
         batch.flush();
         batch.refreshes.reuse();
         batch.index.reuse();
         BATCH_POOL.with(|b| *b.borrow_mut() = batch);
-        crate::submitzones::to(crate::submitzones::Place::Snapshots);
+        prep_stage(crate::submitzones::Place::Snapshots);
         crate::watch::ask_once_end();
         crate::vmcalls::set(crate::vmcalls::Phase::Snapshot);
         // The snapshots of the ranges shaders may write, left for now
@@ -16424,12 +16639,12 @@ impl Host {
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission (merged into `small_and_heap_send` when copy batching is ON).
         if !crate::perf_flags::opt_copy_batch() {
-            crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+            prep_stage(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
         }
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
-        crate::submitzones::to(crate::submitzones::Place::TextureSend);
+        prep_stage(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission, &mut pre);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
@@ -16466,7 +16681,7 @@ impl Host {
         crate::bufobj::check::sweep();
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
-        crate::submitzones::to(crate::submitzones::Place::SmallSend);
+        prep_stage(crate::submitzones::Place::SmallSend);
         if crate::perf_flags::opt_copy_batch() {
             self.small_and_heap_send(this_submission, queue, &mut pre);
         } else {
@@ -16488,7 +16703,7 @@ impl Host {
         // classes go out on the graphics queue ahead of this submission's
         // lists, while `Class::Geometry` goes onto `copy_queue`.
         crate::sparse::send(self);
-        crate::submitzones::to(crate::submitzones::Place::CardBefore);
+        prep_stage(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
@@ -16516,6 +16731,7 @@ impl Host {
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
         // submission lock: the next on `queue` is this submission's first.)
+        prep_stage_charge(Some(PREP_STAGE_TOUCH));
         let touch = if late {
             let from = submitted[queue];
             if own {
@@ -16554,6 +16770,10 @@ impl Host {
             None
         };
         let prepared = std::time::Instant::now();
+        // The preparing window ends here: the stage that was running is
+        // counted, and the stages before the next preparation's first mark
+        // count to none.
+        prep_stage_end();
         SUBMISSION_US[0].fetch_add(prep.preparing_us(prepared), Ordering::Relaxed);
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
@@ -21640,6 +21860,7 @@ impl Meter {
             self.intervals_line();
             presents_ahead_line();
             reaper_line();
+            preparing_line(line_frames);
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
@@ -21965,10 +22186,32 @@ mod headline_tests {
 
 #[cfg(test)]
 mod preparing_tests {
-    use super::{SubmissionPrep, count_wide_wall};
+    use super::{SubmissionPrep, count_wide_wall, prep_stage_us};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Barrier};
     use std::time::{Duration, Instant};
+
+    /// A stage's time leaves out the relay waits inside it, as the frame
+    /// line's "ms preparing" does: a 30 us stage with 8 us of relay wait
+    /// inside it is charged 22 us, and a stage with no wait inside is its
+    /// whole span.
+    #[test]
+    fn a_stage_is_charged_its_span_with_the_relay_waits_inside_left_out() {
+        let start = Instant::now();
+        let at = |us| start + Duration::from_micros(us);
+        // 0..30 with relay waits 2..10: 8 us of it waiting for flights.
+        assert_eq!(
+            prep_stage_us(at(0), at(30), Duration::from_micros(2), Duration::from_micros(10)),
+            22
+        );
+        // A stage with no relay wait inside it: the whole span.
+        assert_eq!(prep_stage_us(at(0), at(30), Duration::from_micros(5), Duration::from_micros(5)), 30);
+        // A wait that ends exactly where the stage began charges nothing away.
+        assert_eq!(prep_stage_us(at(10), at(10), Duration::from_micros(1), Duration::from_micros(9)), 0);
+        // A relay-wait total that appears to go backwards (another thread's
+        // earlier state) never makes a stage longer than its span.
+        assert_eq!(prep_stage_us(at(0), at(20), Duration::from_micros(9), Duration::from_micros(4)), 20);
+    }
 
     #[test]
     fn submit_prep_includes_sweep_lock_plan_and_early_sends() {
@@ -24632,6 +24875,46 @@ mod execute_own_retirement_tests {
         assert_eq!(stats.accounted_bytes, MIN_ENTRY_BYTES + 63 * UNKNOWN_ENTRY_BYTES);
         assert_eq!(burst.load(Ordering::SeqCst), 32);
         assert_eq!(fenced.load(Ordering::SeqCst), 32);
+        assert_eq!(reaper_stats().accounted_bytes, 0);
+    }
+
+    /// `reap_now`'s overflow is released on the thread that had the batch,
+    /// which for a staged-view sweep is the thread preparing a submission:
+    /// it is counted like `bury_within`'s (`REAPER_NO_ROOM`), so the frame
+    /// line names it. Before, only `drop_excess` counted, and `reap_now`
+    /// dropped its excess silently.
+    #[test]
+    fn reap_now_counts_the_objects_it_releases_itself() {
+        let _state = StateGuard::enter(510, 510);
+        wait_for_reaper_drained();
+        let no_room_before = REAPER_NO_ROOM.load(Ordering::SeqCst);
+
+        // Hold the reaper up with one unknown item, which takes its place in
+        // the budget: `UNKNOWN_ENTRY_BYTES` of the 64 MiB.
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        reap_now(0, vec![GateDrop {
+            entered: entered.clone(),
+            release: release.clone(),
+        }]);
+        entered.wait();
+
+        // Fill what is left with one sized batch that fits whole, then hand
+        // `reap_now` one more item: no room, so it is released here.
+        let room = REAPER_BYTE_BUDGET - UNKNOWN_ENTRY_BYTES;
+        let queued = Arc::new(AtomicUsize::new(0));
+        reap_now(room, vec![CountDrop(queued.clone())]);
+        let overflow = Arc::new(AtomicUsize::new(0));
+        reap_now(0, vec![CountDrop(overflow.clone())]);
+
+        let inline = overflow.load(Ordering::SeqCst);
+        let counted = REAPER_NO_ROOM.load(Ordering::SeqCst) - no_room_before;
+        release.wait();
+        wait_for_reaper_drained();
+
+        assert_eq!(inline, 1, "the batch the reaper had no room for is released on this thread");
+        assert_eq!(counted, 1, "and counted, so the frame line names it");
+        assert_eq!(queued.load(Ordering::SeqCst), 1, "the batch that fitted was handed over");
         assert_eq!(reaper_stats().accounted_bytes, 0);
     }
 
