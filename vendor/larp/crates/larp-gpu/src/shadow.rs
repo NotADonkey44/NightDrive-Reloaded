@@ -386,6 +386,60 @@ thread_local! {
     /// Reusable scratch buffer for `crate::watch::writes_into` so refreshes
     /// do not allocate/free a fresh `Vec<(usize, u64)>` on every range check.
     static WATCH_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Reusable 64 KiB buffer for [`Shadow::merge_under_writes`]: the page of
+    /// title memory it reads is the same size every time, and the call ran for
+    /// every copy with shader writes pending, several times a frame: a fresh
+    /// zeroed 64 KiB allocation per call was most of what it cost when there
+    /// was nothing to merge.
+    static TITLE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Reusable numbers of the pages [`Shadow::merge_under_writes`] looks at.
+    static STALE_SCRATCH: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A scratch buffer kept on this thread, taken out of its cell for one call
+/// and put back when the guard drops: so a call on the submitting thread
+/// allocates nothing after the first, and an early return (or an unwind)
+/// still gives the buffer back. A borrow of the same cell from within the
+/// call gets a buffer of its own, which is dropped rather than kept.
+struct Scratch<T: Default + 'static> {
+    value: Vec<T>,
+    cell: &'static std::thread::LocalKey<std::cell::RefCell<Vec<T>>>,
+}
+
+impl<T: Default + 'static> Scratch<T> {
+    fn take(cell: &'static std::thread::LocalKey<std::cell::RefCell<Vec<T>>>) -> Self {
+        let value = cell
+            .with(|c| c.try_borrow_mut().map(|mut kept| std::mem::take(&mut *kept)))
+            .unwrap_or_default();
+        Scratch { value, cell }
+    }
+}
+
+impl<T: Default + 'static> std::ops::Deref for Scratch<T> {
+    type Target = Vec<T>;
+
+    fn deref(&self) -> &Vec<T> {
+        &self.value
+    }
+}
+
+impl<T: Default + 'static> std::ops::DerefMut for Scratch<T> {
+    fn deref_mut(&mut self) -> &mut Vec<T> {
+        &mut self.value
+    }
+}
+
+impl<T: Default + 'static> Drop for Scratch<T> {
+    fn drop(&mut self) {
+        let value = std::mem::take(&mut self.value);
+        let _ = self.cell.try_with(|c| {
+            if let Ok(mut kept) = c.try_borrow_mut()
+                && kept.capacity() == 0
+            {
+                *kept = value;
+            }
+        });
+    }
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
@@ -2899,6 +2953,10 @@ pub(crate) fn memory_line() {
         numbered[4],
         numbered[5] >> 20,
     );
+    tracing::info!(
+        "  host copies alive by where shaders find them: {}",
+        census_text(copy_census())
+    );
 }
 
 /// Logs the allocation route and padded-size distribution of owned copies once a minute.
@@ -4027,7 +4085,16 @@ impl Shadow {
             return true;
         }
         let base = start / PAGE;
-        let mut title = vec![0u8; PAGE];
+        // Both kept on this thread and reused: the call runs for every copy
+        // with shader writes pending, several times a frame, and a fresh
+        // zeroed 64 KiB buffer each time was most of its cost when there was
+        // nothing to merge. `read_into` fills every byte it reports as read,
+        // so the buffer is only sized once.
+        let mut title = Scratch::take(&TITLE_SCRATCH);
+        let mut stale = Scratch::take(&STALE_SCRATCH);
+        if title.len() < PAGE {
+            title.resize(PAGE, 0);
+        }
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
@@ -4035,21 +4102,24 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of one run's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, stale)) = WATCH_SCRATCH.with(|cell| {
+            let asked = WATCH_SCRATCH.with(|cell| {
                 let mut written = cell.borrow_mut();
                 let now = crate::watch::writes_into(a, e, &mut written)?;
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                let stale: Vec<usize> = written
-                    .iter()
-                    .filter(|&&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-                    .map(|&(page, _)| page)
-                    .collect();
-                Some((now, stale))
-            }) else {
+                stale.clear();
+                stale.extend(
+                    written
+                        .iter()
+                        .filter(|&&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
+                        .map(|&(page, _)| page),
+                );
+                Some(now)
+            });
+            let Some(now) = asked else {
                 MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
                 return true;
             };
-            for page in stale {
+            for &page in stale.iter() {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
                 if lo >= hi {
                     continue;
@@ -4758,14 +4828,16 @@ impl Shadow {
     }
 }
 
-/// Diagnostics. Nothing here changes a copy or counts as a use of it.
-#[cfg(feature = "diagnostics")]
+/// Where shaders find a copy: "card" (a card side), "mapped" (the card's
+/// memory the CPU maps), "fed" (the graphics heap fed in the card's
+/// memory), "uploaded" (a buffer object's copy in the card's memory),
+/// "owned" (memory the GPU owns), "pieces" (a buffer of pieces), and "pcw"
+/// and "pcb" (a window, a title buffer's copy, in the PC's memory).
+///
+/// Every build has it: the memory line counts the copies alive by it
+/// ([`copy_census`]), which is how a run says what its thousands of copies
+/// are without a diagnostics build.
 impl Shadow {
-    /// Where shaders find the copy: "card" (a card side), "mapped" (the
-    /// card's memory the CPU maps), "fed" (the graphics heap fed in the
-    /// card's memory),
-    /// "pcw" and "pcb" (a window, a title buffer's copy, in the PC's
-    /// memory).
     pub(crate) fn placement(&self) -> &'static str {
         if self.pieces {
             "pieces"
@@ -4785,6 +4857,58 @@ impl Shadow {
             "pcb"
         }
     }
+}
+
+/// How many copies are alive by [`Shadow::placement`], and the bytes of
+/// title memory they copy, in a fixed order: the line the memory line logs
+/// says what a run's copies are (6,608 of them, 1,021 MB, in one run) and
+/// so which of them a change would have to reach.
+///
+/// Read-only, and takes the tables' locks one after the other; nothing here
+/// makes a copy or counts as a use of one. A copy registered under several
+/// keys of the windows table is counted once.
+pub(crate) fn copy_census() -> [(&'static str, u64, u64); 8] {
+    const NAMES: [&str; 8] = ["pcb", "pcw", "card", "mapped", "uploaded", "owned", "fed", "pieces"];
+    let mut counts = [(NAMES[0], 0u64, 0u64); 8];
+    for (i, name) in NAMES.iter().enumerate() {
+        counts[i].0 = name;
+    }
+    let add = |counts: &mut [(&'static str, u64, u64); 8], placement: &'static str, len: u64| {
+        if let Some(entry) = counts.iter_mut().find(|c| c.0 == placement) {
+            entry.1 += 1;
+            entry.2 += len;
+        }
+    };
+    for entry in buffers().values() {
+        if let Some(shadow) = &entry.shadow {
+            add(&mut counts, shadow.placement(), shadow.len);
+        }
+    }
+    {
+        let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        // Each copy once: a window may stand under several keys.
+        let mut seen = std::collections::HashSet::new();
+        for shadow in loose.values() {
+            if seen.insert(Arc::as_ptr(shadow) as usize) {
+                add(&mut counts, shadow.placement(), shadow.len);
+            }
+        }
+    }
+    counts
+}
+
+/// The memory line's account of [`copy_census`]: "pcb 3,120 (400 MB), ...",
+/// the placements that hold any copy, largest count first.
+fn census_text(counts: [(&'static str, u64, u64); 8]) -> String {
+    let mut rows: Vec<(&'static str, u64, u64)> = counts.into_iter().filter(|c| c.1 > 0).collect();
+    rows.sort_by_key(|c| std::cmp::Reverse(c.1));
+    if rows.is_empty() {
+        return "none".to_owned();
+    }
+    rows.iter()
+        .map(|(name, n, bytes)| format!("{name} {n} ({} MB)", bytes >> 20))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 struct Entry<S = Arc<Shadow>> {
@@ -6751,6 +6875,68 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// The scratch cell the test below borrows, as `TITLE_SCRATCH` is.
+        static TEST_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A scratch buffer taken for a call comes back to the thread's cell when
+    /// the guard drops, whether the call returned early or unwound, so that
+    /// the next call of the same kind allocates nothing: the buffer it took
+    /// is the one it gets, at the same address and with its room kept.
+    #[test]
+    fn a_thread_scratch_buffer_is_reused_after_a_return_or_an_unwind() {
+        let first = {
+            let mut scratch = Scratch::take(&TEST_SCRATCH);
+            scratch.resize(PAGE, 0);
+            scratch.as_ptr() as usize
+        };
+        // Back in the cell: the next call gets the same memory, at the same
+        // place, already at its size, and is made to allocate nothing.
+        let again = Scratch::take(&TEST_SCRATCH);
+        assert_eq!(again.as_ptr() as usize, first);
+        assert_eq!(again.len(), PAGE);
+        assert!(again.capacity() >= PAGE);
+        drop(again);
+        // A call within a call gets a buffer of its own and does not lose the
+        // outer one's memory.
+        {
+            let outer = Scratch::take(&TEST_SCRATCH);
+            assert_eq!(outer.as_ptr() as usize, first);
+            let inner = Scratch::take(&TEST_SCRATCH);
+            assert!(inner.is_empty(), "the outer call holds the cell's buffer");
+        }
+        // An unwind returns the buffer as a return does.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut scratch = Scratch::take(&TEST_SCRATCH);
+            scratch.resize(PAGE, 0);
+            panic!("as a step that fails would");
+        }));
+        assert!(unwound.is_err());
+        let after = Scratch::take(&TEST_SCRATCH);
+        assert_eq!(after.as_ptr() as usize, first, "unwinding lost the thread's buffer");
+        assert!(after.capacity() >= PAGE);
+    }
+
+    /// The census line names the placements that hold copies, largest count
+    /// first, with the bytes of title memory each copies.
+    #[test]
+    fn the_copy_census_line_names_the_placements_that_hold_copies() {
+        const MIB: u64 = 1 << 20;
+        let mut counts = [("pcb", 0u64, 0u64); 8];
+        for (i, name) in ["pcb", "pcw", "card", "mapped", "uploaded", "owned", "fed", "pieces"].into_iter().enumerate() {
+            counts[i].0 = name;
+        }
+        assert_eq!(census_text(counts), "none");
+        counts[0] = ("pcb", 3, 20 * MIB);
+        counts[1] = ("pcw", 1, 4 * MIB);
+        counts[3] = ("mapped", 2, 8 * MIB);
+        assert_eq!(
+            census_text(counts),
+            "pcb 3 (20 MB), mapped 2 (8 MB), pcw 1 (4 MB)"
+        );
+    }
 
     #[test]
     fn owned_sends_upload_memory_is_the_cards_only_under_wine() {
