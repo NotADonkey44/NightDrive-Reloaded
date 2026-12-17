@@ -671,6 +671,10 @@ fn put(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
 const AHEAD_MAX_WORKERS: usize = 4;
 /// Places held in the queue of the workers that make textures ahead.
 const AHEAD_PLACES: usize = 16384;
+/// Textures each of the pool's workers awake is left with before another is
+/// woken: a change queues a handful, which one worker that is still warm makes
+/// sooner than several woken for one each.
+const AHEAD_BACKLOG: usize = 16;
 
 /// Has the `larp-mips-ahead` worker pool make `hosted`'s texture before the
 /// drain that sends its copies needs it, so the submitting thread finds it
@@ -679,9 +683,10 @@ const AHEAD_PLACES: usize = 16384;
 /// (diagnostics builds count the missed queue slot), or no pool, the drain
 /// makes it as
 /// before. The hand-over itself pushes onto a shared queue: it shares the
-/// queue mutex with workers' pops and wakes a sleeping worker, so it is
-/// short, not free. It is sent as a `Weak`, so a texture let go before a
-/// worker reaches it is not made and lives no longer.
+/// queue mutex with workers' pops and wakes the pool's lead worker if that
+/// sleeps, or another past [`AHEAD_BACKLOG`], so it is short, not free. It is
+/// sent as a `Weak`, so a texture let go before a worker reaches it is not
+/// made and lives no longer.
 ///
 /// Lock order: called under the handles' lock and the queue's ([`OPS`]);
 /// the work queue mutex is leaf-only and used only for the hand-over. The
@@ -714,6 +719,10 @@ fn ahead(hosted: &Arc<Hosted>) {
 
 type AheadQueue = std::sync::Arc<crate::work_queue::WorkQueue<(Weak<Hosted>, u64)>>;
 
+fn ahead_pool_workers(logical_cpus: usize) -> usize {
+    crate::work_queue::pool_workers(logical_cpus, AHEAD_MAX_WORKERS)
+}
+
 /// The hand-over to the `larp-mips-ahead` worker pool ([`ahead`]), which the
 /// first call starts: `None` when it could not be started. [`with_mips`]
 /// calls it ahead of the handles' lock, so the start (once a run) is paid
@@ -722,14 +731,12 @@ type AheadQueue = std::sync::Arc<crate::work_queue::WorkQueue<(Weak<Hosted>, u64
 fn ahead_thread() -> Option<&'static AheadQueue> {
     static POOL: OnceLock<Option<AheadQueue>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let workers = crate::work_queue::pool_workers(
-            crate::work_queue::available_parallelism(),
-            AHEAD_MAX_WORKERS,
-        );
+        let workers = ahead_pool_workers(crate::work_queue::available_parallelism());
         crate::work_queue::spawn_pool(
             "larp-mips-ahead",
             workers,
             Some(AHEAD_PLACES),
+            AHEAD_BACKLOG,
             crate::host::frame_thread,
             |(hosted, bytes): (Weak<Hosted>, u64)| {
                 make_ahead_of(&hosted, Hosted::settled, Hosted::make_ahead);
@@ -3878,17 +3885,19 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         Got::Card(hosted, plan) => (hosted, plan),
     };
     let began = std::time::Instant::now();
-    let read = crate::host::host()
-        .zip(hosted.made())
-        .and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
+    let read = crate::host::host().zip(hosted.made()).and_then(|(host, texture)| {
+        host.read_now(texture, &plan.parts, plan.total, |bytes| {
+            // SAFETY: read_now waited for this plan's copies. Only the
+            // initialized row bytes of each footprint are read, never padding.
+            unsafe { tight(bytes.as_ptr().cast(), &plan.parts, plan.rows, plan.row_bytes) }
+        })
+    });
     add(WAIT_US, began.elapsed().as_micros() as u64);
     let Some(bytes) = read else {
         premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} could not be read back from the card"));
         return None;
     };
     add(IMAGES_CARD, 1);
-    // SAFETY: the read-back buffer's bytes hold each footprint.
-    let bytes = unsafe { tight(bytes.as_ptr(), &plan.parts, plan.rows, plan.row_bytes) };
     Some(plan.image(bytes))
 }
 
@@ -4105,9 +4114,11 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
     let mut out = Vec::with_capacity(parts.iter().map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes).sum());
     for (_, f) in parts {
         let pitch = f.Footprint.RowPitch as usize;
-        for row in 0..f.Footprint.Depth as usize * rows {
-            // SAFETY: the caller's.
-            let from = unsafe { std::slice::from_raw_parts(base.add(f.Offset as usize + row * pitch), row_bytes) };
+        let count = f.Footprint.Depth as usize * rows;
+        let (count, bytes) = if pitch == row_bytes && count != 0 { (1, count * row_bytes) } else { (count, row_bytes) };
+        for row in 0..count {
+            // SAFETY: the caller holds the footprint. With no row padding its rows are contiguous.
+            let from = unsafe { std::slice::from_raw_parts(base.add(f.Offset as usize + row * pitch), bytes) };
             out.extend_from_slice(from);
         }
     }
@@ -4173,6 +4184,57 @@ mod upload_row_tests {
 #[cfg(test)]
 mod upload_image_tests {
     use super::*;
+
+    #[test]
+    fn packed_rows_keep_depth_planes_and_skip_padding_between_rows() {
+        let footprint = |offset, pitch, depth| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: offset,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { RowPitch: pitch, Depth: depth, ..Default::default() },
+        };
+        let parts = [(2, footprint(1, 2, 2)), (6, footprint(10, 3, 1))];
+        let mapped = [0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 9, 10, 0, 11, 12];
+        // SAFETY: the two footprints occupy bytes 1..9 and 10..15 in mapped.
+        let image = unsafe { tight(mapped.as_ptr(), &parts, 2, 2) };
+        assert_eq!(image, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    }
+
+    /// `cargo test --release -p larp-gpu --lib bench_level_readback -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "D3D12 readback benchmark"]
+    fn bench_level_readback() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipping level readback without a supported D3D12 device");
+            return;
+        };
+        // RGBA8, one level. The first width needs padding in the readback buffer.
+        for (w, h) in [(253, 256), (1024, 1024), (1920, 1080)] {
+            let desc = [3, 0, 0, 0, w, 0, h, 1 | (1 << 16), 28, 1, 0, 0, 0, 0];
+            let shape = crate::texevents::handle_shape(&desc, 0).unwrap();
+            let layout = shape.layout();
+            let pixels: Vec<_> = (0..w * h * 4).map(|i| (i * 7 + i / 61) as u8).collect();
+            let mut tiled = vec![0; layout.size as usize];
+            layout.tile(&mut tiled, 0, 0, &pixels, w as usize * 4, pixels.len()).unwrap();
+            let handle = hand_out_loaded(&Loaded {
+                texture: 1,
+                desc,
+                memory: tiled.as_ptr() as usize,
+                size: layout.size,
+                row_prefix_len: 0,
+            });
+            field_names(handle, true);
+            let list = host.new_list().unwrap();
+            list.close();
+            host.execute(&[&list]);
+            assert!(with_mips(|m| record(m, handle).unwrap().loaded.as_ref().unwrap().sent));
+            assert!(level_image(handle, 0).unwrap().bytes.as_ref() == pixels);
+            let start = std::time::Instant::now();
+            for _ in 0..16 {
+                std::hint::black_box(level_image(handle, 0).unwrap());
+            }
+            println!("{w} x {h} RGBA8 readback in {:?} per image", start.elapsed() / 16);
+            field_names(handle, false);
+        }
+    }
 
     #[test]
     fn unsent_image_uses_upload_footprints_in_level_order() {
@@ -4588,5 +4650,12 @@ mod make_ahead_tests {
         drop(strong);
         assert_eq!(weak.strong_count(), 0);
         assert!(!make_ahead_of(&weak, |_| false, |_| panic!("a texture let go is never made")));
+    }
+
+    #[test]
+    fn ahead_pool_workers_caps_at_two_on_sixteen_or_fewer_cpus() {
+        for (cpus, want) in [(4, 1), (8, 2), (12, 2), (16, 2), (24, 4), (32, 4)] {
+            assert_eq!(super::ahead_pool_workers(cpus), want, "cpus={cpus}");
+        }
     }
 }

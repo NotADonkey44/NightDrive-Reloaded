@@ -130,9 +130,8 @@ const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 const OWN: u64 = LARGE / 2;
 /// The bytes of a large buffer that get their memory together: large enough
 /// that the pieces made and released each frame map and unmap few of them
-/// (a mapping is an operation on the graphics queue, which the copy queue
-/// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds.
+/// (geometry mappings run on the copy queue, behind active graphics/compute
+/// work on unmaps), small against what a buffer holds.
 const CHUNK: u64 = 4 << 20;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
@@ -325,18 +324,40 @@ enum Rest {
     Own(u32),
 }
 
-struct QueuedCopy {
-    copy: crate::host::CopyUp,
+/// A copy that waits for a submission, then the one handed out to it
+/// ([`take`]).
+pub(crate) struct QueuedCopy {
+    /// Copy parameters (destination resource, upload source, offset, length).
+    pub(crate) copy: crate::host::CopyUp,
+    /// The upload arena `copy.from` is; none for a buffer of its own.
     arena: Option<usize>,
+    /// Keeps the arena from reuse while the copy waits; gone once taken.
     pin: Option<crate::staging::Pin>,
 }
 
-/// A queued copy handed out at submission (`take`).
-pub(crate) struct TakenCopy {
-    /// Copy parameters (destination resource, upload source, offset, length).
-    pub(crate) copy: crate::host::CopyUp,
-    /// Whether `copy.from` is a dedicated upload buffer to retire after copy.
-    pub(crate) own_upload: bool,
+impl QueuedCopy {
+    /// The `len` bytes written into `cut` go to offset `at` of `to`.
+    fn new(cut: crate::staging::PinnedCut, to: ID3D12Resource, at: u64, len: u64) -> Self {
+        Self {
+            copy: crate::host::CopyUp {
+                class: crate::host::CopyClass::Pieces,
+                to,
+                from: cut.buffer,
+                offset: cut.offset,
+                at,
+                len,
+            },
+            arena: cut.arena,
+            pin: cut.pin,
+        }
+    }
+
+    /// Whether `copy.from` is an upload buffer of this copy alone, which
+    /// must outlive the submission that takes it. (An arena is kept by its
+    /// ring.)
+    pub(crate) fn own_upload(&self) -> bool {
+        self.arena.is_none()
+    }
 }
 
 /// Objects removed from `State` during [`State::settle`] to be dropped
@@ -366,6 +387,8 @@ struct State {
     copies: Vec<QueuedCopy>,
     /// Queued bytes plus reservations still being prepared outside `STATE`.
     bytes: u64,
+    /// The part of `bytes` that `copies` holds.
+    queued_bytes: u64,
     uploads: crate::staging::PinnedStaging,
     next_id: u64,
     large_made: u64,
@@ -386,11 +409,12 @@ impl Default for State {
             resting: VecDeque::new(),
             copies: Vec::new(),
             bytes: 0,
+            queued_bytes: 0,
             uploads: crate::staging::PinnedStaging::new(
                 UPLOAD,
                 OWN_UPLOAD,
                 16,
-                true,
+                false,
                 "the pieces' upload memory",
                 |_, _| {},
                 Some(&UPLOAD_STATS),
@@ -646,6 +670,30 @@ impl State {
         }
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
         dropped
+    }
+
+    /// `copy` waits for the next submission. Its bytes are in `bytes` already
+    /// ([`wait_for_room`]).
+    fn queue(&mut self, copy: QueuedCopy) {
+        self.queued_bytes += copy.copy.len;
+        self.copies.push(copy);
+    }
+
+    /// The copies that wait, for submission `number`: their arenas are marked
+    /// with it, once per run of copies from the same one, and their bytes
+    /// wait no more. Bytes reserved for copies not queued yet stay. The
+    /// copies' pins are still held: let go with [`unpin`] once `STATE` is.
+    fn take_copies(&mut self, number: u64) -> Vec<QueuedCopy> {
+        let copies = std::mem::take(&mut self.copies);
+        self.bytes -= std::mem::take(&mut self.queued_bytes);
+        let mut marked = None;
+        for copy in &copies {
+            if copy.arena != marked {
+                self.uploads.submitted(copy.arena, number);
+                marked = copy.arena;
+            }
+        }
+        copies
     }
 
     /// The first run of `n` free slots.
@@ -1069,18 +1117,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         return;
     };
     let (to, offset_in) = to;
-    s.copies.push(QueuedCopy {
-        copy: crate::host::CopyUp {
-            class: crate::host::CopyClass::Pieces,
-            to,
-            from: cut.buffer,
-            offset: cut.offset,
-            at: offset_in + at,
-            len: len as u64,
-        },
-        arena: cut.arena,
-        pin: cut.pin,
-    });
+    s.queue(QueuedCopy::new(cut, to, offset_in + at, len as u64));
     HAS_COPIES.store(true, Ordering::Release);
 }
 
@@ -1112,9 +1149,18 @@ fn release_room(mut g: std::sync::MutexGuard<'_, Option<State>>, len: u64) {
     }
 }
 
+/// Lets go of the pins of `copies`, whose arenas are marked with their
+/// submission ([`State::take_copies`]): an arena is then kept by that mark
+/// alone, however long the caller holds the copies.
+fn unpin(copies: &mut [QueuedCopy]) {
+    for copy in copies {
+        drop(copy.pin.take());
+    }
+}
+
 /// The copies waiting for the submission `number` (`Host::pieces_send`,
 /// ahead of its lists), with each upload arena marked submitted.
-pub(crate) fn take(number: u64) -> Vec<TakenCopy> {
+pub(crate) fn take(number: u64) -> Vec<QueuedCopy> {
     if !HAS_COPIES.load(Ordering::Acquire)
         && NEXT_REST.load(Ordering::Acquire) > crate::host::submissions().1
     {
@@ -1123,20 +1169,12 @@ pub(crate) fn take(number: u64) -> Vec<TakenCopy> {
     let mut g = state();
     let Some(s) = g.as_mut() else { return Vec::new() };
     let settled_drop = s.settle();
-    let queued = std::mem::take(&mut s.copies);
-    let mut copies = Vec::with_capacity(queued.len());
-    for q in queued {
-        // Record `sent_in` while holding `STATE` before dropping the pin.
-        s.uploads.submitted(q.arena, number);
-        s.bytes -= q.copy.len;
-        copies.push(TakenCopy {
-            copy: q.copy,
-            own_upload: q.arena.is_none(),
-        });
-        drop(q.pin);
-    }
+    let mut copies = s.take_copies(number);
     HAS_COPIES.store(false, Ordering::Release);
     drop(g);
+    // After the arenas were marked under `STATE`: whoever finds an arena
+    // without a pin, under that lock, finds the mark too.
+    unpin(&mut copies);
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
     }
@@ -1555,9 +1593,8 @@ mod at {
     pub(super) const OVER_BYTES: usize = 51;
     pub(super) const ENDED: usize = 52;
     pub(super) const ENDED_NO_PIECE: usize = 53;
-    pub(super) const COPY_WAITS: usize = 54;
-    pub(super) const RECTS_GONE: usize = 55;
-    pub(super) const COUNTS: usize = 56;
+    pub(super) const RECTS_GONE: usize = 54;
+    pub(super) const COUNTS: usize = 55;
 }
 use at::*;
 
@@ -1571,12 +1608,6 @@ fn add(i: usize, n: u64) {
     let _ = (i, n, &FRAME);
 }
 
-/// The copy queue was told to wait for tile mappings of the pieces'
-/// buffers before a submission's copies (`Host::copies_behind_tiles`).
-pub(crate) fn copies_waited() {
-    add(COPY_WAITS, 1);
-}
-
 /// The rectangle expansion found a piece's system copy gone at submission
 /// (`crate::draw`): its vertices were zeroed.
 pub(crate) fn rects_gone() {
@@ -1584,7 +1615,7 @@ pub(crate) fn rects_gone() {
 }
 
 /// The copies a submission sent up (`Host::pieces_send`).
-pub(crate) fn sent(copies: &[TakenCopy]) {
+pub(crate) fn sent(copies: &[QueuedCopy]) {
     add(UPLOADED, copies.len() as u64);
     add(UPLOADED_BYTES, copies.iter().map(|c| c.copy.len).sum());
 }
@@ -1815,7 +1846,7 @@ pub(crate) fn report(frames: f64) {
     tracing::debug!(
         "  pieces, the large buffers as reserved buffers with memory where pieces lie (tiled resources tier {}; from \
          tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks mapped); per frame: chunks mapped \
-         {:.2}, unmapped {:.2}, the copy queue told to wait for mappings {:.2}; since the start: pieces refused for \
+         {:.2}, unmapped {:.2}; since the start: pieces refused for \
          want of a chunk's memory {} (expected 0), large buffers made whole instead {}; the live pieces lie on {:.0} \
          MB in steps of 64 KiB, {:.0} of 256 KiB, {:.0} of 1 MiB, {:.0} of 4 MiB (own buffers with them)",
         n.tier,
@@ -1825,7 +1856,6 @@ pub(crate) fn report(frames: f64) {
         n.mapped,
         n.maps as f64 / frames,
         n.unmaps as f64 / frames,
-        per(COPY_WAITS),
         n.refused,
         n.whole,
         mib(on_steps[0]),
@@ -2294,8 +2324,213 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::c_void;
+    use std::sync::atomic::AtomicU32;
+
+    use windows::Win32::Foundation::E_NOINTERFACE;
+    use windows::core::{GUID, HRESULT, IUnknown_Vtbl, Interface};
+
     use super::test_support::{ADDRESS, PieceRange};
     use super::*;
+    use crate::staging::{PinnedCut, PinnedMade, PinnedStaging};
+
+    /// A resource for tests that only hold references to one and let them
+    /// go. Never freed, so a reference too few is no use after free.
+    #[repr(C)]
+    struct Inert {
+        calls: &'static IUnknown_Vtbl,
+        references: AtomicU32,
+    }
+
+    static INERT: IUnknown_Vtbl = IUnknown_Vtbl {
+        QueryInterface: no_interface,
+        AddRef: add_reference,
+        Release: release_reference,
+    };
+
+    unsafe extern "system" fn no_interface(_: *mut c_void, _: *const GUID, out: *mut *mut c_void) -> HRESULT {
+        // SAFETY: the caller's place for the answer.
+        unsafe { *out = std::ptr::null_mut() };
+        E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn add_reference(this: *mut c_void) -> u32 {
+        // SAFETY: called through `INERT`, so on an `Inert`, which is never freed.
+        let this = unsafe { &*this.cast::<Inert>() };
+        this.references.fetch_add(1, Relaxed) + 1
+    }
+
+    unsafe extern "system" fn release_reference(this: *mut c_void) -> u32 {
+        // SAFETY: as in `add_reference`.
+        let this = unsafe { &*this.cast::<Inert>() };
+        this.references.fetch_sub(1, Relaxed) - 1
+    }
+
+    fn resource() -> ID3D12Resource {
+        let inert: &'static Inert = Box::leak(Box::new(Inert { calls: &INERT, references: AtomicU32::new(1) }));
+        // SAFETY: an object whose first word is its table of calls, and whose
+        // one reference goes to the result. These tests only clone and drop
+        // it, which takes no call past `IUnknown`'s.
+        unsafe { ID3D12Resource::from_raw(std::ptr::from_ref(inert).cast_mut().cast()) }
+    }
+
+    /// The bytes of an arena of [`small_table`].
+    const SMALL: usize = 64;
+
+    /// A table whose upload arenas hold [`SMALL`] bytes.
+    fn small_table() -> State {
+        State {
+            uploads: PinnedStaging::new(SMALL as u64, SMALL as u64, 16, false, "test upload", |_, _| {}, None),
+            ..State::default()
+        }
+    }
+
+    /// `len` bytes of a new arena over `memory`.
+    fn cut_new(table: &mut State, memory: &mut [u8; SMALL], len: u64) -> PinnedCut {
+        let made = PinnedMade::test_arena(resource(), memory.as_mut_ptr());
+        let (cut, spare) = table.uploads.cut_with(len, made, 0).ok().unwrap();
+        assert!(spare.is_none(), "an arena in the table had room");
+        cut
+    }
+
+    /// `len` bytes of an arena of `table`, with submissions up to `finished`
+    /// finished: none where every arena is full and still in use.
+    fn cut(table: &mut State, len: u64, finished: u64) -> Option<PinnedCut> {
+        table.uploads.cut(len, finished).ok()
+    }
+
+    /// A copy of `len` bytes from an upload buffer of its own.
+    fn own_copy(len: u64) -> QueuedCopy {
+        let cut = PinnedCut { buffer: resource(), offset: 0, data: std::ptr::null_mut(), arena: None, pin: None };
+        QueuedCopy::new(cut, resource(), 0, len)
+    }
+
+    /// `copy` waits in `table`, its bytes reserved as `go_up` does.
+    fn reserve_and_queue(table: &mut State, copy: QueuedCopy) {
+        table.bytes += copy.copy.len;
+        table.queue(copy);
+    }
+
+    #[test]
+    fn upload_memory_is_the_pcs_on_every_host() {
+        let heap = State::default().uploads.heap();
+        assert!(!heap.card_mapped(false), "on Windows");
+        assert!(!heap.card_mapped(true), "under Wine");
+    }
+
+    #[test]
+    fn taken_copies_mark_each_arena_however_they_interleave() {
+        let mut table = small_table();
+        let (mut a, mut b) = ([0; SMALL], [0; SMALL]);
+        let a1 = cut_new(&mut table, &mut a, 32);
+        let a2 = cut(&mut table, 32, 0).unwrap();
+        let b1 = cut_new(&mut table, &mut b, 32);
+        let b2 = cut(&mut table, 32, 0).unwrap();
+        assert_eq!([&a1, &a2, &b1, &b2].map(|c| c.arena), [Some(0), Some(0), Some(1), Some(1)]);
+        for piece in [a1, b1] {
+            reserve_and_queue(&mut table, QueuedCopy::new(piece, resource(), 0, 32));
+        }
+        reserve_and_queue(&mut table, own_copy(8));
+        for piece in [b2, a2] {
+            reserve_and_queue(&mut table, QueuedCopy::new(piece, resource(), 0, 32));
+        }
+
+        let mut taken = table.take_copies(7);
+        unpin(&mut taken);
+        assert_eq!(
+            taken.iter().map(|c| (c.copy.len, c.own_upload())).collect::<Vec<_>>(),
+            [(32, false), (32, false), (8, true), (32, false), (32, false)],
+        );
+        assert!(cut(&mut table, 64, 6).is_none(), "submission 7 may still read both arenas");
+        let first = cut(&mut table, 64, 7).expect("an arena submission 7 is done with");
+        let second = cut(&mut table, 64, 7).expect("the other arena");
+        assert_eq!([first.arena, second.arena], [Some(0), Some(1)]);
+    }
+
+    #[test]
+    fn a_cut_not_queued_yet_keeps_its_arena_past_a_take() {
+        let mut table = small_table();
+        let mut memory = [0; SMALL];
+        let queued = cut_new(&mut table, &mut memory, 32);
+        let writing = cut(&mut table, 32, 0).unwrap();
+        reserve_and_queue(&mut table, QueuedCopy::new(queued, resource(), 0, 32));
+
+        let mut taken = table.take_copies(7);
+        unpin(&mut taken);
+        assert!(cut(&mut table, 64, 7).is_none(), "its thread still writes the cut");
+        drop(writing);
+        assert!(cut(&mut table, 64, 7).is_some(), "nothing is left in the arena");
+    }
+
+    #[test]
+    fn take_lets_go_of_every_pin_while_its_copies_are_held() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "take_lets_go_of_every_pin_while_its_copies_are_held",
+            &[],
+            || {
+                let _range = PieceRange::new();
+                let mut memory = [0; SMALL];
+                {
+                    let mut g = state();
+                    let table = g.insert(small_table());
+                    let pieces = [(cut_new(table, &mut memory, 16), 16), (cut(table, 48, 0).unwrap(), 48)];
+                    for (piece, len) in pieces {
+                        reserve_and_queue(table, QueuedCopy::new(piece, resource(), 0, len));
+                    }
+                    assert!(cut(table, 64, 7).is_none(), "the copies wait");
+                }
+                // Release pairs with take's Acquire load.
+                HAS_COPIES.store(true, Ordering::Release);
+
+                let taken = take(7);
+                assert_eq!(taken.len(), 2);
+                let mut g = state();
+                let table = g.as_mut().unwrap();
+                assert!(cut(table, 64, 6).is_none(), "submission 7 may still read the arena");
+                assert!(cut(table, 64, 7).is_some(), "a taken copy still holds its pin");
+                drop(g);
+                drop(taken);
+            },
+        );
+    }
+
+    #[test]
+    fn waiting_bytes_follow_reservations_cancels_queued_copies_and_takes() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "waiting_bytes_follow_reservations_cancels_queued_copies_and_takes",
+            &[],
+            || {
+                let _range = PieceRange::new();
+                let waiting = || state().as_ref().map(|s| (s.bytes, s.queued_bytes)).unwrap();
+                let queue = |len| state().as_mut().unwrap().queue(own_copy(len));
+                let taken = |number| {
+                    // Release pairs with take's Acquire load.
+                    HAS_COPIES.store(true, Ordering::Release);
+                    take(number).iter().map(|c| c.copy.len).collect::<Vec<_>>()
+                };
+                for len in [19, 11, 7] {
+                    wait_for_room(len);
+                }
+                assert_eq!(waiting(), (37, 0));
+                queue(19);
+                assert_eq!(waiting(), (37, 19));
+                release_room(state(), 11);
+                assert_eq!(waiting(), (26, 19));
+                queue(7);
+                wait_for_room(5);
+                assert_eq!(waiting(), (31, 26));
+                assert_eq!(taken(1), [19, 7]);
+                assert_eq!(waiting(), (5, 0), "one upload is still being prepared");
+                assert!(taken(2).is_empty());
+                assert_eq!(waiting(), (5, 0), "nothing was queued since");
+                queue(5);
+                assert_eq!(taken(3), [5]);
+                assert_eq!(waiting(), (0, 0));
+            },
+        );
+    }
 
     #[test]
     fn take_keeps_uploads_still_being_prepared() {

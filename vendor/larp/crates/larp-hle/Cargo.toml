@@ -58,6 +58,9 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+loom = "0.7"
+
 [features]
 # Debugging switches (scripted keys and the like).
 diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics"]

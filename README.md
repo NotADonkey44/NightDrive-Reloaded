@@ -123,7 +123,7 @@ These are Night Drive's own interface, captured from the launcher itself. No gam
 - [Community compatibility and rights notice](COMMUNITY-POLICY.md)
 - [Launcher guide](tools/launcher/README.md)
 - [Build and package Night Drive](docs/release-packaging.md)
-- [larp runtime settings](https://git.larpcity.xyz/larpcity/larp/src/commit/45e647c04d8e3b5189309cc3b8ce9d0af6e5355e/docs/environment-variables.md)
+- [larp runtime settings](https://git.larpcity.xyz/larpcity/larp/src/commit/aa41b84cf318b7228f52b4afb987dc0d8dfa71b8/docs/environment-variables.md)
 - [Asset policy](docs/asset-policy.md)
 
 ## Credits
@@ -154,7 +154,7 @@ Night Drive carries the following `larp` patches separately from its upstream pi
 | [#1209](https://github.com/larpcity/larp/pull/1209) | [vanya890](https://github.com/vanya890) | Avoids duplicate View keys in the descriptor index |
 | [#1555](https://github.com/larpcity/larp/pull/1555) | [eyyun](https://github.com/eyyun) | TLS cache for large-buffer shadows, a lock-free by_object counting filter and an O(1) full-buffer skip |
 | [#2165](https://github.com/larpcity/larp/pull/2165) | [vanya890](https://github.com/vanya890) | Removes a per-draw heap allocation on the rectangle path |
-| [#2252](https://github.com/larpcity/larp/pull/2252) | [Kisanae](https://github.com/Kisanae) | Indexes the recording watch set with 1 MiB spatial buckets: 15.7 ms to 2.07 ms per frame |
+
 | [#2420](https://github.com/larpcity/larp/pull/2420) | [BrandonCasa](https://github.com/BrandonCasa) | Backs the depth UAV allocation on first use, reclaiming 193 MiB |
 | [#2458](https://github.com/larpcity/larp/pull/2458) | [larping-clanker](https://github.com/larping-clanker) | Splits XMA audio decoding across two workers partitioned by slot index |
 | [#2774](https://github.com/larpcity/larp/pull/2774) | [Luislariosss](https://github.com/Luislariosss) | Makes upload heaps ahead of the scene, so a 128 MiB CreateHeap never lands mid-frame |

@@ -26,15 +26,58 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+pub(crate) mod actions;
+mod connection;
 mod drop_pause;
 mod haptics;
 mod taps;
+mod pool;
 mod takeover;
 mod playstation;
 mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
+
+/// # Safety
+/// `base` must be the mapped image identified by `hash`, before its threads start.
+pub unsafe fn install_actions(hash: &str, base: usize) -> Result<(), String> {
+    // SAFETY: startup supplies the mapped title image and its original hash.
+    unsafe { actions::install(hash, base)?; }
+    if mouse::direct_actions_active() {
+        // SAFETY: the direct-action installer accepted the identified image before title startup.
+        unsafe { connection::install(base)?; }
+    }
+    Ok(())
+}
+
+pub fn action_prompt_bindings() -> Vec<(u32, Vec<u32>)> { actions::prompt_bindings() }
+
+pub(crate) fn map_mouse_input(vk: Option<u8>, wheel: i32, norm: [f32; 2]) {
+    actions::map_mouse_input(vk, wheel, norm);
+}
+
+pub(crate) fn relative_look_counts(dx: f32, dy: f32) -> [f32; 2] {
+    if mouse::direct_actions_active() { actions::camera_motion(dx, dy) } else { [dx, dy] }
+}
+
+pub fn keyboard_prompts_active() -> bool {
+    mouse::direct_actions_active() && mouse::mnk_enabled()
+        && action_keyboard_prompt_device(last_input())
+}
+
+fn action_keyboard_prompt_device(last: Option<LastInput>) -> bool {
+    matches!(last, None | Some(LastInput::KeyboardMouse))
+}
+
+#[test]
+fn action_prompt_device_follows_last_input_without_timing_out() {
+    assert!(action_keyboard_prompt_device(None));
+    assert!(action_keyboard_prompt_device(Some(LastInput::KeyboardMouse)));
+    assert!(!action_keyboard_prompt_device(Some(LastInput::Pad)));
+    assert!(!action_keyboard_prompt_device(Some(LastInput::PlayStationPad)));
+    assert!(action_keyboard_prompt_device(Some(LastInput::KeyboardMouse)));
+}
 #[cfg(any(windows, test))]
 mod touchpad;
 
@@ -403,7 +446,7 @@ impl PadActivity {
     fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
         match mode {
             mouse::ControlsMode::Auto => !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
-            mouse::ControlsMode::Mnk => true,
+            mouse::ControlsMode::Mnk | mouse::ControlsMode::Direct => true,
             // Preserve the legacy keyboard stand-in in pad mode.
             mouse::ControlsMode::Pad => !ever_used,
         }
@@ -441,7 +484,7 @@ fn a_late_pad_sample_cannot_shorten_an_active_burst() {
 #[cfg(test)]
 #[test]
 fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_another_pad() {
-    use mouse::ControlsMode::{Auto, Mnk, Pad};
+    use mouse::ControlsMode::{Auto, Direct, Mnk, Pad};
     let activity = PadActivity::new();
     let pressed = PadState { buttons: A, ..Default::default() };
     assert!(!activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10));
@@ -449,6 +492,7 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     assert!(activity.observe(0, &pressed, 100));
     assert!(!activity.maps_keys(Auto, true, 101));
     assert!(activity.maps_keys(Mnk, true, 101));
+    assert!(activity.maps_keys(Direct, true, 101));
     // Polling a held, unchanged packet renews its priority.
     assert!(!activity.observe(0, &pressed, 290_100));
     activity.observe(1, &pressed, 300_000);
@@ -590,6 +634,85 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
         right_x: or(pad.right_x, keys.right_x),
         right_y: or(pad.right_y, keys.right_y),
     }
+}
+
+fn with_puzzle_keys(pad: PadState, keys: &PadState, puzzle: bool) -> PadState {
+    let mut result = with_keys(pad, keys);
+    if puzzle {
+        if pad.left_x.hypot(pad.left_y) > 0.25 { (result.left_x, result.left_y) = (pad.left_x, pad.left_y); }
+        if pad.right_x.hypot(pad.right_y) > 0.25 { (result.right_x, result.right_y) = (pad.right_x, pad.right_y); }
+    }
+    result
+}
+
+fn apply_puzzle_sticks(pad: &mut PadState, stick: PadState, mode: mouse::PuzzleMode) {
+    if mode != mouse::PuzzleMode::None {
+        pad.left_x = stick.left_x;
+        pad.left_y = stick.left_y;
+        pad.right_x = stick.right_x;
+        pad.right_y = stick.right_y;
+    }
+}
+
+#[test]
+fn puzzle_mouse_sticks_do_not_discard_physical_buttons_or_triggers() {
+    let physical = PadState { buttons: A, right_trigger: 0.7, ..PadState::default() };
+    let mut keys = PadState { left_x: 1.0, right_y: 1.0, ..PadState::default() };
+    let stick = PadState { left_x: -0.5, left_y: 0.25, right_x: 0.5, right_y: 0.25, ..PadState::default() };
+    apply_puzzle_sticks(&mut keys, stick, mouse::PuzzleMode::Both);
+    let output = with_keys(physical, &keys);
+    assert_eq!(output, PadState { buttons: A, right_trigger: 0.7, ..stick });
+    apply_puzzle_sticks(&mut keys, PadState::default(), mouse::PuzzleMode::None);
+    assert_eq!(keys, stick);
+    assert_eq!(with_keys(physical, &PadState::default()), physical);
+    let physical = PadState { right_x: -0.8, right_y: 0.4, ..physical };
+    let output = with_puzzle_keys(physical, &keys, true);
+    assert_eq!((output.right_x, output.right_y), (physical.right_x, physical.right_y));
+    assert_eq!((output.left_x, output.left_y), (stick.left_x, stick.left_y));
+    assert_eq!(with_puzzle_keys(physical, &keys, false), with_keys(physical, &keys));
+}
+
+#[test]
+fn mapped_right_trigger_preserves_other_controller_inputs() {
+    let physical = PadState {
+        buttons: A | LEFT_SHOULDER,
+        left_trigger: 0.7,
+        right_trigger: 0.3,
+        left_x: -0.4,
+        left_y: 0.5,
+        right_x: 0.6,
+        right_y: -0.2,
+    };
+    let mapped = PadState { right_trigger: 1.0, ..PadState::default() };
+    let combined = with_keys(physical, &mapped);
+    assert_eq!(combined, PadState { right_trigger: 1.0, ..physical });
+    assert_eq!(with_keys(physical, &PadState::default()), physical);
+}
+
+#[test]
+fn mapped_controls_leave_unrelated_pad_inputs_and_release_back_to_physical_values() {
+    let physical = PadState {
+        buttons: A | B,
+        left_trigger: 0.4,
+        right_trigger: 0.6,
+        left_x: -0.5,
+        left_y: 0.7,
+        right_x: 0.2,
+        right_y: -0.3,
+    };
+    let mapped = PadState {
+        buttons: X,
+        right_trigger: 1.0,
+        left_x: 1.0,
+        ..PadState::default()
+    };
+    assert_eq!(with_keys(physical, &mapped), PadState {
+        buttons: A | B | X,
+        right_trigger: 1.0,
+        left_x: 1.0,
+        ..physical
+    });
+    assert_eq!(with_keys(physical, &PadState::default()), physical);
 }
 
 /// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
@@ -1036,11 +1159,133 @@ struct Slot {
     history: VecDeque<Ref>,
 }
 
+struct FishingReel {
+    started: u64,
+    until: u64,
+    direction: f32,
+    center: f32,
+    last_wheel: Option<u64>,
+    streak: u8,
+    rapid_started: Option<u64>,
+    rapid_angle: f32,
+    rapid_direction: f32,
+}
+
+impl Default for FishingReel {
+    fn default() -> Self {
+        Self { started: 0, until: 0, direction: 1.0, center: -3.0 * std::f32::consts::FRAC_PI_4, last_wheel: None, streak: 0, rapid_started: None, rapid_angle: 0.0, rapid_direction: 1.0 }
+    }
+}
+
+impl FishingReel {
+    fn sway_angle(&self, now: u64) -> f32 {
+        let phase = (now.saturating_sub(self.started) % 470_000) as f32 / 470_000.0;
+        self.center + self.direction * 0.35 * (phase * std::f32::consts::TAU).sin()
+    }
+
+    fn update(&mut self, active: bool, wheel: i32, now: u64) -> Option<(f32, f32)> {
+        if !active { *self = Self::default(); return None; }
+        if self.rapid_started.is_some_and(|start| now.saturating_sub(start) >= 300_000) {
+            self.center = self.rapid_angle + self.rapid_direction * std::f32::consts::TAU;
+            self.started = now;
+            self.rapid_started = None;
+        }
+        if wheel != 0 {
+            if now >= self.until { *self = Self::default(); self.started = now; }
+            let direction = if wheel < 0 { 1.0 } else { -1.0 };
+            if self.direction != direction || self.last_wheel.is_none_or(|last| now.saturating_sub(last) > 600_000) { self.streak = 0; }
+            self.direction = direction;
+            self.last_wheel = Some(now);
+            self.until = now.saturating_add(2_000_000);
+            if self.rapid_started.is_none() {
+                let notches = ((wheel.unsigned_abs().saturating_add(119) / 120).max(1)).min(3) as u8;
+                self.streak = self.streak.saturating_add(notches);
+                if self.streak >= 3 {
+                    self.rapid_angle = self.sway_angle(now);
+                    self.rapid_direction = direction;
+                    self.rapid_started = Some(now);
+                    self.streak = 0;
+                }
+            }
+        }
+        if now >= self.until { return None; }
+        let angle = if let Some(start) = self.rapid_started {
+            self.rapid_angle + self.rapid_direction * std::f32::consts::TAU * (now.saturating_sub(start) as f32 / 300_000.0)
+        } else { self.sway_angle(now) };
+        let (y, x) = angle.sin_cos();
+        Some((x, y))
+    }
+}
+
+#[cfg(test)]
+mod fishing_reel_tests {
+    use super::FishingReel;
+
+    #[test]
+    fn streak_resets_only_after_six_hundred_milliseconds() {
+        let mut reel = FishingReel::default();
+        reel.update(true, -120, 1_000_000);
+        reel.update(true, -120, 1_600_000);
+        assert_eq!(reel.streak, 2);
+        assert!(reel.rapid_started.is_none());
+        reel.update(true, -120, 2_200_001);
+        assert_eq!(reel.streak, 1);
+        assert!(reel.rapid_started.is_none());
+        reel.update(true, -120, 2_300_000);
+        reel.update(true, -120, 2_400_000);
+        assert_eq!(reel.rapid_started, Some(2_400_000));
+    }
+
+    #[test]
+    fn third_notch_completes_one_rotation_in_three_hundred_milliseconds() {
+        let mut reel = FishingReel::default();
+        reel.update(true, -120, 1_000_000);
+        reel.update(true, -120, 1_100_000);
+        let start = reel.update(true, -120, 1_200_000).unwrap();
+        assert_eq!(reel.rapid_started, Some(1_200_000));
+        let midpoint = reel.update(true, 0, 1_350_000).unwrap();
+        assert!((start.0 + midpoint.0).abs() < 0.0001 && (start.1 + midpoint.1).abs() < 0.0001);
+        let almost = reel.update(true, 0, 1_499_999).unwrap();
+        assert!(reel.rapid_started.is_some());
+        let end = reel.update(true, 0, 1_500_000).unwrap();
+        assert!(reel.rapid_started.is_none());
+        assert!((start.0 - end.0).abs() < 0.0001 && (start.1 - end.1).abs() < 0.0001);
+        assert!((almost.0 - end.0).abs() < 0.0001 && (almost.1 - end.1).abs() < 0.0001);
+    }
+
+    #[test]
+    fn scroll_refreshes_the_two_second_expiry_without_extending_it() {
+        let mut reel = FishingReel::default();
+        reel.update(true, -120, 1_000_000);
+        assert_eq!(reel.until, 3_000_000);
+        reel.update(true, -120, 2_000_000);
+        assert_eq!(reel.until, 4_000_000);
+        assert!(reel.update(true, 0, 3_999_999).is_some());
+        assert_eq!(reel.update(true, 0, 4_000_000), None);
+    }
+
+    #[test]
+    fn leaving_fishing_clears_the_reel_state() {
+        let mut reel = FishingReel::default();
+        reel.update(true, -120, 1_000_000);
+        reel.update(true, -120, 1_100_000);
+        reel.update(true, -120, 1_200_000);
+        assert!(reel.rapid_started.is_some());
+        assert_eq!(reel.update(false, 0, 1_250_000), None);
+        assert!(reel.rapid_started.is_none());
+        assert_eq!(reel.streak, 0);
+        assert_eq!(reel.until, 0);
+        assert_eq!(reel.update(true, 0, 1_300_000), None);
+    }
+}
+
 struct State {
     mapped: bool,
     drop_pause: drop_pause::DropPause,
     takeover: takeover::Takeover,
     taps: [taps::Taps; FALLBACK + 1],
+    puzzle: mouse::PuzzleStick,
+    fishing_reel: FishingReel,
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
@@ -1099,6 +1344,8 @@ impl Hub {
                 drop_pause: Default::default(),
                 takeover: Default::default(),
                 taps: Default::default(),
+                puzzle: Default::default(),
+                fishing_reel: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
@@ -1257,8 +1504,36 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
-        let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        let direct = mouse::direct_actions_active();
+        if direct { actions::publish(&keys, mapped && mouse::mnk_enabled()); }
+        let typed = if mapped && direct {
+            let buttons = mouse::action_buttons();
+            let enabled = mouse::mnk_enabled();
+            let seat = if enabled { crate::vehicle::seat() } else { crate::vehicle::Seat::None };
+            let audio = enabled && actions::vehicle_audio_active();
+            let puzzle = if enabled && mouse::mouse_captured() { actions::puzzle_mode() } else { mouse::PuzzleMode::None };
+            let wheel_active = enabled && puzzle == mouse::PuzzleMode::None && !audio && (crate::mousehook::refresh_hud_state_cache().0 || actions::wheel_opening(&keys, buttons, enabled));
+            let radar = enabled && actions::radar_active() && mouse::mouse_captured();
+            let fishing = enabled && actions::fishing_active() && mouse::mouse_captured() && !wheel_active && !radar;
+            let motion = mouse::wheel_pad_motion(wheel_active || radar || fishing);
+            let mut pad = actions::direct_pad(&keys, buttons, seat, enabled, wheel_active, motion);
+            if let Some((x, y)) = self.fishing_reel.update(fishing, motion.2, now) {
+                pad.right_x = x;
+                pad.right_y = -y;
+            }
+            let stick = mouse::puzzle_pad(&mut self.puzzle, puzzle);
+            apply_puzzle_sticks(&mut pad, stick, puzzle);
+            if !audio && !wheel_active && !radar && seat != crate::vehicle::Seat::AircraftPilot && mouse::mouse_captured() && !crate::mapmouse::is_map_active()
+                && actions::fire(&keys, buttons, enabled) { pad.right_trigger = 1.0; }
+            pad
+        } else {
+            mouse::puzzle_pad(&mut self.puzzle, mouse::PuzzleMode::None);
+            self.fishing_reel.update(false, 0, now);
+            if mapped { fallback(&keys) } else { PadState::default() }
+        };
         let capture = mapped && mouse::mouse_captured();
+        let puzzle_active = capture && direct && (actions::puzzle_mode() != mouse::PuzzleMode::None || actions::pool_placing() || actions::fishing_active());
+        let gym_active = capture && direct && actions::gym_active(now);
         // A pad that connected beside the stand-in is on its device, so the
         // device the title took as its gamepad stays.
         let own = std::array::from_fn(|slot| self.slots[slot].connected);
@@ -1270,11 +1545,19 @@ impl State {
             // interface, a virtual copy of a pad), and with one listed the
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
-            let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-            let pad = pad.map(|p| with_keys(p, &keys));
+            let mut keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
+            if gym_active && pad.is_some() { self.taps[slot].preserve_analog_triggers(typed, &mut keys); }
+            let pad = pad.map(|p| {
+                let mut result = with_puzzle_keys(p, &keys, puzzle_active);
+                if gym_active {
+                    result.left_trigger = result.left_trigger.max(p.left_trigger);
+                    result.right_trigger = result.right_trigger.max(p.right_trigger);
+                }
+                result
+            });
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        self.update(devices, KEYBOARD, Some(Value::Keys(if direct { Vec::new() } else { keys })), now, &mut events);
         events
     }
 
@@ -1340,6 +1623,8 @@ mod connection_tests {
             drop_pause: Default::default(),
             takeover: Default::default(),
             taps: Default::default(),
+            puzzle: Default::default(),
+            fishing_reel: Default::default(),
             slots: Default::default(),
             callbacks: vec![Registration {
                 token: 1,
@@ -2035,7 +2320,8 @@ mod host {
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_DELETE, VK_DOWN, VK_INSERT,
+        VK_PRIOR, VK_RETURN,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -2246,7 +2532,106 @@ mod host {
             .filter(|vk| !(0x10..=0x12).contains(vk))
             // SAFETY: plain queries.
             .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
-        key_states(held)
+        SHARED_KEYS.key_states(held)
+    }
+
+    // Both Enter keys share VK_RETURN. With Num Lock off, the keypad also
+    // shares VKs with the navigation cluster. Only the window message tells
+    // us which physical key was pressed. GetAsyncKeyState still gates the VK.
+    fn shared_key(vk: u16) -> bool {
+        matches!(vk, VK_RETURN | VK_PRIOR..=VK_DOWN | VK_INSERT | VK_DELETE)
+    }
+
+    #[derive(Clone, Copy)]
+    struct KeySides {
+        plain: bool,
+        extended: bool,
+    }
+
+    type KeyTable = [KeySides; 256];
+    const NO_KEYS: KeyTable = [KeySides { plain: false, extended: false }; 256];
+    struct SharedKeys(Mutex<Option<KeyTable>>);
+
+    static SHARED_KEYS: SharedKeys = SharedKeys::new();
+
+    /// Remember the extended bit before the window routes keys to the menu.
+    pub(super) fn keyboard_message(message: u32, wparam: usize, lparam: isize) {
+        SHARED_KEYS.message(message, wparam, lparam);
+    }
+
+    impl SharedKeys {
+        const fn new() -> Self {
+            Self(Mutex::new(None))
+        }
+
+        fn message(&self, message: u32, wparam: usize, lparam: isize) {
+            use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+            let down = match message {
+                wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN => true,
+                wm::WM_KEYUP | wm::WM_SYSKEYUP => false,
+                wm::WM_SETFOCUS => {
+                    *lock(&self.0) = Some(NO_KEYS);
+                    return;
+                }
+                wm::WM_KILLFOCUS => {
+                    *lock(&self.0) = None;
+                    return;
+                }
+                _ => return,
+            };
+            let Ok(vk) = u8::try_from(wparam) else { return };
+            if shared_key(u16::from(vk)) {
+                let mut keys = lock(&self.0);
+                let keys = keys.get_or_insert(NO_KEYS);
+                let sides = &mut keys[usize::from(vk)];
+                if lparam & (1 << 24) != 0 {
+                    sides.extended = down;
+                } else {
+                    sides.plain = down;
+                }
+            }
+        }
+
+        fn sides(&self, vk: u8) -> KeySides {
+            // Polling can beat WM_KEYDOWN. Once the window reports focus
+            // or keys, wait for the extended bit to avoid reporting main
+            // Enter just before keypad Enter.
+            if let Some(keys) = lock(&self.0).as_ref() {
+                return keys[usize::from(vk)];
+            }
+            // Without window messages, assume the main keyboard.
+            let enter = u16::from(vk) == VK_RETURN;
+            KeySides { plain: enter, extended: !enter }
+        }
+
+        fn key_states(&self, held: impl Iterator<Item = u8>) -> Vec<KeyState> {
+            let mut keys = Vec::new();
+            for vk in held {
+                // SAFETY: plain layout query.
+                let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+                let key = |scan_code| KeyState {
+                    scan_code,
+                    virtual_key: vk,
+                    // The title reads only scan codes and virtual keys.
+                    ..Default::default()
+                };
+                if !shared_key(u16::from(vk)) || scan == 0 {
+                    keys.push(key(scan));
+                    continue;
+                }
+                // MapVirtualKeyW can return the keypad scan for either key.
+                let sides = self.sides(vk);
+                let base = scan & 0xFF;
+                if sides.plain {
+                    keys.push(key(base));
+                }
+                if sides.extended {
+                    keys.push(key(base | 0xE000));
+                }
+            }
+            keys
+        }
     }
 
     #[cfg(test)]
@@ -2255,7 +2640,7 @@ mod host {
 
         #[test]
         fn key_states_preserve_order_and_virtual_keys() {
-            let keys = key_states([b'A', b'B', b'Z'].into_iter());
+            let keys = SharedKeys::new().key_states([b'A', b'B', b'Z'].into_iter());
 
             assert_eq!(
                 keys.iter().map(|key| key.virtual_key).collect::<Vec<_>>(),
@@ -2263,18 +2648,102 @@ mod host {
             );
             assert!(keys.iter().all(|key| key.code_point == 0 && !key.dead_key));
         }
-    }
 
-    fn key_states(held: impl Iterator<Item = u8>) -> Vec<KeyState> {
-        held.map(|vk| KeyState {
-            // SAFETY: plain query.
-            scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
-            virtual_key: vk,
-            // shortcut: no characters (code point 0);
-            // the title reads scan codes and virtual keys only.
-            ..Default::default()
-        })
-        .collect()
+        fn read_pair(keys: Vec<KeyState>) -> [(u8, u32); 2] {
+            let reading = Reading {
+                vtable: &READING,
+                refs: AtomicU32::new(1),
+                device: std::ptr::null(),
+                sequence: 1,
+                timestamp: 0,
+                value: Value::Keys(keys),
+            };
+            let mut out = [KeyState::default(); 2];
+            assert_eq!(key_count(&reading), 2);
+            assert_eq!(key_state(&reading, 2, out.as_mut_ptr()), 2);
+            out.map(|key| (key.virtual_key, key.scan_code))
+        }
+
+        #[test]
+        fn extended_scan_codes_survive_keyboard_readings() {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+            use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+            // Set 1 make codes from the Win32 keyboard input table. The key
+            // at 0x35 prints different characters on different layouts.
+            // SAFETY: plain layout query.
+            let slash = unsafe { MapVirtualKeyW(0x35, MAPVK_VSC_TO_VK_EX) } as u16;
+            for (extended, plain, scan) in [
+                (VK_UP, VK_NUMPAD8, 0x48),
+                (VK_DOWN, VK_NUMPAD2, 0x50),
+                (VK_LEFT, VK_NUMPAD4, 0x4B),
+                (VK_RIGHT, VK_NUMPAD6, 0x4D),
+                (VK_INSERT, VK_NUMPAD0, 0x52),
+                (VK_DELETE, VK_DECIMAL, 0x53),
+                (VK_HOME, VK_NUMPAD7, 0x47),
+                (VK_END, VK_NUMPAD1, 0x4F),
+                (VK_PRIOR, VK_NUMPAD9, 0x49),
+                (VK_NEXT, VK_NUMPAD3, 0x51),
+                (VK_RCONTROL, VK_LCONTROL, 0x1D),
+                (VK_RMENU, VK_LMENU, 0x38),
+                (VK_DIVIDE, slash, 0x35),
+            ] {
+                let pair = [extended as u8, plain as u8];
+                let keyboard = SharedKeys::new();
+                let out = read_pair(keyboard.key_states(pair.into_iter()));
+                assert_eq!(out, [(pair[0], 0xE000 | scan), (pair[1], scan)]);
+                keyboard.message(wm::WM_SETFOCUS, 0, 0);
+                keyboard.message(wm::WM_KEYDOWN, usize::from(extended), 1 << 24);
+                keyboard.message(wm::WM_KEYDOWN, usize::from(plain), 0);
+                assert_eq!(read_pair(keyboard.key_states(pair.into_iter())), out);
+                // SAFETY: plain layout query. The non-extended keypad scan
+                // alone cannot recover Num Lock, so check its VK above.
+                let vk = unsafe { MapVirtualKeyW(out[0].1, MAPVK_VSC_TO_VK_EX) };
+                assert_eq!(vk, u32::from(extended));
+            }
+        }
+
+        #[test]
+        fn shared_virtual_keys_keep_both_physical_keys_until_release() {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_UP;
+            use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+            const EXTENDED: isize = 1 << 24;
+            for (vk, scan, fallback) in [(VK_RETURN, 0x1C, 0x1C), (VK_UP, 0x48, 0xE048)] {
+                let keyboard = SharedKeys::new();
+                let held = || keyboard.key_states(std::iter::once(vk as u8));
+                let message = |msg, flags| keyboard.message(msg, usize::from(vk), flags);
+                let single = |scan_code| {
+                    assert_eq!(
+                        held(),
+                        [KeyState { virtual_key: vk as u8, scan_code, ..Default::default() }]
+                    );
+                };
+                single(fallback);
+                message(wm::WM_SETFOCUS, 0);
+                assert!(held().is_empty());
+                message(wm::WM_KEYDOWN, EXTENDED);
+                single(0xE000 | scan);
+                message(wm::WM_KEYDOWN, 0);
+                message(wm::WM_KEYDOWN, 1 << 30);
+                assert_eq!(
+                    read_pair(held()),
+                    [(vk as u8, scan), (vk as u8, 0xE000 | scan)]
+                );
+                message(wm::WM_KEYUP, EXTENDED);
+                single(scan);
+                message(wm::WM_SYSKEYDOWN, EXTENDED);
+                message(wm::WM_SYSKEYUP, 0);
+                single(0xE000 | scan);
+                message(wm::WM_KEYUP, EXTENDED);
+                assert!(held().is_empty());
+                message(wm::WM_KEYDOWN, EXTENDED);
+                assert!(keyboard.key_states(std::iter::empty()).is_empty());
+                message(wm::WM_KEYDOWN, 0);
+                message(wm::WM_KILLFOCUS, 0);
+                single(fallback);
+            }
+        }
     }
 
     /// The foreground window is one of ours (the title's or our fallback).

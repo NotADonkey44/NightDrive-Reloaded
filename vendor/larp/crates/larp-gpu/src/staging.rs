@@ -22,11 +22,37 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::host;
 
 /// Bytes of a standard [`Staging`] upload arena.
-const ARENA: u64 = 32 << 20;
+const ARENA: u64 = 16 << 20;
 /// A [`Staging`] upload over this gets a buffer of its own.
-const ARENA_PIECE_MOST: u64 = 16 << 20;
+const ARENA_PIECE_MOST: u64 = 4 << 20;
 /// How long an idle spare arena stays pooled before `trim` releases it.
 pub(crate) const IDLE_MS: u64 = 5_000;
+
+/// Where a ring's upload memory is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RingHeap {
+    /// The PC's memory, on every host.
+    Host,
+    /// The card's memory, mapped for the CPU, on every host.
+    CardMapped,
+    /// The card's memory under Wine, the PC's on Windows. vkd3d-proton stops
+    /// placing upload buffers in the card's memory once anything was made in
+    /// a GPU upload heap, so a ring there gets it only by asking for it. On
+    /// Windows each write would cross the bus on the thread that copies the
+    /// bytes, and the arenas would take the card's memory from the title.
+    CardMappedOnWine,
+}
+
+impl RingHeap {
+    /// Whether the ring asks for memory in the card's on this host.
+    pub(crate) const fn card_mapped(self, on_wine: bool) -> bool {
+        match self {
+            Self::Host => false,
+            Self::CardMapped => true,
+            Self::CardMappedOnWine => on_wine,
+        }
+    }
+}
 
 /// Atomic pin counter operations abstracted so `loom` can model the exact
 /// release/acquire protocol alongside `std::sync::atomic::AtomicUsize`.
@@ -487,6 +513,7 @@ impl From<Cut<ID3D12Resource>> for Piece {
 /// A lock-guarded user's arenas (`shadow`, `heapfeed`).
 pub(crate) struct Staging {
     core: RingCore<ID3D12Resource>,
+    heap: RingHeap,
     name: &'static str,
     made: fn(bool, u64),
 }
@@ -497,13 +524,21 @@ unsafe impl Send for Staging {}
 
 impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
-    /// `made`: told of each upload buffer made (whether an arena, bytes).
-    pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
+    /// `heap`: where its memory is made; `made`: told of each upload buffer
+    /// made (whether an arena, bytes).
+    pub(crate) const fn new(name: &'static str, heap: RingHeap, made: fn(bool, u64)) -> Staging {
         Staging {
             core: RingCore::new(ARENA, ARENA_PIECE_MOST, 16),
+            heap,
             name,
             made,
         }
+    }
+
+    /// Where the ring's memory is made.
+    #[cfg(test)]
+    pub(crate) fn heap(&self) -> RingHeap {
+        self.heap
     }
 
     /// Cuts `len` bytes from an arena, or requests an allocation ([`Want`])
@@ -515,6 +550,7 @@ impl Staging {
             .map(Piece::from)
             .map_err(|kind| Want {
                 kind,
+                heap: self.heap,
                 name: self.name,
                 made: self.made,
             })
@@ -564,6 +600,7 @@ impl Staging {
 /// Upload memory a [`Staging::cut`] wants made.
 pub(crate) struct Want {
     kind: WantKind,
+    heap: RingHeap,
     name: &'static str,
     made: fn(bool, u64),
 }
@@ -584,7 +621,7 @@ impl Want {
 
     /// Makes it on the host with no lock held.
     pub(crate) fn make(self) -> Option<Made> {
-        make_d3d12_upload(self.kind, ARENA, true, self.name, self.made).map(Made)
+        make_d3d12_upload(self.kind, ARENA, self.heap, self.name, self.made).map(Made)
     }
 }
 
@@ -595,7 +632,7 @@ pub(crate) struct Made(MadeKind<ID3D12Resource>);
 /// outlive the ring lock until submitted or dropped.
 pub(crate) struct PinnedStaging {
     core: RingCore<ID3D12Resource>,
-    card_mapped: bool,
+    heap: RingHeap,
     name: &'static str,
     made: fn(bool, u64),
     stats: Option<&'static UploadStats>,
@@ -619,11 +656,17 @@ impl PinnedStaging {
     ) -> Self {
         Self {
             core: RingCore::new(arena_bytes, own_limit, align),
-            card_mapped,
+            heap: if card_mapped { RingHeap::CardMapped } else { RingHeap::Host },
             name,
             made,
             stats,
         }
+    }
+
+    /// Where the ring's memory is made.
+    #[cfg(test)]
+    pub(crate) fn heap(&self) -> RingHeap {
+        self.heap
     }
 
     /// Cuts `len` bytes from the current or a reusable arena, returning a
@@ -637,7 +680,7 @@ impl PinnedStaging {
         res.map_err(|kind| PinnedWant {
             kind,
             arena_bytes: self.core.arena_bytes,
-            card_mapped: self.card_mapped,
+            heap: self.heap,
             name: self.name,
             made: self.made,
         })
@@ -681,7 +724,7 @@ impl PinnedStaging {
 pub(crate) struct PinnedWant {
     kind: WantKind,
     arena_bytes: u64,
-    card_mapped: bool,
+    heap: RingHeap,
     name: &'static str,
     made: fn(bool, u64),
 }
@@ -692,7 +735,7 @@ impl PinnedWant {
         make_d3d12_upload(
             self.kind,
             self.arena_bytes,
-            self.card_mapped,
+            self.heap,
             self.name,
             self.made,
         )
@@ -702,6 +745,15 @@ impl PinnedWant {
 
 /// Newly created upload memory passed into [`PinnedStaging::cut_with`].
 pub(crate) struct PinnedMade(MadeKind<ID3D12Resource>);
+
+#[cfg(test)]
+impl PinnedMade {
+    /// `buffer` as an arena over the bytes at `data`, which must hold an
+    /// arena of the ring it goes to for as long as the ring cuts from it.
+    pub(crate) fn test_arena(buffer: ID3D12Resource, data: *mut u8) -> Self {
+        Self(MadeKind::Arena(buffer, data))
+    }
+}
 
 /// Where a card-mapped-capable upload allocation was placed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -769,8 +821,8 @@ pub(crate) fn take_placement_counts() -> [u64; 3] {
     drain_placements(&PLACEMENTS)
 }
 
-/// Allocates CPU-written (write-combined), GPU-read staging memory across
-/// native Windows and Wine/Proton.
+/// Allocates CPU-written (write-combined), GPU-read staging memory for a ring
+/// that asks for the card's memory on this host ([`RingHeap::card_mapped`]).
 ///
 /// While local card memory stays within the placeable budget
 /// (`reserve_budget()` returns `Some(token)`), prefers a card-mapped buffer
@@ -821,11 +873,12 @@ fn make_upload_with<B>(
 fn make_d3d12_upload(
     want: WantKind,
     arena_bytes: u64,
-    card_mapped: bool,
+    heap: RingHeap,
     name: &'static str,
     made: fn(bool, u64),
 ) -> Option<MadeKind<ID3D12Resource>> {
     let host = host()?;
+    let card_mapped = heap.card_mapped(crate::host::on_wine());
     let alloc = |bytes: u64| -> Option<(ID3D12Resource, *mut u8)> {
         if card_mapped {
             let ((buffer, data), placement) = allocate_staging(
@@ -838,10 +891,10 @@ fn make_d3d12_upload(
             log_placement_once(placement, bytes);
             Some((buffer, data))
         } else {
-            // `texevents` / `mips::level_image` (`Got::Upload`) reads
-            // `*const u8` from the CPU via `tight_upload`; keeping
-            // `card_mapped = false` avoids write-combined `GPU_UPLOAD` VRAM
-            // CPU reads stalling over PCIe.
+            // `texevents` needs the PC's memory: `mips::level_image`
+            // (`Got::Upload`) reads its cuts back on the CPU
+            // (`tight_upload`), and such a read of the card's memory stalls
+            // over the bus.
             host.upload_buffer(crate::hostmem::Pool::Upload, bytes)
         }
     };
@@ -1007,22 +1060,65 @@ mod tests {
     }
 
     #[test]
-    fn staging_cut_requests_32mib_arenas_and_16mib_piece_threshold() {
-        assert_eq!(ARENA, 32 << 20);
-        assert_eq!(ARENA_PIECE_MOST, 16 << 20);
-        let mut staging = Staging::new("test upload", |_, _| {});
+    fn staging_cut_requests_16mib_arenas_and_4mib_piece_threshold() {
+        assert_eq!(ARENA, 16 << 20);
+        assert_eq!(ARENA_PIECE_MOST, 4 << 20);
+        let mut staging = Staging::new("test upload", RingHeap::Host, |_, _| {});
 
         let Err(arena_edge) = staging.cut(ARENA_PIECE_MOST) else {
             panic!("empty staging must request an arena at ARENA_PIECE_MOST");
         };
-        assert!(!arena_edge.is_own(), "16 MiB must fit inside an arena");
+        assert!(!arena_edge.is_own(), "4 MiB must fit inside an arena");
         assert_eq!(arena_edge.bytes(), ARENA);
 
         let Err(own_edge) = staging.cut(ARENA_PIECE_MOST + 1) else {
             panic!("staging must request its own buffer above ARENA_PIECE_MOST");
         };
-        assert!(own_edge.is_own(), "16 MiB + 1 must allocate its own buffer");
+        assert!(own_edge.is_own(), "4 MiB + 1 must allocate its own buffer");
         assert_eq!(own_edge.bytes(), ARENA_PIECE_MOST + 1);
+    }
+
+    #[test]
+    fn a_ring_heap_is_the_cards_by_kind_and_host() {
+        // (kind, on Windows, under Wine)
+        for (heap, windows, wine) in [
+            (RingHeap::Host, false, false),
+            (RingHeap::CardMapped, true, true),
+            (RingHeap::CardMappedOnWine, false, true),
+        ] {
+            assert_eq!(heap.card_mapped(false), windows, "{heap:?} on Windows");
+            assert_eq!(heap.card_mapped(true), wine, "{heap:?} under Wine");
+        }
+    }
+
+    #[test]
+    fn a_rings_heap_reaches_the_memory_it_wants() {
+        for heap in [RingHeap::Host, RingHeap::CardMapped, RingHeap::CardMappedOnWine] {
+            let mut staging = Staging::new("test upload", heap, |_, _| {});
+            for len in [1, ARENA_PIECE_MOST + 1] {
+                let Err(want) = staging.cut(len) else {
+                    panic!("empty staging must ask for memory");
+                };
+                assert_eq!(want.heap, heap, "{len} bytes");
+            }
+        }
+        for (card_mapped, heap) in [(false, RingHeap::Host), (true, RingHeap::CardMapped)] {
+            let mut ring = PinnedStaging::new(
+                TEST_ARENA,
+                TEST_OWN,
+                16,
+                card_mapped,
+                "test upload",
+                |_, _| {},
+                None,
+            );
+            for len in [1, TEST_OWN + 1] {
+                let Err(want) = ring.cut(len, 0) else {
+                    panic!("an empty ring must ask for memory");
+                };
+                assert_eq!(want.heap, heap, "{len} bytes");
+            }
+        }
     }
 
     #[test]
@@ -1605,10 +1701,11 @@ mod tests {
     #[test]
     #[ignore = "requires D3D12 upload buffers"]
     fn trimming_a_spare_preserves_the_indices_of_queued_uploads() {
-        let mut staging = Staging::new("test upload", |_, _| {});
+        let mut staging = Staging::new("test upload", RingHeap::Host, |_, _| {});
         let make = || {
             Want {
                 kind: WantKind::Arena(ARENA_PIECE_MOST),
+                heap: RingHeap::Host,
                 name: "test upload",
                 made: |_, _| {},
             }

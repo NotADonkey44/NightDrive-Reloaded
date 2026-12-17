@@ -18,8 +18,6 @@ pub fn run(
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
-    // A title that relaunched itself: the old process must be gone first.
-    larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
     let prepared = larp_loader::prepare_owned(
         std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?,
@@ -140,6 +138,11 @@ pub fn run(
         return Ok(());
     }
 
+    if larp_hle::modules::gameinput::mouse::direct_actions_active() {
+        // SAFETY: startup has identified the title and no title thread has started.
+        unsafe { larp_hle::modules::gameinput::install_actions(&hash, image.base()) }.map_err(anyhow::Error::msg)?;
+    }
+
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
     //   LARP_PROMPTS=auto (default):
@@ -191,9 +194,14 @@ pub fn run(
             if styles.contains(&Style::KeyCaps)
                 && larp_hle::modules::gameinput::mouse::mnk_enabled()
             {
-                larp_game::prompts::use_bound_keys(
-                    larp_hle::modules::gameinput::mouse::bound_keys(),
-                );
+                if larp_hle::modules::gameinput::mouse::direct_actions_active() {
+                    larp_game::prompts::use_action_keys(
+                        larp_hle::modules::gameinput::action_prompt_bindings(),
+                        larp_hle::modules::gameinput::keyboard_prompts_active,
+                    );
+                } else {
+                    larp_game::prompts::use_bound_keys(larp_hle::modules::gameinput::mouse::bound_keys());
+                }
             }
 
             if let Some(b) = build {
@@ -321,6 +329,10 @@ pub fn run(
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
+    // The water disturbers' order against their rotation (LARP_WATER_DISTURBER_ORDER,
+    // build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -680,6 +692,9 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         for line in larp_hle::dlssfg::prepare() {
             println!("dlss           {line}");
         }
+        // How Ray Reconstruction stands as the run starts: asked for or
+        // not, and what it lacks (`larp_gpu::rr`).
+        println!("dlss           {}", larp_gpu::rr::status());
     }
     Ok(())
 }
@@ -953,6 +968,7 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
     tracing::info!(
         controls = match mode {
             ControlsMode::Mnk => "mnk",
+            ControlsMode::Direct => "direct",
             ControlsMode::Pad => "pad",
             ControlsMode::Auto => "auto",
         },
@@ -995,7 +1011,7 @@ fn pick_prompt_style(
 ) -> Option<larp_game::prompts::Style> {
     use larp_game::prompts::Style;
     use larp_hle::modules::gameinput::mouse::ControlsMode;
-    if mode == ControlsMode::Mnk {
+    if matches!(mode, ControlsMode::Mnk | ControlsMode::Direct) {
         Some(Style::KeyCaps)
     } else if playstation_pad() {
         Some(Style::PlayStation)
@@ -1044,6 +1060,7 @@ mod prompt_style_tests {
     #[test]
     fn mouse_and_keyboard_asked_for_shows_key_caps_even_with_pads() {
         assert_eq!(pick_prompt_style(ControlsMode::Mnk, || true, || true), Some(Style::KeyCaps));
+        assert_eq!(pick_prompt_style(ControlsMode::Direct, || true, || true), Some(Style::KeyCaps));
     }
 
     #[test]
@@ -1114,6 +1131,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
+            "direct" => Some("direct"),
             "pad" => Some("pad"),
             _ => None,
         }),

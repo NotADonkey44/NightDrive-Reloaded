@@ -81,9 +81,12 @@ struct SettingsKeyInputs<'a> {
     host_float_bits: u32,
     host_nvidia: bool,
     shader_opt: u32,
+    shader_d2: bool,
     loop_report: bool,
     mesh_edge_flags: bool,
     ps_keep_waterfall_enabled: bool,
+    /// Whether 16-bit float code is native `half` code (`larp_shader::emit::native_f16`).
+    native_f16: bool,
     /// Whether pixel programs read barycentrics from inputs of ours.
     barycentrics_emulated: bool,
     /// Whether the host is an Intel card, whose replaced programs take Intel's forms.
@@ -128,9 +131,11 @@ fn sources_digest_from<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 3
 }
 
 /// Canonicalizes `larp_shader::SWITCHES` from `lookup`:
-/// - `LARP_SHADER_LOOP_LIMIT`, `LARP_SHADER_OPT`, `LARP_LOOP_REPORT` and
-///   `LARP_MESH_EDGE_FLAGS` are represented by typed [`SettingsKeyInputs`]
-///   fields rather than raw strings.
+/// - `LARP_SHADER_LOOP_LIMIT`, `LARP_SHADER_OPT`, `LARP_SHADER_D2`, `LARP_LOOP_REPORT`,
+///   `LARP_MESH_EDGE_FLAGS` and `LARP_HOST_NATIVE16` are represented by typed
+///   [`SettingsKeyInputs`] fields rather than raw strings.
+/// - `LARP_WIDE_JOINS_ANY_GROUP` is keyed by [`emit::static_rules_for`] and
+///   [`emit::rules_for_with_code`] only for the programs it affects.
 /// - Any other switch is omitted when unset (`None`), and otherwise included
 ///   by name and raw bytes (including present-empty `Some("")`, since `!= "0"`
 ///   switches treat an empty value as enabled).
@@ -143,8 +148,11 @@ fn collect_extra_switches<'a>(
         match name {
             "LARP_SHADER_LOOP_LIMIT"
             | "LARP_SHADER_OPT"
+            | "LARP_SHADER_D2"
             | "LARP_LOOP_REPORT"
-            | "LARP_MESH_EDGE_FLAGS" => {}
+            | "LARP_MESH_EDGE_FLAGS"
+            | "LARP_HOST_NATIVE16" => {}
+            "LARP_WIDE_JOINS_ANY_GROUP" => {}
             _ => match lookup(name) {
                 Some(value) => {
                     extra.insert(name, value.as_encoded_bytes().to_vec());
@@ -179,6 +187,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     hash_bytes(hash, &[u8::from(settings.host_nvidia)]);
     hash_bytes(hash, &settings.shader_opt.to_le_bytes());
 
+    if settings.shader_d2 {
+        hash_tagged(hash, b"opt", b"shader_d2", &[1]);
+    }
     if settings.loop_report {
         hash_tagged(hash, b"opt", b"loop_report", &[1]);
     }
@@ -189,6 +200,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
         hash_tagged(hash, b"opt", b"ps_keep_waterfall", &[1]);
     }
     // Recorded only when on, so the keys of other hosts stay as they were.
+    if settings.native_f16 {
+        hash_tagged(hash, b"opt", b"native_f16", &[1]);
+    }
     if settings.barycentrics_emulated {
         hash_tagged(hash, b"opt", b"barycentrics_emulated", &[1]);
     }
@@ -250,9 +264,11 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         // NVIDIA graphics stages read user data at rows the driver cannot know.
         host_nvidia: larp_shader::emit::host_nvidia(),
         shader_opt: larp_shader::emit::shader_opt(),
+        shader_d2: larp_shader::emit::shader_d2(),
         loop_report: larp_shader::emit::loop_report(),
         mesh_edge_flags: larp_shader::emit::mesh_edge_flags(),
         ps_keep_waterfall_enabled: larp_shader::emit::ps_keep_waterfall_enabled(),
+        native_f16: larp_shader::emit::native_f16(),
         barycentrics_emulated: larp_shader::emit::barycentrics_emulated(),
         host_is_intel: larp_shader::emit::host_is_intel(),
         intel_forms: larp_shader::emit::intel_forms(),
@@ -847,7 +863,7 @@ fn decode_entry(bytes: &[u8]) -> Option<CachedEntry> {
     }
 
     let flags = r.word()?;
-    if flags & !0x3F7F != 0 {
+    if flags & !0xFF7F != 0 {
         return None;
     }
     let facts = emit::ProgramFacts::from_bits((flags >> 8) as u8)?;

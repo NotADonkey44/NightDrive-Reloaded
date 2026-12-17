@@ -17,17 +17,15 @@ launcher, game, scratch, seed = (Path(p).resolve() for p in sys.argv[1:5])
 slow_catalog = Path(sys.argv[5]).resolve() if len(sys.argv) == 6 else None
 scratch.mkdir()
 profile = xml.Element('profile')
-xml.SubElement(profile, 'setting', key='LARP_UPSCALER').text = 'dlss'
 early_queue = os.environ.get('ND_SMOKE_EARLY_PLAY_QUEUE') == '1'
-if early_queue:
-    xml.SubElement(profile, 'setting', key='play-pipeline-queue').text = 'early'
-if slow_catalog is not None:
-    xml.SubElement(profile, 'setting', key='pipeline-scope').text = 'slow'
+xml.SubElement(profile, 'setting', key='play-pipeline-queue').text = 'early' if early_queue else 'on-demand'
+# The QA seed need not contain a slow list, even when Quality defaults to it.
+xml.SubElement(profile, 'setting', key='pipeline-scope').text = 'slow' if slow_catalog is not None else 'known'
 xml.ElementTree(profile).write(scratch / 'launcher-larp.xml', encoding='utf-8')
 sp.run([launcher, '--setup-runtime', scratch, scratch / 'setup.log'], check=True)
 def plan(mode):
     output = scratch / (mode + '.xml')
-    sp.run([launcher, '--export-plan', mode, str(scratch), str(game), str(output)], check=True)
+    sp.run([launcher, '--export-current-plan', mode, str(scratch), str(game), str(output)], check=True)
     p = xml.parse(output).getroot()
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('LARP_', 'VICTORY_'))}
     env.update((item.attrib['key'], item.text or '') for item in p.findall('env'))

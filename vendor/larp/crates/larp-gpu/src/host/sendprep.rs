@@ -24,8 +24,33 @@ use crate::object::This;
 /// Number of target groups for a large submission (2 groups -> single cut at 50%
 /// weight, balancing CPU/GPU overlap against per-group pre-submission overhead).
 const PARTS: usize = 2;
-/// Minimum total submission weight before splitting is worthwhile.
+/// Minimum total submission weight before splitting is worthwhile on `> 16T` CPUs.
 const MIN_WEIGHT: u64 = 96;
+/// Minimum total submission weight on `<= 16T` CPUs to avoid over-splitting
+/// submissions while CPU-bound.
+const MIN_WEIGHT_LOW_CPU: u64 = 512;
+/// Logical CPU threshold at or below which [`MIN_WEIGHT_LOW_CPU`] applies.
+const LOW_CPU_THRESHOLD: usize = 16;
+
+/// Returns the minimum submission weight required before splitting for a host
+/// with `logical_cpus` logical CPUs (`512` for `<= 16`, `96` for `> 16`).
+pub(crate) const fn min_weight_for_cpus(logical_cpus: usize) -> u64 {
+    if logical_cpus <= LOW_CPU_THRESHOLD {
+        MIN_WEIGHT_LOW_CPU
+    } else {
+        MIN_WEIGHT
+    }
+}
+
+fn min_weight() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| min_weight_for_cpus(crate::work_queue::available_parallelism()))
+}
+
+/// Host lists in flight from which a submission is sent whole: the card has
+/// that much to run before it gets here, so handing it the first group early
+/// cannot keep it busy, and planning the cut is work on top.
+const SPLIT_IN_FLIGHT_MAX: usize = 32;
 /// Maximum failed cut checks before sending the remainder as one group.
 const MAX_TRIES: usize = 4;
 
@@ -224,14 +249,15 @@ fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
     true
 }
 
-/// Computes group boundaries `[0, ..., sums.len()]` for `sums`.
-fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
+/// Computes group boundaries `[0, ..., sums.len()]` for `sums` when total
+/// weight reaches `min_weight`.
+fn plan_bounds(sums: &[Summary], min_weight: u64) -> Vec<usize> {
     let n = sums.len();
     if n < 2 {
         return vec![0, n];
     }
     let total: u64 = sums.iter().map(|s| s.weight).sum();
-    if total < MIN_WEIGHT {
+    if total < min_weight {
         return vec![0, n];
     }
     let targets: [u64; PARTS - 1] = [total >> 1];
@@ -243,7 +269,10 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
     for j in 1..n {
         weight += sums[j - 1].weight;
         prefix.take(&sums[j - 1]);
-        if t >= targets.len() || weight < targets[t] {
+        if t >= targets.len() {
+            break;
+        }
+        if weight < targets[t] {
             continue;
         }
         if is_cut_safe(&prefix, &sums[j..]) {
@@ -262,23 +291,50 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
     bounds
 }
 
-/// Cheap zero-allocation weight pre-check: returns `true` only if `hosts`
-/// reaches `MIN_WEIGHT`, stopping as soon as the threshold is crossed so small
-/// submissions skip cloning `line` and allocating per-list `Summary` vectors.
-fn reaches_min_weight(hosts: &[Vec<&super::HostList>]) -> bool {
+/// Diagnostic-only count of submissions sent whole for [`SPLIT_IN_FLIGHT_MAX`],
+/// since the last report.
+#[cfg(feature = "diagnostics")]
+static SENT_WHOLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`SENT_WHOLE`], taken for the report.
+#[cfg(feature = "diagnostics")]
+pub(super) fn take_sent_whole() -> u64 {
+    SENT_WHOLE.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(feature = "diagnostics"))]
+pub(super) fn take_sent_whole() -> u64 {
+    0
+}
+
+/// Whether planning a cut is worth it with `in_flight` host lists ahead of
+/// the submission: not asked when the card has plenty to run.
+fn worth_planning(in_flight: usize) -> bool {
+    if in_flight >= SPLIT_IN_FLIGHT_MAX {
+        #[cfg(feature = "diagnostics")]
+        SENT_WHOLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
+/// Whether the host lists `hosts` together reach `min_weight`: no further
+/// list is asked for once they do. The collected views are reused for the
+/// summary pass, avoiding a second allocation and traversal.
+fn reaches_min_weight(hosts: &[Vec<&super::HostList>], min_weight: u64) -> bool {
     let mut weight = 0u64;
     for group in hosts {
         for h in group {
             let d = h.deferred();
             weight += 1 + d.copies.len() as u64;
-            if weight >= MIN_WEIGHT {
+            if weight >= min_weight {
                 return true;
             }
             for step in &d.copies {
                 match step {
                     &super::Step::Copy(_, _, len, _) | &super::Step::Fill(_, _, len, _) => {
                         weight += (len >> 16) as u64;
-                        if weight >= MIN_WEIGHT {
+                        if weight >= min_weight {
                             return true;
                         }
                     }
@@ -303,12 +359,21 @@ fn execute_locked(
     queue: usize,
 ) -> usize {
     let n = lists.len();
-    if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
+    if n < 2
+        || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i]))
+        || !worth_planning(super::in_flight_lists())
+    {
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    if !reaches_min_weight(&hosts) {
+    let threshold = min_weight();
+    // Collect each title list's host views once: the weight pre-check and
+    // summary pass share them, while the in-flight fast path above allocates none.
+    let hosts: Vec<Vec<&super::HostList>> = lists
+        .iter()
+        .map(|&l| crate::list::host_lists_of(l))
+        .collect();
+    if !reaches_min_weight(&hosts, threshold) {
         drop(hosts);
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
@@ -317,8 +382,13 @@ fn execute_locked(
         let line = super::line();
         (line.written.clone(), line.by_copy.clone())
     };
-    let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
-    let bounds = plan_bounds(&sums);
+    let sums: Vec<Summary> = hosts
+        .iter()
+        .map(|h| summary(h, Some((&written, &by_copy))))
+        .collect();
+    // Drop borrowed host lists before any group is detached.
+    drop(hosts);
+    let bounds = plan_bounds(&sums, threshold);
     execute_groups(
         submitted,
         &bounds,
@@ -418,14 +488,50 @@ mod preparing_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{K_COPY, K_REFRESH, Summary, page_align, plan_bounds};
+    use super::{
+        K_COPY, K_REFRESH, MIN_WEIGHT, SPLIT_IN_FLIGHT_MAX, Summary, min_weight_for_cpus,
+        page_align, plan_bounds, worth_planning,
+    };
+
+    #[test]
+    fn a_card_with_enough_to_run_gets_the_submission_whole_without_planning() {
+        for in_flight in [SPLIT_IN_FLIGHT_MAX, SPLIT_IN_FLIGHT_MAX + 1, usize::MAX] {
+            assert!(!worth_planning(in_flight));
+        }
+    }
+
+    #[test]
+    fn below_the_limit_planning_remains_worthwhile() {
+        for in_flight in [0, SPLIT_IN_FLIGHT_MAX - 1] {
+            assert!(worth_planning(in_flight));
+        }
+    }
+
+    /// A cut is the first safe place with half of the weight before it,
+    /// whatever follows it; a cut refused there is tried again behind the
+    /// next list.
+    #[test]
+    fn the_cut_is_the_first_safe_place_past_half_the_weight() {
+        let of = |weights: &[u64]| -> Vec<Summary> {
+            weights.iter().map(|&weight| Summary { weight, ..Default::default() }).collect()
+        };
+        assert_eq!(plan_bounds(&of(&[100, 1, 1, 1]), MIN_WEIGHT), [0, 1, 4]);
+        assert_eq!(plan_bounds(&of(&[1, 1, 1, 100]), MIN_WEIGHT), [0, 4]);
+        assert_eq!(plan_bounds(&of(&[60, 60, 1, 1, 1, 1]), MIN_WEIGHT), [0, 2, 6]);
+        assert_eq!(plan_bounds(&of(&[40, 40, 10]), MIN_WEIGHT), [0, 3]);
+        // The first place with enough before it is refused: the second list
+        // may write anywhere. The next one is taken.
+        let mut refused = of(&[90, 30, 30, 20]);
+        refused[1].run = true;
+        assert_eq!(plan_bounds(&refused, MIN_WEIGHT), [0, 2, 4]);
+    }
 
     #[test]
     fn splits_independent_heavy_lists_into_groups() {
         let sums: Vec<Summary> = (0..8)
             .map(|_| Summary { weight: 20, ..Default::default() })
             .collect();
-        let bounds = plan_bounds(&sums);
+        let bounds = plan_bounds(&sums, MIN_WEIGHT);
         assert_eq!(bounds, vec![0, 4, 8]);
     }
 
@@ -436,7 +542,7 @@ mod tests {
             .map(|_| Summary { weight: 20, ..Default::default() })
             .collect();
         sums[7].run = true;
-        assert_eq!(plan_bounds(&sums), vec![0, 8]);
+        assert_eq!(plan_bounds(&sums, MIN_WEIGHT), vec![0, 8]);
 
         // Suffix title write overlapping prefix read (even on different bytes
         // within the same 64 KiB watch::PAGE) blocks the cut.
@@ -447,7 +553,7 @@ mod tests {
         let (wa, wb) = page_align(0x10_8000, 0x10_8100);
         sums2[0].reads.push((0, ra, rb, K_COPY));
         sums2[3].title_writes.push((wa, wb));
-        assert_eq!(plan_bounds(&sums2), vec![0, 4]);
+        assert_eq!(plan_bounds(&sums2, MIN_WEIGHT), vec![0, 4]);
 
         // Suffix refresh of another copy overlapping prefix GPU write blocks cut,
         // while same-copy refresh (carded) allows cut.
@@ -456,10 +562,10 @@ mod tests {
             .collect();
         sums3[0].writes.push((0xAAA, 0x40000, 0x50000));
         sums3[3].reads.push((0xBBB, 0x40000, 0x50000, K_REFRESH));
-        assert_eq!(plan_bounds(&sums3), vec![0, 4]);
+        assert_eq!(plan_bounds(&sums3, MIN_WEIGHT), vec![0, 4]);
 
         sums3[3].reads[0].0 = 0xAAA;
-        assert!(plan_bounds(&sums3).len() > 2);
+        assert!(plan_bounds(&sums3, MIN_WEIGHT).len() > 2);
 
         // Non-carded shadow refreshed in both prefix and suffix blocks the cut
         // (prevents WAR into host-readable shadow memory while prefix runs on GPU).
@@ -468,7 +574,7 @@ mod tests {
             .collect();
         sums4[0].non_carded_refreshes.push(0xCCC);
         sums4[3].non_carded_refreshes.push(0xCCC);
-        assert_eq!(plan_bounds(&sums4), vec![0, 4]);
+        assert_eq!(plan_bounds(&sums4, MIN_WEIGHT), vec![0, 4]);
     }
 
     #[test]
@@ -494,7 +600,7 @@ mod tests {
 
         p1.take(&sums[1]);
         assert!(!super::is_cut_safe(&p1, &sums[2..]));
-        assert_eq!(plan_bounds(&sums), vec![0, 3]);
+        assert_eq!(plan_bounds(&sums, MIN_WEIGHT), vec![0, 3]);
 
         // Cross-copy envelope case: S_a written in prefix at [0x40000..0x50000),
         // S_b refreshed in suffix at [0x30000..0x31000) and [0x60000..0x61000).
@@ -504,6 +610,29 @@ mod tests {
         cross[0].writes.push((0xAAA, 0x40000, 0x50000));
         cross[1].reads.push((0xBBB, 0x30000, 0x31000, K_REFRESH));
         cross[1].reads.push((0xBBB, 0x60000, 0x61000, K_REFRESH));
-        assert_eq!(plan_bounds(&cross), vec![0, 2]);
+        assert_eq!(plan_bounds(&cross, MIN_WEIGHT), vec![0, 2]);
+    }
+
+    #[test]
+    fn min_weight_for_cpus_raises_threshold_on_sixteen_or_fewer_threads() {
+        for cpus in [0, 1, 4, 8, 12, 16] {
+            assert_eq!(min_weight_for_cpus(cpus), 512, "cpus={cpus}");
+        }
+        for cpus in [17, 24, 32, 64] {
+            assert_eq!(min_weight_for_cpus(cpus), 96, "cpus={cpus}");
+        }
+
+        // A 160-weight submission splits on >16T CPUs (threshold 96) but stays
+        // unsplit on <=16T CPUs (threshold 512); a 512-weight submission splits on both.
+        let medium: Vec<Summary> = (0..8)
+            .map(|_| Summary { weight: 20, ..Default::default() })
+            .collect();
+        assert_eq!(plan_bounds(&medium, min_weight_for_cpus(16)), vec![0, 8]);
+        assert_eq!(plan_bounds(&medium, min_weight_for_cpus(24)), vec![0, 4, 8]);
+
+        let heavy: Vec<Summary> = (0..8)
+            .map(|_| Summary { weight: 64, ..Default::default() })
+            .collect();
+        assert_eq!(plan_bounds(&heavy, min_weight_for_cpus(16)), vec![0, 4, 8]);
     }
 }

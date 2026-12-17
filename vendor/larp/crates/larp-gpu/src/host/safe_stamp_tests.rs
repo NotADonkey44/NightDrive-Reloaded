@@ -4,7 +4,9 @@ use std::sync::Arc;
 use super::execute_own_retirement_tests::{FlagOnDrop, StateGuard, wait_for_flag};
 use super::*;
 
-struct LineGuard;
+struct LineGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
 
 impl LineGuard {
     fn clear() {
@@ -17,11 +19,17 @@ impl LineGuard {
         g.poke = false;
         g.landed.clear();
         g.in_hand.clear();
+        in_flight_changed(0);
+        in_air_changed(&[], &[]);
     }
 
+    /// Acquires `wait_test_support::line_test_lock()` and resets `LINE`.
+    ///
+    /// Lock order: call after `StateGuard::enter(...)`.
     fn enter() -> Self {
+        let lock = super::wait_test_support::line_test_lock();
         Self::clear();
-        Self
+        Self { _lock: lock }
     }
 }
 
@@ -465,9 +473,6 @@ mod mock_host {
                 copy_fence: new_mock_fence(None),
                 copy_sent: AtomicU64::new(0),
                 copy_waited: Mutex::new([0; 2]),
-                tiles_fence: new_mock_fence(None),
-                tiles_sent: AtomicU64::new(0),
-                tiles_waited: AtomicU64::new(0),
                 event,
                 rtv_size: 32,
                 messages: None,
@@ -737,16 +742,338 @@ fn reflex_synchronous_generation_only_ends_on_a_display_signal() {
     for display in [false, true] {
         let caller = mock_host::new_mock_fence(Some(&host.graphics_state));
         let total = crate::reflex::testing::with_frame(|frame, ends| {
-            host.send_frame(list.cast().unwrap(), &caller, 1, false, None).unwrap();
+            host.send_frame(list.cast().unwrap(), &caller, 1, false, Some(crate::reflex::FrameWork::Start(frame))).unwrap();
             assert_eq!(ends.get(), 0, "preparation has already waited");
             // A failed GetBuffer ends the attempt here, without a display list.
             if display {
-                host.send_frame(list.cast().unwrap(), &caller, 2, false, Some(frame)).unwrap();
+                host.send_frame(list.cast().unwrap(), &caller, 2, false, Some(crate::reflex::FrameWork::Finish(frame))).unwrap();
                 assert_eq!(ends.get(), 1, "before frame cleanup");
             }
         });
         assert_eq!(total, usize::from(display), "after frame cleanup");
     }
+    host.assert_no_unexpected_calls();
+}
+
+#[test]
+fn reflex_send_frame_marks_start_before_execution_for_prep_and_display_not_pacer() {
+    let _state = StateGuard::enter(55, 55);
+    let _line = LineGuard::enter();
+    let host = mock_host::MockHostGuard::new();
+    let list = mock_host::new_mock_graphics_list();
+    let caller = mock_host::new_mock_fence(Some(&host.graphics_state));
+    let events = std::cell::RefCell::new(Vec::<(u64, bool, usize)>::new());
+    crate::reflex::testing::with_unstarted_frame(
+        |id, is_start| {
+            let executed = host.take_ops().len();
+            events.borrow_mut().push((id, is_start, executed));
+        },
+        |frame| {
+            // Pacer list carries None: executes without consuming SubmitStart.
+            host.send_frame(list.cast().unwrap(), &caller, 1, false, None).unwrap();
+            assert!(events.borrow().is_empty(), "pacer list must not mark: {:?}", events.borrow());
+            let _ = host.take_ops();
+
+            // Manual generation preparation: marks SubmitStart before ExecuteCommandLists,
+            // and does not emit SubmitEnd.
+            host.send_frame(list.cast().unwrap(), &caller, 2, false, Some(crate::reflex::FrameWork::Start(frame))).unwrap();
+            assert_eq!(events.take(), vec![(1, true, 0)], "SubmitStart must fire before queue ops");
+            assert!(!host.take_ops().is_empty(), "preparation executed on the graphics queue");
+
+            // Display list: SubmitStart already spent, SubmitEnd fires after signal.
+            host.send_frame(list.cast().unwrap(), &caller, 3, false, Some(crate::reflex::FrameWork::Finish(frame))).unwrap();
+            let display_events = events.take();
+            assert_eq!(display_events.len(), 1);
+            assert_eq!((display_events[0].0, display_events[0].1), (1, false));
+            assert!(display_events[0].2 > 0, "SubmitEnd must fire after ExecuteCommandLists + Signal");
+        },
+    );
+    host.assert_no_unexpected_calls();
+}
+
+#[test]
+fn reflex_two_submitters_serialize_start_marker_before_either_execute_and_end_after_display() {
+    use std::sync::Condvar;
+    use std::time::Duration;
+
+    for ahead in [true, false] {
+        for prep_first in [true, false] {
+            let _state = StateGuard::enter(55, 55);
+            let _line = LineGuard::enter();
+            let host = mock_host::MockHostGuard::new();
+            let prep_list = mock_host::new_mock_graphics_list();
+            let other_list = mock_host::new_mock_graphics_list();
+            let display_list = mock_host::new_mock_graphics_list();
+            let caller = mock_host::new_mock_fence(Some(&host.graphics_state));
+            let other_caller = mock_host::new_mock_fence(Some(&host.graphics_state));
+            let caller_raw = caller.as_raw() as usize;
+            let display_value = if prep_first { 3 } else { 2 };
+
+            let entered = (Mutex::new(false), Condvar::new());
+            let release = (Mutex::new(false), Condvar::new());
+            let competitor_ready = (Mutex::new(false), Condvar::new());
+            let markers = Mutex::new(Vec::<(u64, bool, usize, bool)>::new());
+
+            let on_mark = |id: u64, is_start: bool| {
+                if is_start {
+                    *entered.0.lock().unwrap() = true;
+                    entered.1.notify_all();
+                    let mut ok = release.0.lock().unwrap();
+                    while !*ok {
+                        ok = release.1.wait(ok).unwrap();
+                    }
+                }
+                let ops = host.graphics_state.lock().unwrap().ops.clone();
+                let saw_display_signal = ops.iter().any(|op| {
+                    matches!(op, mock_host::QueueOp::Signal(fence, val, ..) if *fence == caller_raw && *val == display_value)
+                });
+                markers.lock().unwrap().push((id, is_start, ops.len(), saw_display_signal));
+            };
+
+            let wait_flag = |(lock, cv): &(Mutex<bool>, Condvar)| {
+                let mut flag = lock.lock().unwrap();
+                while !*flag {
+                    flag = cv.wait(flag).unwrap();
+                }
+            };
+
+            crate::reflex::testing::with_competing_submitter(&on_mark, |frame, other_start| {
+                std::thread::scope(|scope| {
+                    if prep_first {
+                        let other = scope.spawn(|| {
+                            wait_flag(&entered);
+                            let _submitted = host.submitted.lock().unwrap();
+                            *competitor_ready.0.lock().unwrap() = true;
+                            competitor_ready.1.notify_all();
+                            other_start();
+                            let cmd: ID3D12CommandList = other_list.cast().unwrap();
+                            host.with_queue(crate::queues::GRAPHICS, |queue| unsafe {
+                                queue.ExecuteCommandLists(&[Some(cmd)]);
+                                queue.Signal(&other_caller, 1)
+                            })
+                            .unwrap();
+                        });
+                        let gate = scope.spawn(|| {
+                            struct Release<'a>(&'a (Mutex<bool>, Condvar));
+                            impl Drop for Release<'_> {
+                                fn drop(&mut self) {
+                                    *self.0.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                                    self.0.1.notify_all();
+                                }
+                            }
+                            let _release = Release(&release);
+                            wait_flag(&competitor_ready);
+                            std::thread::sleep(Duration::from_millis(25));
+                            assert!(
+                                host.graphics_state.lock().unwrap().ops.is_empty(),
+                                "other submitter executed before SubmitStart finished (ahead={ahead})"
+                            );
+                        });
+                        host.send_frame(
+                            prep_list.cast().unwrap(),
+                            &caller,
+                            1,
+                            ahead,
+                            Some(crate::reflex::FrameWork::Start(frame)),
+                        )
+                        .unwrap();
+                        other.join().unwrap();
+                        gate.join().unwrap();
+                        host.send_frame(
+                            display_list.cast().unwrap(),
+                            &caller,
+                            display_value,
+                            ahead,
+                            Some(crate::reflex::FrameWork::Finish(frame)),
+                        )
+                        .unwrap();
+                    } else {
+                        let other = scope.spawn(|| {
+                            let _submitted = host.submitted.lock().unwrap();
+                            other_start();
+                            let cmd: ID3D12CommandList = other_list.cast().unwrap();
+                            host.with_queue(crate::queues::GRAPHICS, |queue| unsafe {
+                                queue.ExecuteCommandLists(&[Some(cmd)]);
+                                queue.Signal(&other_caller, 1)
+                            })
+                            .unwrap();
+                        });
+                        let gate = scope.spawn(|| {
+                            struct Release<'a>(&'a (Mutex<bool>, Condvar));
+                            impl Drop for Release<'_> {
+                                fn drop(&mut self) {
+                                    *self.0.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                                    self.0.1.notify_all();
+                                }
+                            }
+                            let _release = Release(&release);
+                            wait_flag(&competitor_ready);
+                            std::thread::sleep(Duration::from_millis(25));
+                            assert!(
+                                host.graphics_state.lock().unwrap().ops.is_empty(),
+                                "display send_frame executed before SubmitStart finished (ahead={ahead})"
+                            );
+                            assert!(
+                                markers.lock().unwrap().is_empty(),
+                                "SubmitEnd fired before SubmitStart finished (ahead={ahead})"
+                            );
+                        });
+                        wait_flag(&entered);
+                        *competitor_ready.0.lock().unwrap() = true;
+                        competitor_ready.1.notify_all();
+                        host.send_frame(
+                            display_list.cast().unwrap(),
+                            &caller,
+                            display_value,
+                            ahead,
+                            Some(crate::reflex::FrameWork::Finish(frame)),
+                        )
+                        .unwrap();
+                        other.join().unwrap();
+                        gate.join().unwrap();
+                    }
+                });
+            });
+
+            let recorded = markers.into_inner().unwrap();
+            assert_eq!(
+                recorded.len(),
+                2,
+                "expected exactly one SubmitStart and one SubmitEnd (ahead={ahead}, prep_first={prep_first}): {recorded:?}"
+            );
+            assert_eq!(
+                (recorded[0].0, recorded[0].1, recorded[0].2),
+                (1, true, 0),
+                "SubmitStart must finish once before any queue op (ahead={ahead}, prep_first={prep_first}): {recorded:?}"
+            );
+            assert_eq!(
+                (recorded[1].0, recorded[1].1, recorded[1].3),
+                (1, false, true),
+                "SubmitEnd must fire once after display Signal (ahead={ahead}, prep_first={prep_first}): {recorded:?}"
+            );
+            let ops = host.take_ops();
+            let executes = ops.iter().filter(|op| matches!(op, mock_host::QueueOp::Execute(..))).count();
+            assert_eq!(
+                executes,
+                if prep_first { 3 } else { 2 },
+                "unexpected ExecuteCommandLists count (ahead={ahead}, prep_first={prep_first}): {ops:?}"
+            );
+            host.assert_no_unexpected_calls();
+        }
+    }
+}
+
+#[test]
+fn reflex_submit_start_waits_for_held_graphics_turn() {
+    for ahead in [false, true] {
+        let _state = StateGuard::enter(56, 56);
+        let _line = LineGuard::enter();
+        let host = mock_host::MockHostGuard::new();
+        let list = mock_host::new_mock_graphics_list();
+        let caller = mock_host::new_mock_fence(Some(&host.graphics_state));
+        let caller_raw = caller.as_raw() as usize;
+        let markers = Mutex::new(Vec::<(u64, bool, usize, bool)>::new());
+
+        let on_mark = |id: u64, is_start: bool| {
+            let ops = host.graphics_state.lock().unwrap().ops.clone();
+            let saw_signal = ops.iter().any(|op| {
+                matches!(op, mock_host::QueueOp::Signal(fence, val, ..) if *fence == caller_raw && *val == 1)
+            });
+            markers.lock().unwrap().push((id, is_start, ops.len(), saw_signal));
+        };
+
+        crate::reflex::testing::with_competing_submitter(&on_mark, |frame, _| {
+            let turn_held = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let holder = scope.spawn(|| {
+                    let _turn = host.graphics_turn.reserve();
+                    turn_held.wait();
+                    let mut waiting = false;
+                    for _ in 0..100_000 {
+                        if host.graphics_turn.waiting.load(Ordering::Acquire) != 0 {
+                            waiting = true;
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                    assert!(waiting, "send_frame(ahead={ahead}) never waited on held GraphicsTurn");
+                    assert!(
+                        markers.lock().unwrap().is_empty(),
+                        "SubmitStart fired while GraphicsTurn was held (ahead={ahead})"
+                    );
+                    assert!(
+                        host.graphics_state.lock().unwrap().ops.is_empty(),
+                        "queue op ran while GraphicsTurn was held (ahead={ahead})"
+                    );
+                });
+                turn_held.wait();
+                host.send_frame(
+                    list.cast().unwrap(),
+                    &caller,
+                    1,
+                    ahead,
+                    Some(crate::reflex::FrameWork::Finish(frame)),
+                )
+                .unwrap();
+                holder.join().unwrap();
+            });
+        });
+
+        let recorded = markers.into_inner().unwrap();
+        assert_eq!(recorded.len(), 2, "ahead={ahead}: {recorded:?}");
+        assert_eq!((recorded[0].0, recorded[0].1, recorded[0].2), (1, true, 0), "ahead={ahead}: {recorded:?}");
+        assert_eq!((recorded[1].0, recorded[1].1, recorded[1].3), (1, false, true), "ahead={ahead}: {recorded:?}");
+        let _ = host.take_ops();
+        host.assert_no_unexpected_calls();
+    }
+
+    // Also verify `send_lists_before` (the `execute_own` path) waits for the
+    // graphics turn and emits `Presentation::start()` before ExecuteCommandLists.
+    let _state = StateGuard::enter(57, 57);
+    let _line = LineGuard::enter();
+    let host = mock_host::MockHostGuard::new();
+    let list = mock_host::new_mock_graphics_list();
+    let markers = Mutex::new(Vec::<(u64, bool, usize)>::new());
+    let on_mark = |id: u64, is_start: bool| {
+        let ops = host.graphics_state.lock().unwrap().ops.len();
+        markers.lock().unwrap().push((id, is_start, ops));
+    };
+
+    crate::reflex::testing::with_competing_submitter(&on_mark, |frame, _| {
+        let turn_held = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let holder = scope.spawn(|| {
+                let _turn = host.graphics_turn.reserve();
+                turn_held.wait();
+                let mut waiting = false;
+                for _ in 0..100_000 {
+                    if host.graphics_turn.waiting.load(Ordering::Acquire) != 0 {
+                        waiting = true;
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                assert!(waiting, "send_lists_before never waited on held GraphicsTurn");
+                assert!(markers.lock().unwrap().is_empty(), "SubmitStart fired while GraphicsTurn was held");
+            });
+            turn_held.wait();
+            let mut submitted = host.submitted.lock().unwrap();
+            host.send_lists_before(
+                &mut submitted,
+                crate::queues::GRAPHICS,
+                &[list.cast().ok()],
+                &super::scopes::Scopes::default(),
+                0,
+                || frame.start(),
+            )
+            .unwrap();
+            holder.join().unwrap();
+        });
+    });
+
+    let recorded = markers.into_inner().unwrap();
+    assert_eq!(recorded, vec![(1, true, 0)]);
+    let _ = host.take_ops();
     host.assert_no_unexpected_calls();
 }
 
@@ -834,4 +1161,40 @@ fn late_compute_waits_for_fg_flight_while_execute_is_paused() {
     assert_eq!(land_ready(&host), 2);
     assert_window_idle();
     host.assert_no_unexpected_calls();
+}
+
+#[test]
+fn line_guard_holds_shared_line_test_lock_and_clears_line_on_drop() {
+    let _state = StateGuard::enter(90, 90);
+    {
+        let _line = LineGuard::enter();
+        assert!(
+            matches!(
+                super::wait_test_support::try_line_test_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ),
+            "LineGuard must hold the shared line_test_lock while active"
+        );
+        let host = mock_host::MockHostGuard::new();
+        compute_flight(&host);
+        {
+            let mut g = line();
+            g.lists = 1;
+            g.settling = true;
+            in_flight_changed(1);
+        }
+        host.assert_no_unexpected_calls();
+    }
+
+    let _line_lock = super::wait_test_support::line_test_lock();
+    let g = line();
+    assert!(
+        g.line.is_empty(),
+        "LineGuard::drop must clear pending flights before releasing the lock"
+    );
+    assert!(
+        !g.settling,
+        "LineGuard::drop must clear settling before releasing the lock"
+    );
+    assert_eq!(in_flight_lists(), 0, "LineGuard::drop must reset IN_FLIGHT_LISTS");
 }

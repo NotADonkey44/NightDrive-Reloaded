@@ -1,6 +1,6 @@
 # Settings and controls
 
-> **Earlier Victory runtime:** These settings do not apply to the larp-based launcher. See the [launcher guide](../tools/launcher/README.md) and [larp’s runtime settings](https://git.larpcity.xyz/larpcity/larp/src/commit/45e647c04d8e3b5189309cc3b8ce9d0af6e5355e/docs/environment-variables.md).
+> **Earlier Victory runtime:** These settings do not apply to the larp-based launcher. See the [launcher guide](../tools/launcher/README.md) and [larp’s runtime settings](https://git.larpcity.xyz/larpcity/larp/src/commit/aa41b84cf318b7228f52b4afb987dc0d8dfa71b8/docs/environment-variables.md).
 
 The in-game F10 menu, controls and pads, and picking a GPU. Moved here from the
 README. Back to the [README](../README.md).

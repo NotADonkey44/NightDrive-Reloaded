@@ -1,6 +1,6 @@
 # Setup, Quick Start & Save Migration Guide
 
-> **Important:** This repository (**LarpCity**, `github.com/larpcity/larp`) contains **only** the open-source `larp.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
+> **Important:** This repository (**LarpCity**, `github.com/larpcitybackup/larp`) contains **only** the open-source `larp.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
 
 ---
 
@@ -14,7 +14,7 @@ To run the game, you need **two things**:
 > **Download a `...-FULL.zip` release package (not "Source code (zip)")!**
 > Running `larp.exe` outside a `Larp\bin\` folder without `shader-replace\` will fail immediately with:
 > `Error: no replacement shaders: none of these folders exists: ...\shader-replace`
-> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://github.com/larpcity/larp/releases/latest) for a first install. For an existing installation, follow the [UPDATE steps](releases.md#updating-without-recompiling-shaders) to replace the shipped shaders and keep your saves and caches.
+> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://github.com/larpcitybackup/larp/releases/latest) for a first install. For an existing installation, follow the [UPDATE steps](releases.md#updating-without-recompiling-shaders) to replace the shipped shaders and keep your saves and caches.
 
 Expected `Larp\` folder layout:
 ```text
@@ -142,7 +142,7 @@ Larp does not require an external launcher, but if you want to build and launch 
    {
      "id": "larp",
      "name": "LarpCity",
-     "gitUrl": "https://github.com/larpcity/larp.git",
+     "gitUrl": "https://github.com/larpcitybackup/larp.git",
      "dependencies": [
        { "name": "Git", "wingetId": "Git.Git", "check": "command:git" },
        { "name": "Visual Studio Build Tools (C++)", "wingetId": "Microsoft.VisualStudio.2022.BuildTools", "check": "vsbuildtools" },
@@ -153,7 +153,7 @@ Larp does not require an external launcher, but if you want to build and launch 
      ],
      "exe": "target\\release\\larp.exe",
      "launchArgs": "run \"{gameExe}\" --execute",
-     "notes": "LarpCity build of larp (github.com/larpcity/larp). Not CNF's original larp or another fork.",
+     "notes": "LarpCity build of larp (github.com/larpcitybackup/larp). Not CNF's original larp or another fork.",
      "recommended": {}
    }
    ```
@@ -209,7 +209,7 @@ On some setups an external unlocker stays at 2x even when a higher multiplier is
 Larp does not need a launcher. If you prefer a GUI, **[larp Launcher](https://github.com/jonathansigg/larp-launcher)** (unofficial community tool, GPL-3.0, Windows; by `@jonathansigg`) sets up and runs this repository's builds:
 
 1. Get `larp-launcher.exe` from the [launcher's releases page](https://github.com/jonathansigg/larp-launcher/releases) and check it against the `larp-launcher.exe.sha256` file published next to it (`Get-FileHash .\larp-launcher.exe -Algorithm SHA256`). The exe and its `.sha256` file come from the same third-party release, so a match only shows that the download is complete and unaltered relative to that release; it does not independently authenticate the publisher. It is a **third-party, unsigned** binary from a personal account, not published or reviewed by the larp project, so Windows SmartScreen may warn. It is portable and updates itself from the same releases (each update is checked against its `.sha256` file before it replaces the exe, the same consistency check with the same limit); the source and the release workflow that builds it are public in that repository.
-2. On **Source**, pick a **Release** (checksum-checked) or **Branch** to build `github.com/larpcity/larp` locally; missing Git / Rust / MSVC Build Tools can be installed from there via winget. Extra branches (for example from forks) can be merged into the build.
+2. On **Source**, pick a **Release** (checksum-checked) or **Branch** to build `github.com/larpcitybackup/larp` locally; missing Git / Rust / MSVC Build Tools can be installed from there via winget. Extra branches (for example from forks) can be merged into the build.
 3. Point it to your game folder, choose **Series X** or **Series S** on **Start**, and press **PLAY**. It runs `larp.exe run "<game exe>" --execute` like the package's `series-x.cmd` / `series-s.cmd` (with `-skipToIIS` unless you want the intro) and sets `LARP_DLSS_PATH`, `LARP_FSR_PATH`, `LARP_CACHE_DIR` and `LARP_DATA_DIR` from the `Larp\` folder layout.
 
 According to the launcher project's own documentation, it also edits `settings.ini` and `controls.ini` with larp's own defaults shown, backs up `data\<title>\saves` **and** `storage` together (zip, a folder, or your own Google Drive; see the save warning in section 4), manages `mods\` and VISE, reads `logs\play.log` for frame-time and pipeline hints, can build a debug zip for bug reports here, and never ships or downloads game files. The larp project has not audited the launcher and has not independently verified these statements, including the self-update check described in step 1.

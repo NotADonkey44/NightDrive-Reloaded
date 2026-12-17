@@ -171,7 +171,8 @@ struct File {
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
     /// Same program compiled with its diagnostic counters (`LARP_RT_COUNTS`,
-    /// `rt-counts/`): read, and used in its place, by a diagnostics build only.
+    /// `rt-counts/`): read, and used in its place, by a diagnostics build run
+    /// with `LARP_RT_COUNTS` on ([`rt_counts_wanted`]).
     counted: Option<Box<File>>,
     /// Same program and interface compiled with `LARP_COMMITTED_GUARD` defined (`intel/`),
     /// for an Intel card under Windows ([`host_build`]); its `wide` is that build for the
@@ -394,7 +395,7 @@ fn pick_for_heap<'a>(wide_heap: bool, hash: &str, stage: &str, file: &'a File) -
 
 /// The `-O3` build to use for `base` on a heap known to be wide or not: its
 /// counters variant for that heap when it has one (only a diagnostics build
-/// loads those), else the plain build for that heap. A counters variant that
+/// run with `LARP_RT_COUNTS` on loads those), else the plain build for that heap. A counters variant that
 /// can't serve the heap is skipped, so the pick logs only when nothing can.
 fn o3_for_heap<'a>(wide_heap: bool, hash: &str, stage: &str, base: &'a File) -> Option<&'a File> {
     let counted = base.counted.as_deref().filter(|c| !wide_heap || c.wide.is_some());
@@ -620,8 +621,9 @@ fn read(dir: &Path, expected: &str) -> Result<HashMap<(String, &'static str), Fi
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    let bundled = !expected.is_empty();
     for path in paths {
-        match load(&path) {
+        match load(&path, bundled) {
             Ok((key, file)) => {
                 files.insert(key, file);
             }
@@ -682,14 +684,16 @@ fn read(dir: &Path, expected: &str) -> Result<HashMap<(String, &'static str), Fi
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
-    attach_variants(dir, &mut files, &mut refused);
+    attach_variants_with(dir, &mut files, &mut refused, rt_counts_wanted(), |path, base, label, refused| {
+        load_variant(path, base, label, refused, bundled)
+    });
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
-        // Diagnostics builds only: plain builds never read `rt-counts/`.
+        // Only a diagnostics build run with `LARP_RT_COUNTS` on reads `rt-counts/`.
         with_counters = files.values().filter(|f| f.counted.is_some()).count(),
         refused,
         "shader replacements: folder read"
@@ -700,11 +704,11 @@ fn read(dir: &Path, expected: &str) -> Result<HashMap<(String, &'static str), Fi
     Ok(files)
 }
 
-fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
+fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64, bundled: bool) -> Option<File> {
     if !path.is_file() {
         return None;
     }
-    match load(path) {
+    match load(path, bundled) {
         Ok((_, mut variant)) => {
             variant.views.clone_from(&base.views);
             variant.interface.clone_from(&base.interface);
@@ -732,19 +736,34 @@ fn compact(
         .collect()
 }
 
-/// A variant inherits the portable file's interface and structure views.
-/// Only installed replacements qualify, so removing one also removes its variant.
-fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
-    attach_variants_with(dir, files, refused, cfg!(feature = "diagnostics"), load_variant);
+/// The switch that makes a diagnostics build read the `rt-counts/` replacements.
+const RT_COUNTS: &str = "LARP_RT_COUNTS";
+
+/// Whether the counters' replacements (`rt-counts/`) are read and used: a
+/// diagnostics build with `LARP_RT_COUNTS` on. They add global atomic
+/// increments on `u252` to the full-screen ray-tracing passes, which cost far
+/// more than the passes themselves, so a profiling run leaves them off. The
+/// answer is fixed for the process, as the report that explains its counters
+/// reads it again.
+pub(crate) fn rt_counts_wanted() -> bool {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    *WANTED.get_or_init(|| counters_wanted(cfg!(feature = "diagnostics"), std::env::var_os(RT_COUNTS).as_deref()))
 }
 
-/// [`attach_variants`] for a build known to be a diagnostics build or not,
-/// reading each variant file through `load_variant`.
+/// [`rt_counts_wanted`] for a build known to be a diagnostics build or not,
+/// and the value of `LARP_RT_COUNTS` already read. A plain build leaves the
+/// variable unparsed, so it never warns of it.
+fn counters_wanted(diagnostics: bool, value: Option<&std::ffi::OsStr>) -> bool {
+    diagnostics && larp_core::switch::value_on(RT_COUNTS, value)
+}
+
+/// A variant inherits the portable file's interface and structure views.
+/// Only installed replacements qualify, so removing one also removes its variant.
 fn attach_variants_with(
     dir: &Path,
     files: &mut HashMap<(String, &'static str), File>,
     refused: &mut u64,
-    diagnostics: bool,
+    counters: bool,
     mut load_variant: impl FnMut(&Path, &File, &str, &mut u64) -> Option<File>,
 ) {
     for file in files.values_mut() {
@@ -764,9 +783,9 @@ fn attach_variants_with(
             .map(Box::new);
             file.od = Some(Box::new(od));
         }
-        // The counters only a diagnostics build reads (`crate::rt`, positions):
-        // a plain build leaves the folder alone.
-        if diagnostics
+        // The counters only a diagnostics build with `LARP_RT_COUNTS` reads
+        // (`crate::rt`, positions): any other run leaves the folder alone.
+        if counters
             && let Some(mut counted) =
                 load_variant(&dir.join("rt-counts").join(&fname), file, "counters", refused)
         {
@@ -1003,9 +1022,23 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
     Ok(f)
 }
 
+/// Returns whether a custom file needed an in-memory digest repair.
+fn check_digest(bytes: &mut [u8], bundled: bool) -> Result<bool, String> {
+    let digest = larp_shader::emit::container_digest(bytes);
+    let stored = bytes.get_mut(4..20).ok_or("missing DXIL digest")?;
+    if stored == digest {
+        return Ok(false);
+    }
+    if bundled {
+        return Err("invalid DXIL digest, restore shader-replace from the matching release".to_owned());
+    }
+    stored.copy_from_slice(&digest);
+    Ok(true)
+}
+
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
-fn load(path: &Path) -> Result<((String, &'static str), File), String> {
+fn load(path: &Path, bundled: bool) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
@@ -1027,11 +1060,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     }
     let bindings = bindings(&c)?;
     let native_16bit = uses_native_16bit(&c);
-    let digest = larp_shader::emit::container_digest(&bytes);
-    let digest_set = bytes[4..20] != digest;
-    if digest_set {
-        bytes[4..20].copy_from_slice(&digest);
-    }
+    let digest_set = check_digest(&mut bytes, bundled)?;
     let file = File {
         path: path.to_owned(),
         bytes,
@@ -1080,6 +1109,10 @@ fn device_refusal(uses: bool, device: Option<bool>) -> Option<&'static str> {
 /// version 1 (24-byte records) then the resource kind and flags).
 fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
     let psv = c.part(FourCC::PSV0).ok_or("no PSV0 part: its bindings cannot be checked")?.data;
+    psv_bindings(psv)
+}
+
+fn psv_bindings(psv: &[u8]) -> Result<Vec<Binding>, String> {
     let word = |at: usize| {
         psv.get(at..at + 4)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
@@ -1093,6 +1126,10 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
     let stride = word(8 + info)? as usize;
     if stride < 16 {
         return Err(format!("PSV0 resource records of {stride} bytes"));
+    }
+    // The last record must include even the fields the host does not read.
+    if count > psv.len().saturating_sub(12 + info) / stride {
+        return Err("PSV0 resource table extends past the part".to_owned());
     }
     (0..count)
         .map(|i| {
@@ -1302,7 +1339,7 @@ fn initialized_nvidia_shadow_info<T>(
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
-    // A diagnostics build's counters variant, when it has one for the heap in use.
+    // The counters variant (`LARP_RT_COUNTS` in a diagnostics build), when it has one for the heap in use.
     let o3_variant = o3_for_heap(wide_heap(), hash, stage, base);
     let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
@@ -1641,7 +1678,7 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{File, NvidiaShadowPolicy, attach_variants_with, nvidia_shadow_policy, o3_for_heap};
+    use super::{File, NvidiaShadowPolicy, attach_variants_with, counters_wanted, nvidia_shadow_policy, o3_for_heap};
 
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
@@ -1665,16 +1702,40 @@ mod tests {
 
     const NAME: &str = "191ecaed66eea3b1.compute.dxil";
 
+    #[test]
+    fn corrupt_bundled_shader_is_rejected_without_rewriting_its_digest() {
+        let mut bytes = [0u8; 32];
+        let digest = larp_shader::emit::container_digest(&bytes);
+        bytes[4..20].copy_from_slice(&digest);
+        assert_eq!(super::check_digest(&mut bytes, true), Ok(false));
+        bytes[31] ^= 1;
+        assert!(super::check_digest(&mut bytes, true).is_err());
+        assert_eq!(&bytes[4..20], &digest);
+        assert_eq!(super::check_digest(&mut bytes, false), Ok(true));
+        assert_eq!(super::check_digest(&mut bytes, true), Ok(false));
+    }
+
+    #[test]
+    fn psv_requires_the_entire_declared_record_including_flags() {
+        let mut bytes = [0u8; 36];
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&24u32.to_le_bytes());
+        assert_eq!(super::psv_bindings(&bytes).unwrap().len(), 1);
+        assert!(super::psv_bindings(&bytes[..35]).is_err());
+        bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(super::psv_bindings(&bytes).is_err());
+    }
+
     /// Attaches the variants of one replacement whose folder holds the files
     /// `present` (paths relative to the folder). Returns the file with its
     /// variants and every path the attach tried to read.
-    fn attached(diagnostics: bool, present: &[&str]) -> (File, Vec<PathBuf>) {
+    fn attached(counters: bool, present: &[&str]) -> (File, Vec<PathBuf>) {
         let dir = Path::new("shader-replace");
         let present: HashSet<PathBuf> = present.iter().map(|p| dir.join(p)).collect();
         let mut files = HashMap::new();
         files.insert(("191ecaed66eea3b1".to_owned(), "compute"), plain_file(dir.join(NAME)));
         let mut read = Vec::new();
-        attach_variants_with(dir, &mut files, &mut 0, diagnostics, |path, _base, _label, _refused| {
+        attach_variants_with(dir, &mut files, &mut 0, counters, |path, _base, _label, _refused| {
             read.push(path.to_owned());
             present.contains(path).then(|| plain_file(path.to_owned()))
         });
@@ -1692,9 +1753,9 @@ mod tests {
     }
 
     #[test]
-    fn a_diagnostics_build_uses_the_counters_variant_in_place_of_the_plain_file() {
+    fn counters_wanted_uses_the_counters_variant_in_place_of_the_plain_file() {
         let (file, _) = attached(true, &ALL);
-        let counted = file.counted.as_deref().expect("a diagnostics build loads rt-counts/");
+        let counted = file.counted.as_deref().expect("a run that wants the counters loads rt-counts/");
         let counted_wide = counted.wide.as_deref().expect("and its heap-2097152 build");
         assert!(counted.path.ends_with("rt-counts/191ecaed66eea3b1.compute.dxil"));
         assert!(same(o3_for_heap(false, "191ecaed66eea3b1", "compute", &file), counted));
@@ -1702,13 +1763,55 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_build_never_reads_rt_counts_and_uses_the_plain_file() {
+    fn counters_not_wanted_never_reads_rt_counts_and_uses_the_plain_file() {
         let (file, read) = attached(false, &ALL);
         assert!(file.counted.is_none());
         assert!(read.iter().all(|p| !p.components().any(|c| c.as_os_str() == "rt-counts")), "read {read:?}");
         let wide = file.wide.as_deref().expect("the plain heap-2097152 build is still read");
         assert!(same(o3_for_heap(false, "191ecaed66eea3b1", "compute", &file), &file));
         assert!(same(o3_for_heap(true, "191ecaed66eea3b1", "compute", &file), wide));
+    }
+
+    fn wanted(diagnostics: bool, value: Option<&str>) -> bool {
+        counters_wanted(diagnostics, value.map(std::ffi::OsStr::new))
+    }
+
+    /// The pick as the loader makes it: from the switch's value and the build, through the
+    /// attach, to the build the dispatch uses and every path the attach read.
+    fn picked(diagnostics: bool, value: Option<&str>) -> (bool, Vec<PathBuf>) {
+        let (file, read) = attached(wanted(diagnostics, value), &ALL);
+        let plain_pick = same(o3_for_heap(false, "191ecaed66eea3b1", "compute", &file), &file);
+        assert_eq!(plain_pick, file.counted.is_none(), "the pick follows what was loaded");
+        (file.counted.is_some(), read)
+    }
+
+    fn reads_rt_counts(read: &[PathBuf]) -> bool {
+        read.iter().any(|p| p.components().any(|c| c.as_os_str() == "rt-counts"))
+    }
+
+    #[test]
+    fn a_diagnostics_build_leaves_rt_counts_alone_unless_the_switch_is_on() {
+        for value in [None, Some("0"), Some("off"), Some("false"), Some(" 0 "), Some("")] {
+            let (loaded, read) = picked(true, value);
+            assert!(!loaded && !reads_rt_counts(&read), "LARP_RT_COUNTS={value:?} read {read:?}");
+        }
+        // The plain `heap-2097152` variant is still read: only the counters' folder is gated.
+        let (_, read) = picked(true, None);
+        assert!(read.iter().any(|p| p.components().any(|c| c.as_os_str() == "heap-2097152")), "read {read:?}");
+        // Positive control: the same folder with the switch on does load them.
+        for value in ["1", "on", "true", "YES", " 1 "] {
+            let (loaded, read) = picked(true, Some(value));
+            assert!(loaded && reads_rt_counts(&read), "LARP_RT_COUNTS={value:?} read {read:?}");
+        }
+    }
+
+    #[test]
+    fn a_plain_build_leaves_rt_counts_alone_whatever_the_switch_says() {
+        for value in [None, Some("0"), Some("1"), Some("on"), Some("garbage")] {
+            assert!(!wanted(false, value), "LARP_RT_COUNTS={value:?} wanted the counters in a plain build");
+            let (loaded, read) = picked(false, value);
+            assert!(!loaded && !reads_rt_counts(&read), "LARP_RT_COUNTS={value:?} read {read:?}");
+        }
     }
 
     #[test]

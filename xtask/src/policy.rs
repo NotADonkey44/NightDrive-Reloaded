@@ -200,6 +200,8 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     // two allocator files below it is upstream source, not title material.
     let allowed = launcher_source || allocator_source || larp_replacement
         || path == "vendor/larp/tools/caps-probe/probe.cpp"
+        // Upstream's settings overlay icon, stored as SVG source.
+        || path == "vendor/larp/crates/larp-hle/src/settings/wrench.svg"
         || matches!(path, "vendor/larp/docs/options-16gb-8gb.example.ini" | "vendor/larp/docs/settings-16gb-8gb.example.ini")
         || matches!(path, "vendor/larp/.larp-root" | "vendor/larp/.github/CODEOWNERS" | "vendor/larp/docs/controls.example.ini" | "vendor/larp/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp" | "vendor/larp/crates/larp-gpu/d3d12ma/D3D12MemAlloc.h" | "vendor/larp/crates/larp-gpu/d3d12ma/shim.cpp" | "vendor/larp/crates/larp-gpu/d3d12ma/test_shim.cpp" | "vendor/larp/crates/larp-gpu/src/nis/NIS_Scaler.h")
         || (path.starts_with("vendor/larp/docs/launchers/") && ext.as_deref() == Some("bat"))
@@ -226,8 +228,8 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let file_size_limit = if larp_replacement && matches!(ext.as_deref(), Some("hlsl" | "hlsli")) {
         4 * MAX_FILE_SIZE
     } else if path == "vendor/larp/crates/larp-gpu/src/host.rs" {
-        // The vendored host module exceeds 1152 KiB; all other checks still apply.
-        MAX_FILE_SIZE + 200 * 1024
+        // The vendored host module exceeds 1.3 MiB; all other checks still apply.
+        MAX_FILE_SIZE + 384 * 1024
     } else if path == "vendor/larp/crates/larp-shader/src/emit/lower.rs" {
         MAX_FILE_SIZE + 128 * 1024
     } else {
@@ -404,6 +406,15 @@ mod tests {
             !check("a.rs", &vec![b'a'; 600 * 1024]).is_empty(),
             "too big"
         );
+    }
+
+    #[test]
+    fn allows_only_the_vendored_overlay_icon_and_still_rejects_binary() {
+        let source = b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>\n";
+        let path = "vendor/larp/crates/larp-hle/src/settings/wrench.svg";
+        assert!(check(path, source).is_empty());
+        assert!(!check("vendor/larp/crates/larp-hle/src/settings/other.svg", source).is_empty());
+        assert!(!check(path, b"MZ\x90\0").is_empty());
     }
 
     /// Upstream's replacement interfaces pass 1 MiB, and only there: the same
