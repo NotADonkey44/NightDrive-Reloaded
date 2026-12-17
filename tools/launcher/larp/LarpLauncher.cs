@@ -68,7 +68,10 @@ internal sealed class LarpLauncher {
     ControlsPage controlsPage;
     // The Settings card, so the self-test can prove where it sits and that it can read the driver.
     FrameworkElement heapCard;
-    readonly ComboBox preset = new ComboBox { ItemsSource=new[]{"Quality (default)","Balanced","Lower memory — Series S"}, SelectedIndex=0 };
+    const int CustomPreset=3;
+    static readonly string[] PresetNames={"Quality (default)","Balanced","Lower memory — Series S","Custom"};
+    readonly ComboBox preset = new ComboBox { ItemsSource=PresetNames, SelectedIndex=0 };
+    TextBlock activePresetLabel;
     // The settings as last applied, which is exactly what Play will use. Anything that
     // differs from this is a change the person has made but not kept: the bottom bar says
     // so, Apply commits it, and Play applies before launching so a change is never lost.
@@ -113,7 +116,12 @@ internal sealed class LarpLauncher {
             }
         }
         if(args.Length==2 && args[0]=="--self-test") {
-            using(var log=new StreamWriter(args[1])) { try { new LarpLauncher().SelfTest(); log.WriteLine("larp launcher settings and runtime plan passed"); return 0; } catch(Exception e) { log.WriteLine(e); return 1; } }
+            string isolated=Path.Combine(Path.GetTempPath(),"nd-launcher-self-test-"+Guid.NewGuid().ToString("N"));
+            using(var log=new StreamWriter(args[1])) {
+                try { AppRoot=isolated;new LarpLauncher().SelfTest();log.WriteLine("larp launcher settings and runtime plan passed");return 0; }
+                catch(Exception e) {log.WriteLine(e);return 1;}
+                finally {if(Directory.Exists(isolated))Directory.Delete(isolated,true);}
+            }
         }
         if(args.Length==5 && args[0]=="--test-recipe-roundtrip") {
             using var log=new StreamWriter(args[4]);
@@ -145,7 +153,10 @@ internal sealed class LarpLauncher {
         form=new StackPanel {Margin=new Thickness(0,8,0,0)};
         Find<Expander>("PlayTuning").Content=form;
         Row("Quick presets",preset);
-        var presets=new WrapPanel(); Button(presets,"Use this preset",ApplyPreset); Button(presets,"Save profile…",()=>TransferProfile(false)); Button(presets,"Load profile…",()=>TransferProfile(true));form.Children.Add(presets);
+        activePresetLabel=new TextBlock {Style=(Style)view.Resources["Hint"]};form.Children.Add(activePresetLabel);
+        var presets=new WrapPanel();var usePreset=Button(presets,"Use this preset",ApplyPreset);
+        preset.SelectionChanged+=(s,e)=>usePreset.IsEnabled=preset.SelectedIndex>=0&&preset.SelectedIndex<CustomPreset;
+        Button(presets,"Save profile…",()=>TransferProfile(false)); Button(presets,"Load profile…",()=>TransferProfile(true));form.Children.Add(presets);
         Heading("Display & graphics");
         Choice("console","Console model","Series X|series-x","Series S|series-s");
         Choice("LARP_RESOLUTION","Output resolution","Title default|","4K|4k","1440p|1440p","1080p|1080p","936p|936p","720p|720p");
@@ -201,7 +212,6 @@ internal sealed class LarpLauncher {
             if(MessageBox.Show(view,"Restore Quality settings? Your title folder, saves, and prepared graphics will be kept.",
                 "Reset settings",MessageBoxButton.OKCancel,MessageBoxImage.Question)!=MessageBoxResult.OK)return;
             var before=Snapshot();
-            preset.SelectedIndex=0;appliedPreset=0;
             Defaults(false);
             SaveProfile();appliedSomething=true;MarkApplied();
             ReportChange("Quality settings restored",before);
@@ -258,11 +268,13 @@ internal sealed class LarpLauncher {
     // something happened.
     int appliedPreset;
     void ApplyPreset() {
-        string name=(string)preset.SelectedItem;
+        int selected=preset.SelectedIndex;
+        if(selected<0||selected>=CustomPreset)return;
+        string name=PresetNames[selected];
         if(!ConfirmDiscard("\""+name+"\"")) {preset.SelectedIndex=appliedPreset;return;}
         var before=Snapshot();
-        Defaults(preset.SelectedIndex==1, lowerMemory:preset.SelectedIndex==2);
-        SaveProfile();appliedPreset=preset.SelectedIndex;
+        Defaults(selected==1, lowerMemory:selected==2);
+        SaveProfile();
         appliedSomething=true;
         ReportChange("\""+name+"\" applied",before);
     }
@@ -449,6 +461,7 @@ internal sealed class LarpLauncher {
     }
     void RefreshCacheUsage() {
         if(cacheUsage==null)return;
+        int generation=++cacheUsageGeneration;
         if(!GameLocation.Valid(game.Text.Trim())) {cacheUsage.Text="";return;}
         string root;
         try {root=CacheRoot(Session());} catch(Exception error) {cacheUsage.Text=error.Message;return;}
@@ -457,7 +470,6 @@ internal sealed class LarpLauncher {
         // that matters when the question is "which drive is this on".
         string shown=root;
         cacheUsage.Text="Using "+shown;
-        int generation=++cacheUsageGeneration;
         Task.Run(()=>LarpCacheLocation.SizeOf(shown)).ContinueWith(task=>{
             if(task.IsFaulted||generation!=cacheUsageGeneration||cacheUsage==null)return;
             // Dispatched through the window so this also works before a message loop is
@@ -601,28 +613,30 @@ internal sealed class LarpLauncher {
         box.SelectionChanged+=(s,e)=>{if(!restoring)SettingsEdited();};
         Row(title,box);
     }
-    void Button(Panel p,string text,Action action) {var button=new Button {Content=text,Margin=new Thickness(0,4,6,4),Padding=new Thickness(10,4,10,4)};button.Click+=(s,e)=>Guard(action);p.Children.Add(button);}
+    Button Button(Panel p,string text,Action action) {var button=new Button {Content=text,Margin=new Thickness(0,4,6,4),Padding=new Thickness(10,4,10,4)};button.Click+=(s,e)=>Guard(action);p.Children.Add(button);return button;}
     void Guard(Action action) {try{action();}catch(Exception e){status.Text=e.Message;}}
     void Set(string key,string value) {var box=choices[key];foreach(ComboBoxItem item in box.Items)if((string)item.Tag==value){box.SelectedItem=item;break;}}
     string Get(string key) {return (string)((ComboBoxItem)choices[key].SelectedItem).Tag;}
+    Dictionary<string,string> PresetSettings(int index) {
+        var values=choices.ToDictionary(pair=>pair.Key,pair=>(string)((ComboBoxItem)pair.Value.Items[0]).Tag);
+        values["LARP_RESOLUTION"]=index==0?"4k":"1080p";
+        values["LARP_UPSCALER_SCALE"]=index==1?"balanced":"quality";
+        if(index==2)values["console"]="series-s";
+        if(index==0) {
+            values["LARP_FRAME_RATE"]="120";values["LARP_DISPLAY_MODE"]="borderless";values["LARP_HDR"]="1";
+            values["LARP_DSTORAGE_STAGING_MB"]="384"; // Decompression threads stay automatic (unset).
+            values["LARP_CONTROLS"]="pad";values["LARP_PROMPTS"]="xbox";
+            values["LARP_TEXTURE_DETAIL"]="full";values["LARP_BYTE_VIEWS"]="0";values["LARP_TEXTURE_AT_CACHE"]="1";
+            values["LARP_NIGHTDRIVE_MIPS_READ_POOL"]="1";values["LARP_NIGHTDRIVE_MIPS_KEEP_REUSED"]="1";values[AsyncResidencySwitch]="1";
+            values["pipeline-scope"]="slow";
+        }
+        return values;
+    }
     void Defaults(bool balanced, bool lowerMemory=false) {
         restoring=true;
         try {
-            foreach(var box in choices.Values)box.SelectedIndex=0;
-            Set("LARP_RESOLUTION",balanced||lowerMemory?"1080p":"4k");Set("LARP_UPSCALER_SCALE",balanced?"balanced":"quality");
-            if(lowerMemory)Set("console","series-s");
-            if(!balanced&&!lowerMemory) {
-                Set("LARP_FRAME_RATE","120");Set("LARP_DISPLAY_MODE","borderless");Set("LARP_HDR","1");
-                Set("LARP_DSTORAGE_STAGING_MB","384"); // Decompression threads stay automatic (unset).
-                Set("LARP_CONTROLS","pad");Set("LARP_PROMPTS","xbox");
-                Set("LARP_TEXTURE_DETAIL","full");Set("LARP_BYTE_VIEWS","0");Set("LARP_TEXTURE_AT_CACHE","1");
-                Set("LARP_NIGHTDRIVE_MIPS_READ_POOL","1");Set("LARP_NIGHTDRIVE_MIPS_KEEP_REUSED","1");Set(AsyncResidencySwitch,"1");
-                Set("pipeline-scope","slow");
-            }
-            // A settings reset puts the cache back with the rest of the settings. The cache
-            // itself stays where it is on disk; only the choice is cleared.
-            cacheFolder="";
-            if(cacheShown!=null)cacheShown.Text=LarpCacheLocation.Display(cacheFolder);
+            // Storage location is independent of preset selection.
+            foreach(var setting in PresetSettings(balanced?1:lowerMemory?2:0))Set(setting.Key,setting.Value);
         } finally {restoring=false;}
     }
     // The keys whose current value differs from the last applied one, in the order the
@@ -669,8 +683,14 @@ internal sealed class LarpLauncher {
     }
     // Records what is in use now. Called after stores and after anything that applies.
     void MarkApplied() {
-        applied=choices.Keys.ToDictionary(k=>k,Get);
+        applied=Snapshot();
         appliedCacheFolder=cacheFolder;
+        appliedPreset=CustomPreset;
+        for(int i=0;i<CustomPreset;i++) {
+            if(PresetSettings(i).All(setting=>applied[setting.Key]==setting.Value)) {appliedPreset=i;break;}
+        }
+        preset.SelectedIndex=appliedPreset;
+        activePresetLabel.Text="Active settings: "+PresetNames[appliedPreset];
         SettingsEdited();
     }
     // Commits the current controls, the same store the "Save settings" button and closing
@@ -708,6 +728,7 @@ internal sealed class LarpLauncher {
         MarkApplied();
     }
     void ApplySettings(XElement profile) {
+        string previousCacheFolder=cacheFolder;
         restoring=true;
         try {
             foreach(var setting in profile.Elements("setting")) {
@@ -718,6 +739,7 @@ internal sealed class LarpLauncher {
                 else if(choices.ContainsKey(key))Set(key,setting.Value);
             }
         } finally {restoring=false;}
+        if(!String.Equals(previousCacheFolder,cacheFolder,StringComparison.OrdinalIgnoreCase))RefreshCacheUsage();
     }
     void RestoreNumericChoice(string key,IntChoice spec,string saved) {
         var box=choices[key];
@@ -1355,8 +1377,35 @@ internal sealed class LarpLauncher {
             WriteProfile(extra,new XElement("larp-profile",Settings()));
             ApplySettings(XElement.Load(extra));
             if(Get("LARP_RESOLUTION")!="1080p"||Get("LARP_REFLEX")!="off")throw new Exception("A saved profile did not hold unapplied settings");
-            Defaults(false);SaveProfile();
+            TestPresetSelection(tmp);
         }finally { Directory.Delete(tmp,true); }
+    }
+    void TestPresetSelection(string tmp) {
+        string cache=Path.Combine(tmp,"relocated-cache");
+        ApplySettings(new XElement("larp-profile",new XElement("setting",new XAttribute("key",CacheKey),cache)));
+        Defaults(false);
+        SaveProfile();
+        for(int i=0;i<CustomPreset;i++) {
+            preset.SelectedIndex=i;
+            ApplyPreset();
+            Defaults(i!=1); // Make the current controls different before reloading.
+            LoadProfile();
+            if(preset.SelectedIndex!=i||activePresetLabel.Text!="Active settings: "+PresetNames[i]||cacheFolder!=cache)
+                throw new Exception("Reopening a preset lost its identity or cache location");
+        }
+        Set("LARP_REFLEX","off");
+        preset.SelectedIndex=1;
+        confirmDiscard=(what,detail)=>false;
+        try {ApplyPreset();}finally {confirmDiscard=null;}
+        if(preset.SelectedIndex!=2||Get("LARP_REFLEX")!="off"||Pending().Count!=1||cacheFolder!=cache)
+            throw new Exception("Cancelling a preset switch did not restore the active preset and keep edits");
+        SaveProfile();
+        Defaults(false);LoadProfile();
+        if(preset.SelectedIndex!=CustomPreset||activePresetLabel.Text!="Active settings: Custom"||Get("LARP_REFLEX")!="off")
+            throw new Exception("Reopening custom settings falsely selected a built-in preset");
+        Defaults(false);SaveProfile();
+        if(preset.SelectedIndex!=0||cacheFolder!=cache||!cacheUsage.Text.Contains(CacheRoot(Session())))
+            throw new Exception("Restoring Quality lost its identity or cache location");
     }
     static void TestRecovery(string tmp) {
         string bindings=Path.Combine(tmp,"controls.ini"),incoming=Path.Combine(tmp,"incoming.ini"),exported=Path.Combine(tmp,"exported.ini");

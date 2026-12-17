@@ -30,6 +30,8 @@ Open **F10 → Controls** in the title to edit bindings or select a control layo
 - **Balanced** selects Series X, 1080p output, and Balanced render scale.
 - **Lower memory — Series S** selects Series S and 1080p output.
 
+**Active settings** shows the matching preset, or **Custom** if the applied settings differ from all three. Choosing or resetting a preset does not change the cache folder.
+
 Window mode, output resolution, and render scale are separate controls. Choose **Windowed** or **Borderless fullscreen**. Render scale applies when using a runtime upscaler, rather than the title’s own upscaler. DLSS, FSR, and DittoSR require compatible hardware and their respective runtime components.
 
 Under **Play options → Display & graphics**, choose a frame-rate target or **Effectively uncapped (1,000 FPS target)**. The **FPS display** defaults to Compact; Detailed and Off are also available. Press **F9** in-game to toggle the performance panel. **Hardware ray tracing** is on by default. Turning it off is for troubleshooting: larp skips hardware ray-tracing work rather than substituting a software renderer, so lighting or reflections can be missing and some scenes may not load correctly.
