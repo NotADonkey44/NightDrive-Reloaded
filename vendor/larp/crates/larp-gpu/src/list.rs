@@ -188,11 +188,15 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU, marking the draw state dirty unless `reset` is skipping
-/// a redundant clear on a recycled spare.
+/// a redundant clear on a recycled spare. `entry`: for a draw with
+/// `LARP_DRAW_TIMES` on, the moment its extern call began, to end the
+/// [`crate::draw::drawtime::ENTRY_T`] span where the state is in hand; the
+/// wait for the state's mutex is counted apart ([`crate::draw::drawtime::LOCK_T`]).
 #[inline]
 fn with_state_raw(
     this: This,
     mark_used: bool,
+    entry: Option<crate::draw::drawtime::Since>,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
 ) {
     let Some(list) = host_list(this) else { return };
@@ -200,9 +204,18 @@ fn with_state_raw(
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
+    let lock = if entry.is_some() {
+        crate::draw::drawtime::span(crate::draw::drawtime::NO_COUNT, crate::draw::drawtime::LOCK_T)
+    } else {
+        None
+    };
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    drop(lock);
     if mark_used {
         guard.mark_used();
+    }
+    if let Some(entry) = entry {
+        entry.end(crate::draw::drawtime::NO_COUNT, crate::draw::drawtime::ENTRY_T);
     }
     f(list, &mut guard);
     #[cfg(feature = "diagnostics")]
@@ -212,7 +225,18 @@ fn with_state_raw(
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    with_state_raw(this, true, f);
+    with_state_raw(this, true, None, f);
+}
+
+/// [`with_state`] for a draw: times the entry up to the state
+/// (`LARP_DRAW_TIMES`), the mutex wait apart.
+#[inline]
+fn with_state_draw(
+    this: This,
+    entry: crate::draw::drawtime::Since,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) {
+    with_state_raw(this, true, Some(entry), f);
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -1298,7 +1322,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.cut_units = 0;
         list.kind
     };
-    with_state_raw(this, false, |host, state| {
+    with_state_raw(this, false, None, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
         host.rr.records_for(kind);
@@ -2879,7 +2903,7 @@ extern "system" fn ignored_state(_: This) {}
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 mod state {
-    use super::{This, with_state};
+    use super::{This, with_state, with_state_draw};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -3094,9 +3118,16 @@ mod state {
         first_instance: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
+        // Diagnostics (`LARP_DRAW_TIMES`): the whole call, the draws counted
+        // (its drop flushes the thread's cells and prints the line each second).
+        let _whole = crate::draw::drawtime::span(
+            crate::draw::drawtime::CALLS,
+            crate::draw::drawtime::CALL_T,
+        );
+        let entry = crate::draw::drawtime::since();
         super::count_draw();
         super::maybe_cut(this, 4);
-        with_state(this, |list, s| {
+        with_state_draw(this, entry, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
@@ -3153,9 +3184,14 @@ mod state {
         first_instance: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
+        let _whole = crate::draw::drawtime::span(
+            crate::draw::drawtime::CALLS,
+            crate::draw::drawtime::CALL_T,
+        );
+        let entry = crate::draw::drawtime::since();
         super::count_draw();
         super::maybe_cut(this, 4);
-        with_state(this, |list, s| {
+        with_state_draw(this, entry, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }

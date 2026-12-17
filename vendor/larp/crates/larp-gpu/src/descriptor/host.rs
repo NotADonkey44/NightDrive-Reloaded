@@ -2695,6 +2695,16 @@ impl HostHeap {
     fn make_from(&self, index: u32, handle: u64, by: By, again: Again) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
+        // Diagnostics (`LARP_DRAW_TIMES`): what a draw's title-slot mirror
+        // lookup costs, counted apart from the tables' other work.
+        let _draw_time = if for_draw {
+            crate::draw::drawtime::span(
+                crate::draw::drawtime::MIRRORS,
+                crate::draw::drawtime::MIRROR_T,
+            )
+        } else {
+            None
+        };
         // Diagnostics: the title slots device calls write (they must lie
         // below the host's own regions).
         #[cfg(feature = "diagnostics")]

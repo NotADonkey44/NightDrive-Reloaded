@@ -1883,6 +1883,345 @@ pub(crate) fn drawn() -> u64 {
     DRAWN.load(Ordering::Relaxed)
 }
 
+/// Diagnostics: where the CPU time of one draw goes, per draw, by bucket.
+///
+/// Switched on by `LARP_DRAW_TIMES` (off by default, read once through
+/// `larp_core::switch`). Why an env switch and not `cfg(feature =
+/// "diagnostics")`: the ~3.5 us a draw costs was measured in a plain release
+/// build of the runtime (17 December, 1440p, 5-8k draws a frame), where the
+/// `diagnostics` feature is off and `debug!` is capped away by
+/// `larp_core::logging`'s `CAP`. Counters that exist only in a diagnostics
+/// build cannot account for a cost seen without one. The buckets are also
+/// finer than `descriptor::host::drawstat`'s, which times only the descriptor
+/// work and only in that build.
+///
+/// Cost when off: one load of `ON` and a branch at each span, no atomic, no
+/// thread-local, no clock read, nothing allocated — the switch is read once
+/// and every span is `None`.
+///
+/// Cost when on: two time stamp reads a span (about 20 cycles each on
+/// x86-64), counted in thread-local cells and added to the totals once every
+/// [`FLUSH_AT`] draws, so the counting stays a small fraction of a percent of
+/// the draw it measures. A thread that stops recording keeps at most
+/// [`FLUSH_AT`] draws' counts unflushed until it records again.
+///
+/// The buckets nest: [`LOCK_T`] is part of [`ENTRY_T`], [`PIPE_T`],
+/// [`BIND_T`], [`INPUT_T`] and [`TARGETS_T`] are parts of [`PREPARE_T`],
+/// [`TABLES_T`] is part of [`BIND_T`], and [`MIRROR_T`] is part of
+/// [`TABLES_T`]. What the line prints as "everything else" is [`CALL_T`] less
+/// the three top-level buckets.
+pub(crate) mod drawtime {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// Draws through the extern entry (`crate::list`'s `draw` and
+    /// `draw_indexed`): what the line divides by.
+    pub(crate) const CALLS: usize = 0;
+    /// The whole extern draw call, from its entry to its return.
+    pub(crate) const CALL_T: usize = 1;
+    /// From the extern entry to the draw state's closure: `count_draw`,
+    /// `maybe_cut`, the host list's lookup, the state's mutex and
+    /// `mark_used`.
+    pub(crate) const ENTRY_T: usize = 2;
+    /// Waiting for the list's draw-state mutex (part of [`ENTRY_T`]).
+    pub(crate) const LOCK_T: usize = 3;
+    /// `State::prepare`: the pipeline lookups, bind, input buffers and
+    /// targets.
+    pub(crate) const PREPARE_T: usize = 4;
+    /// The pipeline lookups in `prepare` (part of [`PREPARE_T`]).
+    pub(crate) const PIPE_T: usize = 5;
+    /// `State::bind`: heaps, root signature, pipeline, roots and tables
+    /// (part of [`PREPARE_T`]).
+    pub(crate) const BIND_T: usize = 6;
+    /// The descriptor table lists built at a bind (part of [`BIND_T`]).
+    pub(crate) const TABLES_T: usize = 7;
+    /// Title-slot mirror lookups made for draws, in
+    /// `descriptor::host::HostHeap::make_from` (part of [`TABLES_T`]).
+    pub(crate) const MIRROR_T: usize = 8;
+    /// How many mirror lookups were made (the count for [`MIRROR_T`]).
+    pub(crate) const MIRRORS: usize = 9;
+    /// `State::input_buffers` (part of [`PREPARE_T`]).
+    pub(crate) const INPUT_T: usize = 10;
+    /// `State::targets_used` (part of [`PREPARE_T`]).
+    pub(crate) const TARGETS_T: usize = 11;
+    /// The `DrawInstanced` or `DrawIndexedInstanced` call itself.
+    pub(crate) const RECORD_T: usize = 12;
+    const N: usize = 13;
+    /// A span that counts nothing, only adds its ticks.
+    pub(crate) const NO_COUNT: usize = usize::MAX;
+    /// Draws a thread counts before its cells join the totals.
+    const FLUSH_AT: u64 = 256;
+
+    static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+    thread_local! {
+        static LOCAL: [Cell<u64>; N] = const { [const { Cell::new(0) }; N] };
+    }
+    /// A moment to measure ticks against, for ticks to microseconds.
+    static BASE: std::sync::OnceLock<(std::time::Instant, u64)> = std::sync::OnceLock::new();
+    /// When the last line was printed ([`BASE`]'s clock, in nanoseconds).
+    static LAST_LINE: AtomicU64 = AtomicU64::new(0);
+
+    /// Whether the buckets are counted this run.
+    #[inline]
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = larp_core::switch::on("LARP_DRAW_TIMES");
+            if on {
+                tracing::info!(
+                    "draw times: per-draw CPU buckets on (LARP_DRAW_TIMES), a line each second"
+                );
+            }
+            on
+        })
+    }
+
+    /// The processor's tick count (x86-64), or nanoseconds since the first
+    /// call elsewhere.
+    ///
+    /// Its own copy rather than `descriptor::host::drawstat::ticks`, which
+    /// is compiled only with the `diagnostics` feature.
+    #[inline]
+    fn ticks() -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: reads the time stamp counter.
+            #[allow(unused_unsafe)]
+            unsafe {
+                core::arch::x86_64::_rdtsc()
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            EPOCH.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+        }
+    }
+
+    fn add(what: usize, n: u64) {
+        if what != NO_COUNT {
+            LOCAL.with(|l| l[what].set(l[what].get() + n));
+        }
+    }
+
+    /// A span of the thread's time: counted once and its ticks added when
+    /// dropped. `None` when the switch is off.
+    pub(crate) struct Span(usize, usize, u64);
+
+    #[inline]
+    pub(crate) fn span(count: usize, time: usize) -> Option<Span> {
+        on().then(|| Span(count, time, ticks()))
+    }
+
+    impl Drop for Span {
+        #[inline]
+        fn drop(&mut self) {
+            add(self.0, 1);
+            add(self.1, ticks().wrapping_sub(self.2));
+            if self.0 == CALLS && LOCAL.with(|l| l[CALLS].get()) >= FLUSH_AT {
+                flush();
+            }
+        }
+    }
+
+    /// A moment taken when the switch is on, for a span that begins in one
+    /// function and ends in another. `Since(None)` when the switch is off,
+    /// and [`Since::end`] then does nothing.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Since(Option<u64>);
+
+    #[inline]
+    pub(crate) fn since() -> Since {
+        Since(on().then(ticks))
+    }
+
+    impl Since {
+        /// Ends the span: counts one `count` and adds the ticks since it was
+        /// taken to `time`.
+        #[inline]
+        pub(crate) fn end(self, count: usize, time: usize) {
+            if let Some(at) = self.0 {
+                add(count, 1);
+                add(time, ticks().wrapping_sub(at));
+            }
+        }
+    }
+
+    /// The thread's counts into the totals, and the line when a second has
+    /// passed since the last.
+    pub(crate) fn flush() {
+        let base = BASE.get_or_init(|| (std::time::Instant::now(), ticks()));
+        LOCAL.with(|l| {
+            for (cell, total) in l.iter().zip(&TOTAL) {
+                let n = cell.replace(0);
+                if n != 0 {
+                    total.fetch_add(n, Relaxed);
+                }
+            }
+        });
+        let now = base.0.elapsed().as_nanos() as u64;
+        let last = LAST_LINE.load(Relaxed);
+        if now.saturating_sub(last) >= 1_000_000_000
+            && LAST_LINE
+                .compare_exchange(last, now, Relaxed, Relaxed)
+                .is_ok()
+        {
+            line();
+        }
+    }
+
+    fn line() {
+        let v: [f64; N] = std::array::from_fn(|i| TOTAL[i].swap(0, Relaxed) as f64);
+        // Microseconds a tick, from the ticks since the first flush.
+        let per_tick = BASE.get().map_or(0.0, |(at, t)| {
+            let ticks = ticks().wrapping_sub(*t).max(1) as f64;
+            at.elapsed().as_secs_f64() * 1e6 / ticks
+        });
+        if let Some(line) = report_text(&v, per_tick) {
+            tracing::info!("{line}");
+        }
+    }
+
+    /// The line for counts `v` and `per_tick` microseconds a tick, or `None`
+    /// when no draw was counted.
+    fn report_text(v: &[f64; N], per_tick: f64) -> Option<String> {
+        let draws = v[CALLS];
+        if draws <= 0.0 {
+            return None;
+        }
+        let each = |i: usize| v[i] * per_tick / draws;
+        let total = each(CALL_T);
+        let rest = (total - each(ENTRY_T) - each(PREPARE_T) - each(RECORD_T)).max(0.0);
+        Some(format!(
+            "draw times per draw (LARP_DRAW_TIMES), {draws:.0} draws since the last line: {total:.2} us the whole \
+             call; {:.2} us to the draw state ({:.2} us waiting for its lock); {:.2} us preparing ({:.2} us pipeline \
+             lookups, {:.2} us bind, of it {:.2} us descriptor tables and {:.2} us title-slot mirror lookups at {:.0} a \
+             draw, {:.2} us input buffers, {:.2} us targets); {:.2} us the D3D12 draw call; {rest:.2} us everything else \
+             (what the draw state does around preparing and recording, and the call's return)",
+            each(ENTRY_T),
+            each(LOCK_T),
+            each(PREPARE_T),
+            each(PIPE_T),
+            each(BIND_T),
+            each(TABLES_T),
+            each(MIRROR_T),
+            v[MIRRORS] / draws,
+            each(INPUT_T),
+            each(TARGETS_T),
+            each(RECORD_T),
+        ))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A thousand draws, 3500 ticks each, split as the doc comment of
+        /// the buckets describes.
+        fn sample() -> [f64; N] {
+            let mut v = [0.0; N];
+            v[CALLS] = 1_000.0;
+            for (bucket, us) in [
+                (CALL_T, 3_500.0),
+                (ENTRY_T, 500.0),
+                (LOCK_T, 100.0),
+                (PREPARE_T, 2_000.0),
+                (PIPE_T, 100.0),
+                (BIND_T, 1_700.0),
+                (TABLES_T, 1_200.0),
+                (MIRROR_T, 900.0),
+                (INPUT_T, 150.0),
+                (TARGETS_T, 50.0),
+                (RECORD_T, 200.0),
+            ] {
+                v[bucket] = us * 1_000.0;
+            }
+            v[MIRRORS] = 4_000.0;
+            v
+        }
+
+        #[test]
+        fn the_line_divides_by_the_draws_and_keeps_the_rest() {
+            // A thousandth of a microsecond a tick, so a tick count is 1000x
+            // its microseconds.
+            let text = report_text(&sample(), 0.001).expect("a line for 1000 draws");
+            assert!(text.contains("1000 draws since the last line"), "{text}");
+            assert!(text.contains("3.50 us the whole call"), "{text}");
+            assert!(text.contains("0.50 us to the draw state"), "{text}");
+            assert!(text.contains("0.10 us waiting for its lock"), "{text}");
+            assert!(text.contains("2.00 us preparing"), "{text}");
+            assert!(text.contains("1.70 us bind"), "{text}");
+            assert!(text.contains("1.20 us descriptor tables"), "{text}");
+            assert!(text.contains("0.90 us title-slot mirror lookups at 4 a draw"), "{text}");
+            assert!(text.contains("0.15 us input buffers"), "{text}");
+            assert!(text.contains("0.05 us targets"), "{text}");
+            assert!(text.contains("0.20 us the D3D12 draw call"), "{text}");
+            // 3.50 less the entry's 0.50, preparing's 2.00 and the call's 0.20.
+            assert!(text.contains("0.80 us everything else"), "{text}");
+        }
+
+        #[test]
+        fn a_line_with_no_draws_says_nothing() {
+            assert_eq!(report_text(&[0.0; N], 1.0), None);
+            let mut v = sample();
+            v[CALLS] = 0.0;
+            assert_eq!(report_text(&v, 1.0), None);
+        }
+
+        #[test]
+        fn an_unswitched_span_counts_nothing() {
+            // The off path is a `None` and a `Since` that ends nothing: no
+            // thread-local cell, no clock read, no total touched. (Whether the
+            // switch is on is the process's, so this checks the `None` forms
+            // the off path returns rather than the switch's value.)
+            let none: Option<Span> = None;
+            assert!(none.is_none());
+            let since = Since(None);
+            since.end(ENTRY_T, ENTRY_T);
+            assert_eq!(TOTAL[ENTRY_T].load(Relaxed), 0);
+            assert_eq!(TOTAL[CALLS].load(Relaxed), 0);
+        }
+
+        #[test]
+        fn a_span_counts_one_and_adds_its_ticks_to_its_time_bucket() {
+            // Through the same `Span` the on path makes, so the counting is
+            // checked without the switch: one count in `count`, ticks in `time`.
+            let before_count = LOCAL.with(|l| l[TARGETS_T].get());
+            let before_time = LOCAL.with(|l| l[INPUT_T].get());
+            {
+                let _span = Span(TARGETS_T, INPUT_T, ticks());
+            }
+            assert_eq!(LOCAL.with(|l| l[TARGETS_T].get()), before_count + 1);
+            assert!(LOCAL.with(|l| l[INPUT_T].get()) >= before_time);
+        }
+
+        #[test]
+        fn a_span_that_counts_nothing_still_adds_its_ticks() {
+            // The inner buckets (`NO_COUNT`): their time is added and nothing
+            // is counted, so the line can show a part of a part.
+            let before = LOCAL.with(|l| l[BIND_T].get());
+            let counted = LOCAL.with(|l| l[CALLS].get());
+            {
+                let _span = Span(NO_COUNT, BIND_T, ticks());
+            }
+            assert!(LOCAL.with(|l| l[BIND_T].get()) >= before);
+            assert_eq!(LOCAL.with(|l| l[CALLS].get()), counted);
+        }
+
+        #[test]
+        fn a_flush_adds_the_threads_counts_into_the_totals() {
+            // The flush the 256th draw triggers: the thread's cells join the
+            // totals, and the cells are emptied so nothing is counted twice.
+            LOCAL.with(|l| l[MIRRORS].set(l[MIRRORS].get() + 7));
+            flush();
+            assert_eq!(LOCAL.with(|l| l[MIRRORS].get()), 0);
+            let total = TOTAL[MIRRORS].load(Relaxed);
+            flush();
+            assert_eq!(TOTAL[MIRRORS].load(Relaxed), total, "a second flush adds nothing");
+        }
+    }
+}
+
 /// One list's draws, dispatches and drops since its last close, added into
 /// the totals ([`drawn`], [`dispatched`], [`take_dropped`]) when it closes.
 /// Totals bumped on every draw would be one cache line that every recording
@@ -5125,6 +5464,8 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Prepare {
+        let _whole = drawtime::span(drawtime::NO_COUNT, drawtime::PREPARE_T);
+        let _pipe = drawtime::span(drawtime::NO_COUNT, drawtime::PIPE_T);
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return Prepare::Dropped;
         }
@@ -5153,6 +5494,7 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
+        drop(_pipe);
         if !self.bind(list, p, false) {
             return Prepare::Dropped;
         }
@@ -5178,6 +5520,7 @@ impl State {
     /// nothing. False if the index buffer has no host copy (the draw is
     /// dropped).
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
+        let _whole = drawtime::span(drawtime::NO_COUNT, drawtime::INPUT_T);
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
@@ -5297,6 +5640,7 @@ impl State {
     /// layouts it needs), unless the list's last uses are as the last note
     /// of these targets left them.
     fn targets_used(&mut self, list: &HostList) {
+        let _whole = drawtime::span(drawtime::NO_COUNT, drawtime::TARGETS_T);
         self.tex_reads.flush(list);
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -5385,6 +5729,7 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        let _whole = drawtime::span(drawtime::NO_COUNT, drawtime::BIND_T);
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
         let _memo = crate::descriptor::host::copy_memo()
@@ -7404,6 +7749,7 @@ impl State {
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
+        let _tables = drawtime::span(drawtime::NO_COUNT, drawtime::TABLES_T);
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
@@ -8836,10 +9182,12 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
+            let _record = drawtime::span(drawtime::NO_COUNT, drawtime::RECORD_T);
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            drop(_record);
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
@@ -9124,10 +9472,12 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
+            let _record = drawtime::span(drawtime::NO_COUNT, drawtime::RECORD_T);
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            drop(_record);
             if hud.is_some() {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
