@@ -87,15 +87,19 @@ assert play == warm and cwd == cwd2 and expected_play == env2
 log = scratch / 'play.log'
 with log.open('wb') as sink, sp.Popen(play, cwd=cwd, env=env2, stdout=sink, stderr=sp.STDOUT, stdin=sp.DEVNULL) as proc:
     start = time.monotonic()
-    marker = False
+    input_released = False
+    startup_drained = False
     requested_stop = False
     try:
         with log.open('rb') as read:
             tail = b''
             while proc.poll() is None and time.monotonic() - start < 420:
                 chunk = tail + read.read()
-                if b'the title gets its input' in chunk:
-                    marker = True
+                # Upstream can release input while thousands of startup PSOs
+                # are still pending. Wait for both milestones before closing.
+                input_released |= b'the title gets its input' in chunk
+                startup_drained |= b'pipelines: every queued one is made,' in chunk
+                if input_released and startup_drained:
                     break
                 tail = chunk[-64:]
                 time.sleep(.25)
@@ -118,6 +122,6 @@ with log.open('wb') as sink, sp.Popen(play, cwd=cwd, env=env2, stdout=sink, stde
                 finally:
                     if proc.poll() is None:
                         proc.kill()
-    print(f'menu_input_released={marker} requested_stop={requested_stop} exit={proc.wait()} elapsed={time.monotonic()-start:.1f}', flush=True)
-    if not marker or (proc.returncode and not requested_stop):
+    print(f'menu_input_released={input_released} startup_queue_drained={startup_drained} requested_stop={requested_stop} exit={proc.wait()} elapsed={time.monotonic()-start:.1f}', flush=True)
+    if not (input_released and startup_drained) or (proc.returncode and not requested_stop):
         raise SystemExit(1)
