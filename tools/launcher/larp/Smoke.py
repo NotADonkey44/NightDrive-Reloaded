@@ -21,6 +21,10 @@ early_queue = os.environ.get('ND_SMOKE_EARLY_PLAY_QUEUE') == '1'
 xml.SubElement(profile, 'setting', key='play-pipeline-queue').text = 'early' if early_queue else 'on-demand'
 # The QA seed need not contain a slow list, even when Quality defaults to it.
 xml.SubElement(profile, 'setting', key='pipeline-scope').text = 'slow' if slow_catalog is not None else 'known'
+# ND_SMOKE_DRAW_TIMES=1 turns on the runtime's per-draw CPU timing line, so a
+# smoke run proves the switch reaches the runtime and reports.
+if os.environ.get('ND_SMOKE_DRAW_TIMES') == '1':
+    xml.SubElement(profile, 'setting', key='LARP_DRAW_TIMES').text = '1'
 xml.ElementTree(profile).write(scratch / 'launcher-larp.xml', encoding='utf-8')
 sp.run([launcher, '--setup-runtime', scratch, scratch / 'setup.log'], check=True)
 def plan(mode):
