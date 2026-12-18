@@ -8431,12 +8431,16 @@ impl State {
                 let slot = k as TableSlot;
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&slot);
                 next_bytes += usize::from(was_bytes);
+                // One torn-free snapshot of the entry's record, taken before the
+                // carry comparison and reused below: the rebuild used to read
+                // the same 32 bytes twice, once raw for the comparison and
+                // again through `read_slot` for the entry's kind.
+                let slot_read = title(k).map(|_| crate::descriptor::read_slot(handle(k)));
                 let kept = if from_before {
-                    // SAFETY: an entry of the transient table in the view heap, 32 bytes.
-                    let record = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
                     // The entry of the list before, if its word was found from
                     // this very record; and whether its word names bytes by
                     // their place (the slots of those are in the entries' order).
+                    let record = slot_read.map(|s| s.raw);
                     let before = (record.is_some() && built.records[i] == record).then(|| built.before[i]);
                     // Carried: a staged view's slot or the null slot, bytes'
                     // place, the place of constants the card reads in place.
@@ -8474,7 +8478,6 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let slot_read = title(k).map(|_| crate::descriptor::read_slot(handle(k)));
                 let entry = match slot_read.and_then(|s| match s.kind {
                     crate::descriptor::SlotKind::Staged(r) => bytes_word(list, host, &r, entry_kind(e)),
                     _ => None,
