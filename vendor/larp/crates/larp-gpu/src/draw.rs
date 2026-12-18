@@ -2029,7 +2029,14 @@ pub(crate) mod drawtime {
     /// The bind head's `SetPipelineState` and its bookkeeping when it changed
     /// (part of [`BINDHEAD_T`]).
     pub(crate) const PIPELINE_T: usize = 28;
-    const N: usize = 29;
+    /// The `SetPipelineState` call itself, inside [`PIPELINE_T`].
+    pub(crate) const PIPECALL_T: usize = 29;
+    /// The keep bookkeeping around the pipeline change (`keep_unk`,
+    /// `keep_pipeline`, `used_pipeline`), inside [`PIPELINE_T`].
+    pub(crate) const PIPEKEEP_T: usize = 30;
+    /// How many pipeline changes were made (the count for [`PIPELINE_T`]).
+    pub(crate) const PIPES: usize = 31;
+    const N: usize = 32;
     /// A span that counts nothing, only adds its ticks.
     pub(crate) const NO_COUNT: usize = usize::MAX;
     /// Draws a thread counts before its cells join the totals.
@@ -2091,6 +2098,15 @@ pub(crate) mod drawtime {
     fn add(what: usize, n: u64) {
         if what != NO_COUNT {
             LOCAL.with(|l| l[what].set(l[what].get() + n));
+        }
+    }
+
+    /// Adds `n` to a count bucket (the count of a timed bucket: `MIRRORS`,
+    /// `PIPES`), when the switch is on and a draw's own span is open.
+    #[inline]
+    pub(crate) fn add_count(count: usize, n: u64) {
+        if on() && gated(count) {
+            add(count, n);
         }
     }
 
@@ -2214,7 +2230,8 @@ pub(crate) mod drawtime {
              lookups, {:.2} us bind, of it {:.2} us descriptor tables (layout {:.2} us, entries {:.2} us, words written \
              {:.2} us), {:.2} us standing the lists and {:.2} us their words and views, and {:.2} us title-slot mirror \
              lookups at {:.0} a draw, {:.2} us user data, {:.2} us root views, {:.2} us root UAVs, {:.2} us the bind \
-             head (memo {:.2} us, rested {:.2} us, heaps {:.2} us, root signature {:.2} us, pipeline {:.2} us), \
+             head (memo {:.2} us, rested {:.2} us, heaps {:.2} us, root signature {:.2} us, pipeline {:.2} us at {:.1} \
+             a draw: SetPipelineState {:.2} us, keep bookkeeping {:.2} us), \
              {:.2} us stage lookup, {:.2} us memory directory, {:.2} us input buffers, {:.2} us targets); \
              {:.2} us the D3D12 draw call; {rest:.2} us everything else \
              (what the draw state does around preparing and recording, and the call's return)",
@@ -2240,6 +2257,9 @@ pub(crate) mod drawtime {
             each(HEAPS_T),
             each(ROOTSIG_T),
             each(PIPELINE_T),
+            v[PIPES] / draws,
+            each(PIPECALL_T),
+            each(PIPEKEEP_T),
             each(STAGEHEAD_T),
             each(MEMORY_T),
             each(INPUT_T),
@@ -2283,12 +2303,15 @@ pub(crate) mod drawtime {
                 (HEAPS_T, 30.0),
                 (ROOTSIG_T, 10.0),
                 (PIPELINE_T, 60.0),
+                (PIPECALL_T, 20.0),
+                (PIPEKEEP_T, 10.0),
                 (STAGEHEAD_T, 150.0),
                 (MEMORY_T, 100.0),
             ] {
                 v[bucket] = us * 1_000.0;
             }
             v[MIRRORS] = 4_000.0;
+            v[PIPES] = 300.0;
             v
         }
 
@@ -2317,7 +2340,7 @@ pub(crate) mod drawtime {
             assert!(
                 text.contains(
                     "0.20 us the bind head (memo 0.04 us, rested 0.02 us, heaps 0.03 us, root signature 0.01 us, \
-                     pipeline 0.06 us)"
+                     pipeline 0.06 us at 0.3 a draw: SetPipelineState 0.02 us, keep bookkeeping 0.01 us)"
                 ),
                 "{text}"
             );
@@ -6111,9 +6134,13 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
+            let _call = drawtime::span(drawtime::NO_COUNT, drawtime::PIPECALL_T);
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
+            drop(_call);
+            let _keep = drawtime::span(drawtime::NO_COUNT, drawtime::PIPEKEEP_T);
+            drawtime::add_count(drawtime::PIPES, 1);
             if p.mesh {
                 list.mesh_bound();
             }
@@ -6127,6 +6154,7 @@ impl State {
             } else if list.keep_pipeline(&p.pso, &p.root) {
                 list.used_pipeline(&p.name);
             }
+            drop(_keep);
         }
         drop(_pipeline_t);
         drop(_head);
