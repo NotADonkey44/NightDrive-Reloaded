@@ -1387,6 +1387,36 @@ fn table_word_slot(word: u32) -> u32 {
     word & PACKED_SLOT_MASK
 }
 
+/// Brings the 32-byte descriptor record at `handle` into cache: the cache
+/// line of its first byte and that of its last, since a record on a 32-byte
+/// boundary straddles two 64-byte lines half the time.
+///
+/// The rebuild walk reads the record of each entry of a table one after
+/// another, scattered through the title's view heap; each is a miss on a
+/// heap far larger than the cache. Prefetching the record of an entry a few
+/// places ahead hides that latency. `_mm_prefetch` is a hint and does not
+/// fault on any address, so the handle needs no check.
+#[inline]
+fn prefetch_record(handle: u64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let first = handle & !63;
+        let last = (handle + 31) & !63;
+        // SAFETY: prefetch is a hint and never faults, whatever the address.
+        unsafe {
+            core::arch::x86_64::_mm_prefetch(first as *const i8, core::arch::x86_64::_MM_HINT_T0);
+            if last != first {
+                core::arch::x86_64::_mm_prefetch(last as *const i8, core::arch::x86_64::_MM_HINT_T0);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = handle;
+}
+
+/// How many entries ahead of the walk the record of an entry is prefetched.
+const RECORD_PREFETCH: usize = 8;
+
 #[inline]
 fn has_packed_shift(words: &[u32]) -> bool {
     words.iter().any(|&w| (w & larp_shader::emit::BYTES_IN_HEAP) == 0 && (w & PACKED_SHIFT_MASK) != 0)
@@ -8428,6 +8458,15 @@ impl State {
             let _entries = drawtime::span(drawtime::NO_COUNT, drawtime::ENTRIES_T);
             built.rebuild_entries(|built, i, e| {
                 let k = e & tablefill::INDEX;
+                // The record of the entry `RECORD_PREFETCH` places ahead: each
+                // is a miss on a heap far larger than the cache, and the walk
+                // knows the next entries before it reads them.
+                if let Some(ahead) = built.entries.get(i + RECORD_PREFETCH) {
+                    let ahead = ahead & tablefill::INDEX;
+                    if ahead < in_heap {
+                        prefetch_record(handle(ahead));
+                    }
+                }
                 let slot = k as TableSlot;
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&slot);
                 next_bytes += usize::from(was_bytes);
