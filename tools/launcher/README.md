@@ -26,8 +26,9 @@ Open **F10 → Controls** in the title to edit bindings or select a control layo
 
 ## Profiles and display
 
-- **Quality** selects Series X, 4K output, DittoSR Quality, a 120 FPS target, borderless fullscreen, and HDR. It uses **Slow and known pipelines** and a 384 MB storage staging buffer, with automatic decompression threads. The three Expert texture streaming and residency options are enabled in this preset; async residency is experimental and can be switched off in Expert settings.
+- **Quality** selects Series X, 1440p output, DittoSR Quality, a 120 FPS target, borderless fullscreen, and HDR. It uses **Slow and known pipelines** and a 384 MB storage staging buffer, with automatic decompression threads. The three Expert texture streaming and residency options are enabled in this preset; async residency is experimental and can be switched off in Expert settings.
 - **Balanced** selects Series X, 1080p output, and Balanced render scale.
+- Both **Quality** and **Balanced** default to NVIDIA Reflex off and **Cache texture address lookups** off.
 - **Lower memory — Series S** selects Series S and 1080p output.
 
 **Active settings** shows the matching preset, or **Custom** if the applied settings differ from all three. Choosing or resetting a preset does not change the cache folder.

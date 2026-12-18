@@ -628,14 +628,18 @@ internal sealed class LarpLauncher {
     string Get(string key) {return (string)((ComboBoxItem)choices[key].SelectedItem).Tag;}
     Dictionary<string,string> PresetSettings(int index) {
         var values=choices.ToDictionary(pair=>pair.Key,pair=>(string)((ComboBoxItem)pair.Value.Items[0]).Tag);
-        values["LARP_RESOLUTION"]=index==0?"4k":"1080p";
+        values["LARP_RESOLUTION"]=index==0?"1440p":"1080p";
         values["LARP_UPSCALER_SCALE"]=index==1?"balanced":"quality";
         if(index==2)values["console"]="series-s";
+        if(index<2) {
+            values["LARP_REFLEX"]="off";
+            values["LARP_TEXTURE_AT_CACHE"]="0";
+        }
         if(index==0) {
             values["LARP_FRAME_RATE"]="120";values["LARP_DISPLAY_MODE"]="borderless";values["LARP_HDR"]="1";
             values["LARP_DSTORAGE_STAGING_MB"]="384"; // Decompression threads stay automatic (unset).
             values["LARP_CONTROLS"]="pad";values["LARP_PROMPTS"]="xbox";
-            values["LARP_TEXTURE_DETAIL"]="full";values["LARP_BYTE_VIEWS"]="0";values["LARP_TEXTURE_AT_CACHE"]="1";
+            values["LARP_TEXTURE_DETAIL"]="full";values["LARP_BYTE_VIEWS"]="0";
             values["LARP_NIGHTDRIVE_MIPS_READ_POOL"]="1";values["LARP_NIGHTDRIVE_MIPS_KEEP_REUSED"]="1";values[AsyncResidencySwitch]="1";
             values["pipeline-scope"]="slow";
         }
@@ -1241,9 +1245,13 @@ internal sealed class LarpLauncher {
                 var plan=Plan(false);
                 var preparation=Plan(true);
                 if(Get("LARP_UPSCALER")!="dittosr"||Env.Of(plan,EarlyPlaySwitch)!="1"||Env.Of(preparation,EarlyPlaySwitch)!=null)throw new Exception("Preset pipeline or upscaler default mismatch");
-                if(Get("console")!=(i==2?"series-s":"series-x")||Get("LARP_RESOLUTION")!=(i==0?"4k":"1080p")||Get("LARP_UPSCALER_SCALE")!=(i==1?"balanced":"quality")||Env.Of(plan,"LARP_DSTORAGE_WORKERS")!=null||Env.Of(preparation,"LARP_DSTORAGE_WORKERS")!=null)throw new Exception("Preset display or decompression default mismatch");
+                if(Get("console")!=(i==2?"series-s":"series-x")||Get("LARP_RESOLUTION")!=(i==0?"1440p":"1080p")||Get("LARP_UPSCALER_SCALE")!=(i==1?"balanced":"quality")||Env.Of(plan,"LARP_DSTORAGE_WORKERS")!=null||Env.Of(preparation,"LARP_DSTORAGE_WORKERS")!=null)throw new Exception("Preset display or decompression default mismatch");
+                foreach(var launch in new[]{plan,preparation}) {
+                    if(Env.Of(launch,"LARP_REFLEX")!=(i<2?"off":"on")||Env.Of(launch,"LARP_TEXTURE_AT_CACHE")!=(i<2?"0":null)||new[]{"LARP_DRAW_TIMES","LARP_CARD_TIMES"}.Any(key=>Env.Of(launch,key)!=null))throw new Exception("Preset advanced or diagnostic default mismatch");
+                    if(launch.Arguments.Contains("--stream-budget")||launch.Arguments.Contains("--card-budget")||!new[]{"LARP_NIGHTDRIVE_MIPS_READ_POOL","LARP_NIGHTDRIVE_MIPS_KEEP_REUSED"}.All(key=>Env.Of(launch,key)==(i==0?"1":null)))throw new Exception("Preset memory and streaming defaults changed");
+                }
                 if(Get("pipeline-scope")!=(i==0?"slow":"known")||Env.Of(plan,AsyncResidencySwitch)!=(i==0?"1":"0")||Env.Of(preparation,AsyncResidencySwitch)!=Env.Of(plan,AsyncResidencySwitch)||Env.Of(plan,"LARP_DSTORAGE_STAGING_MB")!=(i==0?"384":null))throw new Exception("Preset preparation or streaming default mismatch");
-                if(i==0&&(!new[]{"LARP_NIGHTDRIVE_MIPS_READ_POOL","LARP_NIGHTDRIVE_MIPS_KEEP_REUSED","LARP_TEXTURE_AT_CACHE","LARP_HDR"}.All(key=>Env.Of(plan,key)=="1")||Env.Of(plan,"LARP_DISPLAY_MODE")!="borderless"||Env.Of(plan,"LARP_TEXTURE_DETAIL")!="full"||Env.Of(plan,"LARP_BYTE_VIEWS")!="0"||Env.Of(plan,"LARP_CONTROLS")!="pad"||Env.Of(plan,"LARP_PROMPTS")!="xbox"||Path.GetFileName(Env.Of(preparation,"LARP_NIGHTDRIVE_PIPELINE_LIST"))!="slow-pipelines.bin"))throw new Exception("Quality Expert, display, input or recipe defaults did not reach the runtime");
+                if(i==0&&(Env.Of(plan,"LARP_HDR")!="1"||Env.Of(plan,"LARP_DISPLAY_MODE")!="borderless"||Env.Of(plan,"LARP_TEXTURE_DETAIL")!="full"||Env.Of(plan,"LARP_BYTE_VIEWS")!="0"||Env.Of(plan,"LARP_CONTROLS")!="pad"||Env.Of(plan,"LARP_PROMPTS")!="xbox"||Path.GetFileName(Env.Of(preparation,"LARP_NIGHTDRIVE_PIPELINE_LIST"))!="slow-pipelines.bin"))throw new Exception("Quality Expert, display, input or recipe defaults did not reach the runtime");
             }
             Defaults(false); Set("LARP_UPSCALER","off");Set(PlayPipelineQueue,"on-demand");Set("pipeline-scope","known");
             var stock=Plan(false);
@@ -1271,7 +1279,7 @@ internal sealed class LarpLauncher {
             if(Env.Of(Plan(false), "LARP_NO_TEARING")!="1")throw new Exception("Saved tearing preference was not respected");
             Set("LARP_NO_TEARING","");
             if(!FirstRun()||Env.Of(play, "LARP_TEXTURE_DETAIL")!="1"||Env.Of(warm, "LARP_BYTE_VIEWS")!="0"||Env.Of(play, "LARP_CONTROLS_INI")!=Path.Combine(Session(),"controls.ini"))throw new Exception("First-run, Expert or bindings plan mismatch");
-            if(Get("LARP_RESOLUTION")!="4k" || Env.Of(play, "VICTORY_WATER_LIGHT")!=null || Env.Of(play, "LARP_PRELOAD")!=null || Env.Of(warm, "LARP_PRELOAD")!="1" || Env.Of(play, "LARP_UPSCALER_SCALE")!=null || !play.Arguments.Contains("--console series-x --execute --stream-budget 3000"))throw new Exception("Quality launch plan mismatch");
+            if(Get("LARP_RESOLUTION")!="1440p" || Env.Of(play, "VICTORY_WATER_LIGHT")!=null || Env.Of(play, "LARP_PRELOAD")!=null || Env.Of(warm, "LARP_PRELOAD")!="1" || Env.Of(play, "LARP_UPSCALER_SCALE")!=null || !play.Arguments.Contains("--console series-x --execute --stream-budget 3000"))throw new Exception("Quality launch plan mismatch");
             foreach(string k in play.EnvironmentVariables.Keys)if(k.StartsWith("LARP_")&&Env.Of(play, k)!=Env.Of(warm, k))throw new Exception("Prepare and Play diverge: "+k);
             if(play.Arguments!=warm.Arguments||!play.Arguments.Contains("--card-budget 8192")||Env.Of(play, "LARP_DSTORAGE_WORKERS")!="64"||Env.Of(play, "LARP_DSTORAGE_STAGING_MB")!="128")throw new Exception("Memory choices did not reach the runtime");
             string testCatalog=Env.Of(play, "LARP_PIPELINE_CACHE_DIR");
