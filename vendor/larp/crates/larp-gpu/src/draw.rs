@@ -1990,7 +1990,23 @@ pub(crate) mod drawtime {
     /// Writing a table's word list into the list's scratch memory
     /// (`State::put`), part of [`TABLES_T`].
     pub(crate) const WRITE_T: usize = 15;
-    const N: usize = 16;
+    /// The whole `State::stand` call for one table, part of [`TABLES_T`]
+    /// (it contains [`LAYOUT_T`], [`ENTRIES_T`] and [`WRITE_T`]).
+    pub(crate) const STAND_T: usize = 16;
+    /// The rest of `State::stage_lists_inner` outside `stand`: the word
+    /// lists written for the stage, the lists copied into the bind's chunk
+    /// and its scratch view found (part of [`TABLES_T`]).
+    pub(crate) const SLAB_T: usize = 17;
+    /// A stage's user data constants (`State::bind`, part of [`BIND_T`] and
+    /// outside [`TABLES_T`]).
+    pub(crate) const USER_T: usize = 18;
+    /// A stage's root views: constant buffers and shader resource views
+    /// (`State::bind`, part of [`BIND_T`] and outside [`TABLES_T`]).
+    pub(crate) const ROOTV_T: usize = 19;
+    /// A stage's root unordered access views (`State::bind`, part of
+    /// [`BIND_T`] and outside [`TABLES_T`]).
+    pub(crate) const ROOTU_T: usize = 20;
+    const N: usize = 21;
     /// A span that counts nothing, only adds its ticks.
     pub(crate) const NO_COUNT: usize = usize::MAX;
     /// Draws a thread counts before its cells join the totals.
@@ -2173,8 +2189,9 @@ pub(crate) mod drawtime {
             "draw times per draw (LARP_DRAW_TIMES), {draws:.0} draws since the last line: {total:.2} us the whole \
              call; {:.2} us to the draw state ({:.2} us waiting for its lock); {:.2} us preparing ({:.2} us pipeline \
              lookups, {:.2} us bind, of it {:.2} us descriptor tables (layout {:.2} us, entries {:.2} us, words written \
-             {:.2} us) and {:.2} us title-slot mirror lookups at {:.0} a draw, {:.2} us input buffers, {:.2} us targets); \
-             {:.2} us the D3D12 draw call; {rest:.2} us everything else \
+             {:.2} us), {:.2} us standing the lists and {:.2} us their words and views, and {:.2} us title-slot mirror \
+             lookups at {:.0} a draw, {:.2} us user data, {:.2} us root views, {:.2} us root UAVs, {:.2} us input \
+             buffers, {:.2} us targets); {:.2} us the D3D12 draw call; {rest:.2} us everything else \
              (what the draw state does around preparing and recording, and the call's return)",
             each(ENTRY_T),
             each(LOCK_T),
@@ -2185,8 +2202,13 @@ pub(crate) mod drawtime {
             each(LAYOUT_T),
             each(ENTRIES_T),
             each(WRITE_T),
+            each(STAND_T),
+            each(SLAB_T),
             each(MIRROR_T),
             v[MIRRORS] / draws,
+            each(USER_T),
+            each(ROOTV_T),
+            each(ROOTU_T),
             each(INPUT_T),
             each(TARGETS_T),
             each(RECORD_T),
@@ -2217,6 +2239,11 @@ pub(crate) mod drawtime {
                 (LAYOUT_T, 300.0),
                 (ENTRIES_T, 600.0),
                 (WRITE_T, 200.0),
+                (STAND_T, 1_000.0),
+                (SLAB_T, 100.0),
+                (USER_T, 120.0),
+                (ROOTV_T, 80.0),
+                (ROOTU_T, 60.0),
             ] {
                 v[bucket] = us * 1_000.0;
             }
@@ -2235,8 +2262,17 @@ pub(crate) mod drawtime {
             assert!(text.contains("0.10 us waiting for its lock"), "{text}");
             assert!(text.contains("2.00 us preparing"), "{text}");
             assert!(text.contains("1.70 us bind"), "{text}");
-            assert!(text.contains("1.20 us descriptor tables (layout 0.30 us, entries 0.60 us, words written 0.20 us)"), "{text}");
+            assert!(
+                text.contains(
+                    "1.20 us descriptor tables (layout 0.30 us, entries 0.60 us, words written 0.20 us), 1.00 us \
+                     standing the lists and 0.10 us their words and views"
+                ),
+                "{text}"
+            );
             assert!(text.contains("0.90 us title-slot mirror lookups at 4 a draw"), "{text}");
+            assert!(text.contains("0.12 us user data"), "{text}");
+            assert!(text.contains("0.08 us root views"), "{text}");
+            assert!(text.contains("0.06 us root UAVs"), "{text}");
             assert!(text.contains("0.15 us input buffers"), "{text}");
             assert!(text.contains("0.05 us targets"), "{text}");
             assert!(text.contains("0.20 us the D3D12 draw call"), "{text}");
@@ -6107,6 +6143,7 @@ impl State {
             } else {
                 None
             };
+            let _user = drawtime::span(drawtime::NO_COUNT, drawtime::USER_T);
             if let Some((param, dwords)) = stage.user_data {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
@@ -6137,6 +6174,8 @@ impl State {
                 self.scratch.values = values;
             }
             self.scratch.made = made;
+            drop(_user);
+            let _rootv = drawtime::span(drawtime::NO_COUNT, drawtime::ROOTV_T);
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -6252,6 +6291,8 @@ impl State {
                     }
                 }
             }
+            drop(_rootv);
+            let _rootu = drawtime::span(drawtime::NO_COUNT, drawtime::ROOTU_T);
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound
@@ -6300,6 +6341,7 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
+            drop(_rootu);
         }
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
@@ -8139,7 +8181,10 @@ impl State {
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-            let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+            let stood = {
+                let _stand = drawtime::span(drawtime::NO_COUNT, drawtime::STAND_T);
+                self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built)
+            };
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
@@ -8243,6 +8288,10 @@ impl State {
                 }
             }
         }
+        // Everything of the stage's own lists after the tables are stood: the
+        // words written, the lists copied into the bind's chunk, its scratch
+        // view and the offsets the stage's user data names.
+        let _slab = drawtime::span(drawtime::NO_COUNT, drawtime::SLAB_T);
         // A stage that reads no view table here still reads its view.
         let lone = starts.is_empty();
         if lone {
@@ -8325,6 +8374,7 @@ impl State {
         if !lone {
             made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
         }
+        drop(_slab);
         Some(host.gpu_handle(view))
     }
 
