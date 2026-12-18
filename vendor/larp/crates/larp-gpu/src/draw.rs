@@ -8300,12 +8300,12 @@ impl State {
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
+            drop(_tablehead);
             let stood = {
                 let _stand = drawtime::span(drawtime::NO_COUNT, drawtime::STAND_T);
                 self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built)
             };
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
-            drop(_tablehead);
             stood?;
             let _tablepost = drawtime::span(drawtime::NO_COUNT, drawtime::TABLEPOST_T);
             drawtime::add_count(drawtime::STOOD, 1);
