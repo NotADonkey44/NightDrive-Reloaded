@@ -2036,7 +2036,20 @@ pub(crate) mod drawtime {
     pub(crate) const PIPEKEEP_T: usize = 30;
     /// How many pipeline changes were made (the count for [`PIPELINE_T`]).
     pub(crate) const PIPES: usize = 31;
-    const N: usize = 32;
+    /// A table's per-table head in `State::stage_lists_inner`, before
+    /// `State::stand`: the heap index, the `described` lookup, the entries the
+    /// stage selects and the `Built` swap (part of [`TABLES_T`]).
+    pub(crate) const TABLEHEAD_T: usize = 32;
+    /// A table's per-table tail after `State::stand`: the halves' twins, the
+    /// byte-named views, the packed-shift strip and the `Placed` push (part of
+    /// [`TABLES_T`]).
+    pub(crate) const TABLEPOST_T: usize = 33;
+    /// How many tables were stood in a bind (the count for [`STAND_T`]).
+    pub(crate) const STOOD: usize = 34;
+    /// Reading one entry's 32-byte record in the entry walk
+    /// (`descriptor::read_slot`, part of [`ENTRIES_T`]).
+    pub(crate) const READ_T: usize = 35;
+    const N: usize = 36;
     /// A span that counts nothing, only adds its ticks.
     pub(crate) const NO_COUNT: usize = usize::MAX;
     /// Draws a thread counts before its cells join the totals.
@@ -2228,7 +2241,9 @@ pub(crate) mod drawtime {
             "draw times per draw (LARP_DRAW_TIMES), {draws:.0} draws since the last line: {total:.2} us the whole \
              call; {:.2} us to the draw state ({:.2} us waiting for its lock); {:.2} us preparing ({:.2} us pipeline \
              lookups, {:.2} us bind, of it {:.2} us descriptor tables (layout {:.2} us, entries {:.2} us, words written \
-             {:.2} us), {:.2} us standing the lists and {:.2} us their words and views, and {:.2} us title-slot mirror \
+             {:.2} us), {:.2} us standing the lists at {:.1} a draw and {:.2} us their words and views, {:.2} us the \
+             per-table head and {:.2} us the per-table tail, of the entry walk {:.2} us reading the records, and \
+             {:.2} us title-slot mirror \
              lookups at {:.0} a draw, {:.2} us user data, {:.2} us root views, {:.2} us root UAVs, {:.2} us the bind \
              head (memo {:.2} us, rested {:.2} us, heaps {:.2} us, root signature {:.2} us, pipeline {:.2} us at {:.1} \
              a draw: SetPipelineState {:.2} us, keep bookkeeping {:.2} us), \
@@ -2245,7 +2260,11 @@ pub(crate) mod drawtime {
             each(ENTRIES_T),
             each(WRITE_T),
             each(STAND_T),
+            v[STOOD] / draws,
             each(SLAB_T),
+            each(TABLEHEAD_T),
+            each(TABLEPOST_T),
+            each(READ_T),
             each(MIRROR_T),
             v[MIRRORS] / draws,
             each(USER_T),
@@ -2294,6 +2313,9 @@ pub(crate) mod drawtime {
                 (WRITE_T, 200.0),
                 (STAND_T, 1_000.0),
                 (SLAB_T, 100.0),
+                (TABLEHEAD_T, 60.0),
+                (TABLEPOST_T, 40.0),
+                (READ_T, 300.0),
                 (USER_T, 120.0),
                 (ROOTV_T, 80.0),
                 (ROOTU_T, 60.0),
@@ -2312,6 +2334,7 @@ pub(crate) mod drawtime {
             }
             v[MIRRORS] = 4_000.0;
             v[PIPES] = 300.0;
+            v[STOOD] = 2_000.0;
             v
         }
 
@@ -2329,7 +2352,8 @@ pub(crate) mod drawtime {
             assert!(
                 text.contains(
                     "1.20 us descriptor tables (layout 0.30 us, entries 0.60 us, words written 0.20 us), 1.00 us \
-                     standing the lists and 0.10 us their words and views"
+                     standing the lists at 2.0 a draw and 0.10 us their words and views, 0.06 us the per-table \
+                     head and 0.04 us the per-table tail, of the entry walk 0.30 us reading the records"
                 ),
                 "{text}"
             );
@@ -8214,6 +8238,7 @@ impl State {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
         for table_plan in &plan.tables {
+            let _tablehead = drawtime::span(drawtime::NO_COUNT, drawtime::TABLEHEAD_T);
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
@@ -8280,7 +8305,10 @@ impl State {
                 self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built)
             };
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
+            drop(_tablehead);
             stood?;
+            let _tablepost = drawtime::span(drawtime::NO_COUNT, drawtime::TABLEPOST_T);
+            drawtime::add_count(drawtime::STOOD, 1);
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
@@ -8381,6 +8409,7 @@ impl State {
                     }
                 }
             }
+            drop(_tablepost);
         }
         // Everything of the stage's own lists after the tables are stood: the
         // words written, the lists copied into the bind's chunk, its scratch
@@ -8618,7 +8647,9 @@ impl State {
                 // carry comparison and reused below: the rebuild used to read
                 // the same 32 bytes twice, once raw for the comparison and
                 // again through `read_slot` for the entry's kind.
+                let _read = drawtime::span(drawtime::NO_COUNT, drawtime::READ_T);
                 let slot_read = title(k).map(|_| crate::descriptor::read_slot(handle(k)));
+                drop(_read);
                 let kept = if from_before {
                     // The entry of the list before, if its word was found from
                     // this very record; and whether its word names bytes by
