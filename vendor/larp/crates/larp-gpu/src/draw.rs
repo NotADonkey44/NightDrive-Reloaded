@@ -8221,6 +8221,7 @@ impl State {
         }
         // The stage's own lists, together.
         if !words.is_empty() {
+            let _write = drawtime::span(drawtime::NO_COUNT, drawtime::WRITE_T);
             let (chunk, offset) = self.put(list, heap_key, host, words)?;
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
