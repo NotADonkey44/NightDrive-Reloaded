@@ -1912,9 +1912,9 @@ pub(crate) fn drawn() -> u64 {
 ///
 /// The buckets nest: [`LOCK_T`] is part of [`ENTRY_T`], [`PIPE_T`],
 /// [`BIND_T`], [`INPUT_T`] and [`TARGETS_T`] are parts of [`PREPARE_T`],
-/// [`TABLES_T`] is part of [`BIND_T`], and [`MIRROR_T`] is part of
-/// [`TABLES_T`]. What the line prints as "everything else" is [`CALL_T`] less
-/// the three top-level buckets.
+/// [`TABLES_T`] is part of [`BIND_T`], and [`LAYOUT_T`], [`ENTRIES_T`],
+/// [`WRITE_T`] and [`MIRROR_T`] are parts of [`TABLES_T`]. What the line
+/// prints as "everything else" is [`CALL_T`] less the three top-level buckets.
 pub(crate) mod drawtime {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -1951,7 +1951,16 @@ pub(crate) mod drawtime {
     pub(crate) const TARGETS_T: usize = 11;
     /// The `DrawInstanced` or `DrawIndexedInstanced` call itself.
     pub(crate) const RECORD_T: usize = 12;
-    const N: usize = 13;
+    /// Reading or parsing the table's layout, in
+    /// `tablefill::LayoutCache::entries` (part of [`TABLES_T`]).
+    pub(crate) const LAYOUT_T: usize = 13;
+    /// Walking a table's entries (`Built::rebuild_entries` and the standing
+    /// list's owed work), part of [`TABLES_T`].
+    pub(crate) const ENTRIES_T: usize = 14;
+    /// Writing a table's word list into the list's scratch memory
+    /// (`State::put`), part of [`TABLES_T`].
+    pub(crate) const WRITE_T: usize = 15;
+    const N: usize = 16;
     /// A span that counts nothing, only adds its ticks.
     pub(crate) const NO_COUNT: usize = usize::MAX;
     /// Draws a thread counts before its cells join the totals.
@@ -2133,8 +2142,9 @@ pub(crate) mod drawtime {
         Some(format!(
             "draw times per draw (LARP_DRAW_TIMES), {draws:.0} draws since the last line: {total:.2} us the whole \
              call; {:.2} us to the draw state ({:.2} us waiting for its lock); {:.2} us preparing ({:.2} us pipeline \
-             lookups, {:.2} us bind, of it {:.2} us descriptor tables and {:.2} us title-slot mirror lookups at {:.0} a \
-             draw, {:.2} us input buffers, {:.2} us targets); {:.2} us the D3D12 draw call; {rest:.2} us everything else \
+             lookups, {:.2} us bind, of it {:.2} us descriptor tables (layout {:.2} us, entries {:.2} us, words written \
+             {:.2} us) and {:.2} us title-slot mirror lookups at {:.0} a draw, {:.2} us input buffers, {:.2} us targets); \
+             {:.2} us the D3D12 draw call; {rest:.2} us everything else \
              (what the draw state does around preparing and recording, and the call's return)",
             each(ENTRY_T),
             each(LOCK_T),
@@ -2142,6 +2152,9 @@ pub(crate) mod drawtime {
             each(PIPE_T),
             each(BIND_T),
             each(TABLES_T),
+            each(LAYOUT_T),
+            each(ENTRIES_T),
+            each(WRITE_T),
             each(MIRROR_T),
             v[MIRRORS] / draws,
             each(INPUT_T),
@@ -2171,6 +2184,9 @@ pub(crate) mod drawtime {
                 (INPUT_T, 150.0),
                 (TARGETS_T, 50.0),
                 (RECORD_T, 200.0),
+                (LAYOUT_T, 300.0),
+                (ENTRIES_T, 600.0),
+                (WRITE_T, 200.0),
             ] {
                 v[bucket] = us * 1_000.0;
             }
@@ -2189,7 +2205,7 @@ pub(crate) mod drawtime {
             assert!(text.contains("0.10 us waiting for its lock"), "{text}");
             assert!(text.contains("2.00 us preparing"), "{text}");
             assert!(text.contains("1.70 us bind"), "{text}");
-            assert!(text.contains("1.20 us descriptor tables"), "{text}");
+            assert!(text.contains("1.20 us descriptor tables (layout 0.30 us, entries 0.60 us, words written 0.20 us)"), "{text}");
             assert!(text.contains("0.90 us title-slot mirror lookups at 4 a draw"), "{text}");
             assert!(text.contains("0.15 us input buffers"), "{text}");
             assert!(text.contains("0.05 us targets"), "{text}");
@@ -8366,7 +8382,9 @@ impl State {
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
             built.entries.clear();
             built.bytes.clear();
+            let _layout = drawtime::span(drawtime::NO_COUNT, drawtime::LAYOUT_T);
             let count = self.layout_cache.entries(described, &mut built.entries)?;
+            drop(_layout);
             if from_before
                 && built.entries.len() == built.before.len()
                 && (built.records.len() != built.entries.len()
@@ -8406,6 +8424,7 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
+            let _entries = drawtime::span(drawtime::NO_COUNT, drawtime::ENTRIES_T);
             built.rebuild_entries(|built, i, e| {
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
@@ -8480,7 +8499,9 @@ impl State {
                 built.records[i] = slot_read.map(|s| s.raw);
                 Some(walked(e, &entry))
             })?;
+            drop(_entries);
             if changed {
+                let _write = drawtime::span(drawtime::NO_COUNT, drawtime::WRITE_T);
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
@@ -8530,6 +8551,7 @@ impl State {
             }
             built.owe();
             if changed {
+                let _write = drawtime::span(drawtime::NO_COUNT, drawtime::WRITE_T);
                 let Some(place) = self.put(list, heap_key, host, &built.words) else {
                     built.made = false;
                     return None;
