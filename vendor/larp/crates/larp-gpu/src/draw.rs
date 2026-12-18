@@ -2006,7 +2006,17 @@ pub(crate) mod drawtime {
     /// A stage's root unordered access views (`State::bind`, part of
     /// [`BIND_T`] and outside [`TABLES_T`]).
     pub(crate) const ROOTU_T: usize = 20;
-    const N: usize = 21;
+    /// The head of `State::bind` before its stages: the memo scope, the card
+    /// zone, the heaps, the root signature and the pipeline (part of
+    /// [`BIND_T`] and outside [`TABLES_T`]).
+    pub(crate) const BINDHEAD_T: usize = 21;
+    /// A stage's own lookup in `State::bind`: `stage.translated()` and its
+    /// plan (part of [`BIND_T`] and outside [`TABLES_T`]).
+    pub(crate) const STAGEHEAD_T: usize = 22;
+    /// `State::memory_ready`: the directory of title memory by address, for
+    /// a stage that reads it (part of [`BIND_T`] and outside [`TABLES_T`]).
+    pub(crate) const MEMORY_T: usize = 23;
+    const N: usize = 24;
     /// A span that counts nothing, only adds its ticks.
     pub(crate) const NO_COUNT: usize = usize::MAX;
     /// Draws a thread counts before its cells join the totals.
@@ -2190,8 +2200,9 @@ pub(crate) mod drawtime {
              call; {:.2} us to the draw state ({:.2} us waiting for its lock); {:.2} us preparing ({:.2} us pipeline \
              lookups, {:.2} us bind, of it {:.2} us descriptor tables (layout {:.2} us, entries {:.2} us, words written \
              {:.2} us), {:.2} us standing the lists and {:.2} us their words and views, and {:.2} us title-slot mirror \
-             lookups at {:.0} a draw, {:.2} us user data, {:.2} us root views, {:.2} us root UAVs, {:.2} us input \
-             buffers, {:.2} us targets); {:.2} us the D3D12 draw call; {rest:.2} us everything else \
+             lookups at {:.0} a draw, {:.2} us user data, {:.2} us root views, {:.2} us root UAVs, {:.2} us the bind \
+             head, {:.2} us stage lookup, {:.2} us memory directory, {:.2} us input buffers, {:.2} us targets); \
+             {:.2} us the D3D12 draw call; {rest:.2} us everything else \
              (what the draw state does around preparing and recording, and the call's return)",
             each(ENTRY_T),
             each(LOCK_T),
@@ -2209,6 +2220,9 @@ pub(crate) mod drawtime {
             each(USER_T),
             each(ROOTV_T),
             each(ROOTU_T),
+            each(BINDHEAD_T),
+            each(STAGEHEAD_T),
+            each(MEMORY_T),
             each(INPUT_T),
             each(TARGETS_T),
             each(RECORD_T),
@@ -2244,6 +2258,9 @@ pub(crate) mod drawtime {
                 (USER_T, 120.0),
                 (ROOTV_T, 80.0),
                 (ROOTU_T, 60.0),
+                (BINDHEAD_T, 200.0),
+                (STAGEHEAD_T, 150.0),
+                (MEMORY_T, 100.0),
             ] {
                 v[bucket] = us * 1_000.0;
             }
@@ -2273,6 +2290,9 @@ pub(crate) mod drawtime {
             assert!(text.contains("0.12 us user data"), "{text}");
             assert!(text.contains("0.08 us root views"), "{text}");
             assert!(text.contains("0.06 us root UAVs"), "{text}");
+            assert!(text.contains("0.20 us the bind head"), "{text}");
+            assert!(text.contains("0.15 us stage lookup"), "{text}");
+            assert!(text.contains("0.10 us memory directory"), "{text}");
             assert!(text.contains("0.15 us input buffers"), "{text}");
             assert!(text.contains("0.05 us targets"), "{text}");
             assert!(text.contains("0.20 us the D3D12 draw call"), "{text}");
@@ -5984,6 +6004,7 @@ impl State {
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         let _whole = drawtime::span(drawtime::NO_COUNT, drawtime::BIND_T);
+        let _head = drawtime::span(drawtime::NO_COUNT, drawtime::BINDHEAD_T);
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
         let _memo = crate::descriptor::host::copy_memo()
@@ -6068,7 +6089,9 @@ impl State {
                 list.used_pipeline(&p.name);
             }
         }
+        drop(_head);
         for stage in &p.stages {
+            let _stagehead = drawtime::span(drawtime::NO_COUNT, drawtime::STAGEHEAD_T);
             let t = stage.translated();
             let plan = &stage.plan;
             // Diagnostics, with the fed heap's check: what the stage's roots
@@ -6093,6 +6116,7 @@ impl State {
                 crate::rt::walks_unbuilt(&stage.shader.hash);
             }
             STORES.set(t.stores);
+            drop(_stagehead);
             #[cfg(feature = "diagnostics")]
             crate::nullviews::begin();
             // A stage that reads a view descriptor through a table reads
@@ -6135,10 +6159,12 @@ impl State {
                 // by address written (every one was, each list: GBs a frame compared on the
                 // CPU).
                 let writes = writes && t.stores_by_address;
+                let _memory = drawtime::span(drawtime::NO_COUNT, drawtime::MEMORY_T);
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
                     return false;
                 };
+                drop(_memory);
                 Some(ready)
             } else {
                 None
