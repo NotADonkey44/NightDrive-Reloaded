@@ -1149,6 +1149,9 @@ struct Built {
     at: Vec<u16>,
     /// The list: a word per slot, at least one.
     words: Vec<u32>,
+    /// Whether these words need shift stripping for a replacement shader.
+    /// Unknown until a replacement shader asks after the words changed.
+    packed_shift: Option<bool>,
     /// The slots whose word names bytes of the fed heap by their place
     /// ([`bytes_word`]): a stage whose program takes one as a slot alone
     /// reads a view of them at it, in a list of its own
@@ -1241,6 +1244,7 @@ impl Built {
         reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
         reuse_built_vec(&mut self.words);
+        self.packed_shift = None;
         reuse_built_vec(&mut self.bytes);
         reuse_built_vec(&mut self.records);
         reuse_built_vec(&mut self.before);
@@ -8316,6 +8320,7 @@ impl State {
             if !table_plan.half_dwords.is_empty() {
                 half_twins_into(heap, &self.live, table, &table_plan.half_dwords, twins);
             }
+            let strip_shifts = t.replaced && self.built_mut(compute, at).packed_shift();
             let built = self.built_ref(compute, at);
             let len = built.words.len();
             // The entries named by their bytes' place that the stage reads
@@ -8339,7 +8344,6 @@ impl State {
                         }),
                 );
             }
-            let strip_shifts = t.replaced && has_packed_shift(&built.words);
             if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -8608,6 +8612,9 @@ impl State {
                 && count == built.count
                 && names_the_same(&built.entries, &built.before, built.records.len())
                 && sized_for(count, built.words.len(), built.at.len());
+            // A failed walk can leave partially updated words. Take the
+            // answer before writing and restore it only on an unchanged walk.
+            let packed_shift = built.packed_shift.take();
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -8721,6 +8728,8 @@ impl State {
             if changed {
                 let _write = drawtime::span(drawtime::NO_COUNT, drawtime::WRITE_T);
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+            } else {
+                built.packed_shift = packed_shift;
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
@@ -8743,6 +8752,7 @@ impl State {
             // (a staged view's slot moved) is written with the rest anew, as
             // the draws recorded before read the list where it lies.
             tablefill::add(N::Retaken, 1);
+            let packed_shift = built.packed_shift.take();
             let mut changed = false;
             for e in &mut built.entries {
                 let k = *e & tablefill::INDEX;
@@ -8775,6 +8785,8 @@ impl State {
                     return None;
                 };
                 (built.chunk, built.offset) = place;
+            } else {
+                built.packed_shift = packed_shift;
             }
             built.counts = now;
             return Some(());
@@ -10433,6 +10445,10 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
+    fn packed_shift(&mut self) -> bool {
+        *self.packed_shift.get_or_insert_with(|| has_packed_shift(&self.words))
+    }
+
     /// Resolves each entry once. A failed build stays invalid and a retry
     /// starts its pending-work accounting again from zero.
     #[inline]
@@ -13449,9 +13465,22 @@ mod picks_tests {
 #[cfg(test)]
 mod table_word_tests {
     use super::{
-        PACKED_SHIFT_MASK, PACKED_SLOT_MASK, has_packed_shift, pack_shift_into_word, strip_table_word_shift,
+        Built, PACKED_SHIFT_MASK, PACKED_SLOT_MASK, has_packed_shift, pack_shift_into_word, strip_table_word_shift,
         strip_table_words_shifts, table_word_slot,
     };
+
+    #[test]
+    fn packed_shift_answer_is_computed_lazily_and_cleared_on_reuse() {
+        let mut list = Built { words: vec![pack_shift_into_word(123, 4)], ..Built::default() };
+        assert_eq!(list.packed_shift, None);
+        assert!(list.packed_shift());
+        assert_eq!(list.packed_shift, Some(true));
+        list.reuse();
+        list.words.push(larp_shader::emit::BYTES_IN_HEAP | 0x3000_0000);
+        assert_eq!(list.packed_shift, None);
+        assert!(!list.packed_shift());
+        assert_eq!(list.packed_shift, Some(false));
+    }
 
     #[test]
     fn pack_table_word_packs_raw_shifts_and_preserves_heap_words() {
