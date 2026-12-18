@@ -2016,7 +2016,20 @@ pub(crate) mod drawtime {
     /// `State::memory_ready`: the directory of title memory by address, for
     /// a stage that reads it (part of [`BIND_T`] and outside [`TABLES_T`]).
     pub(crate) const MEMORY_T: usize = 23;
-    const N: usize = 24;
+    /// The bind head's memo scope and card-zone mark (part of [`BINDHEAD_T`]).
+    pub(crate) const MEMO_T: usize = 24;
+    /// The bind head's `leave_mesh` and `rested` checks (part of [`BINDHEAD_T`]).
+    pub(crate) const RESTED_T: usize = 25;
+    /// The bind head's `SetDescriptorHeaps` when the heaps changed (part of
+    /// [`BINDHEAD_T`]).
+    pub(crate) const HEAPS_T: usize = 26;
+    /// The bind head's `SetGraphicsRootSignature`/`SetComputeRootSignature`
+    /// when it changed (part of [`BINDHEAD_T`]).
+    pub(crate) const ROOTSIG_T: usize = 27;
+    /// The bind head's `SetPipelineState` and its bookkeeping when it changed
+    /// (part of [`BINDHEAD_T`]).
+    pub(crate) const PIPELINE_T: usize = 28;
+    const N: usize = 29;
     /// A span that counts nothing, only adds its ticks.
     pub(crate) const NO_COUNT: usize = usize::MAX;
     /// Draws a thread counts before its cells join the totals.
@@ -2201,7 +2214,8 @@ pub(crate) mod drawtime {
              lookups, {:.2} us bind, of it {:.2} us descriptor tables (layout {:.2} us, entries {:.2} us, words written \
              {:.2} us), {:.2} us standing the lists and {:.2} us their words and views, and {:.2} us title-slot mirror \
              lookups at {:.0} a draw, {:.2} us user data, {:.2} us root views, {:.2} us root UAVs, {:.2} us the bind \
-             head, {:.2} us stage lookup, {:.2} us memory directory, {:.2} us input buffers, {:.2} us targets); \
+             head (memo {:.2} us, rested {:.2} us, heaps {:.2} us, root signature {:.2} us, pipeline {:.2} us), \
+             {:.2} us stage lookup, {:.2} us memory directory, {:.2} us input buffers, {:.2} us targets); \
              {:.2} us the D3D12 draw call; {rest:.2} us everything else \
              (what the draw state does around preparing and recording, and the call's return)",
             each(ENTRY_T),
@@ -2221,6 +2235,11 @@ pub(crate) mod drawtime {
             each(ROOTV_T),
             each(ROOTU_T),
             each(BINDHEAD_T),
+            each(MEMO_T),
+            each(RESTED_T),
+            each(HEAPS_T),
+            each(ROOTSIG_T),
+            each(PIPELINE_T),
             each(STAGEHEAD_T),
             each(MEMORY_T),
             each(INPUT_T),
@@ -2259,6 +2278,11 @@ pub(crate) mod drawtime {
                 (ROOTV_T, 80.0),
                 (ROOTU_T, 60.0),
                 (BINDHEAD_T, 200.0),
+                (MEMO_T, 40.0),
+                (RESTED_T, 20.0),
+                (HEAPS_T, 30.0),
+                (ROOTSIG_T, 10.0),
+                (PIPELINE_T, 60.0),
                 (STAGEHEAD_T, 150.0),
                 (MEMORY_T, 100.0),
             ] {
@@ -2290,7 +2314,13 @@ pub(crate) mod drawtime {
             assert!(text.contains("0.12 us user data"), "{text}");
             assert!(text.contains("0.08 us root views"), "{text}");
             assert!(text.contains("0.06 us root UAVs"), "{text}");
-            assert!(text.contains("0.20 us the bind head"), "{text}");
+            assert!(
+                text.contains(
+                    "0.20 us the bind head (memo 0.04 us, rested 0.02 us, heaps 0.03 us, root signature 0.01 us, \
+                     pipeline 0.06 us)"
+                ),
+                "{text}"
+            );
             assert!(text.contains("0.15 us stage lookup"), "{text}");
             assert!(text.contains("0.10 us memory directory"), "{text}");
             assert!(text.contains("0.15 us input buffers"), "{text}");
@@ -6005,6 +6035,7 @@ impl State {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         let _whole = drawtime::span(drawtime::NO_COUNT, drawtime::BIND_T);
         let _head = drawtime::span(drawtime::NO_COUNT, drawtime::BINDHEAD_T);
+        let _memo_t = drawtime::span(drawtime::NO_COUNT, drawtime::MEMO_T);
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
         let _memo = crate::descriptor::host::copy_memo()
@@ -6019,6 +6050,8 @@ impl State {
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
+        drop(_memo_t);
+        let _rested_t = drawtime::span(drawtime::NO_COUNT, drawtime::RESTED_T);
         let l = &list.list;
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
@@ -6030,6 +6063,8 @@ impl State {
             list.leave_mesh();
         }
         self.rested(list);
+        drop(_rested_t);
+        let _heaps_t = drawtime::span(drawtime::NO_COUNT, drawtime::HEAPS_T);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
@@ -6051,6 +6086,8 @@ impl State {
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
+        drop(_heaps_t);
+        let _rootsig_t = drawtime::span(drawtime::NO_COUNT, drawtime::ROOTSIG_T);
         let root = p.root.as_raw() as usize;
         self.bind_root_if_changed(compute, root, || {
             // SAFETY: an open list and a live root signature.
@@ -6062,6 +6099,8 @@ impl State {
                 }
             }
         });
+        drop(_rootsig_t);
+        let _pipeline_t = drawtime::span(drawtime::NO_COUNT, drawtime::PIPELINE_T);
         let list_id = list.id();
         if self.kept_list != list_id {
             self.kept_list = list_id;
@@ -6089,6 +6128,7 @@ impl State {
                 list.used_pipeline(&p.name);
             }
         }
+        drop(_pipeline_t);
         drop(_head);
         for stage in &p.stages {
             let _stagehead = drawtime::span(drawtime::NO_COUNT, drawtime::STAGEHEAD_T);
