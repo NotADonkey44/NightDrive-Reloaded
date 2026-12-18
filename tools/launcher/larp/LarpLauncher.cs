@@ -1377,7 +1377,7 @@ internal sealed class LarpLauncher {
             // The switch warning: with changes pending, it must name them, and a refusal must
             // leave the settings exactly as they were.
             Defaults(false);SaveProfile();
-            Set("LARP_RESOLUTION","1080p");Set("LARP_REFLEX","off");
+            Set("LARP_RESOLUTION","1080p");Set("LARP_REFLEX","boost");
             if(Pending().Count!=2)throw new Exception("Two edits were not both seen as pending");
             string asked=null,shown=null;
             confirmDiscard=(what,detail)=>{asked=what;shown=detail;return false;};
@@ -1393,7 +1393,7 @@ internal sealed class LarpLauncher {
             string extra=Path.Combine(tmp,"kept.xml");
             WriteProfile(extra,new XElement("larp-profile",Settings()));
             ApplySettings(XElement.Load(extra));
-            if(Get("LARP_RESOLUTION")!="1080p"||Get("LARP_REFLEX")!="off")throw new Exception("A saved profile did not hold unapplied settings");
+            if(Get("LARP_RESOLUTION")!="1080p"||Get("LARP_REFLEX")!="boost")throw new Exception("A saved profile did not hold unapplied settings");
             TestPresetSelection(tmp);
         }finally { Directory.Delete(tmp,true); }
     }
