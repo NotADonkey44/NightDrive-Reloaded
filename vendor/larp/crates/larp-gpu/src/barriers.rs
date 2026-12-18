@@ -3,11 +3,10 @@
 //! The title records its orderings as barrier groups only (`BarrierX`,
 //! `crate::list` `barrier_groups`): PC `D3D12_BARRIER_GROUP`s of buffer and
 //! texture barriers, the values PC sync, access and layout constants.
-//! Each call goes to the host as one `Barrier` call: its buffer
-//! entries as global barriers, one per entry with its four values
-//! unchanged (those that order nothing on the host, SyncBefore or
-//! SyncAfter NONE, are dropped), and its texture entries as texture
-//! barriers on the host textures ([`Read::texture`]). A buffer barrier's
+//! Buffer entries become global barriers, except for NONE syncs and
+//! read pairs already covered by an adjacent full barrier. Texture
+//! entries become barriers on host textures ([`Read::texture`]).
+//! Empty batches record nothing. A buffer barrier's
 //! resource has no host counterpart: a title buffer's bytes are served by
 //! whichever host buffer holds their address (its host copy,
 //! `crate::shadow`; the graphics heap's one buffer, `crate::heapfeed`; a
@@ -86,8 +85,8 @@
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_RESOURCE_DIMENSION, D3D12_TEXTURE_BARRIER, ID3D12DescriptorHeap,
-    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_GLOBAL_BARRIER, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION,
+    D3D12_TEXTURE_BARRIER, ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -116,6 +115,12 @@ const ACCESS_RTAS_WRITE: u32 = 0x8000;
 const ACCESS_RESOLVE_DEST: u32 = 0x1000;
 const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+
+// Buffer reads in the title mapping: vertex, constant, index, shader,
+// indirect, copy and resolve source. Texture-only bits are not evidence
+// of a buffer read. COMMON is zero and must be excluded on each side.
+const PURE_READ_ACCESSES: u32 =
+    0x1 | 0x2 | 0x4 | ACCESS_SHADER_RESOURCE | ACCESS_INDIRECT_ARGUMENT | ACCESS_COPY_SOURCE | ACCESS_RESOLVE_SOURCE;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
@@ -145,7 +150,7 @@ const SYNC_IMAGE: u32 = 0x1 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x
 /// The access bits its access mapping gives (`gctx_state_code_to_barrier_access`
 /// 0x144E3A820); NO_ACCESS only alone.
 const ACCESS_IMAGE: u32 =
-    0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x10000;
+    0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000 | ACCESS_RESOLVE_SOURCE | 0x10000;
 
 /// The accesses each texture layout allows, for the layouts no other
 /// contains (the specification's "Layout Access Compatibility", a direct
@@ -154,7 +159,13 @@ const ACCESS_IMAGE: u32 =
 /// DEPTH_STENCIL_READ, RESOLVE_SOURCE, SHADING_RATE_SOURCE), RENDER_TARGET,
 /// DEPTH_STENCIL_WRITE (with DEPTH_STENCIL_READ), RESOLVE_DEST. The other
 /// access bits are a buffer's, which has no layout.
-const LAYOUTS: [u32; 5] = [0x80 | 0x400 | 0x800 | 0x10, 0x80 | 0x800 | 0x40 | 0x2000 | 0x10000, 0x8, 0x20 | 0x40, 0x1000];
+const LAYOUTS: [u32; 5] = [
+    0x80 | 0x400 | 0x800 | 0x10,
+    0x80 | 0x800 | 0x40 | ACCESS_RESOLVE_SOURCE | 0x10000,
+    0x8,
+    0x20 | 0x40,
+    0x1000,
+];
 
 /// The most groups a title call has (its batch holds 256), and records of
 /// one kind (1,024).
@@ -234,7 +245,7 @@ pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 /// unordered access, depth write, copy and resolve destination, the direct
 /// queue's of these): a list whose entry takes a texture to one names it
 /// as written for the order between the host queues
-/// (`crate::host::HostList::stated`).
+/// (`crate::host::HostList::stated_batch`).
 fn written_layout(layout: u32) -> bool {
     matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
 }
@@ -694,6 +705,18 @@ pub(crate) struct Global {
 pub(crate) const FULL: Global = Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] };
 
 impl Global {
+    /// DirectX-Specs, Enhanced Barriers, "Single-Queue Simultaneous Access":
+    /// buffers have no layout and concurrent reads need no ordering. But
+    /// "Access Transitions" and "Sequential Barriers" permit a read pair
+    /// to extend a previous write's visibility or execution dependency.
+    /// An adjacent ALL/COMMON -> ALL/COMMON already covers both.
+    fn buffer_reads(self) -> bool {
+        self.known()
+            && !self.sync.contains(&SYNC_NONE)
+            && !self.orders_indirect()
+            && self.access.iter().all(|&a| a != ACCESS_COMMON && a & !PURE_READ_ACCESSES == 0)
+    }
+
     /// Whether what follows it reads indirect arguments behind it: SyncAfter
     /// covers execute-indirect and AccessAfter names indirect arguments or
     /// any access (the test vkd3d-proton makes,
@@ -798,7 +821,7 @@ const ACCESS_NAMES: [(u32, &str); 18] = [
     (0x400, "COPY_DEST"),
     (0x800, "COPY_SOURCE"),
     (0x1000, "RESOLVE_DEST"),
-    (0x2000, "RESOLVE_SOURCE"),
+    (ACCESS_RESOLVE_SOURCE, "RESOLVE_SOURCE"),
     (0x4000, "RTAS_READ"),
     (0x8000, "RTAS_WRITE"),
     (0x1_0000, "SHADING_RATE_SOURCE"),
@@ -854,6 +877,10 @@ pub(crate) struct Read {
     pub(crate) kept: Vec<Global>,
     /// Entries dropped: SyncBefore NONE; SyncAfter NONE (SyncBefore not).
     pub(crate) dropped: [u32; 2],
+    #[cfg(feature = "diagnostics")]
+    rar: u32,
+    #[cfg(feature = "diagnostics")]
+    split_begins: u32,
     /// Whether a kept entry orders execute-indirect after it
     /// ([`Global::orders_indirect`]).
     pub(crate) orders_indirect: bool,
@@ -869,7 +896,7 @@ pub(crate) struct Read {
     /// Per texture barrier: its copy, whether the title may write it in
     /// the new layout (or the layer gives it zeros there), and whether a
     /// later list must start a new scope before naming it again
-    /// ([`crate::host::HostList::stated`]).
+    /// ([`crate::host::HostList::stated_batch`]).
     says: Vec<(usize, bool, bool)>,
     /// The entries that take a depth texture with a colour twin into
     /// UNORDERED_ACCESS (true) or out of it: the texture's place in
@@ -906,7 +933,7 @@ pub(crate) struct Read {
 /// first). A group of an unknown type or with a record count outside
 /// 1..=1024, a call of more than 256 groups, and an entry with a value
 /// outside the title's mappings, become [`FULL`] (counted).
-pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
+fn read(count: u32, groups: *const u8, read: &mut Read, after_full: bool) {
     read.kept.clear();
     read.dropped = [0; 2];
     read.orders_indirect = false;
@@ -923,6 +950,8 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     {
         read.told.clear();
         read.ranged_named.clear();
+        read.rar = 0;
+        read.split_begins = 0;
     }
     if groups.is_null() || count > MOST_GROUPS {
         #[cfg(feature = "diagnostics")]
@@ -931,6 +960,8 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     } else {
         // SAFETY: the title passes `count` groups.
         let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+        // A texture group can insert twin copies ahead of this batch.
+        let covered = after_full && groups.iter().all(|group| group.kind == GROUP_BUFFER);
         #[cfg(feature = "diagnostics")]
         let mut pairs = stats::PAIRS.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
@@ -961,7 +992,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                             *pairs.entry(g).or_insert(0) += 1;
                             *objects.entry(r.resource).or_insert(0) += 1;
                         }
-                        read.take(g);
+                        read.take_buffer(g, covered);
                     }
                 }
                 GROUP_TEXTURE => {
@@ -1002,9 +1033,6 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
         stats::add(stats::CALLS, 1);
         stats::add(stats::TEXTURES_PASSED, read.textures.len() as u64);
         stats::add(stats::TEXTURES_REFUSED, u64::from(read.refused));
-        if read.kept.is_empty() && read.textures.is_empty() {
-            stats::add(stats::EMPTY_CALLS, 1);
-        }
         if read.orders_indirect {
             stats::add(stats::CALLS_ORDERING_INDIRECT, 1);
         }
@@ -1153,6 +1181,26 @@ impl Read {
         self.kept.push(g);
     }
 
+    /// Enhanced Barriers, "Split Barriers": a begin and its end must
+    /// match. At record time we cannot rule out an end in this execution
+    /// scope. A global cannot carry SYNC_SPLIT (no resource for the driver
+    /// to track). Both halves are outside SYNC_IMAGE and go through
+    /// `take`'s FULL fallback, even for read pairs.
+    fn take_buffer(&mut self, g: Global, covered: bool) {
+        if covered && g.buffer_reads() {
+            #[cfg(feature = "diagnostics")]
+            {
+                self.rar += 1;
+            }
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        if g.sync[1] == windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_SPLIT.0 as u32 {
+            self.split_begins += 1;
+        }
+        self.take(g);
+    }
+
     /// One entry of a group: kept, dropped, or made [`FULL`].
     fn take(&mut self, g: Global) {
         if !g.known() {
@@ -1247,14 +1295,172 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
         widened
     };
     text.push_str(&format!(
-        " -> {} global{widened}, {} dropped (SyncBefore NONE {}, SyncAfter NONE {}){}; {recorded}",
+        " -> {} global{widened}, {} dropped (SyncBefore NONE {}, SyncAfter NONE {}, covered reads {}){}; {recorded}",
         read.kept.len(),
-        read.dropped[0] + read.dropped[1],
+        read.dropped[0] + read.dropped[1] + read.rar,
         read.dropped[0],
         read.dropped[1],
+        read.rar,
         if read.orders_indirect { ", orders execute-indirect" } else { "" },
     ));
     text
+}
+
+const RT_STAGES: u32 = SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COMPUTE_SHADING;
+const RT_WRITES: u32 = ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS;
+
+/// Bound the linear hazard scans between RT barriers to 1 KiB of address pairs.
+pub(crate) const MAX_RT_RANGES: usize = 64;
+
+fn rt_post_global(is_compute_list: bool) -> Global {
+    let shading = if is_compute_list { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+    Global {
+        sync: [RT_STAGES, shading | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COPY],
+        // BUILD_RTAS and COPY_RTAS both require RTAS_WRITE on their side of the barrier.
+        access: [RT_WRITES, RT_WRITES | ACCESS_RTAS_READ | ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+    }
+}
+
+// One recording thread owns the command stream. With batching enabled, the
+// relaxed flag avoids taking the mutex on empty draws, dispatches and copies.
+// The default-off path returns before reading it. The mutex protects storage,
+// never a D3D12 call.
+#[derive(Default)]
+pub(crate) struct Pending {
+    enabled: bool,
+    active: std::sync::atomic::AtomicBool,
+    batch: std::sync::Mutex<RtBatch>,
+}
+
+#[derive(Default)]
+struct RtBatch {
+    ranges: Vec<(u64, u64)>,
+    top: bool,
+}
+
+impl Pending {
+    /// Use the process-wide opt-in once, then keep the answer on each host list.
+    /// The default path must not read an atomic in draw/dispatch/copy/wait hot paths.
+    pub(crate) fn from_switch() -> Self {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        Self::with_deferred(*ENABLED.get_or_init(|| larp_core::switch::on("LARP_D3D12_DEFERRED_RT_BARRIERS")))
+    }
+
+    pub(crate) fn with_deferred(enabled: bool) -> Self {
+        Self { enabled, ..Self::default() }
+    }
+
+    #[inline]
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RtBatch> {
+        self.batch.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Discard any unemitted RT ordering before the list is reset.
+    pub(crate) fn clear(&self) {
+        if !self.enabled {
+            return;
+        }
+        if self.active.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut batch = self.lock();
+            self.active.store(false, std::sync::atomic::Ordering::Relaxed);
+            batch.ranges.clear();
+        }
+    }
+}
+
+/// Order a build or copy when deferred RT batching is enabled: reserve its
+/// post barrier so adjacent same-level operations with disjoint scratch, AS
+/// and pool ranges can share it. When disabled, this is a no-op and callers
+/// record legacy UAV barriers directly.
+pub(crate) fn begin_rt(list: &HostList, top: bool, ranges: impl Iterator<Item = (u64, u64)> + Clone) {
+    let pending = &list.pending_barriers;
+    if !pending.enabled {
+        return;
+    }
+    if pending.active.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut batch = pending.lock();
+        let room = MAX_RT_RANGES - batch.ranges.len();
+        if pending.active.load(std::sync::atomic::Ordering::Relaxed)
+            && batch.top == top
+            && room != 0
+            && ranges.clone().enumerate().all(|(i, r)| {
+                i < room && !batch.ranges.iter().any(|&old| crate::rt::ranges_overlap(r, old))
+            })
+        {
+            batch.ranges.extend(ranges);
+            return;
+        }
+    }
+    flush(list);
+    rt_before(list);
+    let mut batch = pending.lock();
+    batch.top = top;
+    batch.ranges.clear();
+    // A single large build run can exceed the limit. A full batch always
+    // flushes before the next run, so no later check relies on the omitted tail.
+    batch.ranges.extend(ranges.take(MAX_RT_RANGES));
+    pending.active.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Also used between overlapping scratch or destination writes in a build run.
+pub(crate) fn rt_before(list: &HostList) {
+    let shading = if list.compute_list { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+    let g = Global {
+        // Earlier shaders may still read the positions being overwritten.
+        sync: [SYNC_BUILD_RTAS | SYNC_COPY_RTAS | shading | SYNC_COPY, RT_STAGES],
+        access: [
+            RT_WRITES | ACCESS_RTAS_READ | ACCESS_SHADER_RESOURCE | ACCESS_COPY_DEST,
+            RT_WRITES | ACCESS_RTAS_READ | ACCESS_SHADER_RESOURCE,
+        ],
+    };
+    list.noted_barrier();
+    record(&list.list7, &[g], &[]);
+    #[cfg(feature = "diagnostics")]
+    recorded(list, stats::SITE_RT_BEFORE);
+}
+
+/// Order prior writes to the instance array and atomic counters before reuse.
+pub(crate) fn instance_wait(list: &HostList) {
+    let g = Global {
+        sync: [SYNC_COMPUTE_SHADING; 2],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS],
+    };
+    list.noted_barrier();
+    record(&list.list7, &[g], &[]);
+}
+
+/// Drain any pending RT ordering before graphics, compute, copies, another barrier or Close.
+#[inline]
+pub(crate) fn flush(list: &HostList) {
+    if !list.pending_barriers.enabled {
+        return;
+    }
+    if list.pending_barriers.active.load(std::sync::atomic::Ordering::Relaxed) {
+        emit_pending_rt(list);
+    }
+}
+
+fn emit_pending_rt(list: &HostList) {
+    let pending = &list.pending_barriers;
+    {
+        let mut batch = pending.lock();
+        if !pending.active.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        batch.ranges.clear();
+    }
+    record_rt_after(list);
+}
+
+fn record_rt_after(list: &HostList) {
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    recorded(list, stats::SITE_RT_AFTER);
+    record(&list.list7, &[rt_post_global(list.compute_list)], &[]);
 }
 
 /// A wait of the layer's own: what follows it, and why.
@@ -1368,6 +1574,11 @@ impl Wait {
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
+    // The clamp already consumed the dispatch barrier before binding.
+    // Its indirect read has no need for the deferred graphics scope.
+    if wait != Wait::ClampAfter {
+        flush(list);
+    }
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     {
@@ -1489,7 +1700,7 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
-/// barriers `textures` (not both empty), a group of each kind there is.
+/// barriers `textures`, a group of each kind there is. No call for none.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
@@ -1509,10 +1720,42 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         };
         count += 1;
     }
+    if count == 0 {
+        return;
+    }
     // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
     // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
     // call, and the textures they borrow are held by the caller.
     unsafe { list7.Barrier(&groups[..count]) };
+}
+
+/// Whether the host command list ends [`title_groups`] immediately after a
+/// full global barrier.
+///
+/// Only a truly command-empty batch (no barriers, no `twin_out` before, and
+/// no `twin_in` after) preserves a prior `after_full`. A non-empty batch
+/// leaves the list after a full barrier only when it records solely `[FULL]`
+/// with no texture barriers and no trailing `twin_in` pass (a preceding
+/// `twin_out` runs before the barrier and is covered by it).
+fn after_full_state(
+    after_full: bool,
+    kept: &[Global],
+    has_textures: bool,
+    twins: impl IntoIterator<Item = bool>,
+) -> bool {
+    let (mut has_twin_out, mut has_twin_in) = (false, false);
+    for is_in in twins {
+        if is_in {
+            has_twin_in = true;
+        } else {
+            has_twin_out = true;
+        }
+    }
+    if kept.is_empty() && !has_textures {
+        after_full && !has_twin_out && !has_twin_in
+    } else {
+        !has_textures && kept == [FULL] && !has_twin_in
+    }
 }
 
 /// A title call `(count, groups)` on `list`: read, and recorded as one
@@ -1521,22 +1764,26 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 /// [`Read::widen`]) and its texture entries as texture barriers (nothing
 /// when no entry is left), with the copies of depth textures' twins ahead
 /// of and behind it ([`Read::twins`]). The list is told what the entries
-/// say of each texture (`HostList::stated`). Whether an entry orders
+/// say of each texture (`HostList::stated_batch`). Whether an entry orders
 /// execute-indirect after it.
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
+    flush(list);
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {
-        // SAFETY: a plain query on a live list.
-        read.direct = unsafe { list.list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
-        self::read(count, groups, read);
+        read.direct = list.is_direct;
+        let after_full = list.after_full_barrier.load(std::sync::atomic::Ordering::Relaxed);
+        self::read(count, groups, read, after_full);
         read.widen();
         read.host_access();
         read.coalesce_globals();
+        let empty = read.kept.is_empty() && read.textures.is_empty();
+        #[cfg(feature = "diagnostics")]
+        stats::elisions(read.rar, read.split_begins, empty);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
-            let recorded = if read.kept.is_empty() && read.textures.is_empty() {
+            let recorded = if empty {
                 "nothing recorded".to_owned()
             } else {
                 format!(
@@ -1551,13 +1798,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        for (texture, &(at, written, terminal)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture, written, terminal);
-        }
+        list.stated_batch(&read.copies, &read.textures, &read.says);
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
-        if !(read.kept.is_empty() && read.textures.is_empty()) {
+        if !empty {
             if !read.kept.is_empty() {
                 list.noted_barrier();
             }
@@ -1574,7 +1819,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
-        // (The list holds the textures from here: `HostList::stated`.)
+        let full = after_full_state(
+            after_full,
+            &read.kept,
+            !read.textures.is_empty(),
+            read.twins.iter().map(|t| t.0),
+        );
+        list.after_full_barrier.store(full, std::sync::atomic::Ordering::Relaxed);
+        // (The list holds the textures from here: `HostList::stated_batch`.)
         read.textures.clear();
         read.copies.clear();
         read.twins.clear();
@@ -1900,7 +2152,14 @@ fn zero_textures(list: &HostList, read: &mut Read) {
     // The most one clear of the picked entries takes, from each one's
     // texture: one reservation of this thread's view heap covers every
     // clear of the call ([`reserve_views`], [`clear_range`]).
-    let needed = cleared_slots(&read.textures, &read.zeroed);
+    let needed = cleared_slots(read.zeroed.iter().filter_map(|&i| {
+        let t = &read.textures[i];
+        // SAFETY: the texture is borrowed from `read.copies`, live for the call.
+        let texture = unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }?;
+        // SAFETY: a plain query on a live resource.
+        let desc = unsafe { texture.GetDesc() };
+        Some(clear_view_ranges(&desc, t.sub))
+    }));
     // The batches live in this thread's scratch across calls: no call
     // allocates for its clears, the largest a call has needed is kept
     // ([`BatchScratch`]). A call that copies zeros makes those two batches
@@ -1970,16 +2229,25 @@ const ZERO_TEXELS: u64 = 8 << 20;
 
 /// [`ZERO_TEXELS`] bytes of zeros in the card's memory, the source of
 /// [`copy_zeros`]: a committed buffer as the system made it, which nothing
-/// writes. Made at the first call, for the run.
+/// writes. Kept for the run after the first successful allocation. A
+/// failed allocation can be retried in a later frame.
 fn zero_texels() -> Option<&'static ID3D12Resource> {
-    static ZEROS: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
-    ZEROS
-        .get_or_init(|| {
-            let zeros = crate::host::host()?.uav_buffer(crate::hostmem::Pool::Copies, ZERO_TEXELS)?;
-            crate::host::name(&zeros, || "zeros for the alias pool's textures".to_owned());
-            Some(zeros)
-        })
-        .as_ref()
+    static ZEROS: std::sync::OnceLock<ID3D12Resource> = std::sync::OnceLock::new();
+    static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    zero_texels_with(&ZEROS, &FAILED, crate::frame::current, || {
+        let zeros = crate::host::host()?.uav_buffer(crate::hostmem::Pool::Copies, ZERO_TEXELS)?;
+        crate::host::name(&zeros, || "zeros for the alias pool's textures".to_owned());
+        Some(zeros)
+    })
+}
+
+fn zero_texels_with<'a, T>(
+    zeros: &'a std::sync::OnceLock<T>,
+    failed: &std::sync::atomic::AtomicU64,
+    frame: impl FnMut() -> u64,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<&'a T> {
+    crate::shadow::kept_once(zeros, failed, frame, make)
 }
 
 /// The boxes `[y, z, height, depth]` in which a subresource of `height`
@@ -2032,7 +2300,7 @@ fn copy_zeros(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: 
                 },
             };
             // SAFETY: an open list, a live texture the list holds
-            // (`HostList::stated`) and a buffer that is never let go.
+            // (`HostList::stated_batch`) and a buffer that is never let go.
             unsafe { list.CopyTextureRegion(&to, 0, y, z, &from, None) };
         }
     }
@@ -2064,29 +2332,30 @@ fn zero_plan(
     Some(())
 }
 
-/// The render target view slots the most one of the clears of `zeroed`
-/// takes: each picked entry's range cut to its texture's mips and slices,
-/// as [`clear_range`] clears it. Entries the batch leaves (deduped, or
-/// left as the title stated) are counted as well: the reservation is the
-/// most a clear of the call could take.
-fn cleared_slots(textures: &[Texture], zeroed: &[usize]) -> usize {
-    use windows::Win32::Graphics::Direct3D12::*;
-    let mut needed = 0usize;
-    for &i in zeroed {
-        // SAFETY: the texture is borrowed from `read.copies`, live for the call.
-        let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&textures[i].resource) }) else { continue };
-        // SAFETY: a plain query on a live resource.
-        let desc = unsafe { texture.GetDesc() };
-        let mips = u32::from(desc.MipLevels).max(1);
-        let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-            1
-        } else {
-            u32::from(desc.DepthOrArraySize).max(1)
-        };
-        let (mip_range, slice_range) = clear_ranges(mips, slices, textures[i].sub);
-        needed = needed.max(mip_range.len() * slice_range.len());
+/// Count depth slices as part of a 3D mip, never as array slices.
+fn clear_view_ranges(desc: &D3D12_RESOURCE_DESC, sub: [u32; 6]) -> (std::ops::Range<u32>, std::ops::Range<u32>) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let mips = u32::from(desc.MipLevels).max(1);
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize).max(1) };
+    clear_ranges(mips, slices, sub)
+}
+
+/// Each view covers the whole selected slice range of one mip. Slots can
+/// be reused between clears, so reserve for the largest range in the batch.
+fn cleared_slots(ranges: impl IntoIterator<Item = (std::ops::Range<u32>, std::ops::Range<u32>)>) -> usize {
+    let mut needed = 0;
+    for (mip_range, slice_range) in ranges {
+        needed = needed.max(if slice_range.is_empty() { 0 } else { mip_range.len() });
     }
     needed
+}
+
+struct RtvViews {
+    // Keeps every handle based on `start` live until this heap is replaced.
+    _heap: ID3D12DescriptorHeap,
+    capacity: u32,
+    start: usize,
+    step: usize,
 }
 
 /// Grows this thread's render target view heap to `capacity` slots, as the
@@ -2097,17 +2366,25 @@ fn reserve_views(capacity: usize) -> Result<(), ()> {
     let Some(host) = crate::host::host() else { return Err(()) };
     RTV_VIEWS.with(|views| {
         let mut views = views.borrow_mut();
-        if views.as_ref().is_none_or(|(_, held)| *held < capacity as u32) {
+        let capacity = u32::try_from(capacity).map_err(|_| ())?.max(16);
+        if views.as_ref().is_none_or(|held| held.capacity < capacity) {
             // SAFETY: a plain creation on our device.
             let made = unsafe {
                 host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                    NumDescriptors: capacity.max(16) as u32,
+                    NumDescriptors: capacity,
                     ..Default::default()
                 })
             };
             let Ok(made) = made else { return Err(()) };
-            *views = Some((made, capacity.max(16) as u32));
+            // SAFETY: the new RTV heap and its creating device are live.
+            let (start, step) = unsafe {
+                (
+                    made.GetCPUDescriptorHandleForHeapStart().ptr,
+                    host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV),
+                )
+            };
+            *views = Some(RtvViews { _heap: made, capacity, start, step: step as usize });
         }
         Ok(())
     })
@@ -2119,7 +2396,7 @@ fn reserve_views(capacity: usize) -> Result<(), ()> {
 // recorded, as for every non-shader-visible view, so the slots are free
 // again once the call returns.)
 thread_local! {
-    static RTV_VIEWS: std::cell::RefCell<Option<(ID3D12DescriptorHeap, u32)>> = const { std::cell::RefCell::new(None) };
+    static RTV_VIEWS: std::cell::RefCell<Option<RtvViews>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The kind of render target view a clear's view of a texture takes:
@@ -2147,63 +2424,72 @@ fn rtv_kind(dimension: D3D12_RESOURCE_DIMENSION, array: bool) -> Option<RtvKind>
     }
 }
 
+/// One clear spans the selected array slices of a mip, or all its depth for 3D.
+fn clear_view(
+    desc: &D3D12_RESOURCE_DESC,
+    kind: RtvKind,
+    mip: u32,
+    slice_range: &std::ops::Range<u32>,
+) -> D3D12_RENDER_TARGET_VIEW_DESC {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mut view = D3D12_RENDER_TARGET_VIEW_DESC { Format: desc.Format, ..Default::default() };
+    match kind {
+        RtvKind::Texture3D => {
+            view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+            view.Anonymous.Texture3D = D3D12_TEX3D_RTV { MipSlice: mip, FirstWSlice: 0, WSize: u32::MAX };
+        }
+        RtvKind::Texture2DArray => {
+            view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+            view.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_RTV {
+                MipSlice: mip,
+                FirstArraySlice: slice_range.start,
+                ArraySize: slice_range.len() as u32,
+                PlaneSlice: 0,
+            };
+        }
+        RtvKind::Texture2D => {
+            view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            view.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: 0 };
+        }
+        RtvKind::Texture1DArray => {
+            view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1DARRAY;
+            view.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_RTV {
+                MipSlice: mip,
+                FirstArraySlice: slice_range.start,
+                ArraySize: slice_range.len() as u32,
+            };
+        }
+        RtvKind::Texture1D => {
+            view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1D;
+            view.Anonymous.Texture1D = D3D12_TEX1D_RTV { MipSlice: mip };
+        }
+    }
+    view
+}
+
 /// Clears subresource range `sub` (a [`Texture::sub`]) of render target
 /// `texture`, in RENDER_TARGET, to zero.
 fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: [u32; 6]) {
     use windows::Win32::Graphics::Direct3D12::*;
     // SAFETY: a plain query on a live resource.
     let desc = unsafe { texture.GetDesc() };
-    let mips = u32::from(desc.MipLevels).max(1);
-    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize).max(1) };
-    let (mip_range, slice_range) = clear_ranges(mips, slices, sub);
-    let count = mip_range.len() as u32 * slice_range.len() as u32;
-    if count == 0 {
+    let (mip_range, slice_range) = clear_view_ranges(&desc, sub);
+    if mip_range.is_empty() || slice_range.is_empty() {
         return;
     }
+    let Some(kind) = rtv_kind(desc.Dimension, desc.DepthOrArraySize > 1) else { return };
     let Some(host) = crate::host::host() else { return };
     RTV_VIEWS.with(|views| {
         let held = views.borrow();
-        let Some((heap, _)) = held.as_ref() else { return };
-        // SAFETY: plain queries of a live heap and device.
-        let (start, step) = unsafe {
-            (heap.GetCPUDescriptorHandleForHeapStart(), host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV))
-        };
-        let mut slot = 0usize;
-        for mip in mip_range {
-            for slice in slice_range.clone() {
-                let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + slot * step as usize };
-                slot += 1;
-                let mut view = D3D12_RENDER_TARGET_VIEW_DESC { Format: desc.Format, ..Default::default() };
-                match rtv_kind(desc.Dimension, desc.DepthOrArraySize > 1) {
-                    Some(RtvKind::Texture3D) => {
-                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
-                        view.Anonymous.Texture3D = D3D12_TEX3D_RTV { MipSlice: mip, FirstWSlice: 0, WSize: u32::MAX };
-                    }
-                    Some(RtvKind::Texture2DArray) => {
-                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-                        view.Anonymous.Texture2DArray =
-                            D3D12_TEX2D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: slice, ArraySize: 1, PlaneSlice: 0 };
-                    }
-                    Some(RtvKind::Texture2D) => {
-                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-                        view.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: 0 };
-                    }
-                    Some(RtvKind::Texture1DArray) => {
-                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1DARRAY;
-                        view.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: slice, ArraySize: 1 };
-                    }
-                    Some(RtvKind::Texture1D) => {
-                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1D;
-                        view.Anonymous.Texture1D = D3D12_TEX1D_RTV { MipSlice: mip };
-                    }
-                    None => return,
-                }
-                // SAFETY: a slot of our heap no other clear of this call
-                // uses, a live resource and a view of a subresource it has.
-                unsafe {
-                    host.device.CreateRenderTargetView(texture, Some(&view), handle);
-                    list.ClearRenderTargetView(handle, &[0.0; 4], None);
-                }
+        let Some(views) = held.as_ref() else { return };
+        for (slot, mip) in mip_range.enumerate() {
+            let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + slot * views.step };
+            let view = clear_view(&desc, kind, mip, &slice_range);
+            // SAFETY: cleared_slots reserved a slot per mip on this thread;
+            // clear_view_ranges bounds the view to the live texture.
+            unsafe {
+                host.device.CreateRenderTargetView(texture, Some(&view), handle);
+                list.ClearRenderTargetView(handle, &[0.0; 4], None);
             }
         }
     });
@@ -2248,10 +2534,12 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    flush(list);
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     record(&list.list7, &[FULL], &[]);
+    list.after_full_barrier.store(true, std::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
@@ -2679,7 +2967,11 @@ pub(crate) mod stats {
     pub(crate) const SITE_STRUCTURE_COPY_BEFORE: usize = 34;
     pub(crate) const SITE_STRUCTURE_COPY_AFTER: usize = 35;
     pub(crate) const SITE_WINDOW_VISIBILITY: usize = 36;
-    const COUNTERS: usize = 37;
+    pub(crate) const SITE_RT_BEFORE: usize = 37;
+    pub(crate) const SITE_RT_AFTER: usize = 38;
+    const READS_ELIDED: usize = 39;
+    const SPLIT_BEGINS_KEPT: usize = 40;
+    const COUNTERS: usize = 41;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -2694,6 +2986,68 @@ pub(crate) mod stats {
 
     pub(crate) fn add(c: usize, n: u64) {
         COUNT[c].fetch_add(n, Relaxed);
+    }
+
+    // Publish once per 64 title calls and on thread exit. A reporting
+    // interval may lag by at most 63 calls per other recording thread.
+    #[derive(Default)]
+    struct Batch {
+        calls: u32,
+        reads: u64,
+        split_kept: u64,
+        empty: u64,
+    }
+
+    impl Batch {
+        fn flush(&mut self) {
+            for (counter, value) in [
+                (READS_ELIDED, self.reads),
+                (SPLIT_BEGINS_KEPT, self.split_kept),
+                (EMPTY_CALLS, self.empty),
+            ] {
+                if value != 0 {
+                    add(counter, value);
+                }
+            }
+            self.calls = 0;
+            self.reads = 0;
+            self.split_kept = 0;
+            self.empty = 0;
+        }
+    }
+
+    impl Drop for Batch {
+        fn drop(&mut self) {
+            self.flush();
+        }
+    }
+
+    thread_local! {
+        static BATCH: std::cell::RefCell<Batch> = Default::default();
+    }
+
+    /// Count skipped reads and calls, and split begins sent through FULL.
+    pub(super) fn elisions(reads: u32, split_kept: u32, empty: bool) {
+        BATCH.with_borrow_mut(|batch| {
+            batch.reads += u64::from(reads);
+            batch.split_kept += u64::from(split_kept);
+            batch.empty += u64::from(empty);
+            batch.calls += 1;
+            if batch.calls == 64 {
+                batch.flush();
+            }
+        });
+    }
+
+    #[test]
+    fn elision_counts_publish_in_batches() {
+        BATCH.with_borrow_mut(Batch::flush);
+        for _ in 0..63 {
+            elisions(2, 1, true);
+        }
+        BATCH.with_borrow(|b| assert_eq!((b.calls, b.reads, b.split_kept, b.empty), (63, 126, 63, 63)));
+        elisions(0, 0, false);
+        BATCH.with_borrow(|b| assert_eq!((b.calls, b.reads, b.split_kept, b.empty), (0, 0, 0, 0)));
     }
 
     /// What the title's barriers said of a texture a command of the
@@ -2727,6 +3081,7 @@ pub(crate) mod stats {
 
     /// The barrier lines of the diagnostics report, per frame.
     pub(crate) fn report(frames: f64) {
+        BATCH.with_borrow_mut(Batch::flush);
         let c: Vec<f64> = COUNT.iter().map(|a| a.swap(0, Relaxed) as f64 / frames).collect();
         let pairs = PAIRS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
         let objects = OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -2745,7 +3100,8 @@ pub(crate) mod stats {
             "  title barriers per frame: {:.1} calls ({:.1} with nothing passed to the host, {:.1} with an entry \
              ordering execute-indirect after it); entries {:.1} buffer, {:.1} texture; of the buffer entries {:.1} \
              kept as global barriers ({:.1} of them given any access, their pair being none a global barrier takes), \
-             dropped {:.1} with SyncBefore NONE and {:.1} with SyncAfter NONE; of the texture entries {:.1} passed as \
+             dropped {:.1} with SyncBefore NONE, {:.1} with SyncAfter NONE and {:.1} covered reads, \
+             kept {:.1} split begins as full barriers; of the texture entries {:.1} passed as \
              texture barriers on their host textures and {:.1} not (the host refused the texture; must be 0); {:.1} \
              groups of an unknown type or count and {:.1} entries with a value outside the title's mappings, each \
              made a full barrier; of the buffer entries {most}, {:.1} name {} other objects",
@@ -2758,6 +3114,8 @@ pub(crate) mod stats {
             c[ANY_ACCESS],
             c[DROPPED_BEFORE],
             c[DROPPED_AFTER],
+            c[READS_ELIDED],
+            c[SPLIT_BEGINS_KEPT],
             c[TEXTURES_PASSED],
             c[TEXTURES_REFUSED],
             c[UNKNOWN_GROUPS],
@@ -2852,6 +3210,7 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before and {:.1} after copies of ray-tracing structures, {:.1} \
+             before and {:.1} after ray-tracing batches, {:.1} \
              before the dump's copies, {:.1} for pipeline syncs, {:.1} after a clamp, {:.1} after window \
              visibility; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
@@ -2862,6 +3221,8 @@ pub(crate) mod stats {
             c[SITE_COPY_AFTER],
             c[SITE_STRUCTURE_COPY_BEFORE],
             c[SITE_STRUCTURE_COPY_AFTER],
+            c[SITE_RT_BEFORE],
+            c[SITE_RT_AFTER],
             c[SITE_DUMP],
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
@@ -2879,6 +3240,310 @@ pub(crate) mod scope_hardware_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    macro_rules! mock_deferred_host_list {
+        () => {{
+            let (mut list, log) = crate::host::pix_test_support::mock_host_list();
+            list.pending_barriers = Pending::with_deferred(true);
+            (list, log)
+        }};
+    }
+
+    #[test]
+    fn rt_post_scopes_match_the_queue() {
+        for (compute, shading) in [(true, SYNC_COMPUTE_SHADING), (false, SYNC_ALL_SHADING)] {
+            let g = rt_post_global(compute);
+            assert_eq!(g.sync[0], SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COMPUTE_SHADING);
+            assert_eq!(g.sync[1], shading | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COPY);
+            assert_eq!(g.access[0], ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS);
+            assert_eq!(
+                g.access[1],
+                ACCESS_RTAS_READ | ACCESS_RTAS_WRITE | ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS | ACCESS_COPY_SOURCE
+            );
+        }
+    }
+
+    #[test]
+    fn default_off_deferred_rt_hooks_are_no_ops() {
+        use crate::host::pix_test_support::MockListPixOp::*;
+        let (list, log) = crate::host::pix_test_support::mock_host_list();
+        assert!(!list.pending_barriers.is_enabled());
+
+        begin_rt(&list, false, [(10, 20)].into_iter());
+        flush(&list);
+        begin_rt(&list, true, [(30, 40)].into_iter());
+        list.pending_barriers.clear();
+        list.close();
+        log.assert_no_failures();
+
+        let ops = log.ops.lock().unwrap();
+        assert_eq!(ops.as_slice(), &[Close]);
+        assert!(!list.pending_barriers.active.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn deferred_rt_orders_ranges_levels_and_close() {
+        use crate::host::pix_test_support::MockListPixOp::*;
+        let (list, log) = mock_deferred_host_list!();
+        let post = Global(rt_post_global(false));
+        begin_rt(&list, false, [(10, 20), (100, 110)].into_iter());
+        begin_rt(&list, false, [(20, 30)].into_iter());
+        assert_eq!(log.ops.lock().unwrap().len(), 1);
+        begin_rt(&list, false, [(105, 106)].into_iter());
+        assert_eq!(log.ops.lock().unwrap()[1], post);
+        begin_rt(&list, true, [(40, 50)].into_iter());
+        assert_eq!(log.ops.lock().unwrap()[3], post);
+        list.close();
+        log.assert_no_failures();
+        assert_eq!(&log.ops.lock().unwrap()[5..], &[post, Close]);
+    }
+
+    #[test]
+    fn deferred_rt_flushes_before_exceeding_the_range_limit() {
+        use crate::host::pix_test_support::MockListPixOp::*;
+        let limit = MAX_RT_RANGES as u64;
+        // A two-range copy must not straddle the limit either.
+        for used in [limit, limit - 1] {
+            let (list, log) = mock_deferred_host_list!();
+            for i in 0..used {
+                begin_rt(&list, false, [(i, i + 1)].into_iter());
+            }
+            assert_eq!(log.ops.lock().unwrap().len(), 1);
+            let incoming: Vec<_> = (used..=limit).map(|i| (i, i + 1)).collect();
+            begin_rt(&list, false, incoming.iter().copied());
+            assert_eq!(list.pending_barriers.lock().ranges, incoming);
+            list.close();
+            log.assert_no_failures();
+            let ops = log.ops.lock().unwrap();
+            let post = Global(rt_post_global(false));
+            assert_eq!(ops.len(), 5);
+            assert_eq!(ops[1], post);
+            assert_eq!(ops[2], ops[0]);
+            assert_eq!(ops[3], post);
+            assert_eq!(ops[4], Close);
+        }
+    }
+
+    #[test]
+    fn oversized_rt_run_cannot_share_even_if_only_its_tail_overlaps() {
+        use crate::host::pix_test_support::MockListPixOp::*;
+        let (list, log) = mock_deferred_host_list!();
+        let limit = MAX_RT_RANGES as u64;
+        let tail = [(limit, limit + 1)];
+        begin_rt(&list, false, tail.into_iter());
+        begin_rt(&list, false, (0..=limit).map(|i| (i, i + 1)));
+        assert!(list.pending_barriers.lock().ranges.len() <= MAX_RT_RANGES);
+        begin_rt(&list, false, tail.into_iter());
+        list.close();
+        log.assert_no_failures();
+        let ops = log.ops.lock().unwrap();
+        let post = Global(rt_post_global(false));
+        assert_eq!(ops.len(), 7);
+        assert_eq!(ops[1], post);
+        assert_eq!(ops[3], post);
+        assert_eq!(ops[5], post);
+        assert_eq!(ops[6], Close);
+    }
+
+    #[test]
+    fn copy_source_tail_and_positions_pool_each_force_rt_ordering() {
+        use crate::host::pix_test_support::MockListPixOp;
+        // The compacted destination is smaller than the source. Both
+        // positions ranges must remain tracked across a disjoint copy.
+        for incoming in [(190, 210), (300, 310), (410, 420), (510, 520)] {
+            let (mut list, log) = mock_deferred_host_list!();
+            list.compute_list = true;
+            begin_rt(&list, false, [(100, 200), (300, 320), (400, 420), (500, 520)].into_iter());
+            begin_rt(&list, false, [(1, 10)].into_iter());
+            begin_rt(&list, false, [incoming].into_iter());
+            list.close();
+            let ops = log.ops.lock().unwrap();
+            assert_eq!(ops.len(), 5);
+            assert_eq!(ops[1], MockListPixOp::Global(rt_post_global(true)));
+            assert_eq!(ops[3], ops[1]);
+            assert_eq!(ops[4], MockListPixOp::Close);
+        }
+    }
+
+    #[test]
+    fn deferred_rt_precedes_draw_dispatch_and_intervening_barriers_once() {
+        use crate::host::pix_test_support::MockListPixOp;
+        for consumer in [flush, sync_wait] {
+            let (list, log) = mock_deferred_host_list!();
+            begin_rt(&list, true, [(10, 20)].into_iter());
+            consumer(&list);
+            assert_eq!(log.ops.lock().unwrap()[1], MockListPixOp::Global(rt_post_global(false)));
+            let n = log.ops.lock().unwrap().len();
+            flush(&list);
+            assert_eq!(log.ops.lock().unwrap().len(), n);
+            log.assert_no_failures();
+        }
+    }
+
+    #[test]
+    fn title_groups_flushes_pending_rt_and_emits_immediately() {
+        use crate::host::pix_test_support::MockListPixOp;
+        let (list, log) = mock_deferred_host_list!();
+        let buffer = BufferRecord {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING | SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+            resource: 0, offset: 0, size: u64::MAX,
+        };
+        let group = Group { kind: GROUP_BUFFER, count: 1, records: std::ptr::from_ref(&buffer).cast() };
+        begin_rt(&list, false, [(10, 20)].into_iter());
+        assert_eq!(log.ops.lock().unwrap().len(), 1);
+        title_groups(&list, 1, std::ptr::from_ref(&group).cast());
+        list.close();
+        log.assert_no_failures();
+        let ops = log.ops.lock().unwrap();
+        assert_eq!(ops.len(), 4);
+        assert_eq!(ops[1], MockListPixOp::Global(rt_post_global(false)));
+        assert_eq!(ops[2], MockListPixOp::Global(Global { sync: buffer.sync, access: buffer.access }));
+        assert_eq!(ops[3], MockListPixOp::Close);
+    }
+
+    #[test]
+    fn pending_clear_discards_unemitted_rt_batch() {
+        use crate::host::pix_test_support::MockListPixOp;
+        let (list, log) = mock_deferred_host_list!();
+        begin_rt(&list, false, [(10, 20)].into_iter());
+        assert_eq!(log.ops.lock().unwrap().len(), 1);
+        list.pending_barriers.clear();
+        flush(&list);
+        list.close();
+        log.assert_no_failures();
+        assert_eq!(log.ops.lock().unwrap().last(), Some(&MockListPixOp::Close));
+        assert_eq!(log.ops.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn stated_batch_keeps_copy_indices_and_last_layout_in_recorded_order() {
+        let (list, _) = crate::host::pix_test_support::mock_host_list();
+        let copies = [crate::resource::copyback_tests::host_texture(), crate::resource::copyback_tests::host_texture()];
+        let textures = [ranged(2, WHOLE, 0, 8, 0), ranged(1, WHOLE, 0, 3, 0), tex(2, 0, 8, 7, 0)];
+        let says = [(1, true, false), (0, true, true), (1, false, true)];
+        list.stated_batch(&copies, &textures, &says);
+        assert_eq!(list.layout_now(&copies[0]), Some(3));
+        assert_eq!(list.layout_now(&copies[1]), Some(7));
+        assert_eq!(copies[1].layout_of(0), Some(0), "submission has not run yet");
+        assert_eq!(list.alias_write_epoch(&copies[0], &copies[1]).1, 1);
+    }
+
+    fn buffer(sync: [u32; 2], access: [u32; 2]) -> BufferRecord {
+        BufferRecord { sync, access, resource: 0x1000, offset: 0, size: u64::MAX }
+    }
+
+    fn buffers(entries: &[BufferRecord]) -> Group {
+        Group { kind: GROUP_BUFFER, count: entries.len() as u32, records: entries.as_ptr().cast() }
+    }
+
+    #[test]
+    fn pure_reads_after_full_skip_the_entire_barrier_call() {
+        use crate::host::pix_test_support::{MockListPixOp::Global as MockGlobal, mock_host_list};
+        let (list, log) = mock_host_list();
+        let reads = [
+            buffer([SYNC_COMPUTE_SHADING, 0x8], [ACCESS_SHADER_RESOURCE, 0x2]),
+            buffer([0x8, SYNC_COPY], [0x1, ACCESS_COPY_SOURCE]),
+            buffer([0x4, 0x10], [0x4, ACCESS_SHADER_RESOURCE]),
+            buffer([0x8, 0x8], [0x1 | 0x2, 0x2 | ACCESS_SHADER_RESOURCE]),
+        ];
+        let groups = [buffers(&reads[..2]), buffers(&reads[2..])];
+        let submit = || title_groups(&list, 2, groups.as_ptr().cast());
+        // An earlier list could have made a write visible to only the first reader.
+        assert!(!submit());
+        sync_wait(&list);
+        assert!(!submit());
+        assert!(!submit());
+        log.assert_no_failures();
+        let ops = log.ops.lock().unwrap();
+        assert_eq!(ops.len(), 5, "{ops:?}");
+        assert!(ops[..4].iter().all(|op| matches!(op, MockGlobal(g) if *g != FULL)), "{ops:?}");
+        assert_eq!(ops[4], MockGlobal(FULL));
+    }
+
+    #[test]
+    fn buffer_writes_unknowns_and_split_halves_still_order_after_full() {
+        use crate::host::pix_test_support::{MockListPixOp::Global as MockGlobal, mock_host_list};
+        let (list, log) = mock_host_list();
+        let check = |entry| {
+            let entries = [entry];
+            let group = buffers(&entries);
+            sync_wait(&list);
+            title_groups(&list, 1, std::ptr::from_ref(&group).cast());
+            let ops = std::mem::take(&mut *log.ops.lock().unwrap());
+            assert!(matches!(ops.as_slice(), [MockGlobal(full), MockGlobal(_)] if *full == FULL), "{:?}: {ops:?}", entries[0].access);
+        };
+        for access in [
+            ACCESS_COMMON, ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS, ACCESS_COPY_DEST,
+            ACCESS_RENDER_TARGET, ACCESS_DEPTH_STENCIL_WRITE, ACCESS_RTAS_WRITE, 0x100, 0x1000,
+            ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS, 0x4000_0000,
+        ] {
+            for pair in [[access, ACCESS_SHADER_RESOURCE], [ACCESS_SHADER_RESOURCE, access], [access, access]] {
+                check(buffer([SYNC_ALL; 2], pair));
+            }
+        }
+        let split = windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_SPLIT.0 as u32;
+        for sync in [[SYNC_COPY, split], [split, SYNC_COMPUTE_SHADING], [0x4000, 0x100000]] {
+            check(buffer(sync, [ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE]));
+        }
+        check(buffer([SYNC_COPY, SYNC_EXECUTE_INDIRECT], [ACCESS_COPY_SOURCE, ACCESS_INDIRECT_ARGUMENT]));
+        log.assert_no_failures();
+    }
+
+    #[test]
+    fn a_write_between_reads_and_full_ends_coverage() {
+        let mut batch = Read::default();
+        let entries = [
+            buffer([0x8, SYNC_COPY], [0x1, ACCESS_COPY_SOURCE]),
+            buffer([SYNC_COPY, SYNC_COMPUTE_SHADING], [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE]),
+        ];
+        let group = buffers(&entries);
+        read(1, std::ptr::from_ref(&group).cast(), &mut batch, true);
+        assert_eq!(batch.kept, [Global { sync: entries[1].sync, access: entries[1].access }]);
+        let (list, log) = crate::host::pix_test_support::mock_host_list();
+        sync_wait(&list);
+        title_groups(&list, 1, std::ptr::from_ref(&group).cast());
+        let next = [buffer([SYNC_COMPUTE_SHADING, 0x8], [ACCESS_SHADER_RESOURCE, 0x2])];
+        title_groups(&list, 1, std::ptr::from_ref(&buffers(&next)).cast());
+        log.assert_no_failures();
+        assert_eq!(log.ops.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn texture_layout_changes_and_discards_reach_the_list_but_empty_groups_do_not() {
+        use crate::host::pix_test_support::{MockListPixOp::{Barrier, Global as MockGlobal}, mock_host_list};
+        let (list, log) = mock_host_list();
+        let mut change = tex(0x1000, 0, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0);
+        change.sync = [SYNC_COMPUTE_SHADING, SYNC_COPY];
+        change.access = [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE];
+        let discard = tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET, 1);
+        // The mock counts groups without dereferencing their resource pointers.
+        record(&list.list7, &[], &[]);
+        record(&list.list7, &[], &[change]);
+        record(&list.list7, &[FULL], &[discard]);
+        log.assert_no_failures();
+        assert_eq!(*log.ops.lock().unwrap(), [Barrier(1), MockGlobal(FULL), Barrier(1)]);
+    }
+
+    #[test]
+    fn empty_barrier_batch_with_twin_pass_clears_full_adjacency() {
+        assert!(after_full_state(true, &[], false, []));
+        assert!(!after_full_state(false, &[], false, []));
+        assert!(!after_full_state(true, &[], false, [false]));
+        assert!(!after_full_state(true, &[], false, [true]));
+        assert!(!after_full_state(true, &[], false, [false, true]));
+    }
+
+    #[test]
+    fn full_barrier_with_trailing_twin_in_clears_adjacency_while_preceding_twin_out_keeps_it() {
+        assert!(after_full_state(false, &[FULL], false, []));
+        assert!(after_full_state(false, &[FULL], false, [false]));
+        assert!(!after_full_state(false, &[FULL], false, [true]));
+        assert!(!after_full_state(true, &[FULL], false, [false, true]));
+        assert!(!after_full_state(true, &[FULL], true, []));
+        let non_full = Global { sync: [SYNC_COPY, SYNC_COMPUTE_SHADING], access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE] };
+        assert!(!after_full_state(true, &[non_full], false, [false]));
+    }
 
     /// A texture in the common layout (where enhanced barriers meet the
     /// legacy common state) is taken to the unordered access layout for a
@@ -3171,9 +3836,8 @@ mod tests {
         }
     }
 
-    /// The clears of a barrier's range: each named subresource once (each
-    /// takes its own view slot in [`clear_range`], in this order), for all, one
-    /// by index, and a range of mips and slices of an array.
+    /// A barrier covers each named subresource once, whether it selects
+    /// all, one by index, or a range of mips and slices of an array.
     #[test]
     fn each_subresource_of_a_range_is_cleared_once() {
         let pairs = |(m, s): (std::ops::Range<u32>, std::ops::Range<u32>)| {
@@ -3190,6 +3854,66 @@ mod tests {
         // Mips 1-2 of slices 0-2, and a range cut to the texture's.
         assert_eq!(pairs(clear_ranges(4, 3, [1, 2, 0, 3, 0, 0])), [(1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2)]);
         assert_eq!(pairs(clear_ranges(4, 3, [3, 5, 2, 9, 0, 0])), [(3, 2)]);
+    }
+
+    #[test]
+    fn array_clear_views_cover_the_selected_slices_of_one_mip() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        for dimension in [D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D] {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: dimension,
+                DepthOrArraySize: 8,
+                MipLevels: 4,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ..Default::default()
+            };
+            let kind = rtv_kind(dimension, true).expect("an array has an RTV kind");
+            let (mips, slices) = clear_view_ranges(&desc, [1, 2, 3, 4, 0, 1]);
+            assert_eq!(mips, 1..3);
+            for mip in mips {
+                let view = clear_view(&desc, kind, mip, &slices);
+                assert_eq!(view.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+                if dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+                    assert_eq!(view.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE1DARRAY);
+                    // SAFETY: clear_view initialized the 1D array member for this dimension.
+                    let a = unsafe { view.Anonymous.Texture1DArray };
+                    assert_eq!((a.MipSlice, a.FirstArraySlice, a.ArraySize), (mip, 3, 4));
+                } else {
+                    assert_eq!(view.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2DARRAY);
+                    // SAFETY: clear_view initialized the 2D array member for this dimension.
+                    let a = unsafe { view.Anonymous.Texture2DArray };
+                    assert_eq!((a.MipSlice, a.FirstArraySlice, a.ArraySize, a.PlaneSlice), (mip, 3, 4, 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cleared_slots_reserves_one_view_per_nonempty_mip_of_the_largest_clear() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        for (dimension, depth, slices) in [
+            (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 8, 8),
+            (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 8, 8),
+            (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 8, 1),
+            (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1, 1),
+            (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1, 1),
+        ] {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: dimension,
+                DepthOrArraySize: depth,
+                MipLevels: 4,
+                ..Default::default()
+            };
+            let ranges = |sub| clear_view_ranges(&desc, sub);
+            let all = ranges([ALL_SUBRESOURCES, 0, 0, 0, 0, 0]);
+            assert_eq!(all, (0..4, 0..slices));
+            let part = ranges([1, 2, 0, u32::MAX, 0, 1]);
+            assert_eq!(cleared_slots([part.clone()]), 2);
+            assert_eq!(cleared_slots([all, part]), 4);
+            assert_eq!(cleared_slots([ranges([1, 2, slices, 1, 0, 1])]), 0);
+            assert_eq!(cleared_slots([ranges([4, 1, 0, 1, 0, 1])]), 0);
+        }
     }
 
     /// A range's counts may name all that remain: neither runs past its
@@ -3251,17 +3975,33 @@ mod tests {
         assert_eq!(ACCESS_RTAS_READ, D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32);
         assert_eq!(ACCESS_RTAS_WRITE, D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32);
 
-        // Before: earlier structure builds and copies, then the copy's read.
-        let before = Wait::StructureCopyBefore.global();
-        assert_eq!(before.sync[0] & (SYNC_BUILD_RTAS | SYNC_COPY_RTAS), SYNC_BUILD_RTAS | SYNC_COPY_RTAS);
-        assert_eq!(before.sync[1], SYNC_COPY_RTAS);
-        assert_eq!(before.access, [ACCESS_RTAS_WRITE, ACCESS_RTAS_READ]);
+        // Legacy Wine-only path: Wait::StructureCopyBefore / Wait::StructureCopyAfter.
+        let legacy_before = Wait::StructureCopyBefore.global();
+        assert_eq!(legacy_before.sync[0] & (SYNC_BUILD_RTAS | SYNC_COPY_RTAS), SYNC_BUILD_RTAS | SYNC_COPY_RTAS);
+        assert_eq!(legacy_before.sync[1], SYNC_COPY_RTAS);
+        assert_eq!(legacy_before.access, [ACCESS_RTAS_WRITE, ACCESS_RTAS_READ]);
 
-        // After: the copy's write, then anything later on the queue.
-        let after = Wait::StructureCopyAfter.global();
-        assert_eq!(after.sync[0] & SYNC_COPY_RTAS, SYNC_COPY_RTAS);
-        assert_eq!(after.sync[1], SYNC_ALL);
-        assert_eq!(after.access, [ACCESS_RTAS_WRITE, ACCESS_COMMON]);
+        let legacy_after = Wait::StructureCopyAfter.global();
+        assert_eq!(legacy_after.sync[0] & SYNC_COPY_RTAS, SYNC_COPY_RTAS);
+        assert_eq!(legacy_after.sync[1], SYNC_ALL);
+        assert_eq!(legacy_after.access, [ACCESS_RTAS_WRITE, ACCESS_COMMON]);
+
+        // Opt-in deferred path: vkd3d-proton also needs the copy stage explicitly on both sides.
+        let (list, log) = mock_deferred_host_list!();
+        begin_rt(&list, false, [(1, 2)].into_iter());
+        flush(&list);
+        let ops = log.ops.lock().unwrap();
+        let [crate::host::pix_test_support::MockListPixOp::Global(before),
+             crate::host::pix_test_support::MockListPixOp::Global(after)] = ops.as_slice() else {
+            panic!("expected both RT copy barriers, got {ops:?}");
+        };
+        assert_ne!(before.sync[0] & SYNC_COPY, 0);
+        assert_ne!(before.access[0] & ACCESS_COPY_DEST, 0);
+        assert_ne!(before.sync[1] & SYNC_COPY_RTAS, 0);
+        assert_ne!(before.access[1] & ACCESS_RTAS_READ, 0);
+        assert_ne!(before.access[1] & ACCESS_RTAS_WRITE, 0);
+        assert_ne!(after.sync[0] & SYNC_COPY_RTAS, 0);
+        assert_ne!(after.access[0] & ACCESS_RTAS_WRITE, 0);
     }
 
     /// The wait is ahead of the one program, on an Intel adapter, unless asked otherwise.
@@ -3954,6 +4694,72 @@ mod tests {
             wait_for_the_memory(&mut entry);
             assert_eq!((entry.sync, entry.access[0]), ([waits, SYNC_COMPUTE_SHADING], ACCESS_NO_ACCESS));
         }
+    }
+
+    #[test]
+    fn zero_texels_retries_a_failed_allocation_next_frame() {
+        let zeros = std::sync::OnceLock::new();
+        let failed = std::sync::atomic::AtomicU64::new(0);
+        assert_eq!(zero_texels_with(&zeros, &failed, || 0, || None), None);
+        let retry = || panic!("retried in the same frame");
+        assert_eq!(zero_texels_with(&zeros, &failed, || 0, retry), None);
+        assert_eq!(zero_texels_with(&zeros, &failed, || 1, || Some(7)), Some(&7));
+    }
+
+    #[test]
+    fn zero_texels_reuses_the_buffer_without_reading_the_frame() {
+        let zeros = std::sync::OnceLock::new();
+        let failed = std::sync::atomic::AtomicU64::new(0);
+        let first = zero_texels_with(&zeros, &failed, || 5, || Some(7)).unwrap();
+        let frame = || panic!("read the frame");
+        let next = zero_texels_with(&zeros, &failed, frame, || panic!("allocated again")).unwrap();
+        assert!(std::ptr::eq(first, next));
+    }
+
+    #[test]
+    fn zero_texels_keeps_newer_failed_frame_across_overlapping_and_spanning_failures() {
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        let zeros = std::sync::OnceLock::new();
+        let failed = std::sync::atomic::AtomicU64::new(0);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let (zeros_ref, failed_ref) = (&zeros, &failed);
+        std::thread::scope(|s| {
+            let worker = s.spawn(move || {
+                let res = zero_texels_with(zeros_ref, failed_ref, || 10, || {
+                    entered_tx.send(()).expect("signal frame 10 entry");
+                    release_rx.recv_timeout(TIMEOUT).expect("wait for frame 11 failure");
+                    None
+                });
+                assert_eq!(res, None);
+            });
+            entered_rx.recv_timeout(TIMEOUT).expect("frame 10 worker entered make");
+            assert_eq!(zero_texels_with(&zeros, &failed, || 11, || None), None);
+            release_tx.send(()).expect("release frame 10 worker");
+            worker.join().expect("frame 10 worker completed");
+        });
+
+        assert_eq!(zero_texels_with(&zeros, &failed, || 11, || panic!("retried in frame 11")), None);
+        assert_eq!(zero_texels_with(&zeros, &failed, || 12, || Some(7)), Some(&7));
+
+        let zeros_span = std::sync::OnceLock::new();
+        let failed_span = std::sync::atomic::AtomicU64::new(0);
+        let frame = std::sync::atomic::AtomicU64::new(20);
+        let clock = || frame.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            zero_texels_with(&zeros_span, &failed_span, clock, || {
+                frame.store(21, std::sync::atomic::Ordering::Relaxed);
+                None
+            }),
+            None
+        );
+        assert_eq!(
+            zero_texels_with(&zeros_span, &failed_span, clock, || panic!("retried in finish frame 21")),
+            None
+        );
+        frame.store(22, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(zero_texels_with(&zeros_span, &failed_span, clock, || Some(9)), Some(&9));
     }
 
     /// The boxes of a subresource cover each row of each slice once, none

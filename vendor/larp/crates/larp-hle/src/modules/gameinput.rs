@@ -179,10 +179,27 @@ pub fn set_dualsense_trigger_intensity(spec: &str) {
     playstation::set_live_trigger_intensity(spec);
 }
 
-/// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
-/// connected PlayStation and XInput pads, and stops USB PadHaptics streaming.
-/// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).
+/// Releases the pads and gives the overlay a bounded time to finish on
+/// orderly exit. The run guard can also call this while unwinding.
 pub fn shutdown() {
+    if std::thread::panicking() {
+        return shutdown_on_crash();
+    }
+    release_pads();
+    #[cfg(windows)]
+    larp_gpu::overlay::shutdown();
+}
+
+/// Signals the overlay without waiting for rasterization on fatal paths.
+pub(super) fn shutdown_on_crash() {
+    #[cfg(windows)]
+    larp_gpu::overlay::request_stop();
+    release_pads();
+}
+
+/// Releases DualSense adaptive triggers, stops PlayStation and XInput
+/// rumble motors, and stops USB PadHaptics streaming.
+fn release_pads() {
     #[cfg(windows)]
     {
         haptics::stop();
@@ -2699,7 +2716,11 @@ mod host {
                 // SAFETY: plain layout query. The non-extended keypad scan
                 // alone cannot recover Num Lock, so check its VK above.
                 let vk = unsafe { MapVirtualKeyW(out[0].1, MAPVK_VSC_TO_VK_EX) };
-                assert_eq!(vk, u32::from(extended));
+                // Wine normalizes the E0 1D reverse lookup to left control;
+                // the exact right-control scan code is asserted above.
+                if extended != VK_RCONTROL || vk != u32::from(VK_LCONTROL) {
+                    assert_eq!(vk, u32::from(extended));
+                }
             }
         }
 

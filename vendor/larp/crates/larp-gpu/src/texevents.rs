@@ -453,6 +453,10 @@ pub(crate) struct Hosted {
     /// not drained yet): a list of a submission before it may run before
     /// the copy ([`hold`]).
     sent: AtomicU64,
+    /// A mip's piece, queried once before publication, outside the store lock.
+    placement: OnceLock<crate::texheap::Placement>,
+    #[cfg(test)]
+    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
     /// Copies into it queued and not drained yet.
     queued: std::sync::atomic::AtomicU32,
     /// Its entry left the registry (released, or replaced by a later event
@@ -468,7 +472,6 @@ pub(crate) struct Hosted {
     /// `made` takes it: locked while it is made, so a drain that asks for
     /// the texture meanwhile waits for that making, not makes another
     /// ([`Hosted::make_early`], [`Hosted::texture`]).
-    early: Early,
     /// The state each drain leaves it in, where every slot showing it reads
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
@@ -485,7 +488,8 @@ pub(crate) struct Hosted {
     #[cfg(feature = "diagnostics")]
     present: std::sync::atomic::AtomicU32,
 }
-// SAFETY: D3D12 resources are free-threaded.
+// SAFETY: D3D12 resources and D3D12MA allocation references are free-threaded.
+// The block vector lock serializes changes to a placement's pending state.
 unsafe impl Send for Hosted {}
 // SAFETY: as above.
 unsafe impl Sync for Hosted {}
@@ -516,52 +520,6 @@ static MADE_BY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 
-/// A thing made early, ahead of the one that needs it
-/// ([`Hosted::make_early`]): that one takes it ([`Early::close`]), waiting
-/// for one being made, and from then on none is made early. A making
-/// early that fails is not kept.
-pub(crate) struct Early(Mutex<EarlyState>);
-
-enum EarlyState {
-    /// None yet; one may be made.
-    Open,
-    /// Taken, or none taken: none is made early.
-    Closed,
-}
-
-impl Early {
-    pub(crate) fn new() -> Self {
-        Early(Mutex::new(EarlyState::Open))
-    }
-
-    /// The one made early, if any (waiting for one being made); none is
-    /// made early from now on.
-    pub(crate) fn close(&self) {
-        let _ = self.close_timed();
-    }
-
-    /// As [`Early::close`], with how long it waited for a making under
-    /// way (`None`: it did not wait).
-    pub(crate) fn close_timed(&self) -> Option<std::time::Duration> {
-        let (mut state, waited) = match self.0.try_lock() {
-            Ok(state) => (state, None),
-            Err(std::sync::TryLockError::Poisoned(e)) => (e.into_inner(), None),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                let _zone = larp_tracy::zone!("texture events: a drain waits for one made early");
-                let started = std::time::Instant::now();
-                let state = lock(&self.0);
-                (state, Some(started.elapsed()))
-            }
-        };
-        *state = EarlyState::Closed;
-        waited
-    }
-}
-
-/// `mutex`'s lock, whether or not a thread panicked holding it.
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
-}
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 /// Makes ahead ([`Hosted::make_ahead`]) the host had no memory for (left
 /// to the maker that needs the texture).
@@ -671,13 +629,13 @@ impl Hosted {
     fn make(shape: &Shape, kind: usize) -> Option<Hosted> {
         crate::host::host()?;
         let desc = crate::resource::placed_host_desc(&shape.desc)?;
-        Some(Hosted::described(desc, shape.desc, kind))
+        Some(Self::described(desc, shape.desc, kind))
     }
 
     /// Of the host description `desc` made from the title's `title`, by
     /// `kind`: not made yet, and no host asked.
-    fn described(desc: D3D12_RESOURCE_DESC, title: [u32; 14], kind: usize) -> Hosted {
-        Hosted {
+    fn described(desc: D3D12_RESOURCE_DESC, title: [u32; 14], kind: usize) -> Self {
+        Self {
             desc,
             title,
             made: OnceLock::new(),
@@ -686,10 +644,12 @@ impl Hosted {
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
+            placement: OnceLock::new(),
+            #[cfg(test)]
+            on_drop: None,
             queued: Default::default(),
             left: AtomicBool::new(false),
             entries: Default::default(),
-            early: Early::new(),
             rest: SHADER_READ,
             viewed: Mutex::new(Vec::new()),
             first_view: OnceLock::new(),
@@ -721,6 +681,27 @@ impl Hosted {
     #[cfg(test)]
     pub(crate) fn test_resource(&self) -> Option<ID3D12Resource> {
         self.made.get()?.as_ref().map(|(tex, _)| tex.clone())
+    }
+
+    /// A mip made ahead and a probe of its resource and allocation reference counts.
+    #[cfg(test)]
+    pub(crate) fn counted_mip() -> (Arc<Self>, impl Fn() -> [u32; 2]) {
+        use crate::pieces::test_support::counted_resource;
+
+        let (texture, resources) = counted_resource();
+        let (piece, allocations) = counted_resource();
+        let hosted = Self::with_test_texture(texture.clone(), 1);
+        assert!(hosted.ahead.set(Some((texture, 1))).is_ok());
+        assert!(hosted.placement.set(crate::texheap::Placement::test_piece(piece.into())).is_ok());
+        (hosted, move || [resources.load(Relaxed), allocations.load(Relaxed)])
+    }
+
+    /// An unmade mip that reports when its last owner lets go, without a device.
+    #[cfg(test)]
+    pub(crate) fn with_drop_probe(probe: impl FnOnce() + Send + Sync + 'static) -> Arc<Self> {
+        let mut hosted = Self::described(Default::default(), [0; 14], MIP_HANDLE);
+        hosted.on_drop = Some(Box::new(probe));
+        Arc::new(hosted)
     }
 
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
@@ -880,6 +861,11 @@ impl Hosted {
                  footprints were worked out from (said once; counted)"
             );
         }
+        if self.kind == MIP_HANDLE
+            && let Some(placement) = crate::texheap::Placement::of(&texture)
+        {
+            let _ = self.placement.set(placement);
+        }
         Some((texture, bytes))
     }
 
@@ -899,6 +885,11 @@ impl Hosted {
     /// The texture if it was made.
     pub(crate) fn made(&self) -> Option<&ID3D12Resource> {
         self.made.get()?.as_ref().map(|(texture, _)| texture)
+    }
+
+    /// The placement of a made mip texture, without a driver query.
+    pub(crate) fn placement(&self) -> Option<&crate::texheap::Placement> {
+        self.placement.get()
     }
 
     /// Its bytes on the card, if it was made.
@@ -1121,19 +1112,112 @@ pub(crate) fn view_age_line() {
     );
 }
 
+// A make ahead leaves two resource references. Release both before the
+// allocation reference, even if publication stopped before setting made.
+#[derive(Default)]
+struct TextureOwners {
+    made: Option<ID3D12Resource>,
+    ahead: Option<ID3D12Resource>,
+    placement: Option<crate::texheap::Placement>,
+}
+
+// Retirement may drop inline on an idle card. Conversely, a synchronous
+// submission can bury an earlier retirement while it still holds submitted.
+// In both cases the last lock on this thread must go before COM Release.
+struct Retiring(TextureOwners);
+
+impl Drop for Retiring {
+    fn drop(&mut self) {
+        if TEXTURE_LOCKS.get() != 0 {
+            let owners = std::mem::take(&mut self.0);
+            AFTER_UNLOCK.with_borrow_mut(|queue| queue.push(AfterUnlock::Release(owners)));
+        }
+    }
+}
+
+enum AfterUnlock {
+    Retire(TextureOwners),
+    Release(TextureOwners),
+}
+
+thread_local! {
+    static TEXTURE_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static AFTER_UNLOCK: std::cell::RefCell<Vec<AfterUnlock>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps texture retirement outside nested submission, mip and registry locks.
+pub(crate) struct TextureLock<'a, T> {
+    // Field order unlocks the mutex before draining, including on unwind.
+    guard: std::sync::MutexGuard<'a, T>,
+    _unlock: TextureUnlock,
+}
+
+impl<'a, T> TextureLock<'a, T> {
+    /// Tracks a lock already acquired by the caller, preserving its lock order.
+    pub(crate) fn new(guard: std::sync::MutexGuard<'a, T>) -> Self {
+        TEXTURE_LOCKS.set(TEXTURE_LOCKS.get() + 1);
+        Self { guard, _unlock: TextureUnlock }
+    }
+}
+
+impl<T> std::ops::Deref for TextureLock<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> std::ops::DerefMut for TextureLock<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+struct TextureUnlock;
+
+impl Drop for TextureUnlock {
+    fn drop(&mut self) {
+        let remaining = TEXTURE_LOCKS.get() - 1;
+        TEXTURE_LOCKS.set(remaining);
+        if remaining == 0 {
+            // Take the batch first: a release may re-enter the registry.
+            for action in AFTER_UNLOCK.take() {
+                match action {
+                    AfterUnlock::Retire(owners) => crate::host::retire(Retiring(owners)),
+                    AfterUnlock::Release(owners) => drop(owners),
+                }
+            }
+        }
+    }
+}
+
 impl Drop for Hosted {
     fn drop(&mut self) {
-        // (One made early that `made` never took is retired as made.)
-        self.early.close();
-        let Some((texture, bytes)) = self.made.take().flatten() else { return };
-        ALIVE[0].fetch_sub(1, Relaxed);
-        ALIVE[1].fetch_sub(bytes, Relaxed);
-        let by = &ALIVE_BY[size_class(bytes)];
-        by[0].fetch_sub(1, Relaxed);
-        by[1].fetch_sub(bytes, Relaxed);
-        RETIRED[self.kind].fetch_add(1, Relaxed);
-        // A running submission may still read it.
-        crate::host::retire(texture);
+        #[cfg(test)]
+        if let Some(probe) = self.on_drop.take() {
+            probe();
+        }
+        let made = self.made.take().flatten().map(|(texture, bytes)| {
+            ALIVE[0].fetch_sub(1, Relaxed);
+            ALIVE[1].fetch_sub(bytes, Relaxed);
+            let by = &ALIVE_BY[size_class(bytes)];
+            by[0].fetch_sub(1, Relaxed);
+            by[1].fetch_sub(bytes, Relaxed);
+            RETIRED[self.kind].fetch_add(1, Relaxed);
+            texture
+        });
+        let ahead = self.ahead.take().flatten().map(|(texture, _)| texture);
+        let placement = self.placement.take();
+        let owners = TextureOwners { made, ahead, placement };
+        if owners.made.is_none() && owners.ahead.is_none() && owners.placement.is_none() {
+            return;
+        }
+        if TEXTURE_LOCKS.get() == 0 {
+            crate::host::retire(Retiring(owners));
+        } else {
+            AFTER_UNLOCK.with_borrow_mut(|queue| queue.push(AfterUnlock::Retire(owners)));
+        }
     }
 }
 
@@ -1249,7 +1333,7 @@ impl Registry {
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
-    let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = TextureLock::new(REGISTRY.lock().unwrap_or_else(|e| e.into_inner()));
     f(g.get_or_insert_with(Registry::default))
 }
 
@@ -1584,6 +1668,98 @@ fn send_late(late: &Arc<Late>) {
     }
 }
 
+/// Unused ahead-created upload arena carrying its creation timestamp and RAII
+/// budget reservation until consumed, evicted, or dropped on teardown/unwind.
+struct AheadArena<T, R = crate::ahead::Reservation<'static>> {
+    arena: T,
+    since_ms: u64,
+    _reservation: R,
+}
+
+impl<T, R> AheadArena<T, R> {
+    /// Extracts the arena for active use, dropping its RAII budget reservation.
+    fn into_arena(self) -> T {
+        self.arena
+    }
+}
+
+/// Ahead-created upload arena slot with 60 s unused eviction and cooldown
+/// (`crate::ahead`, adapted from `ka1qux/clancy-larp` `51d5e554`, GPL-3.0-or-later).
+///
+/// Generic over `T` and reservation `R` so unit tests verify 75% triggering,
+/// 60 s eviction/cooldown, duplicate-spare refusal, unwind budget refund, and
+/// off-lock creation/drop without D3D12 hardware.
+struct AheadArenaSlot<T, R = crate::ahead::Reservation<'static>> {
+    spare: Option<AheadArena<T, R>>,
+    rest_until: u64,
+}
+
+impl<T, R> Default for AheadArenaSlot<T, R> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T, R> AheadArenaSlot<T, R> {
+    const fn new() -> Self {
+        Self {
+            spare: None,
+            rest_until: 0,
+        }
+    }
+
+    fn wants_ahead(
+        &self,
+        current_used: Option<u64>,
+        has_reusable_spare: bool,
+        now_ms: u64,
+        may_make: impl FnOnce(bool, bool, u64) -> bool,
+    ) -> bool {
+        if now_ms < self.rest_until {
+            return false;
+        }
+        let has_spare = self.spare.is_some() || has_reusable_spare;
+        let full = current_used.is_some_and(|used| crate::ahead::past(used, ARENA));
+        may_make(full, has_spare, ARENA)
+    }
+
+    fn install(
+        &mut self,
+        arena: T,
+        now_ms: u64,
+        reservation: R,
+        has_reusable_spare: bool,
+    ) -> Result<(), AheadArena<T, R>> {
+        let entry = AheadArena {
+            arena,
+            since_ms: now_ms,
+            _reservation: reservation,
+        };
+        if self.spare.is_some() || has_reusable_spare {
+            return Err(entry);
+        }
+        self.spare = Some(entry);
+        Ok(())
+    }
+
+    fn take_spare(&mut self) -> Option<AheadArena<T, R>> {
+        self.spare.take()
+    }
+
+    fn take_expired(&mut self, now_ms: u64, max_idle_ms: u64) -> Option<AheadArena<T, R>> {
+        let expired = self
+            .spare
+            .as_ref()
+            .is_some_and(|entry| now_ms.saturating_sub(entry.since_ms) >= max_idle_ms);
+        if expired {
+            self.rest_until = now_ms.saturating_add(max_idle_ms);
+            self.spare.take()
+        } else {
+            None
+        }
+    }
+}
+
 struct Queue {
     pending: Vec<Pending>,
     /// Title slots the events wrote, to make at the drain.
@@ -1598,6 +1774,8 @@ struct Queue {
     /// longer in `bytes`, so its undo leaves `bytes` alone ([`Queue::unreserve`]).
     epoch: u64,
     uploads: crate::staging::PinnedStaging,
+    /// Pre-created 32 MiB upload arena spare and 60 s eviction cooldown (`crate::ahead`).
+    ahead: AheadArenaSlot<crate::staging::PinnedMade>,
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]);
     /// told of by [`HAS_OBJECTS`].
@@ -1624,6 +1802,7 @@ impl Default for Queue {
                 |_, _| {},
                 Some(&UPLOAD_STATS),
             ),
+            ahead: AheadArenaSlot::new(),
             objects: Flagged::default(),
         }
     }
@@ -1708,6 +1887,272 @@ impl Queue {
         self.bytes = 0;
         self.epoch = self.epoch.wrapping_add(1);
     }
+
+    fn wants_ahead(&self, finished: u64, now_ms: u64) -> bool {
+        self.ahead.wants_ahead(
+            self.uploads.current_used_bytes(),
+            self.uploads.has_reusable_spare(finished),
+            now_ms,
+            crate::ahead::may_make,
+        )
+    }
+}
+
+/// Gate name for texture events' 32 MiB upload arenas in `crate::ahead`.
+const ARENA_GATE: &str = "texture events' upload arenas";
+
+/// Outcome of attempting an upload cut under the queue mutex before allocating.
+enum CutAttempt<Cut, Want, Made> {
+    /// Cut succeeded, with an optional displaced spare to drop off-lock.
+    Ready(Cut, Option<Made>),
+    /// No existing room or ahead spare: allocate `Want` off-lock.
+    NeedMake(Want),
+    /// Consumed spare could not satisfy `len`; drop it off-lock and abort.
+    Rejected(Made),
+}
+
+/// Queue operations needed by [`upload_then_with`], implemented by production
+/// [`Queue`] and by deterministic concurrency tests without D3D12 hardware.
+trait ArenaUploadQueue {
+    type Cut;
+    type Want;
+    type Made;
+
+    fn cut_or_use_ahead(
+        &mut self,
+        len: u64,
+        finished: u64,
+    ) -> CutAttempt<Self::Cut, Self::Want, Self::Made>;
+
+    fn cut_with_made(
+        &mut self,
+        len: u64,
+        made: Self::Made,
+        finished: u64,
+    ) -> Result<(Self::Cut, Option<Self::Made>), Self::Made>;
+
+    fn want_is_arena(want: &Self::Want) -> bool;
+
+    fn wants_ahead(&self, finished: u64, now_ms: u64) -> bool;
+}
+
+impl ArenaUploadQueue for Queue {
+    type Cut = UploadCut;
+    type Want = crate::staging::PinnedWant;
+    type Made = crate::staging::PinnedMade;
+
+    fn cut_or_use_ahead(
+        &mut self,
+        len: u64,
+        finished: u64,
+    ) -> CutAttempt<Self::Cut, Self::Want, Self::Made> {
+        match self.uploads.cut(len, finished) {
+            Ok(cut) => CutAttempt::Ready(cut, None),
+            Err(want) if want.is_arena() => {
+                if let Some(ahead) = self.ahead.take_spare() {
+                    let arena = ahead.into_arena();
+                    match self.uploads.cut_with(len, arena, finished) {
+                        Ok((cut, spare)) => CutAttempt::Ready(cut, spare),
+                        Err(rejected) => CutAttempt::Rejected(rejected),
+                    }
+                } else {
+                    CutAttempt::NeedMake(want)
+                }
+            }
+            Err(want) => CutAttempt::NeedMake(want),
+        }
+    }
+
+    fn cut_with_made(
+        &mut self,
+        len: u64,
+        made: Self::Made,
+        finished: u64,
+    ) -> Result<(Self::Cut, Option<Self::Made>), Self::Made> {
+        self.uploads.cut_with(len, made, finished)
+    }
+
+    fn want_is_arena(want: &Self::Want) -> bool {
+        want.is_arena()
+    }
+
+    fn wants_ahead(&self, finished: u64, now_ms: u64) -> bool {
+        Queue::wants_ahead(self, finished, now_ms)
+    }
+}
+
+/// Result of [`upload_then_with`].
+struct UploadThenResult<R> {
+    value: R,
+    ask_ahead: bool,
+}
+
+/// Shared production coalesced cut-or-create loop for [`upload_then`].
+///
+/// Mirrors `heaps::take_from_pool_with`: when an arena cut misses without a
+/// coalescing turn, `QUEUE` is released to acquire a turn from `turn_gate`, and
+/// the loop re-locks `QUEUE` to re-check arena and ahead-spare availability
+/// **after** acquiring the ticket before calling `make`. All allocations,
+/// gate waits, and drops occur off-lock.
+fn upload_then_with<'g, Q, R, Guard>(
+    len: u64,
+    ahead_on: bool,
+    mut lock_queue: impl FnMut() -> Guard,
+    finished: impl Fn() -> u64,
+    now_ms: impl Fn() -> u64,
+    may: impl Fn(&Q) -> bool,
+    then: impl FnOnce(&mut Q, Q::Cut) -> R,
+    mut turn_gate: impl FnMut() -> crate::ahead::Turn<'g>,
+    mut make: impl FnMut(Q::Want) -> Option<Q::Made>,
+) -> Option<UploadThenResult<R>>
+where
+    Q: ArenaUploadQueue,
+    Guard: std::ops::DerefMut<Target = Q>,
+{
+    let mut made: Option<(Q::Made, Option<crate::ahead::Ticket<'g>>)> = None;
+    let mut turn: Option<Option<crate::ahead::Ticket<'g>>> = None;
+    loop {
+        let finished = finished();
+        let next_step = {
+            let mut q = lock_queue();
+            if !may(&*q) {
+                drop(q);
+                drop(turn);
+                drop(made);
+                return None;
+            }
+            let outcome = match made.take() {
+                Some((m, ticket)) => match q.cut_with_made(len, m, finished) {
+                    Ok((cut, spare)) => Ok((cut, spare, ticket)),
+                    Err(rejected) => {
+                        drop(q);
+                        drop(turn);
+                        drop(ticket);
+                        drop(rejected);
+                        return None;
+                    }
+                },
+                None => match q.cut_or_use_ahead(len, finished) {
+                    CutAttempt::Ready(cut, spare) => Ok((cut, spare, turn.take().flatten())),
+                    CutAttempt::NeedMake(want) => Err(want),
+                    CutAttempt::Rejected(rejected) => {
+                        drop(q);
+                        drop(turn);
+                        drop(rejected);
+                        return None;
+                    }
+                },
+            };
+            match outcome {
+                Ok((cut, spare, ticket)) => {
+                    let value = then(&mut *q, cut);
+                    let ask_ahead = ahead_on && q.wants_ahead(finished, now_ms());
+                    drop(q);
+                    drop(turn);
+                    drop(ticket);
+                    drop(spare);
+                    return Some(UploadThenResult { value, ask_ahead });
+                }
+                Err(want) => {
+                    if !Q::want_is_arena(&want) || turn.is_some() {
+                        Some((want, turn.take().flatten()))
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        match next_step {
+            Some((want, ticket)) => {
+                let Some(m) = make(want) else {
+                    drop(ticket);
+                    return None;
+                };
+                made = Some((m, ticket));
+            }
+            None => match turn_gate() {
+                crate::ahead::Turn::Make(ticket) => turn = Some(ticket),
+                crate::ahead::Turn::Again => {}
+            },
+        }
+    }
+}
+
+/// Background worker job (`crate::ahead`): pre-creates one 32 MiB upload arena
+/// off-lock when the active arena is past 75% with no spare and budget + commit
+/// headroom allow it.
+fn arena_ahead() {
+    if crate::ahead::is_shutdown() || crate::host::device_removed() {
+        return;
+    }
+    let Some(ticket) = crate::ahead::try_ticket(ARENA_GATE) else { return };
+    let finished = crate::host::finished();
+    let now = crate::host::now_ms();
+    let reservation = {
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(Queue::default);
+        if !q.wants_ahead(finished, now) {
+            drop(g);
+            drop(ticket);
+            return;
+        }
+        let Some(reservation) = crate::ahead::try_reserve(ARENA) else {
+            drop(g);
+            drop(ticket);
+            return;
+        };
+        reservation
+    };
+    let Some(arena) =
+        crate::staging::make_ahead_pinned_arena(ARENA, "texture events' upload memory")
+    else {
+        drop(reservation);
+        drop(ticket);
+        return;
+    };
+    let finished = crate::host::finished();
+    let installed_at = crate::host::now_ms();
+    let discarded = {
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(Queue::default);
+        q.ahead
+            .install(
+                arena,
+                installed_at,
+                reservation,
+                q.uploads.has_reusable_spare(finished),
+            )
+            .err()
+    };
+    if let Some(discarded) = discarded {
+        drop(ticket);
+        // Dropping `discarded` drops both the COM resource and its RAII budget reservation.
+        drop(discarded);
+    } else {
+        crate::ahead::made(crate::ahead::What::Arena, true);
+        drop(ticket);
+    }
+}
+
+struct QueueGuard<'a>(std::sync::MutexGuard<'a, Option<Queue>>);
+
+impl std::ops::Deref for QueueGuard<'_> {
+    type Target = Queue;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("Queue initialized on lock")
+    }
+}
+
+impl std::ops::DerefMut for QueueGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("Queue initialized on lock")
+    }
+}
+
+fn lock_queue() -> QueueGuard<'static> {
+    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(Queue::default);
+    QueueGuard(g)
 }
 
 /// `len` bytes of upload memory cut under `QUEUE`, and `then` run on the
@@ -1715,48 +2160,38 @@ impl Queue {
 /// lock whether to cut at all (`None` if not).
 ///
 /// `QUEUE` protects the queue only: memory to be made (a new arena, or a
-/// buffer of its own over [`OWN_UPLOAD`]) is made unlocked via
-/// [`crate::staging::PinnedWant::make`], so that drains are not held
-/// up by creation; then `QUEUE` is re-acquired, `may` re-checked, and
-/// `cut_with` installs the new memory, dropping any spare outside `QUEUE`.
+/// buffer of its own over [`OWN_UPLOAD`]) is made unlocked via [`upload_then_with`],
+/// coalesced per arena behind [`ARENA_GATE`] (`crate::ahead`) with a post-ticket
+/// re-check under `QUEUE`, so that drains are not held up by creation and
+/// concurrent exhaustion never double-allocates; any discarded or replaced
+/// buffer is dropped outside `QUEUE`.
 fn upload_then<R>(
     len: u64,
     may: impl Fn(&Queue) -> bool,
     then: impl FnOnce(&mut Queue, UploadCut) -> R,
 ) -> Option<R> {
-    let finished = crate::host::finished();
-    let want = {
-        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        let q = g.get_or_insert_with(Queue::default);
-        if !may(q) {
-            return None;
-        }
-        match q.uploads.cut(len, finished) {
-            Ok(cut) => return Some(then(q, cut)),
-            Err(want) => want,
-        }
-    };
-    let made = want.make()?;
-    let finished = crate::host::finished();
-    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    let q = g.get_or_insert_with(Queue::default);
-    if !may(q) {
-        drop(g);
-        drop(made);
-        return None;
+    let ahead_on = crate::ahead::on();
+    let result = upload_then_with(
+        len,
+        ahead_on,
+        lock_queue,
+        crate::host::finished,
+        crate::host::now_ms,
+        may,
+        then,
+        || crate::ahead::turn(ARENA_GATE),
+        |want| {
+            let made = want.make()?;
+            if ahead_on && made.is_arena() {
+                crate::ahead::made(crate::ahead::What::Arena, false);
+            }
+            Some(made)
+        },
+    )?;
+    if result.ask_ahead {
+        crate::ahead::ask(arena_ahead);
     }
-    let (cut, spare) = match q.uploads.cut_with(len, made, finished) {
-        Ok(res) => res,
-        Err(rejected) => {
-            drop(g);
-            drop(rejected);
-            return None;
-        }
-    };
-    let r = then(q, cut);
-    drop(g);
-    drop(spare);
-    Some(r)
+    Some(result.value)
 }
 
 static UPLOAD_STATS: crate::staging::UploadStats = crate::staging::UploadStats::new();
@@ -3532,15 +3967,30 @@ pub(crate) fn mark_uploads_submitted(arenas: impl IntoIterator<Item = usize>, nu
     });
 }
 
-/// Drops idle spare upload arenas past `IDLE_MS` outside `QUEUE`.
+/// Drops idle spare upload arenas past `IDLE_MS` and unused ahead-created
+/// arenas past `UNUSED_RECLAIM_MS` (60 s) outside `QUEUE`.
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let (released, stats) = match QUEUE.try_lock() {
+    let ahead_on = crate::ahead::on();
+    let (released, expired_ahead, stats) = match QUEUE.try_lock() {
         Ok(mut g) => {
             let Some(q) = g.as_mut() else { return };
-            (q.uploads.trim(finished, now), q.uploads.stats())
+            let released = q.uploads.trim(finished, now);
+            let expired_ahead = if ahead_on {
+                q.ahead.take_expired(now, crate::ahead::UNUSED_RECLAIM_MS)
+            } else {
+                None
+            };
+            (released, expired_ahead, q.uploads.stats())
         }
         Err(_) => return,
     };
+    if let Some(expired) = expired_ahead {
+        tracing::debug!(
+            arena_mib = ARENA >> 20,
+            "texture events: evicted unused ahead-created upload arena after 60 s cooldown"
+        );
+        drop(expired);
+    }
     if !released.is_empty() {
         tracing::debug!(
             arenas = released.len(),
@@ -3550,6 +4000,16 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
             "texture events: released idle upload arenas"
         );
     }
+}
+
+/// Drops any unused ahead-created upload arena (and its RAII budget
+/// reservation) outside `QUEUE` on device teardown.
+pub(crate) fn drop_unused_ahead() {
+    let unused = {
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_mut().and_then(|q| q.ahead.take_spare())
+    };
+    drop(unused);
 }
 
 /// Logs periodic upload-arena allocation, reuse, and dedicated-own fallback
@@ -3625,14 +4085,20 @@ pub(crate) fn ours(at: usize, len: usize) {
     if len == 0 {
         return;
     }
-    for from in [Some(at), crate::streamed::alias(at)].into_iter().flatten() {
-        let (start, end) = (from as u64, (from as u64).saturating_add(len as u64));
-        with_registry(|r| {
-            let hit = r.meeting(start, end);
-            if hit.is_empty() {
-                return;
-            }
-            with_queue(|q| {
+    let (start, end) = (at as u64, (at as u64).saturating_add(len as u64));
+    let alias = crate::streamed::alias(at).map(|from| {
+        let start = from as u64;
+        (start, start.saturating_add(len as u64))
+    });
+    with_registry(|r| {
+        // Keep both virtual views under one registry/queue lock pair.
+        let hit = r.meeting(start, end);
+        let alias_hit = alias.map(|(start, end)| (start, end, r.meeting(start, end)));
+        if hit.is_empty() && alias_hit.as_ref().map_or(true, |(_, _, hit)| hit.is_empty()) {
+            return;
+        }
+        with_queue(|q| {
+            for (_start, _end, hit) in std::iter::once((start, end, hit)).chain(alias_hit) {
                 for a in hit {
                     let Some(e) = r.entries.get(&a) else { continue };
                     add(OWN_WRITES, 1);
@@ -3643,7 +4109,7 @@ pub(crate) fn ours(at: usize, len: usize) {
                         (a, e.serial),
                         None,
                         crate::frame::current(),
-                        format!("write {start:#x}+{:#x}", end - start),
+                        format!("write {_start:#x}+{:#x}", _end - _start),
                     );
                     e.hosted.queued.fetch_add(1, Relaxed);
                     // (Read at the drain, after the write.)
@@ -3652,9 +4118,9 @@ pub(crate) fn ours(at: usize, len: usize) {
                         frame: crate::frame::current(),
                     });
                 }
-            });
+            }
         });
-    }
+    });
 }
 
 /// Why the video write-back did nothing (`tex_bink_writeback_frame_planes`,
@@ -6055,6 +6521,106 @@ pub mod mips {
 }
 
 #[cfg(test)]
+pub(crate) struct TestEntryGuard {
+    address: u64,
+}
+
+#[cfg(test)]
+impl Drop for TestEntryGuard {
+    fn drop(&mut self) {
+        with_registry(|r| r.remove_entry(self.address));
+        with_queue(|q| q.pending.retain(|p| p.late.address != self.address));
+    }
+}
+
+/// Registers a minimal GPU-free placed texture entry covering `[address, address + len)`
+/// for unit tests of [`ours`]; removes the entry and any queued uploads on drop.
+#[cfg(test)]
+pub(crate) fn test_register_entry(address: u64, len: u64) -> TestEntryGuard {
+    let layout = larp_formats::texture::Layout::new(&larp_formats::texture::Desc {
+        dimension: larp_formats::texture::Dimension::Tex2d,
+        width: 16,
+        height: 16,
+        depth: 1,
+        mips: 1,
+        element_bytes: 4,
+        block: 1,
+        samples: 1,
+        swizzle: larp_formats::texture::Swizzle::LINEAR,
+    })
+    .expect("valid linear 2D test layout");
+    let shape = Arc::new(Shape {
+        layout,
+        base: 0,
+        held: 0,
+        levels: 1,
+        size: len as usize,
+        runs: vec![(0, len)],
+        len,
+        desc: [0; 14],
+        footprints: OnceLock::new(),
+    });
+    let hosted = Arc::new(Hosted {
+        desc: D3D12_RESOURCE_DESC::default(),
+        title: [0; 14],
+        made: OnceLock::new(),
+        making: HostedMaking::default(),
+        ahead: OnceLock::new(),
+        kind: NEW,
+        ready: AtomicBool::new(false),
+        sent: AtomicU64::new(0),
+        placement: OnceLock::new(),
+        #[cfg(test)]
+        on_drop: None,
+        queued: Default::default(),
+        left: AtomicBool::new(false),
+        entries: Default::default(),
+        rest: SHADER_READ,
+        viewed: Mutex::new(Vec::new()),
+        first_view: OnceLock::new(),
+        #[cfg(feature = "diagnostics")]
+        present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+    });
+    let serial = SERIAL.fetch_add(1, Relaxed);
+    with_registry(|r| {
+        hosted.enter();
+        r.entries.insert(
+            address,
+            Entry {
+                key: [0; 14],
+                first: 0,
+                serial,
+                kind: NEW,
+                shape,
+                hosted,
+                hash: None,
+                frame: 0,
+                #[cfg(feature = "diagnostics")]
+                chain: Default::default(),
+            },
+        );
+    });
+    TestEntryGuard { address }
+}
+
+/// Number of queued [`ours`] uploads currently pending for `address`.
+#[cfg(test)]
+pub(crate) fn test_pending_count(address: u64) -> usize {
+    with_queue(|q| q.pending.iter().filter(|p| p.late.address == address).count())
+}
+
+/// Drains queued uploads for `address` from the pending queue, returning the
+/// drained count.
+#[cfg(test)]
+pub(crate) fn test_drain_pending(address: u64) -> usize {
+    with_queue(|q| {
+        let before = q.pending.len();
+        q.pending.retain(|p| p.late.address != address);
+        before - q.pending.len()
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
@@ -6470,6 +7036,49 @@ mod landing_tests {
         handle_shows(handle, KEY, 0, handle_shape(&KEY, 0).expect("a plain texture has a layout"), hosted.clone());
     }
 
+    #[test]
+    fn placement_survives_registry_removal_until_unlock() {
+        let _state = crate::host::test_retirement_state(0, 0);
+        let handle = handle(0x50);
+        let (shown, shown_refs) = Hosted::counted_mip();
+        let (waiting, waiting_refs) = Hosted::counted_mip();
+        shows(handle, &shown);
+        shows(handle, &waiting);
+        drop((shown, waiting));
+        let locked = with_registry(|r| {
+            r.remove_entry(handle);
+            (shown_refs(), waiting_refs())
+        });
+        assert_eq!(locked, ([2, 1], [2, 1]), "made, ahead and placement must survive REGISTRY");
+        assert_eq!((shown_refs(), waiting_refs()), ([0, 0], [0, 0]));
+    }
+
+    #[test]
+    fn placement_survives_replacement_before_publication_of_made() {
+        use crate::pieces::test_support::counted_resource;
+
+        let _state = crate::host::test_retirement_state(0, 0);
+        let handle = handle(0x51);
+        let (ahead, resources) = counted_resource();
+        let (piece, allocations) = counted_resource();
+        let refs = || [resources.load(Relaxed), allocations.load(Relaxed)];
+        let old = Hosted::never_made();
+        assert!(old.ahead.set(Some((ahead, 1))).is_ok());
+        assert!(old.placement.set(crate::texheap::Placement::test_piece(piece.into())).is_ok());
+        shows(handle, &old);
+        drop(old);
+        let next = Hosted::never_made();
+        shows(handle, &next);
+        let submitted = Mutex::new([0u64; 2]);
+        let guard = TextureLock::new(submitted.lock().unwrap());
+        handle_sent_batch(&[(handle, &next)]);
+        let locked = refs();
+        drop(guard);
+        handle_released(handle);
+        assert_eq!(locked, [1, 1], "an unpublished make still owns a resource and its allocation");
+        assert_eq!(refs(), [0, 0]);
+    }
+
     /// The whole-level view of the handle's texture.
     fn view(handle: u64) -> View {
         let mut desc = [0; 16];
@@ -6852,5 +7461,471 @@ mod make_ahead_tests {
         for (cpus, want) in [(4, 1), (8, 2), (12, 2), (16, 2), (24, 3), (32, 3)] {
             assert_eq!(super::late_pool_workers(cpus), want, "cpus={cpus}");
         }
+    }
+}
+
+#[cfg(test)]
+mod upload_ahead_tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::time::Duration;
+
+    use super::{ARENA, AheadArenaSlot, ArenaUploadQueue, CutAttempt, upload_then_with};
+
+    /// Deterministically proves the calling thread does NOT hold `mutex` by
+    /// acquiring it on a probe thread with a bounded timeout (avoids racy `try_lock`).
+    fn assert_mutex_unlocked<T: Send + 'static>(mutex: &Arc<Mutex<T>>, context: &str) {
+        let m = Arc::clone(mutex);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = std::thread::spawn(move || {
+            let guard = m.lock().unwrap_or_else(|e| e.into_inner());
+            drop(guard);
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "queue mutex was held by caller during {context}"
+        );
+        probe.join().unwrap();
+    }
+
+    #[test]
+    fn arena_slot_triggers_past_75_percent_and_respects_existing_spares() {
+        let allow_all = |full, spare, bytes| {
+            crate::ahead::may_make_for(full, spare, 0, bytes, false)
+        };
+        let budget = crate::ahead::Budget::new(crate::ahead::MOST_HELD);
+        let mut slot = AheadArenaSlot::<u32, crate::ahead::Reservation<'_>>::new();
+        // No active arena yet: false.
+        assert!(!slot.wants_ahead(None, false, 1_000, allow_all));
+        // Exactly 75% (24 MiB of 32 MiB): false.
+        assert!(!slot.wants_ahead(Some(24 << 20), false, 1_000, allow_all));
+        // Past 75%: true when no spare exists.
+        assert!(slot.wants_ahead(Some((24 << 20) + 512), false, 1_000, allow_all));
+        // Reusable spare already present in PinnedStaging: false.
+        assert!(!slot.wants_ahead(Some((24 << 20) + 512), true, 1_000, allow_all));
+
+        // Refuses install if a reusable spare already exists and refunds budget on drop.
+        let r1 = budget.try_reserve(ARENA).expect("reserve 32 MiB");
+        let err = slot.install(1, 1_000, r1, true);
+        assert!(err.is_err());
+        drop(err);
+        assert_eq!(budget.held(), 0);
+
+        let r2 = budget.try_reserve(ARENA).expect("reserve 32 MiB");
+        assert!(slot.install(2, 1_000, r2, false).is_ok());
+        assert_eq!(budget.held(), ARENA);
+        // With ahead spare installed, wants_ahead is false and second install is refused.
+        assert!(!slot.wants_ahead(Some((24 << 20) + 512), false, 1_000, allow_all));
+        let r3 = budget.try_reserve(ARENA).expect("reserve duplicate 32 MiB");
+        let dup = slot.install(3, 1_000, r3, false);
+        assert!(dup.is_err());
+        drop(dup);
+        assert_eq!(budget.held(), ARENA);
+
+        let taken = slot.take_spare().expect("spare present");
+        assert_eq!(taken.into_arena(), 2);
+        assert_eq!(budget.held(), 0, "consuming spare must refund its RAII reservation");
+    }
+
+    #[test]
+    fn unused_ahead_arena_evicts_after_60s_with_60s_cooldown() {
+        const REST: u64 = crate::ahead::UNUSED_RECLAIM_MS;
+        assert_eq!(REST, 60_000);
+        let allow_all = |full, spare, bytes| {
+            crate::ahead::may_make_for(full, spare, 0, bytes, false)
+        };
+        let budget = crate::ahead::Budget::new(crate::ahead::MOST_HELD);
+        let mut slot = AheadArenaSlot::<u32, crate::ahead::Reservation<'_>>::new();
+        let res = budget.try_reserve(ARENA).expect("reserve 32 MiB");
+        assert!(slot.install(77, 1_000, res, false).is_ok());
+        assert_eq!(budget.held(), ARENA);
+
+        // 59,999 ms elapsed: still kept.
+        assert!(slot.take_expired(1_000 + REST - 1, REST).is_none());
+        assert_eq!(budget.held(), ARENA);
+        // 60,000 ms elapsed: evicted and 60 s cooldown starts.
+        let expired = slot.take_expired(1_000 + REST, REST).expect("evicted at 60 s");
+        assert_eq!(expired.arena, 77);
+        assert!(slot.take_spare().is_none());
+        assert_eq!(budget.held(), ARENA, "reservation stays attached until drop");
+        drop(expired);
+        assert_eq!(budget.held(), 0, "dropping expired spare refunds budget");
+
+        // During 60 s post-eviction cooldown: refuses even above 75%.
+        assert!(!slot.wants_ahead(Some(28 << 20), false, 1_000 + REST, allow_all));
+        assert!(!slot.wants_ahead(Some(28 << 20), false, 1_000 + 2 * REST - 1, allow_all));
+
+        // Cooldown expired: allowed again.
+        assert!(slot.wants_ahead(Some(28 << 20), false, 1_000 + 2 * REST, allow_all));
+    }
+
+    #[test]
+    fn expired_ahead_arena_unwind_refunds_budget() {
+        const REST: u64 = crate::ahead::UNUSED_RECLAIM_MS;
+        let budget = crate::ahead::Budget::new(crate::ahead::MOST_HELD);
+        let mut slot = AheadArenaSlot::<u32, crate::ahead::Reservation<'_>>::new();
+        let res = budget.try_reserve(ARENA).expect("reserve 32 MiB");
+        assert!(slot.install(55, 1_000, res, false).is_ok());
+        assert_eq!(budget.held(), ARENA);
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let expired = slot.take_expired(1_000 + REST, REST);
+            assert!(expired.is_some());
+            panic!("simulated unwind after taking expired ahead arena");
+        }));
+        assert!(unwound.is_err());
+        assert!(slot.take_spare().is_none());
+        assert_eq!(
+            budget.held(),
+            0,
+            "unwinding after taking an expired ahead arena must strictly refund the budget"
+        );
+    }
+
+    struct LockCheckedArena {
+        id: usize,
+        queue_lock: Arc<Mutex<TestUploadQueue>>,
+        drops_unlocked: Arc<AtomicUsize>,
+    }
+
+    impl Drop for LockCheckedArena {
+        fn drop(&mut self) {
+            assert_mutex_unlocked(&self.queue_lock, "arena drop");
+            self.drops_unlocked.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct TestUploadQueue {
+        active: Option<(LockCheckedArena, u64)>,
+        ahead: AheadArenaSlot<LockCheckedArena, ()>,
+        wants_ahead_calls: AtomicUsize,
+        wants_ahead_reply: bool,
+    }
+
+    impl TestUploadQueue {
+        fn new() -> Self {
+            Self {
+                active: None,
+                ahead: AheadArenaSlot::new(),
+                wants_ahead_calls: AtomicUsize::new(0),
+                wants_ahead_reply: false,
+            }
+        }
+    }
+
+    impl ArenaUploadQueue for TestUploadQueue {
+        type Cut = (usize, u64);
+        type Want = bool; // true = arena, false = own buffer
+        type Made = LockCheckedArena;
+
+        fn cut_or_use_ahead(
+            &mut self,
+            len: u64,
+            _finished: u64,
+        ) -> CutAttempt<Self::Cut, Self::Want, Self::Made> {
+            if let Some((ref arena, ref mut used)) = self.active
+                && *used + len <= ARENA
+            {
+                let offset = *used;
+                *used += len;
+                return CutAttempt::Ready((arena.id, offset), None);
+            }
+            if let Some(ahead) = self.ahead.take_spare() {
+                let arena = ahead.into_arena();
+                let id = arena.id;
+                let displaced = self.active.replace((arena, len)).map(|(old, _)| old);
+                return CutAttempt::Ready((id, 0), displaced);
+            }
+            CutAttempt::NeedMake(true)
+        }
+
+        fn cut_with_made(
+            &mut self,
+            len: u64,
+            made: Self::Made,
+            _finished: u64,
+        ) -> Result<(Self::Cut, Option<Self::Made>), Self::Made> {
+            if let Some((ref arena, ref mut used)) = self.active
+                && *used + len <= ARENA
+            {
+                let offset = *used;
+                *used += len;
+                return Ok(((arena.id, offset), Some(made)));
+            }
+            let id = made.id;
+            let displaced = self.active.replace((made, len)).map(|(old, _)| old);
+            Ok(((id, 0), displaced))
+        }
+
+        fn want_is_arena(want: &Self::Want) -> bool {
+            *want
+        }
+
+        fn wants_ahead(&self, _finished: u64, _now_ms: u64) -> bool {
+            self.wants_ahead_calls.fetch_add(1, Ordering::Relaxed);
+            self.wants_ahead_reply
+        }
+    }
+
+    #[test]
+    fn arena_creation_coalesces_and_drops_spares_off_lock() {
+        const THREADS: usize = 6;
+        const CUT: u64 = 1 << 20;
+
+        let queue = Arc::new(Mutex::new(TestUploadQueue::new()));
+        let drops_unlocked = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(crate::ahead::Gate::new());
+        let created = Arc::new(AtomicUsize::new(0));
+
+        // 1. 6 concurrent callers run the REAL production `upload_then_with` helper,
+        //    deterministically coalescing behind one maker and allocating OFF-LOCK.
+        let start = Arc::new(Barrier::new(THREADS));
+        let threads: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let queue = Arc::clone(&queue);
+                let drops_unlocked = Arc::clone(&drops_unlocked);
+                let gate = Arc::clone(&gate);
+                let created = Arc::clone(&created);
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    upload_then_with(
+                        CUT,
+                        true,
+                        || queue.lock().unwrap(),
+                        || 0,
+                        || 1_000,
+                        |_| true,
+                        |_, cut| cut,
+                        || gate.turn_with("test-arena-gate", Duration::from_secs(10), |_| {}),
+                        |_want| {
+                            assert!(
+                                gate.wait_until_waiting(THREADS - 1, Duration::from_secs(5)),
+                                "all sibling threads must park on coalescing gate"
+                            );
+                            assert_mutex_unlocked(&queue, "arena allocation");
+                            let id = created.fetch_add(1, Ordering::Relaxed) + 1;
+                            Some(LockCheckedArena {
+                                id,
+                                queue_lock: Arc::clone(&queue),
+                                drops_unlocked: Arc::clone(&drops_unlocked),
+                            })
+                        },
+                    )
+                    .expect("coalesced upload cut must succeed")
+                    .value
+                })
+            })
+            .collect();
+        let cuts: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(
+            created.load(Ordering::Relaxed),
+            1,
+            "6 concurrent callers must coalesce into 1 arena allocation"
+        );
+        assert_eq!(gate.waits(), (THREADS - 1) as u64);
+        assert!(cuts.iter().all(|&(id, _)| id == 1));
+
+        // 2. Duplicate spare and 60 s expired spare are dropped OFF-LOCK.
+        let spare1 = LockCheckedArena {
+            id: 98,
+            queue_lock: Arc::clone(&queue),
+            drops_unlocked: Arc::clone(&drops_unlocked),
+        };
+        let dup = LockCheckedArena {
+            id: 99,
+            queue_lock: Arc::clone(&queue),
+            drops_unlocked: Arc::clone(&drops_unlocked),
+        };
+        let discarded = {
+            let mut q = queue.lock().unwrap();
+            assert!(q.ahead.install(spare1, 1_000, (), false).is_ok());
+            q.ahead.install(dup, 1_000, (), false).err()
+        };
+        assert!(discarded.is_some());
+        drop(discarded); // Drop checks queue mutex is unlocked
+
+        let expired = {
+            let mut q = queue.lock().unwrap();
+            q.ahead.take_expired(
+                1_000 + crate::ahead::UNUSED_RECLAIM_MS,
+                crate::ahead::UNUSED_RECLAIM_MS,
+            )
+        };
+        assert!(expired.is_some());
+        drop(expired); // Drop checks queue mutex is unlocked
+        assert_eq!(drops_unlocked.load(Ordering::Relaxed), 2);
+
+        // Drain active arena outside queue lock before `queue` drops.
+        let active = {
+            let mut q = queue.lock().unwrap();
+            q.active.take()
+        };
+        drop(active);
+    }
+
+    #[test]
+    fn arena_rechecks_queue_after_acquiring_ticket_before_allocating() {
+        const CUT: u64 = 1 << 20;
+
+        let queue = Arc::new(Mutex::new(TestUploadQueue::new()));
+        let drops_unlocked = Arc::new(AtomicUsize::new(0));
+        let gate = crate::ahead::Gate::new();
+        let injected_spare = AtomicBool::new(false);
+        let allocations = AtomicUsize::new(0);
+
+        // Simulate another thread or the background worker installing an ahead
+        // spare AFTER this caller's initial miss under `QUEUE` and BEFORE it
+        // finishes acquiring the coalescing ticket from `turn_gate`.
+        let result = upload_then_with(
+            CUT,
+            true,
+            || queue.lock().unwrap(),
+            || 0,
+            || 1_000,
+            |_| true,
+            |_, cut| cut,
+            || {
+                assert!(
+                    !injected_spare.swap(true, Ordering::Relaxed),
+                    "turn_gate should only be consulted once"
+                );
+                let spare = LockCheckedArena {
+                    id: 777,
+                    queue_lock: Arc::clone(&queue),
+                    drops_unlocked: Arc::clone(&drops_unlocked),
+                };
+                {
+                    let mut q = queue.lock().unwrap();
+                    assert!(q.ahead.install(spare, 1_000, (), false).is_ok());
+                }
+                gate.turn_with("test-arena-recheck", Duration::from_secs(5), |_| {})
+            },
+            |_want| {
+                allocations.fetch_add(1, Ordering::Relaxed);
+                panic!("must not allocate another 32 MiB arena when post-ticket re-check finds room");
+            },
+        )
+        .expect("re-check after acquiring ticket must satisfy cut from installed spare");
+
+        assert_eq!(result.value, (777, 0));
+        assert_eq!(
+            allocations.load(Ordering::Relaxed),
+            0,
+            "zero extra arenas allocated when spare arrived before ticket acquisition"
+        );
+        // Ticket must have been released so a subsequent caller can acquire immediately.
+        assert!(matches!(
+            gate.turn_with("test-arena-recheck", Duration::from_millis(10), |_| {}),
+            crate::ahead::Turn::Make(Some(_))
+        ));
+
+        let active = {
+            let mut q = queue.lock().unwrap();
+            q.active.take()
+        };
+        drop(active);
+    }
+
+    #[test]
+    fn upload_then_skips_clock_and_wants_ahead_when_ahead_is_off() {
+        const CUT: u64 = 1 << 20;
+
+        let queue = Arc::new(Mutex::new({
+            let mut q = TestUploadQueue::new();
+            q.wants_ahead_reply = true;
+            q
+        }));
+        let drops_unlocked = Arc::new(AtomicUsize::new(0));
+        let finished_calls = AtomicUsize::new(0);
+        let now_calls = AtomicUsize::new(0);
+        let created = AtomicUsize::new(0);
+
+        // Negative control (ahead_on = false): both miss+make and hit cuts skip
+        // `now_ms` and `wants_ahead`, returning `ask_ahead = false`.
+        let miss = upload_then_with(
+            CUT,
+            false,
+            || queue.lock().unwrap(),
+            || {
+                finished_calls.fetch_add(1, Ordering::Relaxed);
+                0
+            },
+            || {
+                now_calls.fetch_add(1, Ordering::Relaxed);
+                1_000
+            },
+            |_| true,
+            |_, cut| cut,
+            || crate::ahead::Turn::Make(None),
+            |_want| {
+                let id = created.fetch_add(1, Ordering::Relaxed) + 1;
+                Some(LockCheckedArena {
+                    id,
+                    queue_lock: Arc::clone(&queue),
+                    drops_unlocked: Arc::clone(&drops_unlocked),
+                })
+            },
+        )
+        .expect("miss with ahead off must still allocate inline");
+        assert_eq!(miss.value, (1, 0));
+        assert!(!miss.ask_ahead);
+        assert_eq!(now_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(queue.lock().unwrap().wants_ahead_calls.load(Ordering::Relaxed), 0);
+
+        let hit = upload_then_with(
+            CUT,
+            false,
+            || queue.lock().unwrap(),
+            || {
+                finished_calls.fetch_add(1, Ordering::Relaxed);
+                0
+            },
+            || {
+                now_calls.fetch_add(1, Ordering::Relaxed);
+                1_000
+            },
+            |_| true,
+            |_, cut| cut,
+            || panic!("hit cut must not consult turn_gate"),
+            |_want| panic!("hit cut must not allocate"),
+        )
+        .expect("hit cut with ahead off must succeed");
+        assert_eq!(hit.value, (1, CUT));
+        assert!(!hit.ask_ahead);
+        assert_eq!(now_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(queue.lock().unwrap().wants_ahead_calls.load(Ordering::Relaxed), 0);
+        assert!(finished_calls.load(Ordering::Relaxed) >= 2);
+
+        // Positive control (ahead_on = true): calls `now_ms` and `wants_ahead` once.
+        let on_hit = upload_then_with(
+            CUT,
+            true,
+            || queue.lock().unwrap(),
+            || {
+                finished_calls.fetch_add(1, Ordering::Relaxed);
+                0
+            },
+            || {
+                now_calls.fetch_add(1, Ordering::Relaxed);
+                1_000
+            },
+            |_| true,
+            |_, cut| cut,
+            || panic!("hit cut must not consult turn_gate"),
+            |_want| panic!("hit cut must not allocate"),
+        )
+        .expect("hit cut with ahead on must succeed");
+        assert_eq!(on_hit.value, (1, 2 * CUT));
+        assert!(on_hit.ask_ahead);
+        assert_eq!(now_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(queue.lock().unwrap().wants_ahead_calls.load(Ordering::Relaxed), 1);
+
+        let active = {
+            let mut q = queue.lock().unwrap();
+            q.active.take()
+        };
+        drop(active);
     }
 }

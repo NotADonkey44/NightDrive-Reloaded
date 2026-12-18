@@ -1,12 +1,14 @@
 # Vendored larp runtime
 
-Night Drive uses larp [`aa41b84c`](https://git.larpcity.xyz/larpcity/larp/src/commit/aa41b84cf318b7228f52b4afb987dc0d8dfa71b8) with local integration and carried patches. The committed `vendor/larp` tree is the corresponding source; the [reconstruction recipe](../tools/launcher/larp-reconstruction/recipe.json) records the pinned upstream tree, separately applied changes, and the cumulative layer with the remaining ports and Night Drive integration.
+Night Drive uses larp [`84fcbcaa`](https://git.larpcity.xyz/larpcity/larp/src/commit/84fcbcaa569ad3c93f60da492a7e08157fe0f0ed) with local integration and carried patches. The committed `vendor/larp` tree is the corresponding source; the [reconstruction recipe](../tools/launcher/larp-reconstruction/recipe.json) records the pinned upstream tree, separately applied changes, and the cumulative layer with the remaining ports and Night Drive integration.
 
 ## Carried separately
 
 The [credits table](../README.md#upstream-pull-requests-carried-by-night-drive) lists the carried patches and their authors: `#1209`, `#1555`, `#2165`, `#2420`, `#2458`, `#2774`, `#3043`, `#3092`, `#3100`, `#3362`, `#3527`, `#3582`, `#3629`, `#4212`, `#4234`, `#4241`, `#5404`, `#6086`, `#6390`, `#6472`, `#5631`.
 
 LarpCity forge `#5631` (originally GitHub `#5498` by vezlin1) is carried from head `c4778cccdfb99db6aad15c0208e6d0395742bf56`.
+
+The recorder-owned draw state and scratch cursor from larp `#196` and the bind-buffer recycling from `#217` are shared with Night Drive's descriptor slabs, packed-shift memo, and batched resource holds. Upload pre-reservation remains separate from upstream's optional demand-triggered heap preparation (`#220`). The mip-ahead worker pool observes upstream's commit-pressure checks (`#258`) as well as Night Drive's count and byte limits. The two XMA workers use upstream's thread-denormal setting.
 
 ## Additional carried changes
 
@@ -37,7 +39,7 @@ LarpCity forge `#5631` (originally GitHub `#5498` by vezlin1) is carried from he
 | `#6852` | Supplied by LarpCity [#100](https://git.larpcity.xyz/larpcity/larp/pulls/100), with updated card-budget sampling and commit-pressure trimming. The mip worker queue budget remains separate. |
 | `#2252` | Replaced by the upstream range watch index (`a89c914`). |
 | `#6315` | The proposal by [AidenCB](https://github.com/AidenCB) is covered by upstream's bounded background writer (`92a9e40`, `1304d86`), including dropped-write reporting and cache-entry integrity checks. |
-| `#6604` | The upstream follow-up supplies optimized clear values for existing render targets. Night Drive retains copy-based zero-fill for UAV-only pooled textures and does not add render-target flags to them. |
+| `#6604` | Upstream supplies optimized clear values and the per-mip clear path (`#154`) for existing render targets. Night Drive retains copy-based zero-fill for UAV-only pooled textures and does not add render-target flags to them. |
 
 Upstream `#3330` splits submissions at terminal texture accesses; Night Drive retains its on-demand depth UAV backing. Upload-heap pre-reservation preserves upstream's retry behavior. The launcher keeps recipe import and export independent of the preparation scope.
 

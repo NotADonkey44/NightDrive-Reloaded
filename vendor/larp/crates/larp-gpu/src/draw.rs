@@ -517,8 +517,7 @@ pub(crate) struct State {
     part: u64,
     /// Vectors a bind fills and empties again ([`Scratch`]).
     scratch: Scratch,
-    /// Per-list header-verified cache of parsed `rage_desc_table_layout` entries.
-    layout_cache: crate::tablefill::LayoutCache,
+    cursor: crate::host::ScratchCursor,
     /// Host copies the list's draws found by address ([`Memo`]).
     memo: Memo,
     /// What the host list's vertex buffers and its index buffer were recorded
@@ -944,9 +943,7 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(&self.dynamic);
     }
 }
 
@@ -958,7 +955,6 @@ impl State {
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
         self.mark_used();
-        self.layout_cache.clear();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -972,9 +968,8 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("descriptor tables: a list ran again after they were given back"));
         }
-        for (heap, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(&self.dynamic);
+        self.dynamic.clear();
         self.held.clear();
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
@@ -1141,8 +1136,11 @@ struct Built {
     /// [`OWN_SHIFT`]).
     entries: Vec<u32>,
     /// How many of `entries` are [`OWED`], and which, a bit by the entry's
-    /// slot of the table.
+    /// slot of the table, plus bitmask of resolved [`Lasts`] kinds still present
+    /// and whether any slot appears multiple times in `entries`.
     owed: u32,
+    has_lasts: u8,
+    has_dups: bool,
     owing: Vec<u64>,
     /// By slot of the table, its entry's place in `entries` plus one (0: the
     /// layout names none there).
@@ -1233,6 +1231,10 @@ fn reuse_built_vec<T>(v: &mut Vec<T>) {
     }
 }
 
+const HAS_COUNTS: u8 = 1;
+const HAS_OPENING: u8 = 2;
+const HAS_DUP_OWED: u8 = 4;
+
 impl Built {
     /// Empties the built list and drops oversized per-vector capacities so
     /// idle command lists do not retain megabytes of descriptor-table scratch.
@@ -1240,6 +1242,8 @@ impl Built {
         self.made = false;
         self.prior = false;
         self.owed = 0;
+        self.has_lasts = 0;
+        self.has_dups = false;
         reuse_built_vec(&mut self.entries);
         reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
@@ -1714,9 +1718,9 @@ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
 /// place to its release; a vertex copy is not filled again after a bind).
 /// Keep the copy on the card unless the same unwritten piece supplies
 /// the whole view and the list has scratch memory for it.
-fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants> {
+fn piece_constants(list: &HostList, cursor: &mut crate::host::ScratchCursor, address: u64, size: u32) -> Option<Constants> {
     let (buffer, offset) = copy_piece_constants(address, size, || {
-        let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
+        let (buffer, offset, _, to) = cursor.view(list, u64::from(size))?;
         // SAFETY: the list owns these fresh scratch bytes until reset.
         let into = unsafe { std::slice::from_raw_parts_mut(to, size as usize) };
         Some(((buffer, offset), into))
@@ -1771,6 +1775,7 @@ enum Constants {
 /// when it is submitted (none without scratch memory).
 fn table_constants(
     list: &HostList,
+    cursor: &mut crate::host::ScratchCursor,
     host: &crate::descriptor::host::HostHeap,
     memo: &mut Memo,
     address: u64,
@@ -1814,7 +1819,7 @@ fn table_constants(
     // into the list's constants buffer, a copy between two transitions
     // behind a wait for every earlier store; or, inside a piece no program
     // writes, read on the CPU from its system copy.
-    let on_card = |shadow: &std::sync::Arc<crate::shadow::Shadow>, which: usize| {
+    let mut on_card = |shadow: &std::sync::Arc<crate::shadow::Shadow>, which: usize| {
         shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
         let gpu = shadow.gpu(address);
         let reason = if !gpu.is_multiple_of(256) {
@@ -1826,7 +1831,7 @@ fn table_constants(
             // ([`piece_constants`]).
             if shadow.pieces_buffer() {
                 crate::host::CARD_CONSTANTS[8].fetch_add(1, Ordering::Relaxed);
-                if let Some(at) = piece_constants(list, address, size) {
+                if let Some(at) = piece_constants(list, cursor, address, size) {
                     crate::host::CARD_CONSTANTS[9].fetch_add(1, Ordering::Relaxed);
                     return Some(at);
                 }
@@ -1880,7 +1885,7 @@ fn table_constants(
         if crate::regions::touches_owned(address as usize, size as usize) {
             crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
         }
-        let (buffer, offset, _, to) = list.scratch_view(len)?;
+        let (buffer, offset, _, to) = cursor.view(list, len)?;
         #[cfg(feature = "diagnostics")]
         drawstat::add(drawstat::CONSTANTS_FILLED, 1);
         Some((Constants::At(buffer.to_owned(), offset), to))
@@ -3801,9 +3806,9 @@ mod stale_taken_slot_tests {
         let list = host.new_list().expect("an open list");
         assert!(list.card_constants_at(&shadow, ADDRESS, CAPACITY).is_some());
         assert!(list.card_constants_at(&shadow, AT, 16).is_none());
-        assert!(table_constants(&list, &heap, &mut memo, AT, 16).is_none());
+        assert!(table_constants(&list, &mut Default::default(), &heap, &mut memo, AT, 16).is_none());
         assert_eq!(range.fill_reads(), 0, "no FillTable for a piece");
-        assert_eq!(root_view(&list, &mut memo, AT, 16), None);
+        assert_eq!(root_view(&list, &mut Default::default(), &mut memo, AT, 16), None);
         assert_eq!(range.fill_reads(), 0, "no FillRoot for a piece");
         assert_eq!(list.scratch_kept(), 0, "no fill destinations");
         list.close();
@@ -3815,11 +3820,11 @@ mod stale_taken_slot_tests {
         let (table, _) = mock_host_list();
         let (root, _) = mock_host_list();
         assert!(matches!(
-            table_constants(&table, &heap, &mut memo, base + 16, 16),
+            table_constants(&table, &mut Default::default(), &heap, &mut memo, base + 16, 16),
             Some(Constants::At(..))
         ));
         assert_eq!(range.fill_reads(), 1, "one ordinary table fill");
-        assert!(root_view(&root, &mut memo, base + 16, 16).is_some());
+        assert!(root_view(&root, &mut Default::default(), &mut memo, base + 16, 16).is_some());
         assert_eq!(range.fill_reads(), 2, "one more ordinary root fill");
         assert!(!table.untouched(), "ordinary memory needs FillTable");
         assert!(!root.untouched(), "ordinary memory needs FillRoot");
@@ -4340,7 +4345,13 @@ pub(crate) fn dispatched() -> u64 {
 /// (cut at their buffer's end).
 ///
 /// `size`: what the engine's setter stored for the view (0: nothing).
-fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Option<u64> {
+fn root_view(
+    list: &HostList,
+    cursor: &mut crate::host::ScratchCursor,
+    memo: &mut Memo,
+    address: u64,
+    size: u64,
+) -> Option<u64> {
     // A root view at a null address: a buffer of zeros, what a null view
     // reads, and no copy of the memory from 0 on.
     if crate::shadow::in_null_page(address) {
@@ -4372,7 +4383,9 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     } else {
         None
     };
-    constants_or_fill(list, address, len, crate::host::StepFrom::FillRoot, card, || list.scratch(len))
+    constants_or_fill(list, address, len, crate::host::StepFrom::FillRoot, card, || {
+        cursor.view(list, len).map(|(_, _, gpu, data)| (gpu, data))
+    })
 }
 
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
@@ -4887,6 +4900,11 @@ impl State {
         }
     }
 
+    /// End the reservation before closing or handing off this host list.
+    pub(crate) fn flush_scratch(&mut self, list: &HostList) {
+        self.cursor.flush(list);
+    }
+
     pub(crate) fn reset(&mut self, pipeline: This) {
         if !std::mem::take(&mut self.recycled_clean) {
             self.clear();
@@ -5005,7 +5023,7 @@ impl State {
             upload_blocks,
             part,
             scratch,
-            layout_cache,
+            cursor,
             memo,
             input_vertex,
             input_index,
@@ -5017,9 +5035,7 @@ impl State {
             tex_reads,
             recycled_clean,
         } = self;
-        for &(heap, first, n) in dynamic.iter() {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(dynamic);
         *hud_radar_group = 0;
         *pending_gbuffer = None;
         *pipeline = 0;
@@ -5089,7 +5105,7 @@ impl State {
         upload_blocks.reuse();
         *part = 0;
         scratch.clear();
-        layout_cache.clear();
+        *cursor = Default::default();
         memo.clear();
         *input_vertex = None;
         *input_index = None;
@@ -5123,7 +5139,7 @@ impl State {
     fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
         let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
         if block.copy.is_none() {
-            let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
+            let (buffer, offset, gpu, to) = self.cursor.view(list, block.len)?;
             list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
             block.copy = Some((buffer.to_owned(), offset, gpu));
         }
@@ -6400,7 +6416,7 @@ impl State {
                         .upload_view(list, address)
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size));
+                    let gpu = block.or_else(|| root_view(list, &mut self.cursor, &mut self.memo, address, size));
                     if gpu.is_none() {
                         // No host copy of the address, or no scratch memory for its bytes.
                         once!(
@@ -7160,6 +7176,16 @@ impl State {
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
             crate::list::note_dispatch_x(all(asked), all([x, y, z]));
+        }
+        let groups = [x, y, z];
+        let ([x, y, z], cut) = clamp_direct_dispatch(groups, group_base(p).is_some());
+        if cut {
+            once!(
+                asked = format_args!("{}x{}x{}", groups[0], groups[1], groups[2]),
+                sent = format_args!("{x}x{y}x{z}"),
+                pipeline = %p.name,
+                "dispatch: more than 65,535 groups in a dimension, past D3D12's limit, cut to 65,535"
+            );
         }
         // (Nothing on a host that is no Intel adapter's; two programs' dispatches on one.)
         for stage in &p.stages {
@@ -8591,7 +8617,7 @@ impl State {
             built.entries.clear();
             built.bytes.clear();
             let _layout = drawtime::span(drawtime::NO_COUNT, drawtime::LAYOUT_T);
-            let count = self.layout_cache.entries(described, &mut built.entries)?;
+            let count = tablefill::entries(described, &mut built.entries)?;
             drop(_layout);
             if from_before
                 && built.entries.len() == built.before.len()
@@ -8620,6 +8646,7 @@ impl State {
                 built.words.resize(count.max(1) as usize, host.title_null());
                 built.at.clear();
                 built.at.resize(built.words.len(), 0);
+                built.has_dups = false;
                 built.records.clear();
                 built.records.resize(built.entries.len(), None);
             }
@@ -8720,7 +8747,7 @@ impl State {
                 };
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
-                built.at[k as usize] = i as u16 + 1;
+                built.set_slot_index(k as usize, i, from_before);
                 built.records[i] = slot_read.map(|s| s.raw);
                 Some(walked(e, &entry))
             })?;
@@ -8802,14 +8829,7 @@ impl State {
             if opened {
                 tablefill::add(N::Opened, 1);
             }
-            for e in &mut built.entries {
-                match Lasts::of(*e) {
-                    Lasts::Counts if emptied => *e |= OWED,
-                    Lasts::Opening if opened => *e |= OWED,
-                    _ => {}
-                }
-            }
-            built.owe();
+            built.invalidate_counts(emptied, opened, crate::perf_flags::opt_draw_bind());
             built.counts = now;
         }
         // Nothing owed by any entry: nothing to read.
@@ -8821,6 +8841,13 @@ impl State {
             }
             return Some(());
         }
+        if crate::perf_flags::opt_draw_bind() && !built.reads_owed(reads.bits, reads.picks) {
+            built.found.clear();
+            if stands {
+                tablefill::add(N::Found, 1);
+            }
+            return Some(());
+        }
         // The work owed by the entries this stage reads: those it names,
         // then those the bind selects beside them.
         let mut worked = 0;
@@ -8829,9 +8856,7 @@ impl State {
             let e = built.entries[i];
             worked += 1;
             if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
-                built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
-                built.owed -= 1;
-                built.owing[k as usize / 64] &= !(1 << (k % 64));
+                built.apply_resolved(k, lasts);
             }
         };
         for at in 0..built.owing.len().min(reads.bits.len()) {
@@ -9020,7 +9045,7 @@ impl State {
         let alloc_bytes = if bytes > 0 && bytes <= TABLE_SLAB_BYTES { TABLE_SLAB_BYTES } else { bytes };
         // Reserve the entire slab before publishing its capacity. Other scratch
         // users on this list must start after it, not after its first table.
-        let Some((buffer, offset, to)) = list.scratch_words(alloc_bytes / size_of::<u32>()) else {
+        let Some((buffer, offset, to)) = self.cursor.words(list, alloc_bytes / size_of::<u32>()) else {
             once!("draw: dropped, no scratch memory for a stage's table lists");
             return None;
         };
@@ -9269,7 +9294,7 @@ impl State {
             }
             // A constant view: where its constants lie, for the shader's
             // raw loads (`larp_shader::emit::SLOT_TABLES`).
-            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, address, size) {
+            Some(View::Constant(address, size)) => match table_constants(list, &mut self.cursor, host, &mut self.memo, address, size) {
                 Some(Constants::InHeap(units)) => {
                     count(constant_kind);
                     // Diagnostics: the bytes kept for the compare once the
@@ -9790,7 +9815,7 @@ impl State {
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
-    fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
+    fn rectangles(&mut self, list: &HostList, count: u32, first: u32) -> bool {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
@@ -9840,7 +9865,7 @@ impl State {
                 crate::regions::refused(crate::regions::Refused::Rects, from as usize, vertex_len as usize);
                 return false;
             }
-            let Some((gpu, to)) = list.scratch(scratch_len) else {
+            let Some((_, _, gpu, to)) = self.cursor.view(list, scratch_len) else {
                 return false;
             };
             // SAFETY: the list owns the scratch allocation for all submissions.
@@ -10218,6 +10243,21 @@ fn order_compute_output(list: &HostList, pipeline: &HostPipeline) {
     }
 }
 
+/// A direct dispatch's groups cut to D3D12's limit of 65,535 per dimension:
+/// more is undefined on the host (the driver may drop the dispatch or stop
+/// the device), as for mesh dispatches. With a group base `x` is left as
+/// asked, for the caller runs it in parts; `y` and `z` are always cut. Says
+/// whether anything was cut.
+///
+/// Adapted from larp-more-better (`e605cbd`, after larp-frontier), licensed
+/// under GPL-3.0-or-later.
+fn clamp_direct_dispatch(groups: [u32; 3], has_group_base: bool) -> ([u32; 3], bool) {
+    let max = crate::indirect::PART;
+    let x = if has_group_base { groups[0] } else { groups[0].min(max) };
+    let out = [x, groups[1].min(max), groups[2].min(max)];
+    (out, out != groups)
+}
+
 /// The thread groups that hold `threads` threads in each dimension of a
 /// compute pipeline's program: each count divided by the console program's
 /// group size, rounded up. The host starts every lane of the last group.
@@ -10471,28 +10511,100 @@ impl Built {
     fn assert_owing_matches_rescan(&self) {
         let mut owing = vec![0; self.words.len().div_ceil(64)];
         let mut owed = 0;
+        let mut has_lasts = 0u8;
         for &entry in &self.entries {
             if entry & OWED != 0 {
                 let slot = (entry & crate::tablefill::INDEX) as usize;
-                owing[slot / 64] |= 1 << (slot % 64);
+                let bit = 1u64 << (slot % 64);
+                if owing[slot / 64] & bit != 0 {
+                    has_lasts |= HAS_DUP_OWED;
+                }
+                owing[slot / 64] |= bit;
                 owed += 1;
+            } else {
+                match Lasts::of(entry) {
+                    Lasts::Counts => has_lasts |= HAS_COUNTS,
+                    Lasts::Opening => has_lasts |= HAS_OPENING,
+                    Lasts::List => {}
+                }
             }
         }
         debug_assert_eq!(self.owed, owed);
         debug_assert_eq!(self.owing, owing);
+        debug_assert_eq!(self.has_lasts, has_lasts);
+    }
+
+    fn set_slot_index(&mut self, k: usize, i: usize, from_before: bool) {
+        if !from_before && self.at[k] != 0 {
+            self.has_dups = true;
+        }
+        self.at[k] = i as u16 + 1;
+    }
+
+    fn apply_resolved(&mut self, k: u32, lasts: Lasts) {
+        let i = usize::from(self.at[k as usize]) - 1;
+        let e = self.entries[i];
+        self.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
+        self.owed -= 1;
+        self.owing[k as usize / 64] &= !(1 << (k % 64));
+        self.note_resolved_lasts(lasts);
+    }
+
+    fn note_resolved_lasts(&mut self, lasts: Lasts) {
+        match lasts {
+            Lasts::Counts => self.has_lasts |= HAS_COUNTS,
+            Lasts::Opening => self.has_lasts |= HAS_OPENING,
+            Lasts::List => {}
+        }
+    }
+
+    #[inline]
+    fn counts_stale(&self, emptied: bool, opened: bool) -> bool {
+        self.has_dups
+            || (self.has_lasts & HAS_DUP_OWED != 0)
+            || (emptied && self.has_lasts & HAS_COUNTS != 0)
+            || (opened && self.has_lasts & HAS_OPENING != 0)
+    }
+
+    fn invalidate_counts(&mut self, emptied: bool, opened: bool, fast: bool) -> bool {
+        if fast && !self.counts_stale(emptied, opened) {
+            return false;
+        }
+        for e in &mut self.entries {
+            match Lasts::of(*e) {
+                Lasts::Counts if emptied => *e |= OWED,
+                Lasts::Opening if opened => *e |= OWED,
+                _ => {}
+            }
+        }
+        self.owe();
+        true
+    }
+
+    #[inline]
+    fn reads_owed(&self, bits: &[u64], picks: &[u32]) -> bool {
+        (0..self.owing.len().min(bits.len())).any(|at| self.owing[at] & bits[at] != 0)
+            || picks.iter().any(|&k| self.owes(k))
     }
 
     fn reset_owing(&mut self) {
         self.owing.clear();
         self.owing.resize(self.words.len().div_ceil(64), 0);
         self.owed = 0;
+        self.has_lasts = 0;
     }
 
     fn note_owed(&mut self, e: u32) {
         if e & OWED != 0 {
             let k = (e & crate::tablefill::INDEX) as usize;
-            self.owing[k / 64] |= 1 << (k % 64);
+            let bit = 1u64 << (k % 64);
+            if self.owing[k / 64] & bit != 0 {
+                self.has_lasts |= HAS_DUP_OWED;
+            }
+            self.owing[k / 64] |= bit;
             self.owed += 1;
+        } else {
+            self.note_resolved_lasts(Lasts::of(e));
         }
     }
 
@@ -11240,6 +11352,24 @@ mod tests {
     use super::*;
 
     const GBUFFER: [u32; 2] = [1600, 904];
+
+    #[test]
+    fn direct_dispatches_are_cut_to_the_group_limit() {
+        const MAX: u32 = 65_535;
+        // Within the limit nothing changes, with or without a group base.
+        for base in [false, true] {
+            assert_eq!(clamp_direct_dispatch([MAX, MAX, MAX], base), ([MAX, MAX, MAX], false));
+            assert_eq!(clamp_direct_dispatch([1, 1, 1], base), ([1, 1, 1], false));
+        }
+        // Without a group base every dimension is cut.
+        assert_eq!(clamp_direct_dispatch([MAX + 1, 1, 1], false), ([MAX, 1, 1], true));
+        assert_eq!(clamp_direct_dispatch([u32::MAX, MAX + 1, 2], false), ([MAX, MAX, 2], true));
+        assert_eq!(clamp_direct_dispatch([1, 1, MAX + 1], false), ([1, 1, MAX], true));
+        // With one, x is left for the caller to run in parts; y and z are cut.
+        assert_eq!(clamp_direct_dispatch([131_072, 1, 1], true), ([131_072, 1, 1], false));
+        assert_eq!(clamp_direct_dispatch([131_072, MAX + 1, 2], true), ([131_072, MAX, 2], true));
+        assert_eq!(crate::indirect::PART, MAX, "the limit is D3D12's");
+    }
 
     /// A list of the title's graphics queue, and its state behind the title's
     /// bind of a G-buffer pass.
@@ -12142,7 +12272,7 @@ mod tests {
             let mut sink = 0u64;
             for _ in 0..WARM_ROUNDS {
                 list_base.close();
-                list_base.reset();
+                list_base.reset(&mut crate::host::RecycledBindBuffers::default());
                 base_views.clear();
                 let t = Instant::now();
                 for i in 0..CALLS {
@@ -12166,7 +12296,7 @@ mod tests {
             let mut sink = 0u64;
             for _ in 0..WARM_ROUNDS {
                 list_slab.close();
-                list_slab.reset();
+                list_slab.reset(&mut crate::host::RecycledBindBuffers::default());
                 slab_views.clear();
                 slab.clear();
                 let list_id = list_slab.id();
@@ -12572,48 +12702,6 @@ mod tests {
         assert_eq!(state.scratch.viewed.capacity(), viewed_cap);
         assert_eq!(state.scratch.twins.capacity(), twins_cap);
         assert_eq!(state.scratch.kinds.capacity(), kinds_cap);
-    }
-
-    #[test]
-    fn state_clear_and_tables_done_invalidate_layout_cache() {
-        use super::State;
-
-        #[repr(C)]
-        struct FakeLayout {
-            prefix: [u8; 8],
-            header: [u32; 4],
-            words: [u32; 2],
-        }
-        let layout = FakeLayout {
-            prefix: [0; 8],
-            header: [4 | (1 << 24), 1 << 24, 0x10, 0x20],
-            words: [1 << 16, 2 << 16],
-        };
-        let ptr = std::ptr::from_ref(&layout) as u64;
-
-        let mut state = Box::<State>::default();
-        let mut out = Vec::new();
-        // SAFETY: `layout` is a valid local layout for this test.
-        let (c1, hit1) = unsafe { state.layout_cache.entries_at(ptr, false, &mut out) };
-        assert!(!hit1);
-        assert_eq!(c1, 4);
-
-        out.clear();
-        // SAFETY: as above.
-        let (_, hit2) = unsafe { state.layout_cache.entries_at(ptr, false, &mut out) };
-        assert!(hit2);
-
-        state.tables_done();
-        out.clear();
-        // SAFETY: as above.
-        let (_, hit3) = unsafe { state.layout_cache.entries_at(ptr, false, &mut out) };
-        assert!(!hit3, "tables_done() must invalidate cached layouts");
-
-        state.clear();
-        out.clear();
-        // SAFETY: as above.
-        let (_, hit4) = unsafe { state.layout_cache.entries_at(ptr, false, &mut out) };
-        assert!(!hit4, "State::clear() must invalidate cached layouts");
     }
 
     #[test]
@@ -13581,4 +13669,195 @@ fn indirect_compute_drop_records_the_list_and_its_roots() {
         roots[0].contains(&format!("{:#x}", &list as *const _ as usize)),
         "{capture}"
     );
+}
+
+#[cfg(test)]
+mod draw_bind_tests {
+    use super::{Built, LASTS_SHIFT, Lasts, OWED};
+
+    #[test]
+    fn counts_stale_tracks_resolved_lasts_and_ignores_owed_entries() {
+        let mut b = Built {
+            words: vec![0; 4],
+            entries: vec![
+                0 | ((Lasts::List as u32) << LASTS_SHIFT),
+                1 | OWED | ((Lasts::Counts as u32) << LASTS_SHIFT),
+                2 | OWED | ((Lasts::Opening as u32) << LASTS_SHIFT),
+            ],
+            ..Default::default()
+        };
+        b.owe();
+        assert_eq!(b.owed, 2);
+        assert!(!b.counts_stale(true, true), "already-OWED counts/opening entries need no rescan");
+        #[cfg(debug_assertions)]
+        b.assert_owing_matches_rescan();
+
+        // Resolving slot 1 (`Lasts::Counts`) enables `counts_stale(true, false)` only.
+        b.entries[1] = 1 | ((Lasts::Counts as u32) << LASTS_SHIFT);
+        b.owed -= 1;
+        b.owing[0] &= !(1 << 1);
+        b.note_resolved_lasts(Lasts::Counts);
+        assert!(b.counts_stale(true, false));
+        assert!(!b.counts_stale(false, true));
+        #[cfg(debug_assertions)]
+        b.assert_owing_matches_rescan();
+
+        // Resolving slot 2 (`Lasts::Opening`) with slot 1 made OWED enables `opened` only.
+        b.entries[1] |= OWED;
+        b.entries[2] = 2 | ((Lasts::Opening as u32) << LASTS_SHIFT);
+        b.owe();
+        assert_eq!(b.owed, 1);
+        assert!(!b.counts_stale(true, false));
+        assert!(b.counts_stale(false, true));
+        #[cfg(debug_assertions)]
+        b.assert_owing_matches_rescan();
+
+        // Resolving slot 1 again enables both `emptied` and `opened`.
+        b.entries[1] = 1 | ((Lasts::Counts as u32) << LASTS_SHIFT);
+        b.owed -= 1;
+        b.owing[0] &= !(1 << 1);
+        b.note_resolved_lasts(Lasts::Counts);
+        assert!(b.counts_stale(true, false));
+        assert!(b.counts_stale(false, true));
+        #[cfg(debug_assertions)]
+        b.assert_owing_matches_rescan();
+
+        b.reuse();
+        assert!(!b.counts_stale(true, true));
+    }
+
+    #[test]
+    fn reads_owed_detects_disjoint_and_overlapping_bits_and_picks() {
+        let mut b = Built {
+            words: vec![0; 130],
+            entries: vec![
+                3 | OWED,
+                65 | OWED,
+            ],
+            ..Default::default()
+        };
+        b.owe();
+        assert_eq!(b.owed, 2);
+        assert!(!b.reads_owed(&[], &[]));
+        assert!(!b.reads_owed(&[1 << 2, 1 << 0], &[0, 64, 66]));
+        assert!(b.reads_owed(&[1 << 3, 0], &[]), "low word bit 3 overlaps");
+        assert!(b.reads_owed(&[0, 1 << (65 - 64)], &[]), "high word bit 65 overlaps");
+        assert!(b.reads_owed(&[0, 0], &[65]), "pick slot 65 overlaps");
+        assert!(b.reads_owed(&[0], &[65]), "shorter read bits still checks all picks");
+    }
+
+    #[test]
+    fn invalidate_counts_fast_path_matches_full_rescan_across_all_combinations() {
+        let make = || {
+            let mut b = Built {
+                words: vec![0; 8],
+                entries: vec![
+                    0 | ((Lasts::List as u32) << LASTS_SHIFT),
+                    1 | ((Lasts::Counts as u32) << LASTS_SHIFT),
+                    2 | OWED | ((Lasts::Counts as u32) << LASTS_SHIFT),
+                    3 | ((Lasts::Opening as u32) << LASTS_SHIFT),
+                    4 | OWED | ((Lasts::Opening as u32) << LASTS_SHIFT),
+                ],
+                ..Default::default()
+            };
+            b.owe();
+            b
+        };
+        for resolved_counts in [false, true] {
+            for resolved_opening in [false, true] {
+                for emptied in [false, true] {
+                    for opened in [false, true] {
+                        let mut fast = make();
+                        let mut full = make();
+                        if !resolved_counts {
+                            fast.entries[1] |= OWED;
+                            full.entries[1] |= OWED;
+                        }
+                        if !resolved_opening {
+                            fast.entries[3] |= OWED;
+                            full.entries[3] |= OWED;
+                        }
+                        fast.owe();
+                        full.owe();
+
+                        let ran_fast = fast.invalidate_counts(emptied, opened, true);
+                        full.invalidate_counts(emptied, opened, false);
+                        assert_eq!(fast.entries, full.entries);
+                        assert_eq!(fast.owed, full.owed);
+                        assert_eq!(fast.owing, full.owing);
+                        assert_eq!(
+                            ran_fast,
+                            (emptied && resolved_counts) || (opened && resolved_opening)
+                        );
+                        #[cfg(debug_assertions)]
+                        {
+                            fast.assert_owing_matches_rescan();
+                            full.assert_owing_matches_rescan();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_slot_build_resolve_invalidate_read_matches_full_rescan() {
+        // Case 1: two OWED entries sharing slot 1; resolving the last leaves entry 0 OWED.
+        // Changing `opened` when entry 1 has `Lasts::Counts` must force rescan so read sees slot 1 owed.
+        let run_case = |entries: Vec<u32>, resolve_lasts: Lasts, fast_path: bool| {
+            let mut b = Built {
+                words: vec![0; 4],
+                at: vec![0; 4],
+                entries,
+                ..Default::default()
+            };
+            b.rebuild_entries(|built, i, e| {
+                let k = (e & 0xFFFF) as usize;
+                built.set_slot_index(k, i, false);
+                Some(e)
+            })
+            .unwrap();
+            assert_eq!(b.at[1], 2);
+            b.apply_resolved(1, resolve_lasts);
+            assert!(
+                !b.reads_owed(&[1 << 1], &[]),
+                "clearing shared owing bit after resolving last entry matches work() loop"
+            );
+            b.invalidate_counts(false, true, fast_path);
+            (
+                b.entries.clone(),
+                b.owed,
+                b.owing.clone(),
+                b.reads_owed(&[1 << 1], &[]),
+            )
+        };
+
+        let fast_both_owed = run_case(vec![1 | OWED, 1 | OWED], Lasts::Counts, true);
+        let full_both_owed = run_case(vec![1 | OWED, 1 | OWED], Lasts::Counts, false);
+        assert_eq!(fast_both_owed, full_both_owed);
+        assert_eq!(fast_both_owed.1, 1);
+        assert!(
+            fast_both_owed.3,
+            "duplicate owed slot must remain readable as owed (Worked) after invalidate"
+        );
+
+        // Case 2: one OWED entry + one non-OWED Lasts::List entry sharing slot 1 (`HAS_DUP_OWED == 0`);
+        // `has_dups` triggers rescan so entry 0's owed bit is restored cleanly.
+        let fast_mixed = run_case(
+            vec![1 | OWED, 1 | ((Lasts::List as u32) << LASTS_SHIFT)],
+            Lasts::List,
+            true,
+        );
+        let full_mixed = run_case(
+            vec![1 | OWED, 1 | ((Lasts::List as u32) << LASTS_SHIFT)],
+            Lasts::List,
+            false,
+        );
+        assert_eq!(fast_mixed, full_mixed);
+        assert_eq!(fast_mixed.1, 1);
+        assert!(
+            fast_mixed.3,
+            "mixed duplicate slot caught by `has_dups` must restore owed bit on invalidate"
+        );
+    }
 }

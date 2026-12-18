@@ -166,7 +166,7 @@ pub(crate) fn registered_test_view_heap() -> Box<Heap> {
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
-/// [`release_dynamic`] over its use of one.
+/// [`release_dynamic_batch`] over its use of one.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
 /// [`SHADER_HEAPS`] as of its last change, for [`shader_slot`]: every
@@ -736,15 +736,64 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+/// Gives back a batch of dynamic slot ranges under a single `SHADER_HEAPS` read
+/// lock (when `LARP_OPT_DRAW_BIND` is enabled), retiring displaced host
+/// resources strictly after dropping `SHADER_HEAPS`.
+pub(crate) fn release_dynamic_batch(slots: &[(usize, u32, u32)]) {
+    if slots.is_empty() {
+        return;
+    }
+    let release = |ranges: &[(usize, u32, u32)]| {
+        release_dynamic_ranges(
+            ranges,
+            |heap| heap.host.get()?.as_deref(),
+            host::HostHeap::release_collecting,
+            crate::host::retire_reference,
+        );
+    };
+    if crate::perf_flags::opt_draw_bind() {
+        release(slots);
+    } else {
+        for range in slots {
+            release(std::slice::from_ref(range));
+        }
+    }
+}
+
+/// Keep the last host lookup only while the registry pins its heap.
+/// Lock order: SHADER_HEAPS (read), then the host's next and kept locks.
+fn release_dynamic_ranges<H, T>(
+    slots: &[(usize, u32, u32)],
+    mut resolve: impl FnMut(&Heap) -> Option<&H>,
+    mut collect: impl FnMut(&H, u32, u32, &mut Vec<T>),
+    mut retire: impl FnMut(T),
+) {
+    let mut retired = Vec::new();
     {
-        host.release(first, n);
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        let mut cached: Option<(usize, Option<&H>)> = None;
+        for &(heap, first, n) in slots {
+            let host = match cached {
+                Some((h, host)) if h == heap => host,
+                _ => {
+                    let found = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                        // SAFETY: Heap::drop needs the write lock to unregister
+                        // this heap. The cached borrow ends before the read guard.
+                        resolve(unsafe { &*(heap as *const Heap) })
+                    } else {
+                        None
+                    };
+                    cached = Some((heap, found));
+                    found
+                }
+            };
+            if let Some(host) = host {
+                collect(host, first, n, &mut retired);
+            }
+        }
+    }
+    for old in retired {
+        retire(old);
     }
 }
 
@@ -3157,16 +3206,8 @@ mod tests {
 
     #[test]
     fn read_slot_retries_torn_stripe_writes_and_observes_only_complete_records() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::mpsc::{TryRecvError, channel};
-        use std::time::Duration;
-        use super::{Record, SlotKind, VIEW_TAG, constant_words, decode_slot, read_slot, writing};
-
-        #[repr(align(32))]
-        struct AlignedSlot([u32; 8]);
-        let mut slot = AlignedSlot([0; 8]);
-        let ptr = &raw mut slot.0;
-        let handle = ptr as u64;
+        use super::read_tests::read_across_writes;
+        use super::{Record, SlotKind, VIEW_TAG, constant_words, decode_slot, read_slot};
 
         let [const_i, const_gen] = constant_words(0x1_0000_4000, 1024).expect("inline constant fits");
         let rec_a = [VIEW_TAG, const_i, const_gen, 0, 0, 0, 0, 0];
@@ -3179,81 +3220,12 @@ mod tests {
             SlotKind::Staged(Record { i: 99, generation: 5, carried: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE] })
         );
 
-        // Part 1: Deterministic stripe hold — while a writer holds the stripe with a torn
-        // half-written slot, `read_slot` must NOT return the torn snapshot; once completed
-        // and published, it returns the full committed record.
-        std::thread::scope(|scope| {
-            let (started_tx, started_rx) = channel();
-            let (done_tx, done_rx) = channel();
+        // A reader blocked on the partial staged record sees the entire published slot.
+        assert_eq!(read_across_writes(rec_b, &[], read_slot), expected_b);
 
-            let guard = writing(handle);
-            // Write a torn half-record: tag and i from rec_b, generation still 0.
-            // SAFETY: exclusive writer holding stripe; `slot` outlives scope.
-            unsafe {
-                (*ptr)[0] = VIEW_TAG;
-                (*ptr)[1] = rec_b[1];
-                (*ptr)[2] = 0;
-            }
-
-            let reader = scope.spawn(move || {
-                let _ = started_tx.send(());
-                let got = read_slot(handle);
-                let _ = done_tx.send(got);
-            });
-
-            started_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("reader thread started");
-            std::thread::yield_now();
-            assert_eq!(
-                done_rx.try_recv(),
-                Err(TryRecvError::Empty),
-                "read_slot must not return while a write is in progress on its stripe"
-            );
-
-            // Finish writing rec_b and release the stripe guard.
-            // SAFETY: still the sole writer; `slot` outlives scope.
-            unsafe { ptr.write(rec_b) };
-            drop(guard);
-
-            let got = done_rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("read_slot must finish once writer drops stripe guard");
-            assert_eq!(got, expected_b);
-            reader.join().expect("reader thread exited cleanly");
-        });
-
-        // Part 2: Concurrent word-by-word writer alternating between Constant and Staged records.
-        // Every `read_slot` snapshot must equal either `expected_a` or `expected_b`, never torn.
-        // SAFETY: `slot` initialized before spawning reader.
-        unsafe { ptr.write(rec_a) };
-        let done = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            let done_ref = &done;
-            let reader = scope.spawn(move || {
-                let mut reads = 0u64;
-                while !done_ref.load(Ordering::Acquire) || reads < 64 {
-                    let got = read_slot(handle);
-                    assert!(
-                        got == expected_a || got == expected_b,
-                        "read_slot observed torn record: {got:?}"
-                    );
-                    reads += 1;
-                }
-            });
-
-            for iter in 0..4_000u32 {
-                let target = if iter % 2 == 0 { rec_b } else { rec_a };
-                let guard = writing(handle);
-                // Write word-by-word with volatile stores to maximize tearing window if stripe fails.
-                for (idx, &w) in target.iter().enumerate() {
-                    // SAFETY: sole writer holding stripe; index 0..8 within `slot`.
-                    unsafe { ((*ptr).as_mut_ptr().add(idx)).write_volatile(w) };
-                }
-                drop(guard);
-            }
-            done.store(true, Ordering::Release);
-            reader.join().expect("concurrent reader exited cleanly");
-        });
+        // Change kind between copying and validation in both directions. The retry
+        // must return the new raw words and their matching decoded kind.
+        assert_eq!(read_across_writes(rec_a, &[rec_b, rec_a, rec_b], read_slot), expected_b);
+        assert_eq!(read_across_writes(rec_b, &[rec_a], read_slot), expected_a);
     }
 }

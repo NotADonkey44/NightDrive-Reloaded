@@ -228,8 +228,8 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let file_size_limit = if larp_replacement && matches!(ext.as_deref(), Some("hlsl" | "hlsli")) {
         4 * MAX_FILE_SIZE
     } else if path == "vendor/larp/crates/larp-gpu/src/host.rs" {
-        // The vendored host module exceeds 1.3 MiB; all other checks still apply.
-        MAX_FILE_SIZE + 384 * 1024
+        // Larp's host module exceeds the default limit; all other checks still apply.
+        MAX_FILE_SIZE + 480 * 1024
     } else if path == "vendor/larp/crates/larp-shader/src/emit/lower.rs" {
         MAX_FILE_SIZE + 128 * 1024
     } else {

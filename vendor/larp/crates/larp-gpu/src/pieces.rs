@@ -358,6 +358,14 @@ impl QueuedCopy {
     pub(crate) fn own_upload(&self) -> bool {
         self.arena.is_none()
     }
+
+    /// Unpacks the destination buffer, upload source buffer, copy length, and
+    /// whether the upload source is an unpooled buffer dedicated to this copy
+    /// (`arena.is_none()`).
+    pub(crate) fn into_resources(self) -> (ID3D12Resource, ID3D12Resource, u64, bool) {
+        debug_assert!(self.pin.is_none(), "QueuedCopy::into_resources called before unpin");
+        (self.copy.to, self.copy.from, self.copy.len, self.arena.is_none())
+    }
 }
 
 /// Objects removed from `State` during [`State::settle`] to be dropped
@@ -2320,19 +2328,12 @@ pub(crate) mod test_support {
             drop(backing);
         }
     }
-}
 
-#[cfg(test)]
-mod tests {
     use std::ffi::c_void;
     use std::sync::atomic::AtomicU32;
 
     use windows::Win32::Foundation::E_NOINTERFACE;
     use windows::core::{GUID, HRESULT, IUnknown_Vtbl, Interface};
-
-    use super::test_support::{ADDRESS, PieceRange};
-    use super::*;
-    use crate::staging::{PinnedCut, PinnedMade, PinnedStaging};
 
     /// A resource for tests that only hold references to one and let them
     /// go. Never freed, so a reference too few is no use after free.
@@ -2366,12 +2367,25 @@ mod tests {
         this.references.fetch_sub(1, Relaxed) - 1
     }
 
-    fn resource() -> ID3D12Resource {
+    /// An inert resource and its live reference count. Only clone and drop it.
+    pub(crate) fn counted_resource() -> (ID3D12Resource, &'static AtomicU32) {
         let inert: &'static Inert = Box::leak(Box::new(Inert { calls: &INERT, references: AtomicU32::new(1) }));
         // SAFETY: an object whose first word is its table of calls, and whose
         // one reference goes to the result. These tests only clone and drop
         // it, which takes no call past `IUnknown`'s.
-        unsafe { ID3D12Resource::from_raw(std::ptr::from_ref(inert).cast_mut().cast()) }
+        let resource = unsafe { ID3D12Resource::from_raw(std::ptr::from_ref(inert).cast_mut().cast()) };
+        (resource, &inert.references)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{ADDRESS, PieceRange, counted_resource};
+    use super::*;
+    use crate::staging::{PinnedCut, PinnedMade, PinnedStaging};
+
+    fn resource() -> ID3D12Resource {
+        counted_resource().0
     }
 
     /// The bytes of an arena of [`small_table`].

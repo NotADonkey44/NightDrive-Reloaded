@@ -478,40 +478,15 @@ fn uma_single_copy() -> bool {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 ///
-/// When placed via the hot shader-write budget (`reserve_place_hot`), also
-/// returns the RAII [`crate::cardmem::HotPlaceReservation`] that must be held
-/// until publication wins and the copy is registered in [`CARDED`], then
+/// When placed via the hot shader-write budget (`reserve_committed_card_hot`),
+/// also returns the RAII [`crate::cardmem::HotPlaceReservation`] that must be
+/// held until publication wins and the copy is registered in [`CARDED`], then
 /// committed via [`crate::cardmem::HotPlaceReservation::commit_hot`].
 fn card_for(size: u64, hot: bool) -> Option<(
     ID3D12Resource,
     Option<crate::cardmem::HotPlaceReservation<'static>>,
     crate::cardmem::CopyCharge<'static>,
 )> {
-    enum CardPlace {
-        Cold(Option<crate::cardmem::AllocationPlace>),
-        Hot(Option<crate::cardmem::HotPlaceReservation<'static>>),
-    }
-    impl CardPlace {
-        fn into_hot_guard(mut self) -> Option<crate::cardmem::HotPlaceReservation<'static>> {
-            match &mut self {
-                Self::Cold(res) => {
-                    res.take();
-                    None
-                }
-                Self::Hot(res) => res.take(),
-            }
-        }
-    }
-    impl Drop for CardPlace {
-        fn drop(&mut self) {
-            if let Self::Cold(res) = self && let Some(place) = res.take() {
-                crate::cardmem::release_place(place);
-            }
-            // `Self::Hot(Some(_))` rolls back both `PLACED_SINCE` and
-            // `HOT_INFLIGHT_BYTES` automatically via `HotPlaceReservation::drop`.
-        }
-    }
-
     let least = CARD_LEAST;
     if size < least || size >= 1 << 30 {
         return None;
@@ -532,24 +507,28 @@ fn card_for(size: u64, hot: bool) -> Option<(
         return None;
     }
     // Only while the card has room by the layer's budget
-    // (`reserve_place_copy`, or `reserve_place_hot` for recent shader-write copies),
-    // and [`CARD_MOST`] at most.
-    let (place, charge, most) = if let Some((res, charge)) = crate::cardmem::reserve_place_copy(size) {
-        (CardPlace::Cold(Some(res)), charge, crate::cardmem::copies_card_cap(CARD_MOST))
-    } else if hot && let Some(res) = crate::cardmem::reserve_place_hot(size) {
-        (CardPlace::Hot(Some(res)), crate::cardmem::charge_hot_copy(size)?, CARD_MOST)
-    } else {
-        return None;
-    };
+    // (`reserve_committed_card_copy`, or `reserve_committed_card_hot` for
+    // recent shader-write copies), and [`CARD_MOST`] at most.
+    let (hot_guard, reservation, charge, most) =
+        if let Some((res, charge)) = crate::cardmem::reserve_committed_card_copy(size) {
+            (None, res, charge, crate::cardmem::copies_card_cap(CARD_MOST))
+        } else if hot && let Some((hot_guard, res)) = crate::cardmem::reserve_committed_card_hot(size) {
+            let Some(charge) = crate::cardmem::charge_hot_copy(size) else {
+                return None;
+            };
+            (Some(hot_guard), res, charge, CARD_MOST)
+        } else {
+            return None;
+        };
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Copies, size) else {
+    let Some(buffer) = host.uav_buffer_with_reservation(crate::hostmem::Pool::Copies, size, reservation) else {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     };
-    Some((buffer, place.into_hot_guard(), charge))
+    Some((buffer, hot_guard, charge))
 }
 
 /// The most bytes of windows outside buffers whose copies are buffers in
@@ -638,20 +617,24 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, crate::cardmem::CopyCharge<'static>)> {
     let host = host()?;
     let most = crate::cardmem::copies_mapped_cap(WINDOW_MAPPED_MOST);
-    let Some((res, charge)) = crate::cardmem::reserve_place_copy(size) else {
+    let Some((reservation, charge)) = crate::cardmem::reserve_committed_card_copy(size) else {
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
         return None;
     };
     if MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > most {
         MAPPED[0].fetch_sub(size, Ordering::Relaxed);
-        crate::cardmem::release_place(res);
+        drop(reservation);
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let made = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true);
+    let made = host.card_mapped_buffer_as_with_reservation(
+        crate::hostmem::Pool::Copies,
+        size,
+        true,
+        reservation,
+    );
     if made.is_none() {
         MAPPED[0].fetch_sub(size, Ordering::Relaxed);
-        crate::cardmem::release_place(res);
     } else {
         MAPPED[1].fetch_add(1, Ordering::Relaxed);
     }
@@ -5799,23 +5782,31 @@ fn zeros_of(
 
 /// The value of `cell`, which `make` makes at the first ask that succeeds. A failed make (a
 /// buffer the host could not allocate under pressure) is not kept: a later ask makes again, but
-/// not within the `frame` it failed in (`failed` holds that frame plus one), as every draw of a
-/// frame asks. Two asks racing may both make; one value is kept and the other dropped unused.
+/// not within the frame the failure finished in (`failed` holds that frame plus one, updated
+/// monotonically so an older slow failure cannot overwrite a newer frame's marker), as every
+/// draw of a frame asks. `frame` is read only when `cell` is empty, and read again if `make`
+/// fails so a failure spanning a frame boundary suppresses retries for the frame it finished in.
+/// Two asks racing may both make; one value is kept and the other dropped unused.
 pub(crate) fn kept_once<'a, T>(
     cell: &'a std::sync::OnceLock<T>,
     failed: &std::sync::atomic::AtomicU64,
-    frame: u64,
+    mut frame: impl FnMut() -> u64,
     make: impl FnOnce() -> Option<T>,
 ) -> Option<&'a T> {
     use std::sync::atomic::Ordering::Relaxed;
     if let Some(kept) = cell.get() {
         return Some(kept);
     }
-    if failed.load(Relaxed) == frame.saturating_add(1) {
+    let start = frame();
+    if failed.load(Relaxed) >= start.saturating_add(1) {
         return None;
     }
     let Some(made) = make() else {
-        failed.store(frame.saturating_add(1), Relaxed);
+        if let Some(kept) = cell.get() {
+            return Some(kept);
+        }
+        let finished = frame().max(start);
+        failed.fetch_max(finished.saturating_add(1), Relaxed);
         return None;
     };
     Some(cell.get_or_init(|| made))
@@ -5828,7 +5819,7 @@ pub(crate) fn kept_once<'a, T>(
 pub(crate) fn zeros() -> Option<u64> {
     static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
     static FAILED: AtomicU64 = AtomicU64::new(0);
-    kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
+    kept_once(&ZEROS, &FAILED, crate::frame::current, || {
         zeros_of(
             NULL_PAGE,
             crate::hostmem::Pool::Copies,
@@ -5852,7 +5843,7 @@ const HEAP_TABLE_BYTES: u64 = larp_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
 pub(crate) fn heap_table_zeros() -> Option<u64> {
     static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
     static FAILED: AtomicU64 = AtomicU64::new(0);
-    kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
+    kept_once(&ZEROS, &FAILED, crate::frame::current, || {
         zeros_of(
             HEAP_TABLE_BYTES,
             crate::hostmem::Pool::Bind,
@@ -7030,10 +7021,15 @@ mod tests {
         let failed = AtomicU64::new(0);
         let mut makes = 0;
         let mut ask = |frame: u64, value: Option<u32>| {
-            kept_once(&cell, &failed, frame, || {
-                makes += 1;
-                value
-            })
+            kept_once(
+                &cell,
+                &failed,
+                || frame,
+                || {
+                    makes += 1;
+                    value
+                },
+            )
             .copied()
         };
         assert_eq!(ask(5, None), None);
@@ -7042,18 +7038,85 @@ mod tests {
         // The next: made again, and it fails again.
         assert_eq!(ask(6, None), None);
         assert_eq!(ask(6, Some(7)), None);
+        // An older frame read after a newer failure still stays suppressed.
+        assert_eq!(ask(5, Some(7)), None);
         // A later frame: made, kept.
         assert_eq!(ask(8, Some(7)), Some(7));
-        // Kept: a later ask, whatever it would give, in any frame, does not make.
+        // Kept: a later ask, whatever it would give, in any frame, does not make or read frame.
         assert_eq!(ask(8, Some(9)), Some(7));
         assert_eq!(ask(9, None), Some(7));
+        assert_eq!(
+            kept_once(&cell, &failed, || panic!("read the frame on a hit"), || Some(9)),
+            Some(&7)
+        );
         assert_eq!(makes, 3);
         // Frame 0 is a frame like any other.
         let cell = std::sync::OnceLock::new();
         let failed = AtomicU64::new(0);
-        assert_eq!(kept_once(&cell, &failed, 0, || None::<u32>), None);
-        assert_eq!(kept_once(&cell, &failed, 0, || Some(1)), None);
-        assert_eq!(kept_once(&cell, &failed, 1, || Some(1)), Some(&1));
+        assert_eq!(kept_once(&cell, &failed, || 0, || None::<u32>), None);
+        assert_eq!(kept_once(&cell, &failed, || 0, || Some(1)), None);
+        assert_eq!(kept_once(&cell, &failed, || 1, || Some(1)), Some(&1));
+    }
+
+    #[test]
+    fn overlapping_two_frame_failures_preserve_the_newer_frame_marker() {
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        let cell = std::sync::OnceLock::new();
+        let failed = AtomicU64::new(0);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let (cell_ref, failed_ref) = (&cell, &failed);
+        std::thread::scope(|s| {
+            let worker = s.spawn(move || {
+                let res = kept_once(cell_ref, failed_ref, || 5, || {
+                    entered_tx.send(()).expect("signal frame 5 entry");
+                    release_rx.recv_timeout(TIMEOUT).expect("wait for frame 6 failure");
+                    None
+                });
+                assert_eq!(res, None);
+            });
+            entered_rx.recv_timeout(TIMEOUT).expect("frame 5 worker entered make");
+            assert_eq!(kept_once(&cell, &failed, || 6, || None), None);
+            assert_eq!(failed.load(Ordering::Relaxed), 7);
+            release_tx.send(()).expect("release frame 5 worker");
+            worker.join().expect("frame 5 worker completed");
+        });
+
+        assert_eq!(failed.load(Ordering::Relaxed), 7);
+        let mut retried_in_frame_6 = false;
+        assert_eq!(
+            kept_once(&cell, &failed, || 6, || {
+                retried_in_frame_6 = true;
+                Some(11)
+            }),
+            None
+        );
+        assert!(!retried_in_frame_6);
+        assert_eq!(kept_once(&cell, &failed, || 7, || Some(11)), Some(&11));
+    }
+
+    #[test]
+    fn a_failed_make_spanning_a_frame_boundary_suppresses_the_finish_frame() {
+        let cell = std::sync::OnceLock::new();
+        let failed = AtomicU64::new(0);
+        let current_frame = AtomicU64::new(5);
+        let clock = || current_frame.load(Ordering::Relaxed);
+
+        assert_eq!(
+            kept_once(&cell, &failed, clock, || {
+                current_frame.store(6, Ordering::Relaxed);
+                None
+            }),
+            None
+        );
+        assert_eq!(failed.load(Ordering::Relaxed), 7);
+        assert_eq!(
+            kept_once(&cell, &failed, clock, || panic!("retried in finish frame 6")),
+            None
+        );
+        current_frame.store(7, Ordering::Relaxed);
+        assert_eq!(kept_once(&cell, &failed, clock, || Some(23)), Some(&23));
     }
 
     /// A shader clamps the heap index it computes to `SLOT_STRIDES_COUNT - 1`

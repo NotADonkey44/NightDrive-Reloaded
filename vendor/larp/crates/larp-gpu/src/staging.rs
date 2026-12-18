@@ -401,6 +401,17 @@ impl<B: Clone> RingCore<B> {
     fn stats(&self) -> (u64, u64, u64) {
         (self.made_arenas, self.reused_arenas, self.made_own)
     }
+
+    fn current_used_bytes(&self) -> Option<u64> {
+        self.current
+            .and_then(|i| self.arenas[i].as_ref().map(|a| a.used))
+    }
+
+    fn has_reusable_spare(&self, finished: u64) -> bool {
+        self.arenas.iter().enumerate().any(|(i, slot)| {
+            Some(i) != self.current && slot.as_ref().is_some_and(|a| a.reusable(finished))
+        })
+    }
 }
 
 /// Lock-free cumulative upload ring counters (`made_arenas`, `reused_arenas`,
@@ -718,6 +729,16 @@ impl PinnedStaging {
     pub(crate) fn stats(&self) -> (u64, u64, u64) {
         self.core.stats()
     }
+
+    /// Bytes currently consumed in the active arena, if any.
+    pub(crate) fn current_used_bytes(&self) -> Option<u64> {
+        self.core.current_used_bytes()
+    }
+
+    /// Whether another arena slot besides the active one is unpinned and GPU-finished.
+    pub(crate) fn has_reusable_spare(&self, finished: u64) -> bool {
+        self.core.has_reusable_spare(finished)
+    }
 }
 
 /// Upload memory a [`PinnedStaging::cut`] wants made unlocked.
@@ -730,6 +751,11 @@ pub(crate) struct PinnedWant {
 }
 
 impl PinnedWant {
+    /// Whether this request asks for a fixed-size arena rather than a dedicated own buffer.
+    pub(crate) fn is_arena(&self) -> bool {
+        matches!(self.kind, WantKind::Arena(_))
+    }
+
     /// Allocates the requested upload memory without holding any ring lock.
     pub(crate) fn make(self) -> Option<PinnedMade> {
         make_d3d12_upload(
@@ -753,6 +779,23 @@ impl PinnedMade {
     pub(crate) fn test_arena(buffer: ID3D12Resource, data: *mut u8) -> Self {
         Self(MadeKind::Arena(buffer, data))
     }
+}
+
+impl PinnedMade {
+    /// Whether this allocation is a fixed-size arena (rather than an exact-sized own fallback).
+    pub(crate) fn is_arena(&self) -> bool {
+        matches!(self.0, MadeKind::Arena(..))
+    }
+}
+
+/// Allocates a fixed-size host `UPLOAD` arena off-lock for background ahead-of-time
+/// pre-creation (`crate::ahead`), returning `None` on failure without falling back
+/// to an exact-sized own buffer.
+pub(crate) fn make_ahead_pinned_arena(arena_bytes: u64, name: &'static str) -> Option<PinnedMade> {
+    let host = crate::host::host_if_initialized()?;
+    let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, arena_bytes)?;
+    crate::host::name(&buffer, || name.into());
+    Some(PinnedMade(MadeKind::Arena(buffer, data)))
 }
 
 /// Where a card-mapped-capable upload allocation was placed.
@@ -835,11 +878,27 @@ fn allocate_staging<T, R>(
     try_card: impl FnOnce() -> Option<T>,
     try_upload: impl FnOnce() -> Option<T>,
 ) -> Option<(T, Placement)> {
+    struct ReleaseOnDrop<R, F: FnOnce(R)> {
+        state: Option<(R, F)>,
+    }
+
+    impl<R, F: FnOnce(R)> Drop for ReleaseOnDrop<R, F> {
+        fn drop(&mut self) {
+            if let Some((reservation, release)) = self.state.take() {
+                release(reservation);
+            }
+        }
+    }
+
     if let Some(reservation) = reserve_budget() {
+        let mut guard = ReleaseOnDrop {
+            state: Some((reservation, release_budget)),
+        };
         if let Some(buf) = try_card() {
+            guard.state = None;
             Some((buf, Placement::CardMapped))
         } else {
-            release_budget(reservation);
+            drop(guard);
             try_upload().map(|buf| (buf, Placement::UploadFallback))
         }
     } else {
@@ -881,10 +940,20 @@ fn make_d3d12_upload(
     let card_mapped = heap.card_mapped(crate::host::on_wine());
     let alloc = |bytes: u64| -> Option<(ID3D12Resource, *mut u8)> {
         if card_mapped {
+            let slot = std::cell::RefCell::new(None);
             let ((buffer, data), placement) = allocate_staging(
-                || crate::cardmem::reserve_place(bytes),
-                crate::cardmem::release_place,
-                || host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes),
+                || {
+                    let res = crate::cardmem::reserve_committed_card(bytes)?;
+                    *slot.borrow_mut() = Some(res);
+                    Some(())
+                },
+                |()| {
+                    slot.borrow_mut().take();
+                },
+                || {
+                    let res = slot.borrow_mut().take()?;
+                    host.card_mapped_buffer_with_reservation(crate::hostmem::Pool::Upload, bytes, res)
+                },
                 || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
             )?;
             record_placement(&PLACEMENTS, placement);
@@ -1057,6 +1126,21 @@ mod tests {
             !released_over,
             "skipped card-mapped path holds no reservation to release"
         );
+    }
+
+    #[test]
+    fn allocate_staging_releases_reservation_on_try_card_panic_unwind() {
+        let mut released = None;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = allocate_staging(
+                || Some(55u32),
+                |token| released = Some(token),
+                || -> Option<&str> { panic!("simulated panic in card allocation") },
+                || Some("upload"),
+            );
+        }));
+        assert!(result.is_err());
+        assert_eq!(released, Some(55));
     }
 
     #[test]
