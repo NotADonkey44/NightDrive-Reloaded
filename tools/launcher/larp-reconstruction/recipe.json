@@ -9,6 +9,10 @@
     {
       "patch": "11-pr5631-84fcbcaa.patch.txt",
       "tree": "1674a5276c46638f663e69460b04d9834defa9e6"
+    },
+    {
+      "patch": "12-mip-ahead-budget.patch.txt",
+      "tree": "e8b7602f84af9c0798056db6e0fc89bef18109d4"
     }
   ]
 }

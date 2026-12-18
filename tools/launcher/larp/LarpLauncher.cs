@@ -83,6 +83,7 @@ internal sealed class LarpLauncher {
     const string ListOnlySwitch="LARP_PREWARM_LIST_ONLY";
     const string EarlyPlaySwitch="LARP_NIGHTDRIVE_EARLY_PLAY_QUEUE";
     const string AsyncResidencySwitch="LARP_NIGHTDRIVE_ASYNC_TEXTURE_RESIDENCY";
+    const string MipAheadBudgetSwitch="LARP_NIGHTDRIVE_MIPS_AHEAD_MIB";
     string cacheFolder="",appliedCacheFolder="";
     TextBox cacheShown;
     TextBlock cacheUsage;
@@ -395,6 +396,7 @@ internal sealed class LarpLauncher {
         add("LARP_BYTE_VIEWS","Buffer views",new[]{"Runtime default|","Use element offsets|0"});
         add("LARP_TEXTURE_AT_CACHE","Cache texture address lookups",new[]{"Runtime default|","On|1","Off|0"});
         add("LARP_NIGHTDRIVE_MIPS_READ_POOL","Reuse streamed texture read buffers",new[]{"Runtime default|","On|1","Off|0"});
+        add(MipAheadBudgetSwitch,"Mip-worker byte budget",new[]{"Runtime default (64 MiB)|","32 MiB|32","128 MiB|128","256 MiB|256","512 MiB|512"});
         add(AsyncResidencySwitch,"Async texture residency (experimental)",new[]{"Off|0","On|1"});
         add("LARP_NIGHTDRIVE_MIPS_KEEP_REUSED","Prefer keeping frequently reloaded textures",new[]{"Runtime default|","On|1","Off|0"});
         add("LARP_SKIP_BINK","Startup videos",new[]{"Play|0","Skip|1"});
@@ -861,7 +863,7 @@ internal sealed class LarpLauncher {
             Func<string,string> hash=path=>{using(var file=File.OpenRead(path))return Convert.ToBase64String(sha.ComputeHash(file));};
             return new XElement("prepared",new XAttribute("version",1),new XAttribute("runtime",Path.GetFileName(Path.GetDirectoryName(plan.FileName))),
                 new XElement("arguments",plan.Arguments),new XElement("catalog",hash(list)),new XElement("inputs",hash(Path.Combine(Path.GetDirectoryName(list),Catalog[1]))),
-                plan.EnvironmentVariables.Keys.Cast<string>().Where(k=>k.StartsWith("LARP_")&&k!="LARP_PRELOAD"&&k!="LARP_NIGHTDRIVE_PIPELINE_LIST"&&k!="LARP_NIGHTDRIVE_BACKGROUND_PREP"&&k!=EarlyPlaySwitch&&k!=AsyncResidencySwitch)
+                plan.EnvironmentVariables.Keys.Cast<string>().Where(k=>k.StartsWith("LARP_")&&k!="LARP_PRELOAD"&&k!="LARP_NIGHTDRIVE_PIPELINE_LIST"&&k!="LARP_NIGHTDRIVE_BACKGROUND_PREP"&&k!=EarlyPlaySwitch&&k!=AsyncResidencySwitch&&k!=MipAheadBudgetSwitch)
                     .OrderBy(k=>k,StringComparer.Ordinal).Select(k=>new XElement("setting",new XAttribute("key",k),Env.Of(plan, k))));
         }
     }
@@ -1318,9 +1320,14 @@ internal sealed class LarpLauncher {
             if(earlyPlay.Arguments!=defaultPlay.Arguments||earlyPlay.WorkingDirectory!=defaultPlay.WorkingDirectory||
                earlyPlay.EnvironmentVariables.Keys.Cast<string>().Union(defaultPlay.EnvironmentVariables.Keys.Cast<string>())
                    .Any(k=>k!=EarlyPlaySwitch&&Env.Of(earlyPlay,k)!=Env.Of(defaultPlay,k)))throw new Exception("Early Play queue changed unrelated launch inputs");
+            if(Env.Of(Plan(false),MipAheadBudgetSwitch)!=null)throw new Exception("Mip-worker budget did not default to the runtime value");
+            Set(MipAheadBudgetSwitch,"128");
+            if(Env.Of(Plan(false),MipAheadBudgetSwitch)!="128"||Env.Of(Plan(true),MipAheadBudgetSwitch)!="128"||Env.Of(Plan(false),pipelineList)!=testAll)
+                throw new Exception("Mip-worker budget did not reach the runtime or invalidated the prepared catalog");
             File.AppendAllText(testAll,"changed");
             if(Env.Of(Plan(false), pipelineList)!=null)throw new Exception("Changed catalog accepted an old preparation record");
             var saved=new XElement("larp-profile",Settings());Defaults(false);ApplySettings(saved);
+            if(Get(MipAheadBudgetSwitch)!="128")throw new Exception("Mip-worker budget did not round trip");
             if(Get(PlayPipelineQueue)!="early"||Env.Of(Plan(false),EarlyPlaySwitch)!="1"||Get("pipeline-scope")!="all"||Get("LARP_DISPLAY_MODE")!="borderless"||Get("LARP_FRAME_RATE")!="1000"||Get("LARP_PERF_OVERLAY")!="off"||Get("LARP_NIGHTDRIVE_DISABLE_DXR")!="1")throw new Exception("Custom profile did not round trip");
             ApplyLegacy(XElement.Parse("<profile><console>series-s</console><res>1080p to 1440p</res><dlss>balanced</dlss><fullscreen>false</fullscreen><fg>2x</fg><prompts>gamepad</prompts></profile>"));
             if(Get("console")!="series-s"||Get("LARP_DISPLAY_MODE")!="windowed"||Get("LARP_RESOLUTION")!="1440p"||Get("LARP_UPSCALER_SCALE")!="balanced"||Get("LARP_FRAME_GENERATION")!="2x"||Get("LARP_PROMPTS")!="xbox")throw new Exception("Legacy settings were not imported");

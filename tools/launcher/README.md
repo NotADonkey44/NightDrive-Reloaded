@@ -24,6 +24,8 @@ Open **F10 → Controls** in the title to edit bindings or select a control layo
 
 **Settings → Expert settings** lets you search for advanced controls by name or runtime key. Supported choices apply to both Play and graphics preparation. The launcher manages paths, dependency selection, and preparation commands separately.
 
+**Mip-worker byte budget** sets how much estimated texture data the mip workers can prepare ahead. The default is **64 MiB** and at most **256 textures** can be queued or in progress regardless of the byte setting. Work that does not fit uses normal streaming. This is not a total VRAM limit. Changing the budget takes effect on the next launch and does not require preparing pipelines again on the same runtime.
+
 ## Profiles and display
 
 - **Quality** selects Series X, 1440p output, DittoSR Quality, a 120 FPS target, borderless fullscreen, and HDR. It uses **Slow and known pipelines** and a 384 MB storage staging buffer, with automatic decompression threads. The three Expert texture streaming and residency options are enabled in this preset; async residency is experimental and can be switched off in Expert settings.
