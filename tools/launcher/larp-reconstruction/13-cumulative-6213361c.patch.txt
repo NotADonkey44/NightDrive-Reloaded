@@ -414,40 +414,6 @@ index 0dd3c13..4a907aa 100644
  /// Read the switch `name` from the environment: off when unset or an off
  /// word, on for an on word, and on with a warning for any other value. Each
  /// call reads the variable again and warns again, so a caller that needs a
-diff --git a/crates/larp-formats/src/bcpack-tables.bin b/crates/larp-formats/src/bcpack-tables.bin
-index 1e548501764588b06e2ed47aa7fed263cd797f3b..d830bc67374b24c7b69f5062ead780f2bb72f189 100644
-GIT binary patch
-delta 702
-zcmX|-TS${}7{>R0-?#Hva|btfa5|Sq+?<drajt0|$_mNMvbrgxEK9GlASyAen@&C#
-zWne~KL`9{%lovsm2ohmLH&GIuyvYs=5)_2$`=<56^TPjq-ouaowU5%x57O{S;#0Ip
-zI4*j5K(vtUj`6K7s8*$7($;3}v$XOPsfaMEE`VK=&oPZeT%}ErJ!zUX`VCFm88Jvc
-z6{#-TtX3Y-MTnp4vkBh~bNtCTPr{fMk;P!YxeoQ_8k{%B`Gt9t1h377RkjIdhDj7v
-z^j|6!S^O)^9$4-7$b)fvuAINxdmL_)$!Qdokl{p;lo1tr9SPZ=bhN;qUTxK+EX7_9
-zFS^qUU6R%)kzD*&7X(q%TQoX6PH#q<vjy$W5vwGxlR=iGw0aPB^<c!+g+N9THfK!0
-z=HB7Zh{|*dLT;964R*a2z3vuFyPFX9^vXC7J;nI!xsQJDHhl3Gz~<Y@oxW1Sjm!jQ
-zGOwmd3Zg=jlKj9We+XlKJ8ALSpNBtwH{4kV(U(<)XIT%Hk1pSpA<5)2XmKI?4cY?*
-zjx@F2pa7+y<h1lNw*zMo$vK3foH*X+Tt;{B9XGH1rNjErW?Ts+aW)*_yWy~a>Bt<v
-zEbR~xD@&p{+Jv5H1E!++<l%+rC}DWbHy$j1MA%yKgS@DT<q1M1x?+uZ8au+PE1krR
-z@e0DZwS!!gI4xkfI?319l@q3GwvZbowLw8&iS4yRSf~xMuP#o!yZ)8{bweRa8h&#2
-v#tjzk*wv=Nt33xew%2Rq*2DXV$2&>S6GwF#o;p!-jDOEZL!)K6wBPU-M@_ys
-
-delta 957
-zcmX|9X-HI27=3r%;+y3gM`s^LCv~h$98)m2#x<432+1WXiVC8gia;tbv-L+1<*kgM
-zg!&N~W${3Xei$OvUm*fpXhEXIr6{m4qH|x-g?m2EJLi1w-tWEZZ<MQVmAhSxk<rEG
-zQ1~G^402I+F)#JopX*UoGS_4GmeiB3wPf5^@`P_f%>|OS5bk145gp2sYM75^9G~nF
-zTT9Y}9A)Velg_$RQ^`1^7YfU;HB*G&*uH~2wa+q{9wu>?9OYlB5kjf69@y!uQfZ`c
-z#0e$em~w`d5NWDil_g2WmL$fQ0BfqQ5zlmw1}W%(!v1flu1K;ojrcG3ZJAK}J@d^v
-z=IQoR$l>tYWwFpqmYE1j#J75DOwUd4YDPW2IxlIaE<FDhg^9QM7U7Uxz5uY-*9M&Q
-zA;9bW_q?QtL*m-zmJt*$*8<(pPX+b@X9Ib_tl%i{eQ*u1D&z&WhD48Bp%&op&@nT2
-zG%X)&AnguteYhQHgvHojhSy<!CFw<CnA<aIfc+Vl-K3ZU64w$N1c!~p0u;1iV&)Rp
-zuvjdzE1i;vUy3Y1bT|?Mjz@L^m(8mMo}4$}Ck;lJMZ&xia|CS2Br?b0$j-|3Q;KS}
-znWFiwzw^f!H)WlI<3rYNU|V(-@O*YJFfaNFr`B`6=^%6YD}l>nGcs9b`MFXbZ!WMw
-zURzLL(eOF#J{#W`^YCkhFYvUpXqOE8$Kn}{EOAffJ3h9_&A%+E5N%7EfE^_Z#mJ1l
-zk|8ma_OeODYRd-&`B5>g<HPAG`jHd7rqt6DcPeD5B<_kgL*5wgfcIJ453ey*xl}}Q
-ztFM4Osy=Q3Nz~1Nlr1Y4%KrLQDuu}N8He`s*Y$RVtY|e^-v{w@Lln+|hAPo&y77ic
-zUr31GWjOIgC`}0$%FlIMG(6j|c?Zao&0#yr#O|#k)U=0LQC1w#;V@bcFFvS}^jmWD
-U4(G6#F*vKn7!5thVcTqf02<fV0ssI2
-
 diff --git a/crates/larp-formats/src/bcpack.rs b/crates/larp-formats/src/bcpack.rs
 index 941ab0f..5c0d15e 100644
 --- a/crates/larp-formats/src/bcpack.rs
@@ -9355,6 +9321,9 @@ index 378526e..7b3096d 100644
          return false;
      };
      let written = list.uses(source, &from_copy, COPY_SOURCE);
+diff --git a/crates/larp-gpu/tests/check-d3d12ma-gnu.sh b/crates/larp-gpu/tests/check-d3d12ma-gnu.sh
+old mode 100755
+new mode 100644
 diff --git a/crates/larp-gpu/tests/pipeline_sources.rs b/crates/larp-gpu/tests/pipeline_sources.rs
 index 1afa3fa..6e9d98a 100644
 --- a/crates/larp-gpu/tests/pipeline_sources.rs
@@ -10730,3 +10699,36 @@ index 876eb30..12e4a23 100644
    - **AMD RDNA 4 (RX 9060 / 9070) on RADV, device removed after a few minutes of play with ray tracing on (`#1761`):** `journalctl -k` shows an `amdgpu` GPUVM read fault from the `TCP` client (often at address `0x0`) and/or `ring gfx_0.0.0 timeout`, then larp reports `0x887A0005`. On Mesa 26.2.x, export `RADV_DEBUG=bvh4` before starting `linux/run.sh`: RADV then builds ray-tracing acceleration structures in the RDNA 3 BVH4 layout instead of the RDNA 4 BVH8 one. On five RX 9070 XT systems this ran from 15 minutes to almost 2 hours per session without a fault (over 3 hours in total on one of them), against a fault within 3 to 30 minutes without it, at about the same frame rate. Mesa 26.3 has RDNA 4 BVH fixes that 26.2.x lacks: on one RX 9070 XT, Mesa 26.3.1 ran an hour without a fault and without the variable. Treat `bvh4` as a per-system workaround, not a default.
    - `Unable to read VR Path Registry ... openvrpaths.vrpath` (`#472`) is harmless on non-VR setups — do not install SteamVR; inspect earlier `play.log` lines for the actual error.
  - **AMD Radeon `0x887A0006` / `0x887A0005` (`-2005270523`) at World Entry:**
+diff --git a/linux/build.sh b/linux/build.sh
+old mode 100755
+new mode 100644
+diff --git a/linux/run.sh b/linux/run.sh
+old mode 100755
+new mode 100644
+diff --git a/linux/setup.sh b/linux/setup.sh
+old mode 100755
+new mode 100644
+diff --git a/linux/tests/frame-generator.sh b/linux/tests/frame-generator.sh
+old mode 100755
+new mode 100644
+diff --git a/linux/tests/inhibit-idle.sh b/linux/tests/inhibit-idle.sh
+old mode 100755
+new mode 100644
+diff --git a/linux/tests/proton-selection.sh b/linux/tests/proton-selection.sh
+old mode 100755
+new mode 100644
+diff --git a/linux/tests/protonpath-config-priority.sh b/linux/tests/protonpath-config-priority.sh
+old mode 100755
+new mode 100644
+diff --git a/linux/tests/reexec-in-nix.sh b/linux/tests/reexec-in-nix.sh
+old mode 100755
+new mode 100644
+diff --git a/linux/tests/rt-helper-compiler.sh b/linux/tests/rt-helper-compiler.sh
+old mode 100755
+new mode 100644
+diff --git a/linux/tests/setup-d3dcompiler.sh b/linux/tests/setup-d3dcompiler.sh
+old mode 100755
+new mode 100644
+diff --git a/linux/tests/zip-logs.sh b/linux/tests/zip-logs.sh
+old mode 100755
+new mode 100644
