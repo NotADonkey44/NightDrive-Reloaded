@@ -13,6 +13,10 @@
 //! On Windows, synthetic console programs are translated and run on the
 //! host GPU and on WARP, their results compared bit for bit.
 
+// The test program's Agility SDK exports: here, not in lib.rs, which
+// feeds the translator's cache key (`crate::sources`).
+larp_core::agility_for_tests!();
+
 /// `(Q, r)`: `Q = floor(a * 2^32 / d)` as the translation computes it in
 /// 32 bits, `d = 2^w - 1`, and the remainder of `a * (2^32 mod d)` by `d`.
 fn quotient(a: u32, w: u32) -> (u32, u32) {
@@ -119,6 +123,15 @@ pub(super) fn run_on_capable_backends<H>(
         eprintln!("no SM 6.6 device; skipped");
     }
     Ok(())
+}
+
+/// The list word the host writes in the user data for entry `entry` of a view table
+/// ([`super::USER_TABLE_WORD`], `LARP_USER_TABLE_WORDS`): the word `t<SLOT_TABLES>` holds for
+/// that entry (`lists`, from the buffer's first dword, zero past its end) where the table's
+/// user data are `table` (bytes). A harness fills list words from the list it binds, so a
+/// translation with them reads the views the same translation without them reads.
+pub(super) fn list_word(lists: &[u32], table: u32, entry: u32) -> u32 {
+    lists.get(((table + 32 * entry) >> 5) as usize).copied().unwrap_or(0)
 }
 
 /// An unsupported backend is skipped, a capable backend runs its assertions,
@@ -971,6 +984,8 @@ pub(super) mod gpu {
                         (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
                         (RootType::Other(crate::emit::USER_MEMORY_BASE), 0) => 0,
                         (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                        // (`t<SLOT_TABLES>` is zeros here, and so is every list word)
+                        (RootType::Other(crate::emit::USER_TABLE_WORD), _) => 0,
                         other => return Err(format!("unexpected user data {other:?}")),
                     };
                 }
@@ -1257,6 +1272,14 @@ pub(super) mod gpu {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// [`d16_data_of_integer_views_picked_from_the_heap_keeps_its_bits`] with the dense layout
+    /// and list words in the user data, whatever the environment says: the root constants, the
+    /// table's list word and the view heap's base at the places the dense layout gives them.
+    #[test]
+    fn d16_data_of_integer_views_picked_from_the_heap_keeps_its_bits_in_the_dense_layout() {
+        lower::with_user_data_layout(true, true, d16_data_of_integer_views_picked_from_the_heap_keeps_its_bits);
     }
 
     /// In a program `by_hash::ROUNDED_POINT_SAMPLES` names (the test stands in for one with
@@ -1868,6 +1891,169 @@ pub(super) mod gpu {
             }
         }
 
+        /// The console's median of three floats outside MODE.IEEE, as the operand it gives (its
+        /// index): the median, or with a NaN among them the least of the others (none for three
+        /// NaNs). Zeros order -0 below +0.
+        fn console_median(values: [f32; 3]) -> Option<usize> {
+            let mut numbers: Vec<usize> = (0..3).filter(|&k| !values[k].is_nan()).collect();
+            numbers.sort_by(|&x, &y| values[x].total_cmp(&values[y]));
+            match numbers.len() {
+                0 => None,
+                3 => Some(numbers[1]),
+                _ => Some(numbers[0]),
+            }
+        }
+
+        /// Whether `got` is `want` but for what a host's `FMin` and `FMax` leave open: the payload
+        /// of a NaN, and where `loose` (two operands are zeros of either sign, or one is a
+        /// denormal the host may flush), which zero-like value (`zeroish`) a tie gives.
+        fn same_median(got: u32, want: u32, loose: bool, zeroish: impl Fn(u32) -> bool, nan: impl Fn(u32) -> bool) -> bool {
+            got == want || (nan(got) && nan(want)) || (loose && zeroish(got) && zeroish(want))
+        }
+
+        /// `LARP_FAST_MED3`'s form of `v_med3_f32`, on the hardware and WARP, for every triple
+        /// of [`EDGE_F32`]: what the console gives, NaN in any place included (the median of a
+        /// clamp whose bound is a NaN is the other bound's side, the least: `med3(1, 2, NaN)`
+        /// is 1 and `med3(NaN, 1, 0)` is 0), and what the default form gives. Only a tie of
+        /// two zeros, or a denormal the host flushes, can give another zero-like value.
+        #[test]
+        fn fast_med3_gives_the_console_median_with_a_nan_anywhere() {
+            let body = vop3_med3(0, vgpr(1), vgpr(2), vgpr(3));
+            let build = |fast| with_float_bits(0, || crate::emit::lower::with_fast_med3(fast, || build_valu_cs(&body)));
+            let (default, fast) = (build(false), build(true));
+            assert_eq!(default.dxil, with_float_bits(0, || build_valu_cs(&body)).dxil, "the switch is off by default");
+            assert_ne!(default.dxil, fast.dxil, "the switch reaches v_med3_f32");
+            validate_dxil(&fast.dxil, "fast v_med3_f32");
+            let mut cases = Vec::new();
+            for &a in &EDGE_F32 {
+                for &b in &EDGE_F32 {
+                    for &c in &EDGE_F32 {
+                        cases.push([a, b, c, 0]);
+                    }
+                }
+            }
+            let (one, two, nan) = (1.0f32.to_bits(), 2.0f32.to_bits(), 0x7FC0_0000);
+            cases.extend([[one, two, nan, 0], [nan, one, 0, 0]]);
+            let zeroish = |w: u32| w & 0x7F80_0000 == 0;
+            let nan_bits = |w: u32| w & 0x7FFF_FFFF > 0x7F80_0000;
+            let console = |[a, b, c, _]: [u32; 4]| {
+                let words = [a, b, c];
+                let loose = words.iter().filter(|&&w| zeroish(w)).count() >= 2
+                    || words.iter().any(|&w| zeroish(w) && w & 0x7FFF_FFFF != 0);
+                let want = console_median(words.map(f32::from_bits)).map_or(nan, |k| words[k]);
+                (words, want, loose)
+            };
+            // The default form is the reference the model is checked against.
+            let mut defaults = Vec::new();
+            run_cases(&default, &cases, |backend, case, got| {
+                let (words, want, loose) = console(case);
+                assert!(
+                    same_median(got, want, loose, zeroish, nan_bits),
+                    "{backend} default med3{words:08x?}: got {got:#010x}, the console gives {want:#010x}"
+                );
+                defaults.push((backend.to_owned(), case, got));
+            });
+            let mut at = 0;
+            run_cases(&fast, &cases, |backend, case, got| {
+                let (words, want, loose) = console(case);
+                assert!(
+                    same_median(got, want, loose, zeroish, nan_bits),
+                    "{backend} fast med3{words:08x?}: got {got:#010x}, the console gives {want:#010x}"
+                );
+                let (ref label, at_case, base) = defaults[at];
+                assert_eq!((label.as_str(), at_case), (backend, case));
+                assert!(
+                    same_median(got, base, loose, zeroish, nan_bits),
+                    "{backend} med3{words:08x?}: fast {got:#010x}, default {base:#010x}"
+                );
+                at += 1;
+            });
+            assert_eq!(at, defaults.len());
+        }
+
+        /// `v_med3_f16` takes `LARP_FAST_MED3`'s form too (in f32, as without it): the console's
+        /// median for every triple of halves, a NaN in any place included, on the hardware and WARP.
+        #[test]
+        fn fast_med3_gives_the_console_median_of_halves() {
+            let body = [(0x35 << 26) | (0x357 << 16), (vgpr(3) as u32) << 18 | (vgpr(2) as u32) << 9 | vgpr(1) as u32];
+            let build = |fast| with_float_bits(0, || crate::emit::lower::with_fast_med3(fast, || build_valu_cs(&body)));
+            let fast = build(true);
+            assert_ne!(build(false).dxil, fast.dxil, "the switch reaches v_med3_f16");
+            validate_dxil(&fast.dxil, "fast v_med3_f16");
+            const HALVES: [u32; 13] = [
+                0x0000, 0x8000, 0x3C00, 0xBC00, 0x3800, 0x4000, 0x0001, 0x8001, 0x7BFF, 0x7C00, 0xFC00, 0x7E00, 0xFE01,
+            ];
+            let value = |h: u32| {
+                let (e, m) = (h >> 10 & 0x1F, h & 0x3FF);
+                let x = match e {
+                    0 => m as f32 * 2f32.powi(-24),
+                    31 if m == 0 => f32::INFINITY,
+                    31 => f32::NAN,
+                    _ => (1024 + m) as f32 * 2f32.powi(e as i32 - 25),
+                };
+                if h & 0x8000 != 0 { -x } else { x }
+            };
+            let mut cases = Vec::new();
+            for &a in &HALVES {
+                for &b in &HALVES {
+                    for &c in &HALVES {
+                        cases.push([a, b, c, 0]);
+                    }
+                }
+            }
+            // Halves are widened to f32 normals, so only zeros tie.
+            let zero = |h: u32| h & 0x7FFF == 0;
+            let nan = |h: u32| h & 0x7FFF > 0x7C00;
+            run_cases(&fast, &cases, |backend, [a, b, c, _], got| {
+                let words = [a, b, c];
+                let want = console_median(words.map(value)).map_or(0x7E00, |k| words[k]);
+                let got = got & 0xFFFF;
+                let loose = words.iter().filter(|&&h| zero(h)).count() >= 2;
+                assert!(
+                    same_median(got, want, loose, zero, nan),
+                    "{backend} fast v_med3_f16({a:#06x}, {b:#06x}, {c:#06x}): got {got:#06x}, the console gives {want:#06x}"
+                );
+            });
+        }
+
+        /// With MODE.IEEE known only at run time, `LARP_FAST_MED3` takes the branch that runs
+        /// with it clear, which gives the console's NaN rule, and leaves the IEEE branch as it is.
+        #[test]
+        fn fast_med3_takes_the_runtime_mode_branch_with_ieee_clear() {
+            let one = 1.0f32.to_bits();
+            let neg_one = (-1.0f32).to_bits();
+            let snan = 0x7F81_2345;
+            let neg_snan = 0xFF82_3456;
+            let samples = [
+                ([snan, neg_one, one, 0], neg_one),
+                ([snan, neg_one, one, 1], one),
+                ([neg_one, one, neg_snan, 0], neg_one),
+                ([neg_one, one, neg_snan, 1], 0xFFC2_3456),
+                ([one, 0x7FC0_0000, neg_one, 2], neg_one),
+                ([neg_one, 0.5f32.to_bits(), one, 0], 0.5f32.to_bits()),
+            ];
+            let inputs = samples.map(|(input, _)| input);
+            let [med3, sources] = vop3_med3(0, vgpr(1), vgpr(2), vgpr(3));
+            // s_setreg_b32 hwreg(HW_REG_MODE, 9, 1), s3; s_nop 7; v_med3_f32.
+            let body = [0xB983_0241, 0xBF80_0007, med3, sources];
+            for (guest_wave, wave64) in [(32, false), (64, true)] {
+                let build = |fast| {
+                    with_float_bits(0, || {
+                        crate::emit::lower::with_fast_med3(fast, || build_cs_with(&body, false, [1, 1, 1], wave64, true))
+                    })
+                };
+                let fast = build(true);
+                assert_ne!(build(false).dxil, fast.dxil, "the switch reaches the branch with MODE.IEEE clear");
+                run_cases(&fast, &inputs, |backend, input, actual| {
+                    let &(_, expected) = samples.iter().find(|(bits, _)| *bits == input).unwrap();
+                    assert_eq!(
+                        actual, expected,
+                        "{backend} guest wave{guest_wave} fast MED3 inputs {input:08x?}: got {actual:08x}, expected {expected:08x}",
+                    );
+                });
+            }
+        }
+
         #[test]
         fn all_bitmask_combinations_match_baseline_on_combined_shader() {
             // Exercises v_max_f32, v_min_f32, v_mul_legacy_f32, and med3(x, -1.0, 1.0) together.
@@ -2054,6 +2240,9 @@ pub(super) mod gpu {
 
     #[test]
     fn execz_scalar_and_group_barrier_readback() {
+        if larp_core::agility::tests_lack_shader_model_6_6() {
+            return;
+        }
         let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for width in [32, 64] {
             let hosts = wave_hosts(width);
@@ -4052,6 +4241,9 @@ pub(super) mod gpu {
     /// Runs on both hardware D3D12 and WARP, checking exact expected View A / View B contents.
     #[test]
     fn uniform_join_matches_widened_fallback_bit_for_bit_on_gpu_and_warp() {
+        if larp_core::agility::tests_lack_shader_model_6_6() {
+            return;
+        }
         let gbv = std::env::var_os("LARP_TEST_GBV").is_some();
         let body = [
             // Copy initial View A descriptor s[8:11] -> s[12:15] (by loading View A into s[12:15])
@@ -4782,11 +4974,12 @@ pub(super) mod gpu {
                 device.CreateUnorderedAccessView(&target, None, Some(&uav), at);
             }
             // the table's list: the descriptor at table byte b is the view at the slot in dword b / 32
+            const LIST: [u32; 2] = [0, 1];
             let lists = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
             let mut p = std::ptr::null_mut();
             lists.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
-            p.cast::<u32>().add(1).write(1);
+            std::ptr::copy_nonoverlapping(LIST.as_ptr(), p.cast::<u32>(), LIST.len());
             lists.Unmap(0, None);
             list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
             list.SetComputeRootSignature(&root);
@@ -4821,6 +5014,7 @@ pub(super) mod gpu {
                 ud[u.index as usize] = match (u.root, u.slot) {
                     (RootType::Constants, 0) | (RootType::Table, 1) => 0,
                     (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                    (RootType::Other(crate::emit::USER_TABLE_WORD), 1) => super::list_word(&LIST, 0, u.dword),
                     other => return Err(format!("unexpected user data {other:?}")),
                 };
             }
@@ -4886,6 +5080,18 @@ pub(super) mod gpu {
             0x80 << 24 | (8 >> 2) << 16 | 2 << 8 | 1,
         ];
         let shader = build_two_view_cs(&body);
+        // With list words in the user data (`LARP_USER_TABLE_WORDS`) the region's load, at a
+        // fixed entry (1, byte 32), takes its view's word from there: the harness writes it from
+        // the list, and the lanes must find the same view through it.
+        if lower::user_table_words() {
+            let words: Vec<_> = shader
+                .user_data
+                .iter()
+                .filter(|u| u.root == RootType::Other(crate::emit::USER_TABLE_WORD))
+                .map(|u| (u.slot, u.dword))
+                .collect();
+            assert!(words.contains(&(1, 1)), "the region's load takes a list word: {:?}", shader.user_data);
+        }
         let mut wrong = Vec::new();
         let mut ran = Vec::new();
         let mut skipped = Vec::new();
@@ -4946,6 +5152,14 @@ pub(super) mod gpu {
             assert!(ran.contains(&"hardware"), "LARP_TEST_GBV: the hardware backend did not run ({})", skipped.join("; "));
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// [`lanes_that_skipped_a_region_store_through_the_descriptor_it_loaded`] with the dense
+    /// layout and list words in the user data, whatever the environment says: a list word that
+    /// is not zero (the second view's slot) read from the root constants on the GPU.
+    #[test]
+    fn lanes_that_skipped_a_region_store_through_the_list_word_it_loaded() {
+        lower::with_user_data_layout(true, true, lanes_that_skipped_a_region_store_through_the_descriptor_it_loaded);
     }
 
     /// MUBUF `buffer_atomic_add` (0x32) or `buffer_atomic_cmpswap` (0x31)
@@ -5171,7 +5385,7 @@ pub(super) mod gpu {
 
     /// Reference CPU model of the console's f32 -> f16 conversion (RTZ or RTNE),
     /// as `Lower::f16_bits` emits it.
-    fn ref_f16_bits(x: u32, rtz: bool) -> u32 {
+    pub(in crate::emit) fn ref_f16_bits(x: u32, rtz: bool) -> u32 {
         let sign = (x >> 16) & 0x8000;
         let a = x & 0x7FFF_FFFF;
         let infinity = 0x7F80_0000u32;
@@ -5269,6 +5483,63 @@ pub(super) mod gpu {
             }
         });
         assert!(mismatches.is_empty(), "f16 mismatches:\n{}", mismatches.join("\n"));
+    }
+
+    /// `LARP_HOST_F32TOF16` reaches the narrowings toward zero only, and keeps constants on the
+    /// integer code; off, the DXIL is the default's.
+    #[test]
+    fn host_f32tof16_converts_toward_zero_only_and_never_a_constant() {
+        let built = |on: bool, body: &[u32]| super::super::shader::recording(|| lower::with_host_f32tof16(on, || build_valu_cs(body)));
+        let conversions = |ops: &[String]| ops.iter().filter(|o| *o == "legacyF32ToF16").count();
+        // `v_cvt_pkrtz_f16_f32 v0, v1, v2`; the same with the inline constant 0.5 as src0;
+        // `v_cvt_f16_f32 v0, v1`, to nearest even.
+        let pk = [host_float_tests::vop2(0x2F, 0, 2, vgpr(1))];
+        let half_constant = [host_float_tests::vop2(0x2F, 0, 2, 240)];
+        let nearest = [vop1(0x00A, 0, vgpr(1))];
+        let (on, on_ops) = built(true, &pk);
+        validate_dxil(&on.dxil, "v_cvt_pkrtz_f16_f32 by legacyF32ToF16");
+        assert_eq!(conversions(&on_ops), 2);
+        let (off, off_ops) = built(false, &pk);
+        assert_eq!(conversions(&off_ops), 0);
+        assert_eq!(off.dxil, build_valu_cs(&pk).dxil, "the switch is off by default");
+        assert_ne!(off.dxil, on.dxil);
+        assert_eq!(conversions(&built(true, &half_constant).1), 1, "a constant stays on the integer code");
+        let (rne, rne_ops) = built(true, &nearest);
+        assert_eq!(conversions(&rne_ops), 0, "to nearest even never uses the host's conversion");
+        assert_eq!(rne.dxil, build_valu_cs(&nearest).dxil);
+    }
+
+    /// With the host's conversion, `v_cvt_pkrtz_f16_f32` still gives the console's bits, on each
+    /// backend whose conversion passes the check at start (`fp16_probe::check_f32tof16`): past
+    /// the largest half the largest half (the high bits of 16-bit HDR colour), denormal halves,
+    /// signed zeros, and NaN payloads, each half on its own.
+    #[test]
+    fn host_f32tof16_packs_the_console_bits_where_the_device_passes_the_check() {
+        let edge: &[u32] = &[
+            0x0000_0000, 0x8000_0000, 0x0000_0001, 0x8000_0001, 0x3300_0000, 0x3380_0000, 0x33C0_0000, 0x387F_FFFF,
+            0x3880_0000, 0x3F7F_FFFF, 0x3F80_0000, 0xBF80_3000, 0x3EAA_AAAB, 0x477F_E000, 0x477F_EF00, 0x477F_F000,
+            0x4780_0000, 0xC780_0000, 0x5015_02F9, 0xD015_02F9, 0x7F7F_FFFF, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000,
+            0xFFC0_0001, 0x7F80_0001, 0x7FBF_E000,
+        ];
+        // Each value against another, so a high half spoiled by the low one shows.
+        let cases: Vec<[u32; 4]> = edge.iter().zip(edge.iter().rev()).map(|(&x, &y)| [x, y, 0, 0]).collect();
+        let shader = lower::with_host_f32tof16(true, || build_valu_cs(&[host_float_tests::vop2(0x2F, 0, 2, vgpr(1))]));
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run_on_capable_backends(device, |label, host| {
+            if let Err(why) = super::super::fp16_probe::check_f32tof16(&host.device, None) {
+                eprintln!("{label}: its f32tof16 fails the check ({why}); the conversion is not used there");
+                return Ok(());
+            }
+            let got = run(host, &shader, &cases, None)?;
+            for (&[x, y, ..], got) in cases.iter().zip(got) {
+                let want = ref_f16_bits(x, true) | ref_f16_bits(y, true) << 16;
+                if got != want {
+                    return Err(format!("pkrtz({x:#010x}, {y:#010x}): got {got:#010x}, want {want:#010x}"));
+                }
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
     }
 
     #[test]
@@ -5413,25 +5684,6 @@ pub(super) mod gpu {
         let st = structure::structure(&p).expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
         let stage_io = io::raise(&p, &native).expect("io");
-        let (lowered, ops) = super::super::shader::recording(|| {
-            lower::lower(&lower::Parts {
-                native: &native,
-                p: &p,
-                st: &st,
-                io: &stage_io,
-                res: &res,
-                inputs: Vec::new(),
-                outputs: Vec::new(),
-                prims: Vec::new(),
-                mesh_stride: 0,
-            })
-            .expect("lower")
-        });
-        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-            let mut copy = lowered.dxil.clone();
-            v.validate(&mut copy)
-                .expect("vectorized s_buffer_load + rawBufferLoad.i32 must pass DXIL validator");
-        }
         // Pre-opt rawBufferLoad.i32 calls (straight-line cached handle + shift):
         // - SRV handle (1 t252) + SRV shift (1 t252 word + 1 t253 dword), both reused by dwordx8
         // - dwordx4: 1x mask=15 (was 4x mask=1)
@@ -5439,18 +5691,63 @@ pub(super) mod gpu {
         // - UAV shift (1 t252 word + 1 t253 dword) + UAV handle (1 t252)
         // Total = 9 pre-opt rawBufferLoad.i32 calls (0 rawBufferLoad.f32): a table
         // word's shift is its slot's t253 dword, never the bits packed into the word.
-        let raw_i32 = ops.iter().filter(|o| *o == "rawBufferLoad.i32").count();
-        let raw_f32 = ops.iter().filter(|o| *o == "rawBufferLoad.f32").count();
-        assert_eq!(raw_f32, 0, "integer raw buffer loads must use rawBufferLoad.i32: {ops:?}");
-        assert!(
-            lowered.root_srvs.contains(&super::super::SLOT_SHIFTS),
-            "a table word's raw-view shift must come from SLOT_SHIFTS (t253): {:?}",
-            lowered.root_srvs
-        );
-        assert_eq!(
-            raw_i32, 9,
-            "expected 9 pre-opt rawBufferLoad.i32 calls (1x4 + 2x4 + cached t252 handle/shift + one t253 shift a view), got {raw_i32}: {ops:?}"
-        );
+        // With list words in the user data (`LARP_USER_TABLE_WORDS`) each view's word comes
+        // from the root constants instead of its two t252 loads: 5. Each layout explicitly,
+        // whatever the environment says.
+        for (dense, words, t252) in [(false, false, 4), (true, false, 4), (true, true, 0)] {
+            let layout = format!("dense {dense}, list words {words}");
+            let (lowered, ops) = lower::with_user_data_layout(dense, words, || {
+                super::super::shader::recording(|| {
+                    lower::lower(&lower::Parts {
+                        native: &native,
+                        p: &p,
+                        st: &st,
+                        io: &stage_io,
+                        res: &res,
+                        inputs: Vec::new(),
+                        outputs: Vec::new(),
+                        prims: Vec::new(),
+                        mesh_stride: 0,
+                    })
+                    .expect("lower")
+                })
+            });
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                let mut copy = lowered.dxil.clone();
+                v.validate(&mut copy)
+                    .expect("vectorized s_buffer_load + rawBufferLoad.i32 must pass DXIL validator");
+            }
+            let raw_i32 = ops.iter().filter(|o| *o == "rawBufferLoad.i32").count();
+            let raw_f32 = ops.iter().filter(|o| *o == "rawBufferLoad.f32").count();
+            assert_eq!(raw_f32, 0, "{layout}: integer raw buffer loads must use rawBufferLoad.i32: {ops:?}");
+            assert!(
+                lowered.root_srvs.contains(&super::super::SLOT_SHIFTS),
+                "{layout}: a table word's raw-view shift must come from SLOT_SHIFTS (t253): {:?}",
+                lowered.root_srvs
+            );
+            assert_eq!(
+                lowered.root_srvs.contains(&super::super::SLOT_TABLES),
+                t252 > 0,
+                "{layout}: {:?}",
+                lowered.root_srvs
+            );
+            let mut table_words = lowered
+                .user_data
+                .iter()
+                .filter(|u| u.root == RootType::Other(crate::emit::USER_TABLE_WORD))
+                .map(|u| (u.slot, u.dword))
+                .collect::<Vec<_>>();
+            table_words.sort_unstable();
+            // (entry 0 of each table)
+            let want: &[(u8, u32)] = if words { &[(0, 0), (1, 0)] } else { &[] };
+            assert_eq!(table_words, want, "{layout}: {:?}", lowered.user_data);
+            assert_eq!(
+                raw_i32,
+                5 + t252,
+                "{layout}: expected {} pre-opt rawBufferLoad.i32 calls (1x4 + 2x4 + cached t252 handle/shift + one t253 shift a view), got {raw_i32}: {ops:?}",
+                5 + t252
+            );
+        }
     }
 
     #[test]
@@ -6415,6 +6712,89 @@ pub(super) mod gpu {
         }
     }
 
+    /// `v_mul_legacy_f32`, `v_mac_legacy_f32` and `v_mad_legacy_f32` with a zero factor:
+    /// the product is +0 whatever the other factor (infinite, NaN) and whatever the signs,
+    /// so a -0 accumulator gives +0 back, with and without `LARP_HOST_FLOAT`'s bits. A
+    /// plain product gives NaN for each of the first and -0 for each of the second.
+    #[test]
+    fn legacy_products_of_a_zero_factor_are_plus_zero_in_every_form() {
+        let (p0, n0) = (0.0f32.to_bits(), (-0.0f32).to_bits());
+        let (inf, ninf) = (f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits());
+        let (nan, nnan) = (0x7FC0_0000, 0xFFC0_0001);
+        let f = |x: f32| x.to_bits();
+        // v0 = v1 * v2.
+        let mul = [host_float_tests::vop2(0x07, 0, 2, vgpr(1))];
+        let mul_cases = [
+            ([p0, inf, 0, 0], p0),
+            ([n0, inf, 0, 0], p0),
+            ([ninf, n0, 0, 0], p0),
+            ([p0, nan, 0, 0], p0),
+            ([nnan, n0, 0, 0], p0),
+            ([f(-3.0), p0, 0, 0], p0),
+            ([f(3.0), n0, 0, 0], p0),
+            ([n0, n0, 0, 0], p0),
+            ([f(-3.0), f(2.0), 0, 0], f(-6.0)),
+            ([inf, f(-2.0), 0, 0], ninf),
+        ];
+        // v0 = v3, then v0 += v1 * v2 (`v_mac_legacy_f32`); v0 = v1 * v2 + v3 (`v_mad_legacy_f32`).
+        let mac = [vop1(0x01, 0, vgpr(3)), host_float_tests::vop2(0x06, 0, 2, vgpr(1))];
+        let mad = vop3(0x140, 0, vgpr(1), vgpr(2), vgpr(3));
+        let add_cases = [
+            ([p0, inf, n0, 0], p0),
+            ([ninf, n0, n0, 0], p0),
+            ([f(-3.0), p0, n0, 0], p0),
+            ([n0, f(3.0), n0, 0], p0),
+            ([nan, p0, f(2.0), 0], f(2.0)),
+            ([n0, nnan, f(-1.0), 0], f(-1.0)),
+            ([f(2.0), f(3.0), f(1.0), 0], f(7.0)),
+        ];
+        for bits in [0, 7] {
+            for (what, body, cases) in [
+                ("v_mul_legacy_f32", &mul[..], &mul_cases[..]),
+                ("v_mac_legacy_f32", &mac[..], &add_cases[..]),
+                ("v_mad_legacy_f32", &mad[..], &add_cases[..]),
+            ] {
+                let inputs: Vec<[u32; 4]> = cases.iter().map(|&(case, _)| case).collect();
+                for (backend, got) in host_float_tests::eval_shader(bits, body, &inputs) {
+                    for (&(case, want), g) in cases.iter().zip(got) {
+                        assert_eq!(
+                            g, want,
+                            "{backend} LARP_HOST_FLOAT={bits} {what} {case:x?}: got {g:#010x}, want {want:#010x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `LARP_IEEE_MUL` and `LARP_IEEE_MUL_KEEP` change no legacy multiply: the tests of
+    /// their zero products pass, in a process of their own, with every program asked for
+    /// a plain product (the switches are read from the environment).
+    #[test]
+    fn ieee_mul_switches_leave_legacy_products_as_the_console_gives_them() {
+        const TESTS: [&str; 3] = [
+            "emit::buffer_tests::gpu::legacy_mul_of_zero_is_plus_zero_whatever_the_signs",
+            "emit::buffer_tests::gpu::s5_raw_buffer_load_i32_and_finite_legacy_mul",
+            "emit::buffer_tests::gpu::legacy_products_of_a_zero_factor_are_plus_zero_in_every_form",
+        ];
+        // Outside a program's translation the hash is 0, which the list names.
+        for switches in [
+            &[("LARP_IEEE_MUL", "1")][..],
+            &[("LARP_IEEE_MUL", "0x0,191ecaed66eea3b1"), ("LARP_IEEE_MUL_KEEP", "c4183d3cbee28e8e")][..],
+        ] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().expect("test binary"));
+            cmd.arg("--exact").args(TESTS).env_remove("LARP_IEEE_MUL").env_remove("LARP_IEEE_MUL_KEEP");
+            cmd.envs(switches.iter().copied());
+            let out = cmd.output().expect("run the legacy multiply tests with the switches set");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("test result: ok. 3 passed;"),
+                "{switches:?}: {stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
     #[test]
     fn p3c1_table_raw_views_take_the_t253_shift_not_the_packed_bits() {
         struct ResetLimits(u32, u32);
@@ -6895,6 +7275,10 @@ pub(super) mod gpu {
                         (RootType::Table, 1) => 32,
                         (RootType::ResourceHeap, 2) => heap_byte_off,
                         (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                        // (from the list above, for the tables at bytes 0 and 32)
+                        (RootType::Other(crate::emit::USER_TABLE_WORD), slot @ (0 | 1)) => {
+                            super::list_word(t252_words, 32 * u32::from(slot), u.dword)
+                        }
                         other => return Err(format!("unexpected user data {other:?}")),
                     };
                 }
@@ -7076,6 +7460,14 @@ pub(super) mod gpu {
             }
             null_srv_at_limit.set(false);
         }
+    }
+
+    /// [`p3c1_table_raw_views_take_the_t253_shift_not_the_packed_bits`] with the dense layout and
+    /// list words in the user data, whatever the environment says: the stale packed bits and the
+    /// null view past the heap come from list words the harness writes from the same list.
+    #[test]
+    fn p3c1_table_raw_views_take_the_t253_shift_with_list_words() {
+        lower::with_user_data_layout(true, true, p3c1_table_raw_views_take_the_t253_shift_not_the_packed_bits);
     }
 
     #[test]
@@ -7647,6 +8039,9 @@ pub(super) mod gpu {
     /// `SLOT_STRIDES` strides and `VIEW_INTEGER` bit patterns on both arms on
     /// hardware D3D12 and WARP.
     fn assert_scalar_composite_both_arms(use_phi: bool) {
+        if larp_core::agility::tests_lack_shader_model_6_6() {
+            return;
+        }
         use super::super::{VIEW_INTEGER, VIEW_SIGNED};
         let label = if use_phi { "Phi" } else { "Select" };
         let build = |elem: u32, access: [u32; 2], out: [u32; 2]| {
@@ -8019,6 +8414,9 @@ pub(super) mod gpu {
     /// D3D12 and WARP.
     #[test]
     fn resource_heap_view_through_loop_header_phi_patches_back_edge() {
+        if larp_core::agility::tests_lack_shader_model_6_6() {
+            return;
+        }
         let typed_shader = build_loop_header_phi_cs(0x81);
         let indexed_shader = build_loop_header_phi_cs(0x0C);
         let typed_cases: &[([u32; 2], u32, u32)] = &[
@@ -8352,6 +8750,8 @@ pub(super) mod gpu {
                     ud[u.index as usize] = match (u.root, u.slot) {
                         (RootType::Constants, 0) => case[u.dword as usize],
                         (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
+                        // (`t<SLOT_TABLES>` is zeros here, and so is every list word)
+                        (RootType::Other(crate::emit::USER_TABLE_WORD), _) => 0,
                         other => return Err(format!("unexpected user data {other:?}")),
                     };
                 }
@@ -8399,6 +8799,9 @@ pub(super) mod gpu {
     /// descriptor stride and kind on hardware and WARP.
     #[test]
     fn resource_heap_view_through_lane_phi_uses_each_lanes_stride_and_kind() {
+        if larp_core::agility::tests_lack_shader_model_6_6() {
+            return;
+        }
         let typed_cases: &[([u32; 2], u32, u32)] = &[
             ([1, 2], 0xBEEF_1234, 0x4000_3C00), // 4B R16G16_UINT vs 8B R16G16B16A16_FLOAT
             ([2, 1], 0x4000_3C00, 0xBEEF_1234),
@@ -8766,11 +9169,12 @@ pub(super) mod gpu {
             device.CreateShaderResourceView(&source_buf, Some(&raw_srv(4, 12)), handle_at(heap_slot as usize));
             device.CreateShaderResourceView(&source_buf, Some(&raw_srv(0, 16)), handle_at(table_slot as usize));
 
+            let table_list = [0, table_slot];
             let lists = buffer(device, 1 << 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
             let mut p = std::ptr::null_mut();
             lists.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::write_bytes(p.cast::<u8>(), 0, 1 << 16);
-            p.cast::<u32>().add(1).write(table_slot);
+            std::ptr::copy_nonoverlapping(table_list.as_ptr(), p.cast::<u32>(), table_list.len());
             lists.Unmap(0, None);
 
             list.SetDescriptorHeaps(&[Some(heap.clone())]);
@@ -8809,6 +9213,7 @@ pub(super) mod gpu {
                 ud[u.index as usize] = match (u.root, u.slot) {
                     (RootType::Constants, 0) => case[u.dword as usize],
                     (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
+                    (RootType::Other(crate::emit::USER_TABLE_WORD), 1) => super::list_word(&table_list, 0, u.dword),
                     other => return Err(format!("unexpected user data {other:?}")),
                 };
             }
@@ -8852,6 +9257,15 @@ pub(super) mod gpu {
     /// `slot_word`, so heap lanes are not asserted against a conflicting stride.)
     #[test]
     fn mixed_heap_and_table_views_omit_slot_strides_and_keep_table_stride() {
+        if larp_core::agility::tests_lack_shader_model_6_6() {
+            return;
+        }
+        // The table arm reads its view's list word: from `t<SLOT_TABLES>`, or, with list
+        // words in the user data (`LARP_USER_TABLE_WORDS`), from the root constants.
+        let reads_list = |s: &HostShader| {
+            s.root_srvs.contains(&super::super::SLOT_TABLES)
+                || s.user_data.iter().any(|u| u.root == RootType::Other(crate::emit::USER_TABLE_WORD))
+        };
         for use_phi in [false, true] {
             let kind = if use_phi { "Phi" } else { "Select" };
             let indexed = build_mixed_heap_table_scalar_cs(0x0C, use_phi, true);
@@ -8861,9 +9275,10 @@ pub(super) mod gpu {
                 indexed.root_srvs
             );
             assert!(
-                indexed.root_srvs.contains(&super::super::SLOT_TABLES),
-                "mixed {kind} indexed load must read SLOT_TABLES: {:?}",
-                indexed.root_srvs
+                reads_list(&indexed),
+                "mixed {kind} indexed load must read its list (SLOT_TABLES or a list word): {:?} {:?}",
+                indexed.root_srvs,
+                indexed.user_data
             );
             for table_first in [true, false] {
                 let typed = build_mixed_heap_table_scalar_cs(0x81, use_phi, table_first);
@@ -8873,9 +9288,10 @@ pub(super) mod gpu {
                     typed.root_srvs
                 );
                 assert!(
-                    typed.root_srvs.contains(&super::super::SLOT_TABLES),
-                    "mixed {kind} (table_first={table_first}) d16 load must read SLOT_TABLES: {:?}",
-                    typed.root_srvs
+                    reads_list(&typed),
+                    "mixed {kind} (table_first={table_first}) d16 load must read its list: {:?} {:?}",
+                    typed.root_srvs,
+                    typed.user_data
                 );
             }
         }
@@ -8890,9 +9306,10 @@ pub(super) mod gpu {
                     typed.root_srvs
                 );
                 assert!(
-                    typed.root_srvs.contains(&super::super::SLOT_TABLES),
-                    "mixed LanePhi d16 (wave64={wave64}, heap_on_even={heap_on_even}) must read SLOT_TABLES: {:?}",
-                    typed.root_srvs
+                    reads_list(&typed),
+                    "mixed LanePhi d16 (wave64={wave64}, heap_on_even={heap_on_even}) must read its list: {:?} {:?}",
+                    typed.root_srvs,
+                    typed.user_data
                 );
 
                 let indexed = build_mixed_lane_phi_cs(0x0C, wave64, heap_on_even);
@@ -8902,9 +9319,10 @@ pub(super) mod gpu {
                     indexed.root_srvs
                 );
                 assert!(
-                    indexed.root_srvs.contains(&super::super::SLOT_TABLES),
-                    "mixed LanePhi indexed (wave64={wave64}, heap_on_even={heap_on_even}) must read SLOT_TABLES: {:?}",
-                    indexed.root_srvs
+                    reads_list(&indexed),
+                    "mixed LanePhi indexed (wave64={wave64}, heap_on_even={heap_on_even}) must read its list: {:?} {:?}",
+                    indexed.root_srvs,
+                    indexed.user_data
                 );
                 indexed_lane_phis.push((wave64, heap_on_even, indexed));
             }
@@ -8945,6 +9363,14 @@ pub(super) mod gpu {
         }
         assert!(ran > 0, "no SM 6.6 device");
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// [`mixed_heap_and_table_views_omit_slot_strides_and_keep_table_stride`] with the dense
+    /// layout and list words in the user data: the table lanes find their view through the word
+    /// the harness writes from the list, on the GPU and WARP.
+    #[test]
+    fn mixed_heap_and_table_views_keep_the_table_stride_with_list_words() {
+        lower::with_user_data_layout(true, true, mixed_heap_and_table_views_omit_slot_strides_and_keep_table_stride);
     }
 
     #[test]
@@ -8998,5 +9424,795 @@ pub(super) mod gpu {
             msg.contains("a descriptor joined too often"),
             "expected explicit MAX_JOINS rejection, got {msg:?}"
         );
+    }
+}
+
+/// Regression, DXIL op-budget, and hardware/WARP execution tests for
+/// [`crate::emit::lower::perm`] (`indexed_read` bit-mask select tree and bounded `M0` elision).
+///
+/// Kept in this auxiliary test module (`aux_sources`) rather than inside `emit/lower/perm.rs`
+/// (`SCOPED_PERM`) so editing or expanding test coverage does not change the per-program
+/// translator digest or trigger avoidable shader-cache misses.
+mod perm_indexed_read_tests {
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25,
+        ]
+    }
+
+    const fn sop2(op: u8, sdst: u8, src0: u8, src1: u16) -> u32 {
+        0x8000_0000
+            | (op as u32) << 23
+            | (sdst as u32) << 16
+            | (src1 as u32 & 0xFF) << 8
+            | src0 as u32
+    }
+
+    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    const fn vop2(op: u8, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+        (op as u32 & 0x3F) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    const fn vgpr(n: u8) -> u16 {
+        256 + n as u16
+    }
+
+    #[derive(Clone, Copy)]
+    enum RegPattern {
+        Distinct,
+        TailRepeated(u8),
+        AllZero,
+    }
+
+    fn indexed_read_cs_program(
+        pattern: RegPattern,
+        m0_setup: &[u32],
+        per_lane_store: bool,
+    ) -> crate::native::NativeProgram {
+        use crate::native::{
+            ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+            UsedResource,
+        };
+        let vgprs = 20u32;
+        let last = vgprs - 1;
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        for r in 1..last as u8 {
+            match pattern {
+                RegPattern::Distinct => words.push(vop2(0x25, r, 128 + r as u16, 0)),
+                RegPattern::TailRepeated(k) if r >= 9 => words.push(vop1(0x01, r, 128 + k as u16)),
+                RegPattern::TailRepeated(_) => words.push(vop2(0x25, r, 128 + r as u16, 0)),
+                RegPattern::AllZero => words.push(vop1(0x01, r, 128)),
+            }
+        }
+        words.extend_from_slice(m0_setup);
+        words.push(vop1(0x43, last as u8, vgpr(1))); // v_movrels_b32 v19, v1
+        if per_lane_store {
+            words.push(vop2(0x1A, 1, 130, 0));
+            words.extend_from_slice(&[0xE070_1000, 0x8002_0000 | last << 8 | 1]);
+        } else {
+            words.extend_from_slice(&[
+                0x38 << 26 | 0x1C << 18,
+                0x80 << 24 | ((8u32 >> 2) & 0x1F) << 16 | last << 8,
+            ]);
+        }
+        words.push(S_ENDPGM);
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: vgprs as u16,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 0,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    fn lower_native_dxil(native: &crate::native::NativeProgram) -> Vec<u8> {
+        use crate::{io, ir, resource, structure};
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res =
+            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, native).expect("io::raise");
+        crate::emit::lower::lower(&crate::emit::lower::Parts {
+            native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+        .dxil
+    }
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct DxilOpCounts {
+        insts: usize,
+        lshrs: usize,
+        ands: usize,
+        cmp_ne: usize,
+        cmp_iult: usize,
+        selects: usize,
+        bytes: usize,
+    }
+
+    fn count_dxil_ops(dxil: &[u8]) -> DxilOpCounts {
+        use crate::emit::lower::int_image_load_tests::dxil_records;
+        let mut c = DxilOpCounts {
+            bytes: dxil.len(),
+            ..Default::default()
+        };
+        dxil_records(dxil, |blk, code, ops| {
+            if blk == Some(12) {
+                if code != 1 {
+                    c.insts += 1;
+                }
+                if code == 2 && ops.get(2) == Some(&8) {
+                    c.lshrs += 1;
+                } else if code == 2 && ops.get(2) == Some(&10) {
+                    c.ands += 1;
+                } else if code == 28 && ops.get(2) == Some(&33) {
+                    c.cmp_ne += 1;
+                } else if code == 28 && ops.get(2) == Some(&36) {
+                    c.cmp_iult += 1;
+                } else if code == 29 {
+                    c.selects += 1;
+                }
+            }
+        });
+        c
+    }
+
+    #[test]
+    fn indexed_read_uses_bit_masks_without_shifts_and_elides_bounded_checks() {
+        let emit = |m0_setup: &[u32]| {
+            let native = indexed_read_cs_program(RegPattern::Distinct, m0_setup, false);
+            lower_native_dxil(&native)
+        };
+
+        // Constant M0 (3): direct register pick, 0 tree selects and 0 bitops beyond setup.
+        let const_dxil = emit(&[s_mov_b32(124, 128 + 3)]);
+        let const_ops = count_dxil_ops(&const_dxil);
+
+        // Unbounded M0 (`m0 = s1`): 18 registers -> 5 levels (1..=16), 0 extra `LShr` ops, 5 `And` bit tests.
+        let unbounded_dxil = emit(&[s_mov_b32(124, 1)]);
+        let unb_ops = count_dxil_ops(&unbounded_dxil);
+        assert_eq!(
+            unb_ops.lshrs, const_ops.lshrs,
+            "indexed_read must test M0 bits with `& (1 << bit)` instead of `lshr`: {} vs {}",
+            unb_ops.lshrs, const_ops.lshrs
+        );
+        assert_eq!(
+            unb_ops.ands,
+            const_ops.ands + 5,
+            "18 regs -> 5 bit-mask `and`s: {} vs {}",
+            unb_ops.ands,
+            const_ops.ands
+        );
+        assert!(unb_ops.selects > const_ops.selects);
+
+        // Bounded M0 (`m0 = s1 & 7`): truncated to 8 active regs -> 3 levels + no bounds check select.
+        // `s_and_b32 m0, s1, 7` adds 1 `And` for the instruction itself plus 3 tree bit-mask `And`s.
+        let masked_dxil = emit(&[sop2(0x0E, 124, 1, 128 + 7)]);
+        let msk_ops = count_dxil_ops(&masked_dxil);
+        assert_eq!(
+            msk_ops.lshrs, const_ops.lshrs,
+            "masked M0 must emit no extra `lshr`"
+        );
+        assert_eq!(
+            msk_ops.ands,
+            const_ops.ands + 4,
+            "m0 = s1 & 7 must emit 1 mask + 3 bit tests: {} vs {}",
+            msk_ops.ands,
+            const_ops.ands
+        );
+        assert_eq!(
+            msk_ops.selects,
+            const_ops.selects + 7,
+            "8 active regs with bounded M0 <= 7 must emit exactly 7 tree selects and no bounds check: {} vs {}",
+            msk_ops.selects,
+            const_ops.selects
+        );
+        assert_eq!(
+            msk_ops.cmp_iult, const_ops.cmp_iult,
+            "bounded m0 = s1 & 7 must omit `m0 < span` IULT bounds check"
+        );
+
+        // Bounded non-power-of-two M0 (`m0 = s1 & 5`): truncated to 6 active regs -> 3 levels,
+        // 6 tree selects (`(0,1),(2,3),(4,5)` -> `(01,23),(45,0)` -> `(0123,450)`), no bounds check.
+        let non_pow2_dxil = emit(&[sop2(0x0E, 124, 1, 128 + 5)]);
+        let np2_ops = count_dxil_ops(&non_pow2_dxil);
+        assert_eq!(np2_ops.lshrs, const_ops.lshrs);
+        assert_eq!(np2_ops.ands, const_ops.ands + 4);
+        assert_eq!(np2_ops.selects, const_ops.selects + 6);
+        assert_eq!(np2_ops.cmp_iult, const_ops.cmp_iult);
+
+        // Bounded M0 exceeding `regs.len()` yet < `span` (`m0 = s1 & 21`, 18 regs, span 32):
+        // keeps all 18 regs in 5-level tree and still omits the `m0 < 32` bounds check.
+        let padded_dxil = emit(&[sop2(0x0E, 124, 1, 128 + 21)]);
+        let pad_ops = count_dxil_ops(&padded_dxil);
+        assert_eq!(pad_ops.lshrs, const_ops.lshrs);
+        assert_eq!(pad_ops.cmp_iult, const_ops.cmp_iult);
+        assert_eq!(pad_ops.selects, unb_ops.selects - 1);
+    }
+
+    #[test]
+    fn indexed_read_emitted_dxil_op_budgets() {
+        // The budgets of the default layout, whatever the environment says: list words in the
+        // user data (`LARP_USER_TABLE_WORDS`) take loads away.
+        let _layout = crate::emit::lower::TestUserDataLayout::set(false, false);
+        #[derive(Clone, Copy)]
+        struct Budget {
+            insts: usize,
+            lshrs: usize,
+            ands: usize,
+            cmp_ne: usize,
+            cmp_iult: usize,
+            selects: usize,
+        }
+
+        let cases: [(&str, RegPattern, [u32; 1], Budget, Option<Budget>); 10] = [
+            (
+                "const_in_m0_3",
+                RegPattern::Distinct,
+                [s_mov_b32(124, 128 + 3)],
+                Budget { insts: 30, lshrs: 1, ands: 1, cmp_ne: 0, cmp_iult: 1, selects: 2 },
+                Some(Budget { insts: 56, lshrs: 2, ands: 3, cmp_ne: 0, cmp_iult: 1, selects: 2 }),
+            ),
+            (
+                "const_oob_m0_25",
+                RegPattern::Distinct,
+                [s_mov_b32(124, 128 + 25)],
+                Budget { insts: 29, lshrs: 1, ands: 1, cmp_ne: 0, cmp_iult: 1, selects: 2 },
+                Some(Budget { insts: 56, lshrs: 2, ands: 3, cmp_ne: 0, cmp_iult: 1, selects: 2 }),
+            ),
+            (
+                "bounded_and_3",
+                RegPattern::Distinct,
+                [sop2(0x0E, 124, 1, 128 + 3)],
+                Budget { insts: 43, lshrs: 1, ands: 4, cmp_ne: 2, cmp_iult: 1, selects: 5 },
+                None,
+            ),
+            (
+                "bounded_and_5",
+                RegPattern::Distinct,
+                [sop2(0x0E, 124, 1, 128 + 5)],
+                Budget { insts: 50, lshrs: 1, ands: 5, cmp_ne: 3, cmp_iult: 1, selects: 8 },
+                None,
+            ),
+            (
+                "bounded_and_7",
+                RegPattern::Distinct,
+                [sop2(0x0E, 124, 1, 128 + 7)],
+                Budget { insts: 53, lshrs: 1, ands: 5, cmp_ne: 3, cmp_iult: 1, selects: 9 },
+                None,
+            ),
+            (
+                "bounded_and_15",
+                RegPattern::Distinct,
+                [sop2(0x0E, 124, 1, 128 + 15)],
+                Budget { insts: 71, lshrs: 1, ands: 6, cmp_ne: 4, cmp_iult: 1, selects: 17 },
+                None,
+            ),
+            (
+                "bounded_and_21_padded",
+                RegPattern::Distinct,
+                [sop2(0x0E, 124, 1, 128 + 21)],
+                Budget { insts: 80, lshrs: 1, ands: 7, cmp_ne: 5, cmp_iult: 1, selects: 22 },
+                None,
+            ),
+            (
+                "unbounded_distinct_18",
+                RegPattern::Distinct,
+                [s_mov_b32(124, 1)],
+                Budget { insts: 81, lshrs: 1, ands: 6, cmp_ne: 5, cmp_iult: 2, selects: 23 },
+                None,
+            ),
+            (
+                "unbounded_repeated_tail",
+                RegPattern::TailRepeated(42),
+                [s_mov_b32(124, 1)],
+                Budget { insts: 63, lshrs: 1, ands: 6, cmp_ne: 5, cmp_iult: 2, selects: 15 },
+                Some(Budget { insts: 72, lshrs: 2, ands: 8, cmp_ne: 5, cmp_iult: 2, selects: 15 }),
+            ),
+            (
+                "unbounded_all_zero",
+                RegPattern::AllZero,
+                [s_mov_b32(124, 1)],
+                Budget { insts: 29, lshrs: 1, ands: 1, cmp_ne: 0, cmp_iult: 1, selects: 2 },
+                Some(Budget { insts: 40, lshrs: 2, ands: 3, cmp_ne: 0, cmp_iult: 1, selects: 2 }),
+            ),
+        ];
+
+        for (name, pattern, m0_setup, opt_want, unopt_want) in cases {
+            let native = indexed_read_cs_program(pattern, &m0_setup, true);
+            let got = count_dxil_ops(&lower_native_dxil(&native));
+            eprintln!(
+                "indexed_read dxil [{name}]: insts={}, lshr={}, and={}, ne={}, iult={}, select={}, bytes={}",
+                got.insts, got.lshrs, got.ands, got.cmp_ne, got.cmp_iult, got.selects, got.bytes,
+            );
+            assert_eq!(got.insts, opt_want.insts, "{name} insts");
+            assert_eq!(got.lshrs, opt_want.lshrs, "{name} lshrs");
+            assert_eq!(got.ands, opt_want.ands, "{name} ands");
+            assert_eq!(got.cmp_ne, opt_want.cmp_ne, "{name} cmp_ne");
+            assert_eq!(got.cmp_iult, opt_want.cmp_iult, "{name} cmp_iult");
+            assert_eq!(got.selects, opt_want.selects, "{name} selects");
+
+            if let Some(u_want) = unopt_want {
+                let u_got = crate::emit::with_shader_opt(0, || {
+                    count_dxil_ops(&lower_native_dxil(&native))
+                });
+                eprintln!(
+                    "  unoptimized IR [{name}]: insts={}, lshr={}, and={}, ne={}, iult={}, select={}",
+                    u_got.insts, u_got.lshrs, u_got.ands, u_got.cmp_ne, u_got.cmp_iult, u_got.selects,
+                );
+                assert_eq!(u_got.insts, u_want.insts, "{name} unopt insts");
+                assert_eq!(u_got.lshrs, u_want.lshrs, "{name} unopt lshrs");
+                assert_eq!(u_got.ands, u_want.ands, "{name} unopt ands");
+                assert_eq!(u_got.cmp_ne, u_want.cmp_ne, "{name} unopt cmp_ne");
+                assert_eq!(u_got.cmp_iult, u_want.cmp_iult, "{name} unopt cmp_iult");
+                assert_eq!(u_got.selects, u_want.selects, "{name} unopt selects");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    mod gpu {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::core::Interface;
+
+        use super::{RegPattern, indexed_read_cs_program, s_mov_b32, sop2};
+        use crate::emit::HostShader;
+        use crate::emit::host::Host;
+        use crate::emit::validator;
+        use crate::native::{HwStage, NativeProgram, RootType};
+        use crate::{io, ir, resource, structure};
+
+        fn lower_validated(native: NativeProgram) -> HostShader {
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res =
+                resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+            let io = io::raise(&p, &native).expect("io::raise");
+            let l = crate::emit::lower::lower(&crate::emit::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            let mut dxil = l.dxil;
+            if let Ok(mut v) =
+                validator::Validator::load(validator::Validator::default_path().as_deref())
+            {
+                v.validate(&mut dxil).expect("DXIL validation failed");
+            }
+            HostShader {
+                stage: HwStage::Cs,
+                dxil,
+                user_data: l.user_data,
+                static_samplers: Vec::new(),
+                samplers: l.samplers,
+                root_cbvs: l.root_cbvs,
+                root_srvs: l.root_srvs,
+                root_uavs: l.root_uavs,
+                root_indexed_views: res.root_indexed_views.clone(),
+                half_views: l.half_views,
+                half_accesses: l.half_accesses,
+                lds_meetings: l.lds_meetings,
+                constant_reads: l.constant_reads,
+                slot_views: l.slot_views,
+            }
+        }
+
+        fn buffer(
+            device: &ID3D12Device,
+            bytes: u64,
+            heap: D3D12_HEAP_TYPE,
+            state: D3D12_RESOURCE_STATES,
+        ) -> ID3D12Resource {
+            let props = D3D12_HEAP_PROPERTIES {
+                Type: heap,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: if heap == D3D12_HEAP_TYPE_DEFAULT {
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                } else {
+                    D3D12_RESOURCE_FLAG_NONE
+                },
+                ..Default::default()
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            // SAFETY: valid descriptions and out pointer.
+            unsafe {
+                device.CreateCommittedResource(
+                    &props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    state,
+                    None,
+                    &mut r,
+                )
+            }
+            .expect("CreateCommittedResource");
+            r.expect("a buffer")
+        }
+
+        fn transition(
+            r: &ID3D12Resource,
+            from: D3D12_RESOURCE_STATES,
+            to: D3D12_RESOURCE_STATES,
+        ) -> D3D12_RESOURCE_BARRIER {
+            D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        // SAFETY: a borrowed pointer the barrier never releases.
+                        pResource: unsafe { std::mem::transmute_copy(r) },
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: from,
+                        StateAfter: to,
+                    }),
+                },
+            }
+        }
+
+        fn run_dwords(
+            host: &Host,
+            shader: &HostShader,
+            cases: &[[u32; 4]],
+            dwords_per_case: usize,
+        ) -> Result<Vec<Vec<u32>>, String> {
+            let (root, pso) = host.compute_pipeline(shader)?;
+            let device = &host.device;
+            let case_bytes = (4 * dwords_per_case) as u64;
+            let out_bytes = case_bytes * cases.len() as u64;
+            let target_bytes = case_bytes.max(256);
+            // SAFETY: valid D3D12 calls; buffers live until the fence completes.
+            unsafe {
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                    .map_err(|e| e.to_string())?;
+                let alloc: ID3D12CommandAllocator = device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .map_err(|e| e.to_string())?;
+                let list: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                    .map_err(|e| e.to_string())?;
+                let target = buffer(
+                    device,
+                    target_bytes,
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                );
+                let back = buffer(
+                    device,
+                    out_bytes.max(256),
+                    D3D12_HEAP_TYPE_READBACK,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+                let zeros = buffer(
+                    device,
+                    256,
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    D3D12_RESOURCE_STATE_COMMON,
+                );
+                let heap: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 16,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .map_err(|e| e.to_string())?;
+                let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            FirstElement: 0,
+                            NumElements: (target_bytes / 4) as u32,
+                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                };
+                device.CreateUnorderedAccessView(
+                    &target,
+                    None,
+                    Some(&uav),
+                    heap.GetCPUDescriptorHandleForHeapStart(),
+                );
+                let tables = buffer(
+                    device,
+                    256,
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
+                let mut p = std::ptr::null_mut();
+                tables.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+                tables.Unmap(0, None);
+                list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                let mut views: Vec<(u8, u8)> = shader
+                    .root_cbvs
+                    .iter()
+                    .map(|&r| (r, 0))
+                    .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                    .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                    .collect();
+                views.sort_unstable();
+                views.dedup();
+                let zero_va = zeros.GetGPUVirtualAddress();
+                for (k, &(slot, kind)) in views.iter().enumerate() {
+                    let param = 1 + k as u32;
+                    match kind {
+                        0 => list.SetComputeRootConstantBufferView(param, zero_va),
+                        1 if slot == crate::emit::SLOT_STRIDES => {
+                            list.SetComputeRootShaderResourceView(param, tables.GetGPUVirtualAddress())
+                        }
+                        1 => list.SetComputeRootShaderResourceView(param, zero_va),
+                        _ => list.SetComputeRootUnorderedAccessView(param, zero_va),
+                    }
+                }
+                let dwords = shader.user_data_dwords().max(1) as usize;
+                for (i, case) in cases.iter().enumerate() {
+                    let mut ud = vec![0u32; dwords];
+                    for u in &shader.user_data {
+                        ud[u.index as usize] = match (u.root, u.slot) {
+                            (RootType::Constants, 0) => case[u.dword as usize],
+                            (RootType::Table, _) => 0,
+                            (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                            // (`t<SLOT_TABLES>` is zeros here, and so is every list word)
+                            (RootType::Other(crate::emit::USER_TABLE_WORD), _) => 0,
+                            other => return Err(format!("unexpected user data {other:?}")),
+                        };
+                    }
+                    list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+                    list.Dispatch(1, 1, 1);
+                    list.ResourceBarrier(&[transition(
+                        &target,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    list.CopyBufferRegion(&back, case_bytes * i as u64, &target, 0, case_bytes);
+                    list.ResourceBarrier(&[transition(
+                        &target,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                }
+                list.Close().map_err(|e| e.to_string())?;
+                queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
+                let fence: ID3D12Fence = device
+                    .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                    .map_err(|e| e.to_string())?;
+                queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
+                let start = std::time::Instant::now();
+                while fence.GetCompletedValue() < 1 {
+                    if let Err(e) = device.GetDeviceRemovedReason() {
+                        return Err(format!("device removed: {e}"));
+                    }
+                    if start.elapsed().as_secs() > 60 {
+                        return Err("the dispatches did not complete".to_owned());
+                    }
+                    std::thread::yield_now();
+                }
+                let mut out_ptr = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut out_ptr))
+                    .map_err(|e| e.to_string())?;
+                let flat = std::slice::from_raw_parts(
+                    out_ptr.cast::<u32>(),
+                    cases.len() * dwords_per_case,
+                );
+                let out = flat.chunks(dwords_per_case).map(|c| c.to_vec()).collect();
+                back.Unmap(0, None);
+                Ok(out)
+            }
+        }
+
+        fn adapter_label(host: &Host) -> String {
+            // SAFETY: plain DXGI lookup for the device's own adapter LUID.
+            unsafe {
+                let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                else {
+                    return "unknown".to_owned();
+                };
+                let Ok(adapter) =
+                    factory.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid())
+                else {
+                    return "unknown".to_owned();
+                };
+                let Ok(desc) = adapter.GetDesc1() else {
+                    return "unknown".to_owned();
+                };
+                let end = desc
+                    .Description
+                    .iter()
+                    .position(|&unit| unit == 0)
+                    .unwrap_or(desc.Description.len());
+                format!(
+                    "{} ({:04x}:{:04x})",
+                    String::from_utf16_lossy(&desc.Description[..end]),
+                    desc.VendorId,
+                    desc.DeviceId
+                )
+            }
+        }
+
+        /// Verifies masked, bounded, and constant `M0` lowering against the translator's `v_movrels`
+        /// model (`regs[m0]` or `0` out of range) on both hardware GPU and WARP.
+        #[test]
+        fn indexed_read_masked_and_constant_m0_match_translator_model() {
+            let build_indexed = |pattern: RegPattern, m0_setup: &[u32]| {
+                lower_validated(indexed_read_cs_program(pattern, m0_setup, true))
+            };
+
+            let masked_7 = [sop2(0x0E, 124, 1, 128 + 7)];
+            let masked_5 = [sop2(0x0E, 124, 1, 128 + 5)];
+            let masked_21 = [sop2(0x0E, 124, 1, 128 + 21)];
+            let const_in_3 = [s_mov_b32(124, 128 + 3)];
+            let const_oob_25 = [s_mov_b32(124, 128 + 25)];
+            let unb_tail = [s_mov_b32(124, 1)];
+
+            let masked_7_shader = build_indexed(RegPattern::Distinct, &masked_7);
+            let masked_5_shader = build_indexed(RegPattern::Distinct, &masked_5);
+            let masked_21_shader = build_indexed(RegPattern::Distinct, &masked_21);
+            let const_in_shader = build_indexed(RegPattern::Distinct, &const_in_3);
+            let const_oob_shader = build_indexed(RegPattern::Distinct, &const_oob_25);
+            let tail_rep_shader = build_indexed(RegPattern::TailRepeated(42), &unb_tail);
+
+            let m0_inputs = [
+                0u32,
+                1,
+                5,
+                7,
+                8,
+                15,
+                0x0001_0002,
+                0xDEAD_0005,
+                0xFFFF_0006,
+                0x8000_0000,
+                u32::MAX,
+            ];
+            let m0_cases: Vec<[u32; 4]> = m0_inputs.iter().map(|&m| [0, m, 0, 0]).collect();
+
+            let padded_inputs = [0u32, 5, 17, 21, 0xDEAD_0015, 0xFFFF_0005, u32::MAX];
+            let padded_cases: Vec<[u32; 4]> = padded_inputs.iter().map(|&m| [0, m, 0, 0]).collect();
+
+            let tail_inputs = [0u32, 7, 8, 17, 18, 0x0001_0002, u32::MAX];
+            let tail_cases: Vec<[u32; 4]> = tail_inputs.iter().map(|&m| [0, m, 0, 0]).collect();
+
+            let _one = crate::emit::host::GPU_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            super::super::run_on_capable_backends(super::super::gpu::device, |label, host| {
+                let adapter = adapter_label(host);
+
+                // 1) Masked M0 (`s_and_b32 m0, s1, 7`) with dirty upper-half bits.
+                let got_7 = run_dwords(host, &masked_7_shader, &m0_cases, 64)?;
+                for (i, row) in got_7.iter().enumerate() {
+                    let eff = m0_inputs[i] & 7;
+                    let want: Vec<u32> = (0..64).map(|t| t + 1 + eff).collect();
+                    assert_eq!(row, &want, "{label} masked &7 m0={:#x}", m0_inputs[i]);
+                }
+
+                // 2) Masked non-power-of-two M0 (`s_and_b32 m0, s1, 5`).
+                let got_5 = run_dwords(host, &masked_5_shader, &m0_cases, 64)?;
+                for (i, row) in got_5.iter().enumerate() {
+                    let eff = m0_inputs[i] & 5;
+                    let want: Vec<u32> = (0..64).map(|t| t + 1 + eff).collect();
+                    assert_eq!(row, &want, "{label} masked &5 m0={:#x}", m0_inputs[i]);
+                }
+
+                // 3) Bounded M0 > regs.len() yet < span (`s_and_b32 m0, s1, 21`): 18..=21 return 0.
+                let got_21 = run_dwords(host, &masked_21_shader, &padded_cases, 64)?;
+                for (i, row) in got_21.iter().enumerate() {
+                    let eff = padded_inputs[i] & 21;
+                    let want: Vec<u32> = (0..64)
+                        .map(|t| if eff < 18 { t + 1 + eff } else { 0 })
+                        .collect();
+                    assert_eq!(row, &want, "{label} masked &21 m0={:#x}", padded_inputs[i]);
+                }
+
+                // 4) Constant in-bounds M0 (`s_mov_b32 m0, 3`) and constant OOB M0 (`s_mov_b32 m0, 25`).
+                let got_in = run_dwords(host, &const_in_shader, &[[0; 4]], 64)?;
+                let want_3: Vec<u32> = (0..64).map(|t| t + 1 + 3).collect();
+                assert_eq!(got_in[0], want_3, "{label} const m0=3");
+
+                let got_oob = run_dwords(host, &const_oob_shader, &[[0; 4]], 64)?;
+                let zeros = [0u32; 64];
+                assert_eq!(got_oob[0].as_slice(), &zeros, "{label} const m0=25 OOB");
+
+                // 5) Unbounded M0 with repeated tail registers and dirty upper-half OOB inputs.
+                let got_tail = run_dwords(host, &tail_rep_shader, &tail_cases, 64)?;
+                for (i, row) in got_tail.iter().enumerate() {
+                    let m = tail_inputs[i];
+                    let want: Vec<u32> = (0..64)
+                        .map(|t| match m {
+                            0..=7 => t + 1 + m,
+                            8..=17 => 42,
+                            _ => 0,
+                        })
+                        .collect();
+                    assert_eq!(row, &want, "{label} tail repeated m0={m:#x}");
+                }
+
+                eprintln!(
+                    "indexed_read translator-model readbacks passed: {label} ({adapter}), {} masked/&21/const/tail cases",
+                    m0_cases.len() * 2 + padded_cases.len() + 2 + tail_cases.len()
+                );
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
+        }
     }
 }

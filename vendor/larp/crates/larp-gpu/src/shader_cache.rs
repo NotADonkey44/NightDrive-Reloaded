@@ -87,12 +87,21 @@ struct SettingsKeyInputs<'a> {
     ps_keep_waterfall_enabled: bool,
     /// Whether 16-bit float code is native `half` code (`larp_shader::emit::native_f16`).
     native_f16: bool,
+    /// Whether f32 values narrowed toward zero to f16 use the host's conversion
+    /// (`larp_shader::emit::host_f32tof16`).
+    host_f32tof16: bool,
     /// Whether pixel programs read barycentrics from inputs of ours.
     barycentrics_emulated: bool,
     /// Whether the host is an Intel card, whose replaced programs take Intel's forms.
     host_is_intel: bool,
     /// The forms for an Intel card under Windows (`larp_shader::emit::intel_forms`): 0 where none is on.
     intel_forms: u8,
+    /// Whether user data take the dense layout (`LARP_USER_DATA_DENSE`), as
+    /// `larp_shader::emit::user_data_layout` answers it for the process.
+    user_data_dense: bool,
+    /// Whether list words go in the user data (`LARP_USER_TABLE_WORDS`): only
+    /// with [`SettingsKeyInputs::user_data_dense`].
+    user_table_words: bool,
     extra_switches: &'a BTreeMap<&'a str, Vec<u8>>,
 }
 
@@ -132,7 +141,8 @@ fn sources_digest_from<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 3
 
 /// Canonicalizes `larp_shader::SWITCHES` from `lookup`:
 /// - `LARP_SHADER_LOOP_LIMIT`, `LARP_SHADER_OPT`, `LARP_SHADER_D2`, `LARP_LOOP_REPORT`,
-///   `LARP_MESH_EDGE_FLAGS` and `LARP_HOST_NATIVE16` are represented by typed
+///   `LARP_MESH_EDGE_FLAGS`, `LARP_HOST_NATIVE16`, `LARP_HOST_F32TOF16`,
+///   `LARP_USER_DATA_DENSE` and `LARP_USER_TABLE_WORDS` are represented by typed
 ///   [`SettingsKeyInputs`] fields rather than raw strings.
 /// - `LARP_WIDE_JOINS_ANY_GROUP` is keyed by [`emit::static_rules_for`] and
 ///   [`emit::rules_for_with_code`] only for the programs it affects.
@@ -151,7 +161,10 @@ fn collect_extra_switches<'a>(
             | "LARP_SHADER_D2"
             | "LARP_LOOP_REPORT"
             | "LARP_MESH_EDGE_FLAGS"
-            | "LARP_HOST_NATIVE16" => {}
+            | "LARP_HOST_NATIVE16"
+            | "LARP_HOST_F32TOF16"
+            | "LARP_USER_DATA_DENSE"
+            | "LARP_USER_TABLE_WORDS" => {}
             "LARP_WIDE_JOINS_ANY_GROUP" => {}
             _ => match lookup(name) {
                 Some(value) => {
@@ -203,6 +216,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     if settings.native_f16 {
         hash_tagged(hash, b"opt", b"native_f16", &[1]);
     }
+    if settings.host_f32tof16 {
+        hash_tagged(hash, b"opt", b"host_f32tof16", &[1]);
+    }
     if settings.barycentrics_emulated {
         hash_tagged(hash, b"opt", b"barycentrics_emulated", &[1]);
     }
@@ -211,6 +227,14 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     }
     if settings.intel_forms != 0 {
         hash_tagged(hash, b"opt", b"intel_forms", &[settings.intel_forms]);
+    }
+    // The layout's answers, not the switches' text: `0`, an empty value, or
+    // list words without the dense layout keep the default key.
+    if settings.user_data_dense {
+        hash_tagged(hash, b"opt", b"user_data_dense", &[1]);
+        if settings.user_table_words {
+            hash_tagged(hash, b"opt", b"user_table_words", &[1]);
+        }
     }
 
     for (&name, value) in settings.extra_switches {
@@ -247,6 +271,10 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
     let extra_switches =
         collect_extra_switches(larp_shader::SWITCHES, |name| std::env::var_os(name));
     let quads = larp_shader::emit::no_live_quads_key();
+    // The process's answer, not `user_data_dense()`: that one is off while a
+    // console-layout translation runs (`host_shader_console_layout`), and a key
+    // first made there would be the default key with dense translations under it.
+    let (user_data_dense, user_table_words) = larp_shader::emit::user_data_layout();
     let settings = SettingsKeyInputs {
         bvh_fences_enabled: larp_shader::emit::bvh_fences_enabled(),
         heap_first_lane_enabled: larp_shader::emit::heap_first_lane_enabled(),
@@ -269,9 +297,12 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         mesh_edge_flags: larp_shader::emit::mesh_edge_flags(),
         ps_keep_waterfall_enabled: larp_shader::emit::ps_keep_waterfall_enabled(),
         native_f16: larp_shader::emit::native_f16(),
+        host_f32tof16: larp_shader::emit::host_f32tof16(),
         barycentrics_emulated: larp_shader::emit::barycentrics_emulated(),
         host_is_intel: larp_shader::emit::host_is_intel(),
         intel_forms: larp_shader::emit::intel_forms(),
+        user_data_dense,
+        user_table_words,
         extra_switches: &extra_switches,
     };
     f(&settings)
@@ -441,6 +472,22 @@ pub(crate) fn host_shader_quad_masked(
     full_hash: Option<&[u8; 32]>,
 ) -> Result<(HostShader, NativeMeta), String> {
     translation(container, full_hash, "shader-quad-mask.dxil", true)
+}
+
+/// The translation of a program whose code is replaced by our own
+/// (`crate::shader_replace`), with its user data at the console layout's
+/// places (`larp_shader::emit::with_console_layout`), from the cache when
+/// there is one: an entry of its own, so the dense translation of the same
+/// container is never taken for it. Needed only while the dense layout is on
+/// (`LARP_USER_DATA_DENSE`); otherwise this is the program's translation.
+pub(crate) fn host_shader_console_layout(
+    container: &[u8],
+    full_hash: Option<&[u8; 32]>,
+) -> Result<(HostShader, NativeMeta), String> {
+    if !emit::user_data_dense() {
+        return host_shader(container, full_hash);
+    }
+    emit::with_console_layout(|| translation(container, full_hash, "shader-console-layout.dxil", false))
 }
 
 fn translate_cold(

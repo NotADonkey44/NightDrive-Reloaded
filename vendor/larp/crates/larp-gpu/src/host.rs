@@ -5240,7 +5240,7 @@ pub(crate) fn host() -> Option<&'static Host> {
             let verdict =
                 require_shader_caps(&host.device).and_then(|()| require_ray_queries(&host.device));
             match verdict {
-                Ok(()) => match note_native_16bit(&host) {
+                Ok(()) => match note_native_16bit(&host).and_then(|()| note_host_f32tof16(&host)) {
                     Ok(()) => {
                         host.ahead_owner = crate::ahead::claim_host_owner();
                         crate::drivercache::start();
@@ -5449,6 +5449,23 @@ fn note_native_16bit(host: &Host) -> Result<(), String> {
         }
     }
     apply_host_native16(Some(passed), asked);
+    Ok(())
+}
+
+/// Runs the check of the host device's f32 to f16 conversion where `LARP_HOST_F32TOF16` asks
+/// for it ([`probe_device_f32tof16`]) and tells the translator whether it may use the
+/// conversion. Called before anything else is sent to the queues of `host`, after
+/// [`note_native_16bit`].
+fn note_host_f32tof16(host: &Host) -> Result<(), String> {
+    let queue = &host.queues[crate::queues::COMPUTE];
+    let passed = probe_device_f32tof16(&host.device, Some(queue));
+    if !passed && larp_shader::emit::host_f32tof16_asked() {
+        // SAFETY: `host.device` is a live D3D12 device created by `create()`.
+        if let Err(reason) = unsafe { host.device.GetDeviceRemovedReason() } {
+            return Err(setup_refusal("the f32tof16 check", &reason.to_string(), reason.code().0));
+        }
+    }
+    apply_host_f32tof16(Some(passed));
     Ok(())
 }
 
@@ -6147,6 +6164,46 @@ pub fn probe_device_native16(
     }
 }
 
+/// Whether translated programs may narrow toward zero with the host's own f32 to f16
+/// conversion: `LARP_HOST_F32TOF16` asks for it, and the host device passed the check
+/// ([`probe_device_f32tof16`]), or there is no device to ask (`checked` `None`: the offline
+/// translator). D3D leaves the conversion's rounding, its overflow and its NaNs open, and a
+/// device that converts otherwise than the console would draw wrong.
+fn resolve_host_f32tof16(checked: Option<bool>, asked: bool) -> bool {
+    asked && checked != Some(false)
+}
+
+/// Gives the translator the answer of [`resolve_host_f32tof16`] for what `LARP_HOST_F32TOF16`
+/// asks, and returns it.
+pub fn apply_host_f32tof16(checked: Option<bool>) -> bool {
+    let on = resolve_host_f32tof16(checked, larp_shader::emit::host_f32tof16_asked());
+    larp_shader::emit::set_host_f32tof16(on);
+    on
+}
+
+/// Whether `device`'s `legacyF32ToF16`, with the fixes the translation adds, narrows toward
+/// zero as the console does: a small compute dispatch converts values at every boundary
+/// (`larp_shader::emit::fp16_probe::check_f32tof16`), on `queue` if there is an idle one. Not
+/// run unless `LARP_HOST_F32TOF16` asks for the conversion.
+pub fn probe_device_f32tof16(device: &ID3D12Device, queue: Option<&ID3D12CommandQueue>) -> bool {
+    if !larp_shader::emit::host_f32tof16_asked() {
+        return false;
+    }
+    let started = std::time::Instant::now();
+    let checked = larp_shader::emit::fp16_probe::check_f32tof16(device, queue);
+    let ms = started.elapsed().as_secs_f32() * 1000.0;
+    match checked {
+        Ok(()) => {
+            tracing::info!("host f32tof16: on, the host device passed the check ({ms:.1} ms)");
+            true
+        }
+        Err(why) => {
+            tracing::warn!("host f32tof16: LARP_HOST_F32TOF16=1 ignored, the host device failed the check ({ms:.1} ms): {why}");
+            false
+        }
+    }
+}
+
 fn create() -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
@@ -6295,6 +6352,7 @@ fn create() -> windows::core::Result<Host> {
                 ..Default::default()
             }),
         )?;
+        crate::queues::log_routing();
         let graphics_queues = crate::vkqueue::graphics_queues(&device, &queue);
         let fence: ID3D12Fence = step("creating the direct fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
         let compute_fence: ID3D12Fence =
@@ -18308,12 +18366,32 @@ impl Host {
         tearing: bool,
         reflex: Option<&mut crate::reflex::Presentation<'_>>,
     ) -> windows::core::HRESULT {
-        with_graphics_turn(&self.graphics_turn, crate::queues::GRAPHICS, || {
+        // The presenter lock does not cover the FG pacer or submitters. DXGI
+        // queues work during Present: releasing this turn earlier could let
+        // ExecuteCommandLists or a later fence signal overtake it. Only a
+        // dedicated Streamline present queue can bypass this reservation.
+        #[cfg(feature = "diagnostics")]
+        let waiting = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let (mut wait, mut dxgi) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        let result = with_graphics_turn(&self.graphics_turn, crate::queues::GRAPHICS, || {
+            #[cfg(feature = "diagnostics")]
+            { wait = waiting.elapsed(); }
             let flags = present_flags(tearing);
-            // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
-            let call = || unsafe { swap_chain.Present(0, flags) };
+            let call = || {
+                #[cfg(feature = "diagnostics")]
+                let started = std::time::Instant::now();
+                // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
+                let hr = unsafe { swap_chain.Present(0, flags) };
+                #[cfg(feature = "diagnostics")]
+                { dxgi = started.elapsed(); }
+                hr
+            };
             crate::reflex::present(reflex, call)
-        })
+        });
+        #[cfg(feature = "diagnostics")]
+        tracing::debug!(graphics_turn_us = wait.as_micros(), dxgi_us = dxgi.as_micros(), "present: graphics queue timing");
+        result
     }
 
     /// Executes a frame-generation list. Only a failure before execution can
@@ -34615,7 +34693,8 @@ mod graphics_queue_lock_tests {
         };
 
         let mut waiting = false;
-        for _ in 0..100_000 {
+        let park_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < park_deadline {
             if lock.waiting.load(Ordering::Acquire) != 0 {
                 waiting = true;
                 break;
@@ -34670,6 +34749,21 @@ fn only_a_passed_check_or_an_offline_request_turns_native16_on() {
         (Some(true), true, true),
     ] {
         assert_eq!(should_probe_native16(asked, opt_asked), run, "{asked:?} {opt_asked}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_passed_check_or_an_offline_request_turns_f32tof16_on() {
+    for (checked, asked, on) in [
+        (Some(true), true, true),
+        (Some(false), true, false),
+        (None, true, true),
+        (Some(true), false, false),
+        (Some(false), false, false),
+        (None, false, false),
+    ] {
+        assert_eq!(resolve_host_f32tof16(checked, asked), on, "{checked:?} {asked}");
     }
 }
 

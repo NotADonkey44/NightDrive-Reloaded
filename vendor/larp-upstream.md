@@ -1,6 +1,6 @@
 # Vendored larp runtime
 
-Night Drive uses larp [`84fcbcaa`](https://git.larpcity.xyz/larpcity/larp/src/commit/84fcbcaa569ad3c93f60da492a7e08157fe0f0ed) with local integration and carried patches. The committed `vendor/larp` tree is the corresponding source; the [reconstruction recipe](../tools/launcher/larp-reconstruction/recipe.json) records the pinned upstream tree, separately applied changes, and the cumulative layer with the remaining ports and Night Drive integration.
+Night Drive uses larp [`6213361c`](https://git.larpcity.xyz/larpcity/larp/src/commit/6213361c57eae132ef876c73580fd073169d2e6c) with local integration and carried patches. The committed `vendor/larp` tree is the corresponding source; the [reconstruction recipe](../tools/launcher/larp-reconstruction/recipe.json) records the pinned upstream tree, separately applied changes, and the cumulative layer with the remaining ports and Night Drive integration.
 
 ## Carried separately
 

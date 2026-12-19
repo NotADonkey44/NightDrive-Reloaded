@@ -1,0 +1,105 @@
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 4cf91364e2e085f82f4cacd68ed5a73ec97aa169..87177a46906d7b251ff28e827245feebf6a91fcd 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -889,19 +889,25 @@ fn ahead_thread() -> Option<&'static AheadQueue> {
+ }
+ 
+ /// What the textures waiting to be made ahead take, and how many, against
+-/// [`EARLY_MOST`] and [`EARLY_BYTES_MOST`]: Night Drive #3092's bound, kept
++/// [`EARLY_MOST`] and [`ahead_byte_budget`]: Night Drive #3092's bound, kept
+ /// on top of upstream #6457's slot-counted queue. One lock rather than two
+ /// counters, so the pair is taken and given back as one.
+ static AHEAD_HELD: Mutex<(u64, u64)> = Mutex::new((0, 0));
+ 
+-/// Takes `bytes` of [`EARLY_BYTES_MOST`] for a texture to be made ahead:
++/// Reserves `bytes` for a texture to be made ahead:
+ /// `false` when that would exceed the count or the bytes.
+ fn ahead_reserve(bytes: u64) -> bool {
++    let limit = ahead_byte_budget();
+     let mut held = AHEAD_HELD.lock().unwrap_or_else(|e| e.into_inner());
+-    if held.1 >= EARLY_MOST || held.0.saturating_add(bytes) > EARLY_BYTES_MOST {
++    reserve_ahead_with_limit(&mut held, bytes, limit)
++}
++
++fn reserve_ahead_with_limit(held: &mut (u64, u64), bytes: u64, limit: u64) -> bool {
++    let Some(total) = held.0.checked_add(bytes) else { return false };
++    if held.1 >= EARLY_MOST || total > limit {
+         return false;
+     }
+-    held.0 += bytes;
++    held.0 = total;
+     held.1 += 1;
+     true
+ }
+@@ -1549,7 +1555,48 @@ const EARLY_MOST: u64 = 256;
+ /// whatever their sizes (the count above alone would let 256 large ones
+ /// through). Night Drive #3092's bound, kept on top of upstream #6457's
+ /// slot-counted queue. Under 1% of a card of 8 GB.
+-const EARLY_BYTES_MOST: u64 = 64 << 20;
++const DEFAULT_AHEAD_MIB: u64 = 64;
++const AHEAD_BUDGET_SWITCH: &str = "LARP_NIGHTDRIVE_MIPS_AHEAD_MIB";
++
++fn ahead_bytes(mib: u64) -> Option<u64> {
++    (mib != 0).then_some(mib)?.checked_mul(1 << 20)
++}
++
++fn ahead_byte_budget() -> u64 {
++    static BUDGET: OnceLock<u64> = OnceLock::new();
++    *BUDGET.get_or_init(|| {
++        if let Some(mib) = larp_core::switch::number(AHEAD_BUDGET_SWITCH) {
++            if let Some(bytes) = ahead_bytes(mib) {
++                tracing::info!(mib, "mip-worker byte budget overridden");
++                return bytes;
++            }
++            tracing::warn!(mib, "{AHEAD_BUDGET_SWITCH} needs a positive MiB value that fits in bytes; using the default");
++        }
++        DEFAULT_AHEAD_MIB << 20
++    })
++}
++
++#[cfg(test)]
++mod ahead_budget_tests {
++    use super::*;
++
++    #[test]
++    fn mip_ahead_budget_checks_bytes_and_count_independently() {
++        assert_eq!(ahead_bytes(DEFAULT_AHEAD_MIB), Some(64 << 20));
++        assert_eq!(ahead_bytes(0), None);
++        assert_eq!(ahead_bytes(u64::MAX), None);
++        let limit = ahead_bytes(128).unwrap();
++        let mut held = (0, 0);
++        assert!(reserve_ahead_with_limit(&mut held, limit, limit));
++        assert!(!reserve_ahead_with_limit(&mut held, 1, limit));
++        assert!(!reserve_ahead_with_limit(&mut held, u64::MAX, limit));
++        assert_eq!(held, (limit, 1));
++        let mut held = (0, 255);
++        assert!(reserve_ahead_with_limit(&mut held, 1, limit));
++        assert!(!reserve_ahead_with_limit(&mut held, 1, limit));
++        assert_eq!(held, (1, 256));
++    }
++}
+ 
+ /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
+ const PLACEMENT: u64 = 512;
+@@ -4837,7 +4884,7 @@ pub(crate) fn line(frames: f64) {
+                  Night Drive #3092's bound on #6457's thread); left to the drain this frame: {no_place}",
+                 held,
+                 held_bytes as f64 / 1048576.0,
+-                EARLY_BYTES_MOST >> 20,
++                ahead_byte_budget() >> 20,
+             );
+         }
+         let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()));
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 38f4c557bba1916b0843be35f0d216226328f97f..92207d95c2ca2a7e8e74f22b6e4d914d859d240c 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -219,6 +219,7 @@ fn prune_manifests(dir: &Path, own: &Path, max_kept: usize) {
+ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_NIGHTDRIVE_EARLY_PLAY_QUEUE",
+     "LARP_NIGHTDRIVE_MIPS_READ_POOL",
++    "LARP_NIGHTDRIVE_MIPS_AHEAD_MIB",
+     "LARP_NIGHTDRIVE_ASYNC_TEXTURE_RESIDENCY",
+     "LARP_NIGHTDRIVE_MIPS_KEEP_REUSED",
+     "LARP_PRELOAD",

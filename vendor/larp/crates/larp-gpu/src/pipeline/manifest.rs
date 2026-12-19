@@ -263,6 +263,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Whether the driver's sleep runs before a game tick (`reflex`
     // `sleep_enabled`): when the CPU starts a frame, read nowhere else.
     "LARP_REFLEX_SLEEP",
+    "LARP_REFLEX_MIN_QUEUE",
     // Where a generated picture is inserted for 2x frame generation (`dlssfg`
     // `midframe_on`): when the GPU work of the next frame is split on the
     // single graphics queue. Present timing only; no pipeline's description
@@ -300,6 +301,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DSP_REVERB",
     "LARP_SUBRENDER_WORKERS",
     "LARP_REA_SCHED",
+    // Recording and submission queue selection leave the PSO unchanged.
+    "LARP_ASYNC_COMPUTE",
+    "LARP_ONE_QUEUE",
     // The recording threads' priority (`larp-gpu` `list`): raising them
     // changes when lists are recorded, never what a pipeline's description
     // is, so an `=ab` A/B run keeps the manifest (and its A/B segments
@@ -1680,7 +1684,7 @@ mod tests {
         assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
     }
 
-    /// Switching the sleep before a game tick off keeps the warm manifest. Its
+    /// Changing either Reflex sleep option keeps the warm manifest. Their
     /// neighbours by name are not left out with it, and neither is a switch a
     /// description is made from.
     #[test]
@@ -1693,7 +1697,13 @@ mod tests {
         };
         let unset = with(None);
         let bytes = encode(&unset, vec![(name(1), [4u8; SCOPE], name(2))]);
-        for (key, value) in [("LARP_REFLEX_SLEEP", "0"), ("LARP_REFLEX_SLEEP", "1"), ("Larp_Reflex_Sleep", "off")] {
+        for (key, value) in [
+            ("LARP_REFLEX_SLEEP", "0"),
+            ("LARP_REFLEX_SLEEP", "1"),
+            ("Larp_Reflex_Sleep", "off"),
+            ("LARP_REFLEX_MIN_QUEUE", "0"),
+            ("LARP_REFLEX_MIN_QUEUE", "1"),
+        ] {
             let set = with(Some((key, value)));
             assert_eq!(set, unset, "{key}={value} changed the identity");
             let entries = decode(&bytes, &set).unwrap_or_else(|| panic!("{key}={value} invalidated the manifest"));
@@ -1789,13 +1799,13 @@ mod tests {
             p.identity()
         };
         let base = with(None);
-        for value in ["1", "0"] {
-            assert_eq!(
-                with(Some(("LARP_REA_SCHED", value))),
-                base,
-                "LARP_REA_SCHED={value} changed the identity"
-            );
+        for name in ["LARP_REA_SCHED", "LARP_ASYNC_COMPUTE", "LARP_ONE_QUEUE"] {
+            for value in ["1", "0"] {
+                assert_eq!(with(Some((name, value))), base, "{name}={value} changed the identity");
+            }
         }
+        assert_ne!(with(Some(("LARP_ONE_QUEUE_2", "1"))), base);
+        assert_ne!(with(Some(("LARP_ASYNC_COMPUTE_2", "1"))), base);
         assert_ne!(with(Some(("LARP_REA_SCHED_2", "1"))), base);
     }
 

@@ -482,6 +482,9 @@ pub(crate) struct Stage {
 pub(crate) struct Plan {
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
+    /// It reads list words from its user data (`USER_TABLE_WORD`), which a
+    /// bind fills from the lists it builds.
+    pub(crate) words: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
@@ -606,8 +609,13 @@ impl Plan {
                 }
             })
             .collect();
+        let words = host.user_data.iter().any(|u| u.root == RootType::Other(larp_shader::emit::USER_TABLE_WORD));
         Plan {
-            lists: host.root_srvs.contains(&SLOT_TABLES),
+            // Lists also for a program that reads some of their words only
+            // from its user data (`USER_TABLE_WORD`): building them is what
+            // makes the views they name readable and what the words come from.
+            lists: host.root_srvs.contains(&SLOT_TABLES) || words,
+            words,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
@@ -1011,23 +1019,7 @@ impl HostPipeline {
                 }
                 for &slot in declared {
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
-                    // A one-view table: the title's root UAVs, a view of
-                    // the buffer's host copy whose size bounds the shader's
-                    // writes, and our table lists (`SLOT_TABLES`), which the
-                    // view of the scratch chunk bounds. Everything else is a
-                    // root descriptor: the title's root SRVs and constant
-                    // views, at their bytes in the host copy
-                    // (`crate::draw`), and ours (the tables of strides and
-                    // of raw view shifts, the directory of title memory by
-                    // address and its fault notes, ray tracing's).
-                    let tabled = if uav {
-                        !(slot == larp_shader::emit::SLOT_FAULTS
-                            || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
-                            || crate::rt::is_positions_slot(slot))
-                    } else {
-                        kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
-                    };
-                    if tabled {
+                    if tabled(kind, slot) {
                         ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
                             RangeType: if uav {
                                 D3D12_DESCRIPTOR_RANGE_TYPE_UAV
@@ -1090,6 +1082,7 @@ impl HostPipeline {
         if is_amd {
             note_root_cost(&params);
         }
+        note_root_total(&params);
         let visible: Vec<D3D12_SHADER_VISIBILITY> = stages.iter().map(|&(_, v, _)| v).collect();
         let deny = if is_compute || !deny_unused_stages(is_amd) {
             D3D12_ROOT_SIGNATURE_FLAG_NONE
@@ -1734,7 +1727,8 @@ fn shares_root_layouts() -> bool {
 
 // Keep each stage's views separate, including the per-stage shift table.
 // The largest graphics pair costs 40 constants + 2 tables + 7 descriptors
-// (56 DWORDs). Compute costs 24 + 1 + 12 * 2 = 49 DWORDs.
+// (56 DWORDs). Compute costs 24 + 1 + 12 * 2 = 49 DWORDs. A test holds both,
+// with the translator's caps (`the_largest_root_signatures_stay_within_their_budget`).
 fn shared_layout(
     is_amd: bool,
     visibility: D3D12_SHADER_VISIBILITY,
@@ -1775,6 +1769,24 @@ fn shared_layout(
         && shader.root_srvs.iter().all(|s| layout.srvs.contains(s))
         && shader.root_uavs.iter().all(|s| layout.uavs.contains(s)))
     .then_some(layout)
+}
+
+/// Whether a stage's root view `slot` of `kind` is a one-view table (one root
+/// dword) rather than a root descriptor (two). A table: the title's root UAVs,
+/// a view of the buffer's host copy whose size bounds the shader's writes, and
+/// our table lists (`SLOT_TABLES`), which the view of the scratch chunk bounds.
+/// Everything else is a root descriptor: the title's root SRVs and constant
+/// views, at their bytes in the host copy (`crate::draw`), and ours (the tables
+/// of strides and of raw view shifts, the directory of title memory by address
+/// and its fault notes, ray tracing's).
+fn tabled(kind: D3D12_ROOT_PARAMETER_TYPE, slot: u8) -> bool {
+    if kind == D3D12_ROOT_PARAMETER_TYPE_UAV {
+        !(slot == larp_shader::emit::SLOT_FAULTS
+            || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
+            || crate::rt::is_positions_slot(slot))
+    } else {
+        kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
+    }
 }
 
 fn user_data_param(dwords: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
@@ -1866,6 +1878,23 @@ pub(crate) fn root_cost(params: &[D3D12_ROOT_PARAMETER1]) -> (u32, u32) {
     }
     let most = all + vs.max(ms).max(ps);
     (total, most)
+}
+
+/// The largest root signature made, in dwords, said when it grows past 48;
+/// one past the 64 D3D12 allows (the pipeline then fails) is a warning. The
+/// translator keeps each stage's user data under a cap (`user_words_cap`)
+/// chosen so that this does not happen.
+fn note_root_total(params: &[D3D12_ROOT_PARAMETER1]) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static MOST: AtomicU32 = AtomicU32::new(48);
+    let (total, _) = root_cost(params);
+    if total > MOST.fetch_max(total, Ordering::Relaxed) {
+        if total > 64 {
+            tracing::warn!(total, "root signature: past the 64 dwords D3D12 allows, the pipeline fails");
+        } else {
+            tracing::info!(total, "root signature: the largest so far, in dwords of 64");
+        }
+    }
 }
 
 fn note_root_cost(params: &[D3D12_ROOT_PARAMETER1]) {
@@ -2310,6 +2339,9 @@ mod replacement_fallback_tests {
 
     #[test]
     fn refused_replacement_falls_back_to_translated_stage_on_healthy_device() {
+        if larp_core::agility::tests_lack_shader_model_6_6() {
+            return;
+        }
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: plain device creation on the default adapter.
         if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
