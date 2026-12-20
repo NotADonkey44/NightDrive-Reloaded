@@ -11,7 +11,7 @@ import argparse
 import csv
 import json
 import math
-import statistics
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 from frame_report import timestamp
@@ -62,8 +62,8 @@ LABELS = {
 }
 
 
-def load_samples(path: Path) -> list[dict]:
-    """Load a memory CSV, preserving missing optional counters as unknown."""
+def _iter_samples(path: Path) -> Iterator[dict]:
+    """Read and validate one row at a time; missing counters stay unknown."""
     with path.open(newline="", encoding="utf-8-sig") as source:
         reader = csv.DictReader(source)
         fieldnames = reader.fieldnames or ()
@@ -81,7 +81,6 @@ def load_samples(path: Path) -> list[dict]:
         if missing:
             raise ValueError(f"{path}: missing required columns: {', '.join(sorted(missing))}")
 
-        samples = []
         previous = None
         for line, row in enumerate(reader, 2):
             if None in row:
@@ -109,16 +108,19 @@ def load_samples(path: Path) -> list[dict]:
                 if not math.isfinite(value) or value < 0:
                     raise ValueError(f"{path}: line {line}: {field} must be finite and non-negative")
                 sample[field] = value
-            samples.append(sample)
+            yield sample
 
-    if not samples:
+    if previous is None:
         raise ValueError(f"{path}: no memory samples")
-    return samples
 
 
-def percentile(values: list[float], fraction: float) -> float:
-    """Linearly interpolate a percentile without adding a dependency."""
-    ordered = sorted(values)
+def load_samples(path: Path) -> list[dict]:
+    """Load a memory CSV, preserving missing optional counters as unknown."""
+    return list(_iter_samples(path))
+
+
+def percentile(ordered: list[float], fraction: float) -> float:
+    """Linearly interpolate a percentile of sorted values."""
     position = (len(ordered) - 1) * fraction
     lower = int(position)
     upper = min(lower + 1, len(ordered) - 1)
@@ -126,39 +128,56 @@ def percentile(values: list[float], fraction: float) -> float:
     return ordered[lower] * (1 - weight) + ordered[upper] * weight
 
 
-def summarize(samples: list[dict]) -> dict:
+def summarize(samples: Iterable[dict]) -> dict:
     """Summarize one capture; missing optional fields stay null."""
-    first, last = samples[0]["utc"], samples[-1]["utc"]
+    columns = {field: [] for field in (*REQUIRED, *OPTIONAL)}
+    first = last = None
+    size = 0
+    for sample in samples:
+        last = sample["utc"]
+        if first is None:
+            first = last
+        size += 1
+        for field, column in columns.items():
+            value = sample[field]
+            if value is not None:
+                column.append(value)
+    if first is None:
+        raise ValueError("no memory samples")
+
     metrics = {}
     coverage = {}
-    for field in (*REQUIRED, *OPTIONAL):
-        values = [sample[field] for sample in samples if sample[field] is not None]
+    for field, values in columns.items():
         coverage[field] = len(values)
         if not values:
             metrics[field] = None
-        elif field in ("available_physical_mb", "commit_headroom_mb"):
+            continue
+        values.sort()
+        middle = len(values) // 2
+        median = values[middle] if len(values) % 2 else (values[middle - 1] + values[middle]) / 2
+        if field in ("available_physical_mb", "commit_headroom_mb"):
             metrics[field] = {
-                "median": round(statistics.median(values), 2),
+                "median": round(median, 2),
                 "p05": round(percentile(values, 0.05), 2),
-                "min": round(min(values), 2),
+                "min": round(values[0], 2),
             }
         else:
             metrics[field] = {
-                "median": round(statistics.median(values), 2),
+                "median": round(median, 2),
                 "p95": round(percentile(values, 0.95), 2),
-                "max": round(max(values), 2),
+                "max": round(values[-1], 2),
             }
     return {
         "start": first.isoformat().replace("+00:00", "Z"),
         "end": last.isoformat().replace("+00:00", "Z"),
         "duration_seconds": round((last - first).total_seconds(), 3),
-        "samples": len(samples),
+        "samples": size,
         "coverage": coverage,
         "metrics": metrics,
     }
 
 
-def compare(before: list[dict], after: list[dict]) -> dict:
+def compare(before: Iterable[dict], after: Iterable[dict]) -> dict:
     """Compare independent captures; do not assume their timestamps align."""
     left, right = summarize(before), summarize(after)
     deltas = {}
@@ -206,7 +225,7 @@ def main(argv=None):
     parser.add_argument("--json", type=Path, help="write the full comparison to a new JSON file")
     args = parser.parse_args(argv)
     try:
-        result = compare(load_samples(args.before), load_samples(args.after))
+        result = compare(_iter_samples(args.before), _iter_samples(args.after))
         if args.json:
             with args.json.open("x", encoding="utf-8") as destination:
                 json.dump(result, destination, indent=2)

@@ -1,5 +1,6 @@
 """Summarize LARP_CARD_TIMES submission histograms over a UTC interval."""
 import argparse
+from bisect import bisect_left, bisect_right
 import json
 import re
 from datetime import datetime, timedelta, timezone
@@ -10,6 +11,8 @@ JOIN = "\x00"
 
 # Windows PowerShell prefixes a redirected executable's stderr with "<name>.exe : "; the log line follows it.
 _DECORATED = re.compile(r"\S+\.exe : ", re.IGNORECASE)
+_ANSI_COLOR = re.compile(r"\x1b\[[0-9;]*m")
+_LOG_START = re.compile(r"\d{4}-\d\d-\d\dT")
 # The producer writes plain decimals ("1", "0.5"); float() also takes "nan", "1e5" and "1_0", which it never writes.
 _DECIMAL = re.compile(r"-?(?:\d+(?:\.\d*)?|\.\d+)")
 # Anchors of a histogram report. At a narrow console a wrapped report's first piece already holds one of these,
@@ -95,10 +98,12 @@ def unwrap(lines):
     """
     text = previous = ""
     for raw in lines:
-        line = re.sub(r"\x1b\[[0-9;]*m", "", raw.rstrip("\r\n"))
-        shown = text.replace(JOIN, "")
-        if (re.match(r"\d{4}-\d\d-\d\dT", _undecorated(line))
-                or (len(previous) < 79 and not _is_histogram_continuation(shown, line))):
+        line = raw.rstrip("\r\n")
+        if "\x1b[" in line:
+            line = _ANSI_COLOR.sub("", line)
+        # A timestamp or a wide preceding line settles the join without inspecting the accumulated text.
+        if (_LOG_START.match(_undecorated(line))
+                or (len(previous) < 79 and not _is_histogram_continuation(text.replace(JOIN, ""), line))):
             if text:
                 yield text
             text = line
@@ -183,6 +188,9 @@ def summarize(lines, start, end):
         if "draws and dispatches recorded: " in line:
             at = line.index("draws and dispatches recorded: ") + len("draws and dispatches recorded: ")
             pair = line[at:]
+            # Locate physical-line joins once, then binary-search the two histogram fields.
+            # Wrapped reports can contain many joins at narrow console widths.
+            line_cuts = [cut - prefix for cut in joins(marked)]
             draws, begun, submits = pair.partition("; ExecuteCommandLists begun:")
             if not begun:
                 raise ValueError("Unexpected histogram layout")
@@ -192,8 +200,9 @@ def summarize(lines, start, end):
             for key, text, offset in (("records", draws, at),
                                       ("submits", submits, at + len(draws) + len(begun))):
                 # Join offsets are in the line as marked, before any decoration was stripped.
-                cuts = [cut - prefix - offset for cut in joins(marked)
-                        if offset <= cut - prefix <= offset + len(text)]
+                first = bisect_left(line_cuts, offset)
+                last = bisect_right(line_cuts, offset + len(text), first)
+                cuts = [cut - offset for cut in line_cuts[first:last]]
                 total, tail = bins(text, cuts)
                 counts[key] += n * total
                 late[key] += n * tail

@@ -489,6 +489,46 @@ pub(crate) struct Twin {
     asked: [std::sync::atomic::AtomicBool; 2],
 }
 
+fn transfer_bytes(width: u64) -> u64 {
+    width.checked_next_multiple_of(KIB_64).unwrap_or(u64::MAX)
+}
+
+impl Twin {
+    fn retire(self: std::sync::Arc<Self>) {
+        let entries = 1 + usize::from(self.plane.is_some()) + usize::from(self.through.is_some());
+        crate::host::retire_release_payload(entries, 0, self);
+    }
+}
+
+impl crate::host::ReleasePayload for std::sync::Arc<Twin> {
+    fn gives_back(&mut self) -> crate::host::GivesBack {
+        use crate::host::GivesBack;
+        if std::sync::Arc::strong_count(self) != 1 {
+            return GivesBack::Nothing;
+        }
+        let mut bytes = 0u64;
+        let mut entries = 0;
+        for texture in std::iter::once(&self.colour).chain(&self.plane) {
+            if let Some(size) = texture.release_bytes() {
+                bytes = bytes.saturating_add(size);
+                entries += 1;
+            }
+        }
+        if let Some(buffer) = &self.through {
+            if crate::host::references(buffer) == 1 {
+                // SAFETY: the twin owns this live stencil transfer buffer.
+                bytes = bytes.saturating_add(transfer_bytes(unsafe { buffer.GetDesc() }.Width));
+                entries += 1;
+            }
+        }
+        if entries == 0 {
+            GivesBack::Nothing
+        } else {
+            GivesBack::Remaining { entries, bytes: bytes as usize }
+        }
+    }
+}
+
 impl Drop for Twin {
     fn drop(&mut self) {
         TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -514,7 +554,7 @@ pub(crate) fn twin_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let twin = host_side(this, true)?.twin;
+    let twin = host_side(this, true)?.twin();
     #[cfg(feature = "diagnostics")]
     if let Some(t) = &twin {
         t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
@@ -532,7 +572,7 @@ pub(crate) fn twin_plane_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let twin = host_side(this, true)?.twin;
+    let twin = host_side(this, true)?.twin();
     let twin = twin?;
     #[cfg(feature = "diagnostics")]
     if twin.plane.is_some() {
@@ -1426,7 +1466,9 @@ pub(crate) struct HostTexture {
     layouts: std::sync::Mutex<Layouts>,
     /// Its mips, array slices (one for a volume) and planes.
     shape: [u32; 3],
-    /// The bytes the host gives it.
+    /// Allocation size, including textures counted by the handle census.
+    allocation_bytes: u64,
+    /// Bytes counted here, excluding handle textures.
     bytes: u64,
     /// The host texture's resource flags, as made (a description never
     /// changes): what the list's moves and [`HostTexture::title_written`]
@@ -1477,19 +1519,43 @@ struct Layouts {
     each: Vec<u32>,
 }
 
-/// A title texture's host copy and its backing for unordered access.
+/// A title texture's host copy and, for a depth texture shaders also write,
+/// its colour twin, made on demand (#2420): `planned` says what twin the
+/// texture can have, and `twin` holds it once made.
 #[derive(Clone)]
 pub(crate) struct Made {
     pub(crate) copy: std::sync::Arc<HostTexture>,
-    pub(crate) twin: Option<std::sync::Arc<Twin>>,
-    pending_twin: Option<TwinFormat>,
+    /// The twin once made, shared by every clone of this `Made` so a caller
+    /// that took its copy before the twin existed still finds it. A depth
+    /// texture's twin is a whole second texture: most are never asked for as
+    /// unordered access, and making it with the copy cost 23 MiB each.
+    twin: std::sync::Arc<std::sync::OnceLock<Option<std::sync::Arc<Twin>>>>,
+    /// The format the twin takes; `None` for a texture that has no twin.
+    planned: Option<TwinFormat>,
 }
 
 impl Made {
+    fn new(copy: std::sync::Arc<HostTexture>, planned: Option<TwinFormat>) -> Self {
+        Self { copy, twin: std::sync::Arc::new(std::sync::OnceLock::new()), planned }
+    }
+
+    /// The colour twin, once something has asked for it.
+    pub(crate) fn twin(&self) -> Option<std::sync::Arc<Twin>> {
+        self.twin.get().cloned().flatten()
+    }
+
     /// Even before allocation, keep the global barrier used to order any
     /// access to the twin. Its backing may be requested by another list.
     pub(crate) fn has_twin(&self) -> bool {
-        self.twin.is_some() || self.pending_twin.is_some()
+        self.twin().is_some() || self.planned.is_some()
+    }
+
+    /// Makes the twin now if the texture can have one and it is not made
+    /// yet. `OnceLock` runs the allocation once, so a descriptor or a
+    /// barrier sees the one allocation attempt.
+    fn make_twin(&self, desc: &ResourceDesc) {
+        let Some(format) = self.planned else { return };
+        self.twin.get_or_init(|| twin_texture(desc, &self.copy.texture, format));
     }
 }
 
@@ -1585,14 +1651,18 @@ impl Layouts {
 struct Hosted {
     /// The host copy (and twin) once made. Taken out again only when the
     /// title releases the resource.
-    made: std::sync::Mutex<Option<Made>>,
+    made: std::sync::OnceLock<Option<Made>>,
+    /// Number of callers inside `get_or_init`, incremented before entering
+    /// `OnceLock::get_or_init` and decremented in a drop guard after it
+    /// returns or unwinds. Orders lookups against the start of the initial fill.
+    active_makers: std::sync::Mutex<usize>,
+    /// Notified whenever a maker leaves `get_or_init`.
+    ready: std::sync::Condvar,
     /// The layout (a `D3D12_BARRIER_LAYOUT`; for a creation with a legacy
     /// state, the layout of that state) and clear value the title created
     /// the texture with.
     layout: u32,
     clear: Option<[u32; 5]>,
-    /// The host refused to make it: not tried again.
-    refused: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// Its contents come from the title's events (`crate::texevents`). Its
@@ -1618,6 +1688,71 @@ struct Hosted {
     /// [`create_committed3`]): its host copy is made castable to them too
     /// (`crate::formatviews`).
     casts: Box<[u32]>,
+}
+
+impl Hosted {
+    /// Whether at least one maker is currently inside `get_or_init`.
+    fn is_starting(&self) -> bool {
+        *self.active_makers.lock().unwrap_or_else(|e| e.into_inner()) > 0
+    }
+
+    /// A maker can finish between the first lookup and taking the lock.
+    /// Recheck publication before reporting an idle texture.
+    fn made_or_starting(&self) -> Result<&Option<Made>, bool> {
+        if let Some(made) = self.made.get() {
+            return Ok(made);
+        }
+        let starting = self.is_starting();
+        self.made.get().ok_or(starting)
+    }
+
+    /// Waits for any in-flight maker without starting one. Returns `None` if
+    /// no maker has started or if every in-flight maker unwound before storing.
+    fn wait_if_started(&self) -> Option<&Option<Made>> {
+        self.wait_if_started_inner(|| {})
+    }
+
+    fn wait_if_started_inner(&self, before_wait: impl Fn()) -> Option<&Option<Made>> {
+        if let Some(made) = self.made.get() {
+            return Some(made);
+        }
+        let mut count = self.active_makers.lock().unwrap_or_else(|e| e.into_inner());
+        while self.made.get().is_none() && *count > 0 {
+            before_wait();
+            count = self.ready.wait(count).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(count);
+        self.made.get()
+    }
+
+    fn get_or_init(&self, make: impl FnOnce() -> Option<Made>) -> &Option<Made> {
+        self.get_or_init_inner(|| {}, make)
+    }
+
+    fn get_or_init_inner(
+        &self,
+        before_once: impl FnOnce(),
+        make: impl FnOnce() -> Option<Made>,
+    ) -> &Option<Made> {
+        if let Some(made) = self.made.get() {
+            return made;
+        }
+        struct MakerGuard<'a>(&'a Hosted);
+        impl Drop for MakerGuard<'_> {
+            fn drop(&mut self) {
+                *self.0.active_makers.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+                self.0.ready.notify_all();
+            }
+        }
+        // Publish before competing for OnceLock. Never hold active_makers
+        // across the initializer: host calls can re-enter written_is.
+        *self.active_makers.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        let _guard = MakerGuard(self);
+        before_once();
+        // OnceLock retries after unwinding; on a normal return `made` is
+        // already `Some` before `_guard` drops.
+        self.made.get_or_init(make)
+    }
 }
 
 /// How a title texture came to be, for the texture events' counts.
@@ -1701,12 +1836,7 @@ fn evented_from_creation(this: This, kind: Creation) {
     }
     let address = r.data() as u64;
     let size = footprint(&r.desc).map_or(0, |f| f.size);
-    let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &p)| p)
-        .collect();
+    let placed = placed_at(address);
     for p in placed {
         let p = p as This;
         if !within(p, size) {
@@ -1920,14 +2050,13 @@ pub(crate) fn written_is(address: u64, texture: &windows::Win32::Graphics::Direc
     // freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
     let Some(&at) = targets.get(&address) else { return false };
-    // (Not waited for: the lock is held over a copy's making, which takes
-    // the table's.)
-    let made = match resource(at as This).host.made.try_lock() {
-        Ok(made) => made,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return true,
-    };
-    made.as_ref().is_some_and(|made| made.copy.texture == *texture)
+    let host = &resource(at as This).host;
+    // Never wait for a maker under TARGETS_AT. It can ask this very question.
+    // Lock order: TARGETS_AT then active_makers.
+    match host.made_or_starting() {
+        Ok(made) => made.as_ref().is_some_and(|made| made.copy.texture == *texture),
+        Err(starting) => starting,
+    }
 }
 
 /// Whether `this` is a texture [`texture_at`] made for views placed in
@@ -1998,9 +2127,12 @@ pub(crate) fn host_waits(this: This) -> bool {
         return false;
     }
     let r = resource(this);
-    r.desc.dimension != BUFFER
-        && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
-        && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    if r.desc.dimension == BUFFER {
+        return false;
+    }
+    // Wait for any racing initial fill before telling the descriptor drain
+    // whether the texture still waits.
+    r.host.wait_if_started().is_none()
 }
 
 /// The host side of title texture `this`: made now if it is not there and
@@ -2015,11 +2147,10 @@ fn hosted_with_twin(this: This, make: bool, need_twin: bool) -> Option<Made> {
     if r.desc.dimension == BUFFER {
         return None;
     }
-    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-    if made.is_none() {
-        if !make || r.host.refused.load(Relaxed) {
-            return None;
-        }
+    if !make {
+        return r.host.wait_if_started().and_then(Clone::clone);
+    }
+    let made = r.host.get_or_init(|| {
         let clear = r
             .host
             .clear
@@ -2035,10 +2166,7 @@ fn hosted_with_twin(this: This, make: bool, need_twin: bool) -> Option<Made> {
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
-            r.host.refused.store(true, Relaxed);
-            return None;
-        };
+        let (texture, casts) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at)?;
         // Over the name `host_texture` gave it: the title's object, and the
         // name the title gave that, for a report of a fault on the card.
         crate::host::name(&texture, || {
@@ -2079,22 +2207,25 @@ fn hosted_with_twin(this: This, make: bool, need_twin: bool) -> Option<Made> {
         let host = std::sync::Arc::new(host);
         // A texture of the title's events: filled whole from title memory
         // now (what its last event left there), ahead of the next
-        // submission, and fed from then on. Under the lock: a thread that
-        // asks for the host copy finds it fed once its upload is queued.
+        // submission, and fed from then on. Publish only after the
+        // upload is queued, so a caller cannot see an unfed copy.
         // So is one the host writes that the title wrote by a lock.
         if r.host.evented.load(Relaxed) || r.host.locked.load(Relaxed) {
             crate::texevents::object_made(this, &host);
         }
-        *made = Some(Made { copy: host, twin: None, pending_twin });
-        // Slots the title wrote with views of it while it had no host copy
-        // are made before the next submission runs.
+        // A drain taking these slots joins this initialization before
+        // using the copy. Notify before any other caller can return it.
         crate::descriptor::texture_made(this as usize);
-    }
-    let made = made.as_mut()?;
-    // Addressed by the same lock as the host copy. A descriptor or a
-    // barrier must see the result of the single allocation attempt.
-    if need_twin && let Some(format) = made.pending_twin.take() {
-        made.twin = twin_texture(&r.desc, &made.copy.texture, format);
+        Some(Made::new(host, pending_twin))
+    });
+    let made = made.as_ref()?;
+    // Night Drive #2420: a depth texture's colour twin is made on demand, by
+    // the first use that may address it (`need_twin`), and published in the
+    // same slot every later caller reads. `OnceLock`'s initializer runs once,
+    // so the single allocation attempt is the one a descriptor or a barrier
+    // has to see.
+    if need_twin {
+        made.make_twin(&r.desc);
     }
     Some(made.clone())
 }
@@ -2103,15 +2234,15 @@ fn hosted_with_twin(this: This, make: bool, need_twin: bool) -> Option<Made> {
 /// while it had no host copy (`crate::texevents` `feed`), or a slot made
 /// inside a submission's drain found it so (`crate::descriptor`
 /// `stated_late`): if slots wait for its copy, the copy is made now, and its
-/// making fills it from the statement. Whether it was. `resource` may be
-/// gone by now (whoever found it holds nothing of it): it is looked up
-/// under the table's lock, which a texture leaves before it is freed.
+/// making fills it from the statement. Whether it was. The lookup pins a
+/// still-listed resource because the caller may have only its address.
+/// Dropping the pin can run the final release. Callers in `descriptor` and
+/// `texevents` must hold no `WAITING`, `with_objects` or resource table lock.
 pub(crate) fn host_copy_stated(resource: This) -> bool {
-    let all = textures();
-    all.contains(&(resource as usize))
-        && crate::descriptor::waits(resource as usize)
-        && host_waits(resource)
-        && hosted(resource, true).is_some()
+    let Some(title) = hold_listed(&textures(), resource as usize) else { return false };
+    crate::descriptor::waits(title.0 as usize)
+        && host_waits(title.0)
+        && hosted(title.0, true).is_some()
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -2212,7 +2343,7 @@ pub(crate) fn census() -> Census {
         let r = unsafe { &*(at as *const Resource) };
         let start = r.data() as usize;
         let place = usize::from(!(matches!(r.backing, Backing::Address(_)) && pool.iter().any(|&(s, e)| s <= start && start < e)));
-        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let made = r.host.made.get().and_then(Option::as_ref);
         if place == 0 {
             let kind = match r.desc.flags {
                 f if f & 2 != 0 => 0,
@@ -2288,7 +2419,7 @@ pub(crate) fn census() -> Census {
                     if let Some(through) = &t.through {
                         // As `crate::hostmem` counts a buffer.
                         // SAFETY: a plain query of a live resource.
-                        let bytes = unsafe { through.GetDesc() }.Width.next_multiple_of(KIB_64);
+                        let bytes = transfer_bytes(unsafe { through.GetDesc() }.Width);
                         all_bytes += bytes;
                         c.twins[4] += 1;
                         c.twins[5] += bytes;
@@ -2318,10 +2449,9 @@ pub(crate) fn census() -> Census {
         let twin = r
             .host
             .made
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(|made| made.twin.as_ref())
+            .get()
+            .and_then(Option::as_ref)
+            .and_then(|made| made.twin())
             .map(|t| t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes));
         c.largest.push((
             bytes,
@@ -2369,6 +2499,7 @@ impl HostTexture {
             shape: shape_of(&texture, &desc),
             pooled: crate::poolheap::pooled(&texture),
             texture,
+            allocation_bytes: bytes,
             bytes,
             flags: desc.Flags.0 as u32,
             format: u32::try_from(desc.Format.0).unwrap_or(0),
@@ -2394,12 +2525,10 @@ impl HostTexture {
     /// (`crate::mips`): the handle's own texture, which rests in `rest`
     /// ([`HostTexture::rest`]). Its bytes on the card are counted with the
     /// handle's texture (`crate::texevents`), not here.
-    fn at_handle(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
-        use std::sync::atomic::Ordering::Relaxed;
-        let mut own = HostTexture::own(texture, rest);
-        HOST_TEXTURES[1].fetch_sub(own.bytes, Relaxed);
-        own.bytes = 0;
-        own
+    fn at_handle(mut self) -> HostTexture {
+        HOST_TEXTURES[1].fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+        self.bytes = 0;
+        self
     }
 
     /// The state it rests in, if it is a texture of the layer's own
@@ -2507,6 +2636,24 @@ impl HostTexture {
     #[cfg(test)]
     pub(crate) fn for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> HostTexture {
         HostTexture::new(texture, 0)
+    }
+}
+
+impl HostTexture {
+    fn release_bytes(self: &std::sync::Arc<Self>) -> Option<u64> {
+        (std::sync::Arc::strong_count(self) == 1).then_some(self.allocation_bytes)
+    }
+
+    /// Keep the host copy through completion, charging only its last owner.
+    pub(crate) fn retire(self: std::sync::Arc<Self>) {
+        crate::host::retire_release_payload(1, 0, self);
+    }
+}
+
+impl crate::host::ReleasePayload for std::sync::Arc<HostTexture> {
+    fn gives_back(&mut self) -> crate::host::GivesBack {
+        use crate::host::GivesBack;
+        self.release_bytes().map_or(GivesBack::Nothing, |bytes| GivesBack::Bytes(bytes as usize))
     }
 }
 
@@ -2662,9 +2809,8 @@ fn srv_format_allowed(own: u32, casts: &[u32], deny: bool, view: u32) -> bool {
     view == own || casts.contains(&view) || (crate::barriers::typeless(own) && family(view) == own)
 }
 
-/// A reference to a title resource that [`hold_listed`] took, given back
-/// at drop through the resource's own release, which frees the resource
-/// if the title let go of it meanwhile.
+/// A reference taken under a resource table lock. Dropping it frees the
+/// resource if the title let go of its last reference meanwhile.
 struct TitleRef(This);
 
 impl Drop for TitleRef {
@@ -2740,7 +2886,7 @@ pub(crate) fn host_copy_fed(this: This) -> Option<bool> {
     if this.is_null() {
         return None;
     }
-    resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|made| made.copy.fed())
+    resource(this).host.made.get().and_then(Option::as_ref).map(|made| made.copy.fed())
 }
 
 /// A title texture's host copy if it is made, without making it.
@@ -3168,12 +3314,13 @@ fn new_resource(
         heap_flags,
         backing,
         host: Hosted {
-            made: std::sync::Mutex::new(None),
+            made: std::sync::OnceLock::new(),
+            active_makers: std::sync::Mutex::new(0),
+            ready: std::sync::Condvar::new(),
             layout,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
-            refused: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             evented: std::sync::atomic::AtomicBool::new(false),
             host_written: std::sync::atomic::AtomicBool::new(false),
@@ -3200,12 +3347,7 @@ impl Drop for Resource {
         // A submission that already took the first copy owns its source.
         // A later submission must not start another copy as the host retires.
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        let made = self
-            .host
-            .made
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let made = self.host.made.take().flatten();
         #[cfg(feature = "diagnostics")]
         if made
             .as_ref()
@@ -3227,14 +3369,15 @@ impl Drop for Resource {
         }
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
-        if let Some(Made { copy, twin, .. }) = made {
+        if let Some(made) = made {
             #[cfg(test)]
             if let Some(probe) = copyback_tests::BEFORE_TEXTURE_RETIRE.take() {
                 probe();
             }
-            crate::host::retire(copy);
+            let twin = made.twin();
+            made.copy.retire();
             if let Some(twin) = twin {
-                crate::host::retire(twin);
+                twin.retire();
             }
         }
         if let Backing::Address(at) = self.backing {
@@ -3537,8 +3680,8 @@ fn at_handle(
         visible_nodes: 1,
     };
     let mut resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
-    let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
-    *resource.host.made.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(Made { copy: host, twin: None, pending_twin: None });
+    let host = std::sync::Arc::new(HostTexture::own(texture, rest).at_handle());
+    resource.host.made = std::sync::OnceLock::from(Some(Made::new(host, None)));
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
     // (Refused, the object is dropped here, and names the handle no more.)
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
@@ -3550,11 +3693,11 @@ fn at_handle(
 static ADDRESSED: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// A title texture whose memory starts at an address ([`textures_at`]).
+/// A texture at an address. Each title-owned entry from [`textures_at`]
+/// pins its resource until the entry drops. Placed views live for the run.
 pub(crate) struct AtAddress {
-    /// The resource (an object the title created there, or one
-    /// [`texture_at`] made for placed views there); a key only once the
-    /// lock that found it is let go.
+    _pin: Option<TitleRef>,
+    /// The resource the title created or [`texture_at`] made for placed views.
     pub(crate) resource: This,
     /// Made by [`texture_at`] for placed views (else the title's object).
     pub(crate) placed: bool,
@@ -3563,29 +3706,41 @@ pub(crate) struct AtAddress {
     pub(crate) host: Option<std::sync::Arc<HostTexture>>,
 }
 
+impl AtAddress {
+    /// For callers that already keep the resource alive through the feed.
+    pub(crate) fn unpinned(
+        resource: This,
+        placed: bool,
+        desc: ResourceDesc,
+        host: Option<std::sync::Arc<HostTexture>>,
+    ) -> Self {
+        Self { _pin: None, resource, placed, desc, host }
+    }
+}
+
 /// The textures the title fills ([`fills`]) whose memory starts at
 /// `address`: those it created there itself and those placed views there
 /// are shown through ([`texture_at`], one per description). For the video
 /// planes' write-back (`crate::texevents`): draws sample a plane through a
 /// view the title placed at its address, so through the second kind.
 pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
-    let at = |this: This, placed: bool| {
-        let r = resource(this);
-        let host = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|made| made.copy.clone());
-        AtAddress { resource: this, placed, desc: r.desc, host }
+    let at = |this: This, pin: Option<TitleRef>| {
+        let placed = pin.is_none();
+        let desc = resource(this).desc;
+        let host = host_copy_made(this);
+        AtAddress { _pin: pin, resource: this, placed, desc, host }
     };
-    // Kept for the run ([`PLACED_TEXTURES`]).
-    let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &r)| r)
+    // Placed textures live for the run. Pin title objects under ADDRESSED,
+    // then wait for any initial fill after releasing the table lock.
+    let mut found: Vec<_> = placed_at(address).into_iter().map(|r| at(r as This, None)).collect();
+    // Dropping an entry may perform the final release. Both the filter below
+    // and callers (feed_made and video_plane) must drop entries outside
+    // with_objects, WAITING and resource table locks.
+    let held: Vec<_> = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner())
+        .get(&address).into_iter().flatten()
+        .filter_map(|&r| object::add_ref_alive(r as This).then(|| TitleRef(r as This)))
         .collect();
-    let mut found: Vec<AtAddress> = placed.into_iter().map(|r| at(r as This, true)).collect();
-    // Under the table's lock: a texture leaves it before it is freed.
-    let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
-    found.extend(addressed.get(&address).into_iter().flatten().map(|&r| at(r as This, false)));
-    drop(addressed);
+    found.extend(held.into_iter().map(|pin| at(pin.0, Some(pin))));
     found.retain(|t| fills(&t.desc));
     found
 }
@@ -3619,7 +3774,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
         let r = resource(this);
         let d = &r.desc;
         // (Not asked through `hosted`: looking is no use.)
-        let fed = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|made| made.copy.fed());
+        let fed = r.host.made.get().and_then(Option::as_ref).map(|made| made.copy.fed());
         let host = match fed {
             None => "none",
             Some(true) => "fed",
@@ -3666,12 +3821,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
             let _ = write!(out, "; object {}", one(o as This));
         }
     }
-    let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &p)| p)
-        .collect();
+    let placed = placed_at(address);
     for p in placed.into_iter().filter(|&p| Some(p as This) != viewed) {
         let _ = write!(out, "; for placed views {}", one(p as This));
     }
@@ -3754,8 +3904,35 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
 /// address, made the first time a draw reads one.
 /// The resource is kept for the run (views and lists name its address),
 /// and so is its host texture once made.
-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
+static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), Placed>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Only a concurrent miss needs a shared wait cell. Ready lookups copy
+/// the pointer alone. The table owns the initial reference for the run.
+#[derive(Clone)]
+enum Placed {
+    Making(std::sync::Arc<std::sync::OnceLock<Option<usize>>>),
+    Ready(usize),
+}
+
+impl Placed {
+    fn resolve(self) -> Option<usize> {
+        match self {
+            Self::Ready(p) => Some(p),
+            Self::Making(cell) => *cell.wait(),
+        }
+    }
+}
+
+fn placed_at(address: u64) -> Vec<usize> {
+    // An event racing creation must reach the new texture too. Wait for
+    // publication outside the table so the maker can finish listing it.
+    let entries: Vec<_> = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
+        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
+        .map(|(_, p)| p.clone())
+        .collect();
+    entries.into_iter().filter_map(Placed::resolve).collect()
+}
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
@@ -3868,8 +4045,7 @@ fn texture_at_cache_on() -> bool {
 const TEXTURE_AT_TLS_MAX: usize = 16_384;
 
 /// Bounded per-thread cache mapping canonicalized `(address, placed_desc_key)`
-/// to `PLACED_TEXTURES` entries (`PLACED_TEXTURES` is append-only for the life
-/// of the process).
+/// to ready `PLACED_TEXTURES` entries, kept for the life of the process.
 struct TextureAtCache {
     entries: crate::host::FastMap<(u64, [u32; 14]), usize>,
     max: usize,
@@ -3904,8 +4080,8 @@ impl TextureAtCache {
 /// With `LARP_TEXTURE_AT_CACHE=1` (opt-in, default off), each recording thread
 /// caches canonicalized `(address, placed_desc_key(desc)) -> This` entries
 /// locally to avoid locking `PLACED_TEXTURES` and walking its 15-word
-/// `BTreeMap` on repeated draws. `PLACED_TEXTURES` is append-only for the
-/// lifetime of the process, so cached non-null pointers remain valid for the run.
+/// `BTreeMap` on repeated draws. Ready entries stay in `PLACED_TEXTURES`
+/// for the lifetime of the process, so cached pointers remain valid for the run.
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     #[cfg(feature = "diagnostics")]
     let raw = *desc;
@@ -3944,10 +4120,59 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
 /// [`texture_at`] from the shared `PLACED_TEXTURES` table (expects
 /// canonicalized `desc` from [`placed_desc_key`]).
 fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&r) = map.get(&(address, *desc)) {
-        return Some(r as This);
+    placed_or_make((address, *desc), || make_placed_texture(address, desc))
+}
+
+struct PlacedReservation {
+    key: (u64, [u32; 14]),
+    cell: std::sync::Arc<std::sync::OnceLock<Option<usize>>>,
+    done: bool,
+}
+
+impl Drop for PlacedReservation {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        // Leave any newer reservation alone. Readers can still be waiting
+        // on this cell after the entry has gone.
+        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(map.get(&self.key), Some(Placed::Making(cell)) if std::sync::Arc::ptr_eq(cell, &self.cell)) {
+            map.remove(&self.key);
+        }
+        drop(map);
+        let _ = self.cell.set(None);
     }
+}
+
+fn placed_or_make(key: (u64, [u32; 14]), make: impl FnOnce() -> Option<This>) -> Option<This> {
+    let cell = {
+        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get(&key).cloned() {
+            drop(map);
+            return entry.resolve().map(|p| p as This);
+        }
+        let cell = std::sync::Arc::new(std::sync::OnceLock::new());
+        map.insert(key, Placed::Making(cell.clone()));
+        cell
+    };
+    let mut reservation = PlacedReservation { key, cell, done: false };
+    // Only the reserving thread creates and lists the resource. A losing
+    // creation could otherwise replace the winner in TARGETS_AT.
+    let made = make();
+    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = made {
+        map.insert(key, Placed::Ready(p as usize));
+    } else {
+        map.remove(&key);
+    }
+    drop(map);
+    let _ = reservation.cell.set(made.map(|p| p as usize));
+    reservation.done = true;
+    made
+}
+
+fn make_placed_texture(address: u64, desc: &[u32; 14]) -> Option<This> {
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     if d.dimension == BUFFER {
@@ -3964,10 +4189,9 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
         &RESOURCE_IIDS[0],
         &mut out,
     );
-    if made != S_OK {
+    if made != S_OK || out.is_null() {
         return None;
     }
-    map.insert((address, *desc), out as usize);
     crate::texture::placed_in_host_written(address, desc);
     resource(out)
         .host
@@ -4283,13 +4507,13 @@ mod depth_twin_tests {
         let this = std::ptr::from_ref(&*depth_stencil).cast();
         let ordinary = host_side(this, false).expect("host depth/stencil texture");
         assert!(ordinary.has_twin());
-        assert!(ordinary.twin.is_none());
+        assert!(ordinary.twin().is_none());
 
         let stencil = View::Unordered(this as usize, 0, Some([47, 4, 0, 1, 0, 0, 0, 0, 0, 0]));
         let depth_plane = View::Unordered(this as usize, 0, Some([46, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
         let stencil_view = heap.make_held(0, &stencil).expect("stencil UAV before any barrier");
         let plane_view = heap.make_held(1, &depth_plane).expect("depth UAV before any barrier");
-        let made = host_side(this, false).unwrap().twin.expect("backing published");
+        let made = host_side(this, false).unwrap().twin().expect("backing published");
         assert_eq!(stencil_view.as_raw(), made.colour.texture.as_raw());
         assert_eq!(plane_view.as_raw(), made.plane.as_ref().unwrap().texture.as_raw());
         assert!(made.through.is_some());
@@ -4297,7 +4521,7 @@ mod depth_twin_tests {
         let one_plane = depth(depth_desc(40));
         let this = std::ptr::from_ref(&*one_plane).cast();
         let ordinary = host_side(this, false).expect("single-plane depth texture");
-        assert!(ordinary.twin.is_none());
+        assert!(ordinary.twin().is_none());
 
         let list = host.new_list().expect("command list");
         const DEPTH_WRITE: u32 = 0x10;
@@ -4316,7 +4540,7 @@ mod depth_twin_tests {
         // SAFETY: a live DSV in the initial depth-write state.
         unsafe { list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, DEPTH, 0, None) };
         crate::barriers::title_transition(&list, this as usize, u32::MAX, DEPTH_WRITE, UNORDERED);
-        let made = host_side(this, false).unwrap().twin.expect("backing published at first transition");
+        let made = host_side(this, false).unwrap().twin().expect("backing published at first transition");
         assert!(made.through.is_none());
         assert_eq!(twin_resource(this).unwrap().as_raw(), made.colour.texture.as_raw());
         crate::barriers::title_transition(&list, this as usize, u32::MAX, UNORDERED, DEPTH_WRITE);
@@ -4352,14 +4576,14 @@ mod depth_twin_tests {
             .collect();
         for texture in &unused {
             let this = std::ptr::from_ref(&**texture).cast();
-            assert!(host_side(this, false).unwrap().twin.is_none());
+            assert!(host_side(this, false).unwrap().twin().is_none());
         }
         let local_before = host.video_memory().map(|v| v[1]);
         let mut bytes = 0;
         let started = std::time::Instant::now();
         for texture in &unused {
             let this = std::ptr::from_ref(&**texture).cast();
-            let twin = host_side(this, true).unwrap().twin.expect("forced eager backing");
+            let twin = host_side(this, true).unwrap().twin().expect("forced eager backing");
             // SAFETY: a plain query on a live buffer.
             let through = unsafe { twin.through.as_ref().unwrap().GetDesc() };
             bytes += twin.colour.bytes + twin.plane.as_ref().unwrap().bytes + host_bytes(through);
@@ -4407,6 +4631,7 @@ pub(crate) mod copyback_tests {
             texture: resource_interface(),
             layouts: std::sync::Mutex::new(Layouts::new(0)),
             shape: [1; 3],
+            allocation_bytes: 0,
             bytes: 0,
             flags: 0,
             format: 0,
@@ -4422,6 +4647,45 @@ pub(crate) mod copyback_tests {
     }
 
     #[test]
+    fn reaper_handle_texture_charges_only_the_last_owner() {
+        use crate::host::{GivesBack, ReleasePayload};
+        const SIZE: u64 = 128 << 20;
+        let mut texture = Arc::into_inner(host_texture()).expect("fresh fixture");
+        HOST_TEXTURES[1].fetch_add(SIZE, std::sync::atomic::Ordering::Relaxed);
+        texture.bytes = SIZE;
+        texture.allocation_bytes = SIZE;
+        let mut handle = Arc::new(texture.at_handle());
+        assert_eq!(handle.bytes, 0);
+        let recording = handle.clone();
+        assert!(matches!(handle.gives_back(), GivesBack::Nothing));
+        drop(recording);
+        assert!(matches!(handle.gives_back(), GivesBack::Bytes(n) if n == SIZE as usize));
+    }
+
+    #[test]
+    fn reaper_twin_counts_only_exclusive_planes() {
+        use crate::host::{GivesBack, ReleasePayload};
+        let colour = host_texture();
+        let mut plane = host_texture();
+        Arc::get_mut(&mut plane).expect("fresh fixture").allocation_bytes = 8 << 20;
+        TWINS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut twin = Arc::new(Twin {
+            colour: colour.clone(),
+            through: None,
+            through_rows: Box::default(),
+            plane: Some(plane),
+            #[cfg(feature = "diagnostics")]
+            asked: Default::default(),
+        });
+        let recording = twin.clone();
+        assert!(matches!(twin.gives_back(), GivesBack::Nothing));
+        drop(recording);
+        assert!(matches!(twin.gives_back(), GivesBack::Remaining { entries: 1, bytes: 8388608 }));
+        assert_eq!(transfer_bytes(65537), 131072);
+        assert_eq!(transfer_bytes(u64::MAX), u64::MAX);
+    }
+
+    #[test]
     fn retirement_excludes_only_the_released_first_copy() {
         use crate::copyback::buffers::tests::{in_copyback_child, queue_first, take_first_sources};
         if !in_copyback_child() {
@@ -4431,7 +4695,7 @@ pub(crate) mod copyback_tests {
         let mut released = resource();
         let live = resource();
         let source = host_texture();
-        *released.host.made.get_mut().unwrap() = Some(Made { copy: source.clone(), twin: None, pending_twin: None });
+        released.host.made = std::sync::OnceLock::from(Some(Made::new(source.clone(), None)));
         queue_first(std::ptr::from_ref(&*released) as usize, source.clone());
         let other = host_texture();
         queue_first(std::ptr::from_ref(&*live) as usize, other.clone());
@@ -5805,6 +6069,77 @@ mod held_texture_tests {
         TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).get(&at).copied()
     }
 
+    #[test]
+    fn host_init_panic_allows_a_retry_and_a_normal_refusal_is_final() {
+        let _alone = alone();
+        let heap = heap();
+        let this = title_texture(heap, 16);
+        let host = &resource(this).host;
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            host.get_or_init(|| panic!("host creation failed"));
+        }));
+        assert!(panic.is_err());
+        assert!(host.made.get().is_none());
+        assert!(!host.is_starting());
+        assert!(host_waits(this));
+        assert!(host_copy_made(this).is_none());
+        assert!(host.get_or_init(|| None).is_none());
+        assert!(!host_waits(this));
+        assert!(host.get_or_init(|| panic!("retried a refusal")).is_none());
+        assert_eq!(resource_release(this), 0);
+        assert_eq!(heap_release(heap), 0);
+    }
+
+    #[test]
+    fn placed_maker_panic_releases_waiters_and_removes_reservation() {
+        let _alone = alone();
+        let key = (0x7e57_2000_0000, [0; 14]);
+        let (send, receive) = std::sync::mpsc::channel();
+        let panic = std::panic::catch_unwind(|| {
+            placed_or_make(key, || {
+                let entry = PLACED_TEXTURES.lock().unwrap()[&key].clone();
+                assert!(matches!(entry, Placed::Making(_)));
+                std::thread::spawn(move || {
+                    let _ = send.send(entry.resolve());
+                });
+                panic!("placed creation failed");
+            });
+        });
+        assert!(panic.is_err());
+        assert_eq!(receive.recv_timeout(std::time::Duration::from_secs(5)), Ok(None));
+        assert!(!PLACED_TEXTURES.lock().unwrap().contains_key(&key));
+        assert!(placed_or_make(key, || None).is_none());
+    }
+
+    #[test]
+    fn placed_misses_share_one_listed_texture_and_failure_leaves_no_entry() {
+        let _alone = alone();
+        let address = 0x7e57_1000_0000;
+        let key = [3, 0, 0, 0, 16, 0, 16, 0x1_0001, 28, 1, 0, 0, 0, 0];
+        let mut buffer = key;
+        buffer[0] = BUFFER;
+        assert!(texture_at_table(address, &buffer).is_none());
+        assert!(placed_at(address).is_empty());
+
+        let start = Barrier::new(4);
+        let pointers = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4).map(|_| scope.spawn(|| {
+                start.wait();
+                texture_at_table(address, &key).unwrap() as usize
+            })).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
+        });
+        let ptr = pointers[0];
+        assert_eq!(pointers, [ptr; 4]);
+        assert_eq!(placed_at(address), [ptr]);
+        assert!(made_for_views(ptr as This));
+        assert!(textures().contains(&ptr));
+        // No cache or view was populated, and all test readers joined.
+        PLACED_TEXTURES.lock().unwrap().remove(&(address, key));
+        assert_eq!(resource_release(ptr as This), 0);
+        assert!(!textures().contains(&ptr));
+    }
+
     /// A listed live texture is held, and given back at drop; one the title
     /// released is missed, and so is an address the table never listed. No
     /// miss takes a reference.
@@ -5827,7 +6162,7 @@ mod held_texture_tests {
         assert!(hold_listed(&textures(), 0).is_none());
         assert!(hold_listed(&textures(), at + 8).is_none(), "never listed");
         assert!(held_texture(at).is_none(), "it has no host copy, and none is made");
-        assert!(resource(this).host.made.lock().unwrap().is_none());
+        assert!(resource(this).host.made.get().is_none());
         assert_eq!(object::add_ref(this), 2, "no miss kept a reference");
         assert_eq!(resource_release(this), 1);
 
@@ -5841,6 +6176,33 @@ mod held_texture_tests {
         assert!(!textures().contains(&at));
         assert!(held_texture(at).is_none(), "released");
         assert_eq!(heap_release(heap), 0);
+    }
+
+    #[test]
+    fn textures_at_pins_the_title_object_until_the_entry_drops() {
+        let _alone = alone();
+        let memory = vec![0u8; 1 << 16];
+        let address = memory.as_ptr() as u64;
+        let desc = ResourceDesc1::from_desc(copyable_footprints_tests::tex2d_desc(28, 64, 16, 1, 1));
+        let mut this = std::ptr::null();
+        // create_at_address only checks for a non-null caller to distinguish
+        // title creation from placed views. Use a live test object as the marker.
+        let caller = heap();
+        let made = create_at_address(caller, address, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut this);
+        assert_eq!(made, S_OK);
+        let key = this as usize;
+        let listed = || ADDRESSED.lock().unwrap().get(&address).is_some_and(|objects| objects.contains(&key));
+        let entry = textures_at(address).into_iter().find(|t| t.resource == this).expect("title texture");
+        assert_eq!(resource_release(this), 1, "the entry must own the last reference");
+        assert!(textures().contains(&key));
+        assert!(listed());
+        assert!(!host_wrote(entry.resource));
+        assert!(note_host_written(entry.resource));
+        assert!(host_wrote(entry.resource));
+        drop(entry);
+        assert!(!textures().contains(&key));
+        assert!(!listed());
+        assert_eq!(heap_release(caller), 0);
     }
 
     /// The order the aliasing rules ask for: a texture is out of the tables
@@ -5889,6 +6251,163 @@ mod held_texture_tests {
         assert_eq!(UNLISTED.take(), [at], "by the drop");
         assert!(!textures().contains(&at));
         assert_eq!(alive(heap), 0);
+        assert_eq!(heap_release(heap), 0);
+    }
+
+    // Comparing distinct interfaces queries IUnknown on both. The title
+    // resource in the copyback fixture only answers for device child IIDs.
+    fn comparable_host_texture() -> std::sync::Arc<HostTexture> {
+        let mut copy = copyback_tests::host_texture();
+        std::sync::Arc::get_mut(&mut copy).expect("fresh fixture").texture =
+            crate::host::pix_test_support::mock_resource();
+        copy
+    }
+
+    #[test]
+    fn host_start_is_visible_before_once_lock_entry() {
+        let _alone = alone();
+        let heap = heap();
+        let this = title_texture(heap, 16);
+        let address = resource(this).data() as u64;
+        let host = &resource(this).host;
+        let other = crate::host::pix_test_support::mock_resource();
+        let made_copy = comparable_host_texture();
+        let claimed = Barrier::new(2);
+        let release = Barrier::new(2);
+        let entering = Barrier::new(2);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ptr = this as usize;
+        std::thread::scope(|scope| {
+            let maker = scope.spawn(|| {
+                host.get_or_init_inner(
+                    || {
+                        claimed.wait();
+                        release.wait();
+                    },
+                    || Some(Made::new(made_copy.clone(), None)),
+                );
+            });
+            claimed.wait();
+            let starting = host.is_starting();
+            let visible = matches!(host.made_or_starting(), Err(true));
+            let written = written_is(address, &other);
+            let waiter = scope.spawn(|| {
+                entering.wait();
+                tx.send(host_copy_made(ptr as This)).unwrap();
+            });
+            entering.wait();
+            let pending = rx.try_recv();
+            release.wait();
+            maker.join().unwrap();
+            let done = rx.recv_timeout(std::time::Duration::from_secs(5));
+            // Free the scoped waiter even if the maker missed its notification.
+            host.ready.notify_all();
+            assert!(starting && visible && written);
+            assert!(matches!(pending, Err(std::sync::mpsc::TryRecvError::Empty)));
+            let got = done.unwrap().expect("waiter missed the published copy");
+            assert!(std::sync::Arc::ptr_eq(&got, &made_copy));
+            waiter.join().unwrap();
+        });
+
+        assert!(!host.is_starting());
+        assert!(!written_is(address, &other));
+        assert!(written_is(address, &made_copy.texture));
+        assert_eq!(resource_release(this), 0);
+        assert_eq!(heap_release(heap), 0);
+    }
+
+    #[test]
+    fn idle_written_is_before_maker_start_orders_title_write_into_copy() {
+        use std::sync::atomic::{AtomicBool, AtomicU8};
+
+        let _alone = alone();
+        let heap = heap();
+        let this = title_texture(heap, 16);
+        let address = resource(this).data() as u64;
+        let host = &resource(this).host;
+        let other = crate::host::pix_test_support::mock_resource();
+        let made_copy = comparable_host_texture();
+        let title_contents = AtomicU8::new(0);
+        let checked = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                title_contents.store(0x5A, Relaxed);
+                let written = written_is(address, &other);
+                checked.store(true, Relaxed);
+                written
+            });
+            // Schedule the copy without publishing the contents through a
+            // channel or join. The active_makers mutex orders the two accesses.
+            let start = std::time::Instant::now();
+            while !checked.load(Relaxed) {
+                assert!(start.elapsed() < std::time::Duration::from_secs(5), "writer stalled");
+                std::thread::yield_now();
+            }
+            host.get_or_init(|| {
+                assert_eq!(title_contents.load(Relaxed), 0x5A);
+                Some(Made::new(made_copy.clone(), None))
+            });
+            assert!(!writer.join().unwrap());
+        });
+        assert!(written_is(address, &made_copy.texture));
+        assert!(!written_is(address, &other));
+        assert_eq!(resource_release(this), 0);
+        assert_eq!(heap_release(heap), 0);
+    }
+
+    #[test]
+    fn host_wait_if_started_wakes_on_maker_panic_without_making() {
+        let _alone = alone();
+        let heap = heap();
+        let this = title_texture(heap, 16);
+        let host = &resource(this).host;
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (waiter_started_tx, waiter_started_rx) = std::sync::mpsc::channel();
+        let (waiter_done_tx, waiter_done_rx) = std::sync::mpsc::channel();
+
+        let timeout = std::time::Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let maker = scope.spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    host.get_or_init(|| {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv_timeout(timeout).unwrap();
+                        panic!("maker panicked");
+                    });
+                }))
+            });
+            entered_rx.recv_timeout(timeout).unwrap();
+            assert!(host.is_starting());
+
+            let waiter = scope.spawn(move || {
+                // Signal under the mutex: MakerGuard cannot decrement the
+                // count until Condvar::wait atomically releases it.
+                let res = host.wait_if_started_inner(|| {
+                    let _ = waiter_started_tx.send(());
+                });
+                waiter_done_tx.send(res.is_none()).unwrap();
+            });
+            waiter_started_rx.recv_timeout(timeout).unwrap();
+            assert!(matches!(
+                waiter_done_rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+
+            release_tx.send(()).unwrap();
+            assert!(maker.join().unwrap().is_err());
+            let done = waiter_done_rx.recv_timeout(timeout);
+            // Let the scoped thread exit even if the notification regresses.
+            host.ready.notify_all();
+            assert_eq!(done, Ok(true));
+            waiter.join().unwrap();
+        });
+
+        assert!(!host.is_starting());
+        assert!(host.made.get().is_none());
+        assert!(host_waits(this));
+        assert!(host_copy_made(this).is_none());
+        assert_eq!(resource_release(this), 0);
         assert_eq!(heap_release(heap), 0);
     }
 

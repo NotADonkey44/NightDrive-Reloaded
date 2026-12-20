@@ -41,6 +41,7 @@ mod nvprofile;
 mod own_log;
 mod pieces;
 mod recommend;
+mod record_room;
 mod run;
 mod safe_mode;
 mod shader;
@@ -61,16 +62,86 @@ fn open_shader_replacements() -> Result<()> {
     larp_gpu::shader_replace::open(built).map_err(anyhow::Error::msg)
 }
 
-// Verified against bundled libmimalloc-sys-0.1.49 v3 (`mimalloc/v3/include/mimalloc.h`);
-// requires mimalloc v3 (not `v2`, where `_mi_option_last == 38`).
+// Verified against bundled libmimalloc-sys-0.1.49 v3 (`mimalloc/v3/include/mimalloc.h`
+// and `mimalloc/v3/include/mimalloc-stats.h`); requires mimalloc v3
+// (`MI_STAT_VERSION == 5`; not `v2`, where `_mi_option_last == 38`).
 const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
 const MI_OPTION_PAGE_COMMIT_ON_DEMAND: std::ffi::c_int = 40;
 const PURGE_DELAY_MS: std::ffi::c_long = 200;
+const MI_STAT_VERSION: usize = 5;
+const MI_BIN_HUGE: usize = 73;
+const MI_CBIN_COUNT: usize = 6;
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct MiSubprocId(*mut std::ffi::c_void);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MiStatCount {
+    total: i64,
+    peak: i64,
+    current: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MiStatCounter {
+    total: i64,
+}
+
+/// Exact `mi_stats_t` layout from bundled `mimalloc/v3/include/mimalloc-stats.h`
+/// (`MI_STAT_VERSION = 5`). mimalloc checks `size == sizeof(mi_stats_t)` and
+/// `version == MI_STAT_VERSION` before copying, returning `false` on any ABI mismatch.
+#[repr(C)]
+struct MiStats {
+    size: usize,
+    version: usize,
+    pages: MiStatCount,
+    reserved: MiStatCount,
+    committed: MiStatCount,
+    _rest_fields: [u8; 456],
+    _stat_reserved: [MiStatCount; 4],
+    _stat_counter_reserved: [MiStatCounter; 4],
+    _malloc_bins: [MiStatCount; MI_BIN_HUGE + 1],
+    _page_bins: [MiStatCount; MI_BIN_HUGE + 1],
+    _chunk_bins: [MiStatCount; MI_CBIN_COUNT],
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<MiStats>() == 4368);
+    assert!(std::mem::offset_of!(MiStats, reserved) == 40);
+    assert!(std::mem::offset_of!(MiStats, committed) == 64);
+};
 
 unsafe extern "C" {
     fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
     #[cfg(test)]
     fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
+    fn mi_subproc_main() -> MiSubprocId;
+    fn mi_subproc_stats_get_exclusive(subproc_id: MiSubprocId, stats: *mut MiStats) -> bool;
+}
+
+/// Reads mimalloc's subprocess-level committed and reserved bytes with a single
+/// lock-free copy (`mi_subproc_stats_get_exclusive`, ~1 us, no heap walk).
+pub(crate) fn mimalloc_commit() -> Option<larp_gpu::AllocatorCommit> {
+    ensure_mimalloc_tuned();
+    // SAFETY: `MiStats` is plain POD data where all-zero is valid; `size` and
+    // `version` are set before calling mimalloc, which validates both.
+    let mut stats: MiStats = unsafe { std::mem::zeroed() };
+    stats.size = size_of::<MiStats>();
+    stats.version = MI_STAT_VERSION;
+    // SAFETY: `mi_subproc_main()` returns the main subprocess id and `stats` is
+    // a writable, properly sized `MiStats` on this stack.
+    let ok = unsafe { mi_subproc_stats_get_exclusive(mi_subproc_main(), &mut stats) };
+    if !ok {
+        return None;
+    }
+    Some(larp_gpu::AllocatorCommit {
+        committed: stats.committed.current.max(0) as u64,
+        reserved: stats.reserved.current.max(0) as u64,
+    })
 }
 
 static MIMALLOC_TUNED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -147,7 +218,7 @@ unsafe impl std::alloc::GlobalAlloc for TunedMiMalloc {
 #[global_allocator]
 static HEAP: TunedMiMalloc = TunedMiMalloc;
 
-/// In diagnostics builds every block of ours is counted on its way to
+/// With deep checks enabled, counting starts with the first allocation through
 /// mimalloc (`larp_gpu` `copystat`'s memory lines). Only this binary's own
 /// `diagnostics` feature selects it: other binaries and the tests, and a
 /// build that turns on just `larp-gpu/diagnostics` (feature unification
@@ -341,6 +412,14 @@ enum Command {
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
+    /// Hidden: started by a crashing larp to write its memory dump from
+    /// outside it (`larp_loader::crash_dump_helper`, which reads the words).
+    #[cfg(windows)]
+    #[command(hide = true)]
+    CrashDump {
+        #[arg(num_args = 0.., allow_hyphen_values = true)]
+        words: Vec<std::ffi::OsString>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -399,6 +478,12 @@ fn main() -> Result<()> {
         return shader::nightdrive_resolve(args[2].as_os_str().as_ref(), args[3].as_os_str().as_ref(), args[4].as_os_str().as_ref());
     }
     let cli = Cli::parse();
+    // The crash dump's helper loads nothing else: no log, no Direct3D 12
+    // choice, no profiler wait. The crashed process waits for its exit code.
+    #[cfg(windows)]
+    if let Command::CrashDump { words } = &cli.command {
+        std::process::exit(larp_loader::crash_dump_helper(words));
+    }
     let is_run = matches!(cli.command, Command::Run { .. });
     // Wait for any relaunched predecessor before `own_log::keep()` or trace/log
     // startup so the child cannot race on `logs\play.log` or truncate a shared
@@ -614,6 +699,9 @@ fn main() -> Result<()> {
         Command::StartupReport { log } => startup_report::run(log),
         #[cfg(windows)]
         Command::Tdr { delay, reset } => tdr_cmd::command(delay, reset),
+        // Ended above, before the log is set up.
+        #[cfg(windows)]
+        Command::CrashDump { .. } => Ok(()),
         #[cfg(windows)]
         Command::NvProfile {
             mb,
@@ -758,6 +846,20 @@ mod tests {
             "1"
         ])
         .is_ok());
+    }
+
+    /// The crash dump's helper takes the words a crashing larp gives it,
+    /// and is not listed in the help.
+    #[cfg(windows)]
+    #[test]
+    fn crash_dump_is_hidden_and_takes_its_words() {
+        let argv = ["larp", "crash-dump", "kind=small", "pid=4892", "thread=7", "pointers=0x1f0", "process=0x2a4", "file=0x2b0"];
+        let Command::CrashDump { words } = Cli::try_parse_from(argv).unwrap().command else {
+            panic!("not crash-dump");
+        };
+        assert_eq!(words, argv[2..].iter().map(std::ffi::OsString::from).collect::<Vec<_>>());
+        let help = <Cli as clap::CommandFactory>::command().render_help().to_string();
+        assert!(help.contains("nv-profile") && !help.contains("crash-dump"), "{help}");
     }
 
     #[cfg(windows)]
@@ -1288,7 +1390,7 @@ mod mimalloc_tuning_tests {
 
     use super::{
         MI_OPTION_PAGE_COMMIT_ON_DEMAND, MI_OPTION_PURGE_DELAY, MIMALLOC_TUNED, PURGE_DELAY_MS, TunedMiMalloc,
-        ensure_mimalloc_tuned, mi_option_get,
+        ensure_mimalloc_tuned, mi_option_get, mimalloc_commit,
     };
 
     #[test]
@@ -1315,5 +1417,17 @@ mod mimalloc_tuning_tests {
             assert!(!p2.is_null());
             TunedMiMalloc.dealloc(p2, grown);
         }
+    }
+
+    #[test]
+    fn mimalloc_commit_reports_committed_and_reserved_bytes() {
+        let before = mimalloc_commit().expect("mi_subproc_stats_get_exclusive accepts MiStats v5");
+        let buf = vec![0x5Au8; 16 << 20];
+        std::hint::black_box(&buf);
+        let during = mimalloc_commit().expect("mimalloc stats stay readable");
+        assert!(during.committed >= before.committed, "{before:?} -> {during:?}");
+        assert!(during.committed >= 16 << 20, "{during:?}");
+        assert!(during.reserved >= during.committed, "{during:?}");
+        drop(buf);
     }
 }

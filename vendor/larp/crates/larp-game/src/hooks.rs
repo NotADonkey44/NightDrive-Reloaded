@@ -1192,6 +1192,25 @@ pub struct MaterialInstances {
 /// The record pool (R3) as `gpupool_record48_rebuild_q` writes it.
 #[derive(Debug, Clone, Copy)]
 pub struct RecordPool {
+    /// Call that lays out the frame heaps before the pool is constructed.
+    pub laid_out: CallSite,
+    /// Image offsets of the last allocation's base (pointer) and length (u32).
+    pub records: usize,
+    pub bytes: usize,
+    /// Image offsets of the enclosing committed region's base and size (u64).
+    pub region: usize,
+    pub region_size: usize,
+    /// Region sizes whose unused tail was verified on both console profiles.
+    pub seen: &'static [usize],
+    /// Original capacity and the unchecked per-frame return list's capacity.
+    pub stock: usize,
+    pub most: usize,
+    /// After unlocking, publish the index and return the record pointer.
+    pub taken: Function,
+    /// First store at risk when the allocator returned null.
+    pub store: usize,
+    /// Image offset of the reserved empty record's index (u32), never recycled.
+    pub none: usize,
     /// In the set: the word that is negative when a record is to be
     /// written (i64).
     pub rebuild_at: usize,
@@ -1434,6 +1453,9 @@ pub struct Hooks {
     /// frame generation draw things twice and break up what the camera
     /// follows. Made nops of its length: the way of a slow turn.
     pub turn_limit: Option<Load>,
+    /// Where the take of a frame batch context breaks on an empty pool
+    /// (issue #2989, `apps/larp` `hooks.rs` `frame_batch_take`).
+    pub frame_batch_take: Option<FrameBatchTake>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2194,6 +2216,17 @@ const HOOKS: &[Hooks] = &[Hooks {
             no_root_constant: 0xFF,
         },
         record_pool: RecordPool {
+            laid_out: CallSite { rva: 0xCB_A720, bytes: [0xE8, 0x4B, 0xDA, 0x00, 0x00] },
+            records: 0x77A_E2F8,
+            bytes: 0x77A_E300,
+            region: 0x77A_EB08,
+            region_size: 0x77A_EB18,
+            seen: &[49_283_072],
+            stock: 20_000,
+            most: 40_000,
+            taken: Function { rva: 0x4F3_FC06, entry: &[0x89, 0x06, 0x48, 0x89, 0xF8], rip_relative: &[] },
+            store: 0x4F3_FC13,
+            none: 0x6BA_7C30,
             rebuild_at: 16,
             index_mask: 0x3F_FFFF,
             pool: 0x8F2_37C8,
@@ -2279,6 +2312,24 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     // ja +326h becomes nops.
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+    frame_batch_take: Some(FrameBatchTake {
+        pool: 0x99A_AD38,
+        free_head: 0x20,
+        free_index: 0x1_FFFF,
+        free_none: 0x1_FFFE,
+        // mov rcx, [rip+90B472Ah] (the pool); mov rax, [rcx+20h]; cmp eax, 1FFFEh;
+        // je +0x8F67E7.
+        retest: Load {
+            rva: 0x8F_6607,
+            old: &[
+                0x48, 0x8B, 0x0D, 0x2A, 0x47, 0x0B, 0x09, 0x48, 0x8B, 0x41, 0x20, 0x3D, 0xFE, 0xFF, 0x01, 0x00, 0x0F, 0x84,
+                0xCA, 0x01, 0x00, 0x00,
+            ],
+            new: &[],
+        },
+        breaks: 0x8F_67E7,
+        empty_rsi: 0xFFFF_FFFF_0000_0000,
+    }),
 }];
 
 /// Byte offsets of fields inside the title's view-state object.
@@ -2357,6 +2408,39 @@ pub struct FirstPerson {
     pub view_state_layout: ViewStateLayout,
 }
 
+/// The title's take of a frame batch context (issue #2989). Each parallel
+/// batch of its job graph takes one of a fixed pool's contexts (three on
+/// the Series S profile) in `+0x8F65B0`, which pops the pool's lock-free
+/// free list and, when the list is empty, jumps to an `int3`: on the
+/// console the pool never runs dry, under Proton it does (the pool is at
+/// capacity most seconds of play, and a batch begun in a hitch finds it
+/// empty while the contexts held come back within a few milliseconds). The
+/// breakpoint is caught and the take sent back to test the list again once
+/// a context is back (`larp_loader::frame_batch_take`).
+#[derive(Debug, Clone, Copy)]
+pub struct FrameBatchTake {
+    /// Offset in the image of the pointer to the pool, and in the pool of
+    /// its free list's head (u64, changed with `lock cmpxchg`): the first
+    /// free context's index in the `free_index` bits, `free_none` there
+    /// when none is free.
+    pub pool: usize,
+    pub free_head: usize,
+    pub free_index: u64,
+    pub free_none: u64,
+    /// The take's test of the head, from the load of the pool's pointer to
+    /// the `je` to `breaks` (`old`, compared before the handler goes in;
+    /// `new` unused): the take resumes at its first byte. Between the two
+    /// only `rcx` and `rax` change.
+    pub retest: Load,
+    /// Offset in the image of the `int3` (padding after the take's tail
+    /// jump), and `rsi` on the way from the test: `movabs rsi,
+    /// 0xFFFFFFFF00000000` at `+0x8F65D6`, which `+0x8F6650` replaces with
+    /// the contexts' storage. The take's other jump there (no storage, after
+    /// a context was taken) has `rsi` 0, and is left alone.
+    pub breaks: usize,
+    pub empty_rsi: u64,
+}
+
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
@@ -2365,6 +2449,23 @@ pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_pool_fits_the_return_list_and_free_list() {
+        let hash = crate::KNOWN_BUILDS[0].blake3;
+        assert!(hooks(&hash[..63]).is_none());
+        let events = hooks(hash).unwrap().heap_events.unwrap();
+        let r = events.record_pool;
+        assert_eq!((r.stock, r.record), (20_000, 48));
+        // The frame's return list at +0x8F71F50 has an eight-byte header.
+        assert_eq!(8 + r.most * 4, 0x2_7108);
+        assert!(r.most < 0x1_FFFF); // all 17 bits set ends the free list
+        let [op, rel @ ..] = r.laid_out.bytes;
+        assert_eq!(op, 0xE8);
+        assert_eq!((r.laid_out.rva + 5).checked_add_signed(i32::from_le_bytes(rel) as isize), Some(0xCC_8170));
+        assert!(events.record_rebuild.rva + events.record_rebuild.entry.len() <= r.taken.rva);
+        assert_eq!((r.taken.rva, r.store), (0x4F3_FC06, 0x4F3_FC13));
+    }
 
     /// The early return's `je` is retargeted from the plain epilogue to the
     /// unlocking exit, and nothing else about the instruction changes.

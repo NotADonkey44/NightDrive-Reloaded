@@ -162,33 +162,36 @@ def _metric_columns(fieldnames: list[str]) -> dict[str, str]:
     return found
 
 
+def _pdh_records(reader, fieldnames):
+    for line_number, values in enumerate(reader, start=2):
+        if not values or not any(value.strip() for value in values):
+            continue
+        if len(values) != len(fieldnames):
+            raise ValueError(
+                f"PDH CSV row {line_number} has {len(values)} fields; expected {len(fieldnames)}"
+            )
+        yield line_number, values[0], dict(zip(fieldnames[1:], values[1:]))
+
+
 def load_memory_samples(
     path: Path, assume_timezone: timezone | None = None
 ) -> list[dict]:
     """Read sample_memory.py, ordinary timestamped, or standard PDH CSV data."""
     text = read_text(path)
     pdh = text.lstrip("\ufeff").startswith('"(PDH-CSV')
-    records: list[tuple[str, dict, timezone | None]] = []
+    zone = assume_timezone
     if pdh:
-        rows = list(csv.reader(io.StringIO(text)))
-        if not rows or len(rows[0]) < 2:
+        reader = csv.reader(io.StringIO(text))
+        header = next(reader, ())
+        if len(header) < 2:
             raise ValueError("PDH CSV has no counter header")
-        header = rows[0]
         fieldnames = ["timestamp", *header[1:]]
-        zone = assume_timezone
         if zone is None:
             # PDH stores Windows TIME_ZONE_INFORMATION.Bias (UTC minus local).
             match = re.search(r"\((-?\d{1,4})\)\s*$", header[0])
             if match:
                 zone = timezone(timedelta(minutes=-int(match.group(1))))
-        for line_number, values in enumerate(rows[1:], start=2):
-            if not values or not any(value.strip() for value in values):
-                continue
-            if len(values) != len(fieldnames):
-                raise ValueError(
-                    f"PDH CSV row {line_number} has {len(values)} fields; expected {len(fieldnames)}"
-                )
-            records.append((values[0], dict(zip(fieldnames[1:], values[1:])), zone))
+        records = _pdh_records(reader, fieldnames)
     else:
         reader = csv.DictReader(io.StringIO(text))
         if not reader.fieldnames:
@@ -206,10 +209,10 @@ def load_memory_samples(
         )
         if timestamp_column is None:
             raise ValueError("memory CSV needs timestamp_utc, timestamp, datetime, or time")
-        records = [
-            (row.get(timestamp_column, ""), row, assume_timezone)
-            for row in reader
-        ]
+        records = (
+            (line_number, row.get(timestamp_column, ""), row)
+            for line_number, row in enumerate(reader, start=2)
+        )
 
     metric_columns = _metric_columns(fieldnames)
     if not metric_columns:
@@ -221,7 +224,7 @@ def load_memory_samples(
         raise ValueError("memory CSV has no recognized memory counters")
     counter_names = {name: _counter_leaf(name) for name in fieldnames}
     samples: list[dict] = []
-    for line_number, (raw_timestamp, row, zone) in enumerate(records, start=2):
+    for line_number, raw_timestamp, row in records:
         if not raw_timestamp:
             continue
         timestamp = parse_timestamp(raw_timestamp, zone)
@@ -300,9 +303,17 @@ def correlate(
     for event in events:
         at = event["timestamp_utc"]
         index = bisect.bisect_left(times, at)
-        candidates = ordered[max(0, index - 1) : min(len(ordered), index + 1)]
-        nearest = min(candidates, key=lambda sample: abs((sample["timestamp_utc"] - at).total_seconds()))
-        delta_ms = abs((nearest["timestamp_utc"] - at).total_seconds()) * 1000
+        # Only the two neighbors can win; keep the left one on a tie.
+        if index == 0:
+            best, delta = 0, (times[0] - at).total_seconds()
+        elif index == len(times):
+            best, delta = index - 1, (at - times[-1]).total_seconds()
+        else:
+            left = (at - times[index - 1]).total_seconds()
+            right = (times[index] - at).total_seconds()
+            best, delta = (index - 1, left) if left <= right else (index, right)
+        nearest = ordered[best]
+        delta_ms = delta * 1000
         sample_data = None
         if delta_ms <= window:
             sample_data = {
@@ -337,22 +348,26 @@ def _mib(value: float | None) -> float | None:
 
 def summarize(samples: list[dict]) -> dict:
     """Summarize only counters that were actually available."""
-    def values(key: str) -> list[float]:
-        return [
-            float(sample[key])
-            for sample in samples
-            if isinstance(sample.get(key), (int, float)) and math.isfinite(sample[key])
-        ]
+    def values(key: str):
+        for sample in samples:
+            value = sample.get(key)
+            if isinstance(value, (int, float)) and math.isfinite(value):
+                yield float(value)
 
     def peak_mib(key: str) -> float | None:
-        found = values(key)
-        return _mib(max(found)) if found else None
+        return _mib(max(values(key), default=None))
 
     def floor_mib(key: str) -> float | None:
-        found = values(key)
-        return _mib(min(found)) if found else None
+        return _mib(min(values(key), default=None))
 
     faults = values("process_page_faults")
+    first_faults = next(faults, None)
+    last_faults = None
+    for last_faults in faults:
+        pass
+    fault_delta = (
+        int(last_faults - first_faults) if first_faults is not None and last_faults is not None else None
+    )
     return {
         "peak_process_private_mib": peak_mib("process_private_bytes"),
         "peak_process_working_set_mib": peak_mib("process_working_set_bytes"),
@@ -365,7 +380,7 @@ def summarize(samples: list[dict]) -> dict:
         "peak_pagefile_usage_percent": max(values("pagefile_usage_percent"), default=None),
         "peak_disk_read_mib_per_sec": _mib(max(values("disk_read_bytes_per_sec"), default=None)),
         "peak_disk_read_latency_ms": max(values("disk_read_latency_ms"), default=None),
-        "process_page_faults_delta": int(faults[-1] - faults[0]) if len(faults) >= 2 else None,
+        "process_page_faults_delta": fault_delta,
     }
 
 

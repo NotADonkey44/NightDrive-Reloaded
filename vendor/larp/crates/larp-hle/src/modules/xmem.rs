@@ -3218,8 +3218,33 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     moved.into()
 }
 
+/// Snapshot of the title's memory as `xmem` counts it, for the periodic
+/// memory report in `larp-gpu`.
+///
+/// Only calls [`title_used`] when `LARP_TITLE_MEMORY=title` tracks
+/// `XMemVirtualAlloc` reservations; under the default `process` mode
+/// `tracked_total` is `None` so an incomplete sum is never printed as a full
+/// total, while `heap` and `physical` are always read from their atomics.
+///
+/// The report thread calls this. In `title` mode [`title_used`] keeps its own
+/// lock for the length of its walk, so a title query that arrives during the
+/// report's walk waits for it and then reads the figure it left.
+fn title_memory_snapshot() -> larp_gpu::TitleMemorySnapshot {
+    let tracks_reservations = report_title_memory();
+    // `None` in `title` mode too, until a walk of the reservations has
+    // completed. The mode is carried apart so the report can tell the two.
+    let tracked_total = if tracks_reservations { title_used().map(|b| b as u64) } else { None };
+    larp_gpu::TitleMemorySnapshot {
+        tracks_reservations,
+        tracked_total,
+        heap: HEAP_BYTES.load(Ordering::Relaxed) as u64,
+        physical: PHYSICAL_BYTES.load(Ordering::Relaxed) as u64,
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     larp_gpu::regions::mapped_pages_from(mapped_pages);
+    larp_gpu::on_title_memory(title_memory_snapshot);
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll"],
@@ -4111,33 +4136,60 @@ mod tests {
         release_parts(&[base]);
     }
 
+    /// How many fresh placeholders a test reserving a just-released address
+    /// tries before it gives up: another test can take the range first.
+    const RETAKES: usize = 16;
+
     #[test]
     fn late_commit_forgets_released_placeholders_with_and_without_the_hook() {
         let _guard = physical_bytes_guard();
         for hooked in [false, true] {
-            let base = reserve_pages(2);
-            assert!(physical().reservations.contains_key(&(base as usize)));
-            if hooked {
-                release_parts(&[base]);
-                assert!(!physical().reservations.contains_key(&(base as usize)));
-            } else {
-                // SAFETY: release our intact placeholder as the default pass-through does.
-                assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
-            }
-            // SAFETY: reserve the released address as ordinary private memory,
-            // indistinguishable from a placeholder by VirtualQuery alone.
-            assert_eq!(unsafe { VirtualAlloc(base, 2 * PAGE, MEM_RESERVE, PAGE_NOACCESS) }, base);
+            // Between the release and the reserve at the same address, a test
+            // running alongside can be given that range: then start over with
+            // a fresh placeholder.
+            let base = (0..RETAKES)
+                .find_map(|_| {
+                    let base = reserve_pages(2);
+                    assert!(physical().reservations.contains_key(&(base as usize)));
+                    if hooked {
+                        release_parts(&[base]);
+                        assert!(!physical().reservations.contains_key(&(base as usize)));
+                    } else {
+                        // SAFETY: release our intact placeholder as the default pass-through does.
+                        assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
+                    }
+                    // SAFETY: reserve the released address as ordinary private memory,
+                    // indistinguishable from a placeholder by VirtualQuery alone.
+                    let again = unsafe { VirtualAlloc(base, 2 * PAGE, MEM_RESERVE, PAGE_NOACCESS) };
+                    if again.is_null() {
+                        // Someone else has the range now: drop what we knew of it.
+                        physical().forget_range(base as usize, 2 * PAGE);
+                        return None;
+                    }
+                    assert_eq!(again, base);
+                    Some(base)
+                })
+                .expect("the released range was taken every time");
             let inner = base.wrapping_byte_add(4096);
             assert_eq!(commit_at(inner, 4096), inner);
             assert_eq!(query_region(inner as usize).unwrap().State, MEM_COMMIT);
             assert!(!physical().reservations.contains_key(&(base as usize)));
             release_parts(&[base]);
         }
-        let base = reserve_pages(2);
-        // SAFETY: release our intact placeholder through the unhooked path.
-        assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
-        let at = XMemVirtualAlloc(base, 2 * PAGE, MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE);
-        assert_eq!(at, base);
+        let base = (0..RETAKES)
+            .find_map(|_| {
+                let base = reserve_pages(2);
+                // SAFETY: release our intact placeholder through the unhooked path.
+                assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
+                let at = XMemVirtualAlloc(base, 2 * PAGE, MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE);
+                if at.is_null() {
+                    physical().forget_range(base as usize, 2 * PAGE);
+                    return None;
+                }
+                assert_eq!(at, base);
+                Some(base)
+            })
+            .expect("the released range was taken every time");
         assert!(!physical().reservations.contains_key(&(base as usize)));
         assert_eq!(query_region(base as usize).unwrap().State, MEM_COMMIT);
         release_parts(&[base]);
@@ -5705,5 +5757,18 @@ mod tests {
         assert_eq!(failure.os_error, larp_core::commit::ERROR_COMMITMENT_LIMIT);
         // Page 0 committed before run 2 failed; pages 2..4 remain uncommitted for retry.
         assert_eq!(section.1[0].load(Ordering::Acquire), 0b0011);
+    }
+
+    #[test]
+    fn title_memory_snapshot_reports_heap_and_physical_counters() {
+        let _heap = heap_bytes_guard();
+        let _phys = physical_bytes_guard();
+        let snap = title_memory_snapshot();
+        assert_eq!(snap.tracks_reservations, report_title_memory());
+        assert_eq!(snap.heap, HEAP_BYTES.load(Ordering::Relaxed) as u64);
+        assert_eq!(snap.physical, PHYSICAL_BYTES.load(Ordering::Relaxed) as u64);
+        if !report_title_memory() {
+            assert_eq!(snap.tracked_total, None);
+        }
     }
 }

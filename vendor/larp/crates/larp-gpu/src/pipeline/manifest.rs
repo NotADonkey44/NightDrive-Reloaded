@@ -122,7 +122,18 @@ fn is_identity_manifest_name(name: &str) -> bool {
         && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn touch_modified(path: &Path) {
+fn touch_modified(dir: &Path, path: &Path) {
+    // Recency matters only relative to the other identities. A fixed
+    // time threshold could evict a just-used entry during rapid switches.
+    let Ok(ours) = std::fs::metadata(path).and_then(|m| m.modified()) else { return };
+    let Ok(mut entries) = std::fs::read_dir(dir) else { return };
+    if !entries.any(|entry| {
+        entry.ok().and_then(|e| other_identity_manifest_meta(&e, path.file_name()))
+            .and_then(|meta| meta.modified().ok())
+            .is_some_and(|other| other >= ours)
+    }) {
+        return;
+    }
     if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
         let _ = file.set_modified(std::time::SystemTime::now());
     }
@@ -156,7 +167,7 @@ fn load_from_dir(dir: &Path, identity: &[u8; IDENTITY]) -> DiskManifest {
     match std::fs::read(&path) {
         Ok(bytes) => match decode_full(&bytes, identity) {
             Some((entries, facts)) => {
-                touch_modified(&path);
+                touch_modified(dir, &path);
                 DiskManifest { entries, facts, source: DiskSource::Identity }
             }
             None => empty_disk(DiskSource::Stale),
@@ -247,6 +258,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DRAW_TIMES",
     // Only sizes the host's own indirect clamp and command sequence.
     "LARP_INDIRECT_PARTS",
+    // Diagnostics-only invariant checks, allocation tracking, and capture
+    // output controls never alter PSO descriptions or shader translation.
+    "LARP_DIAG_CHECKS",
+    "LARP_DUMP_TARGETS",
+    "LARP_CAPTURE_FRAMES",
+    "LARP_CAPTURE_FULL",
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_ZONE_TRACE",
@@ -284,6 +301,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEPT_MIPS_MB",
     "LARP_COMMIT_PRESSURE",
     "LARP_FSR_VERSION",
+    // Whether DLSS super resolution is given the title's reactive mask
+    // (`dlss`): an input of the evaluation, never a pipeline.
+    "LARP_DLSS_BIAS_MASK",
     "LARP_STALL_S",
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
@@ -294,6 +314,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // texture is made with the same description either way, so no
     // pipeline's description or translation follows from it.
     "LARP_COMMITTED_RT_PLACED_TEST",
+    // Opt-in L0 system-RAM staging under Wine (`staging.rs`): changes upload
+    // buffer placement only, never a pipeline's description or shader code.
+    "LARP_STAGING_HOST",
     // The CPU convolution reverb's bypass (`larp_hle` `dsp`), the title's
     // recording-thread count (`apps/larp` `subrender`), and the opt-in
     // subrender EMA scheduler (`LARP_REA_SCHED`): none reaches a pipeline's
@@ -309,6 +332,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // is, so an `=ab` A/B run keeps the manifest (and its A/B segments
     // really do alternate instead of invalidating it).
     "LARP_OPT_RECORD_PRIORITY",
+    // Which threads translate recorded lists; scheduling only, not a PSO input.
+    "LARP_DEFER_LISTS",
+    // The title's record allocation and overflow guard leave PSOs unchanged.
+    "LARP_RECORD_POOL",
     // The input mapping and button prompts, and the mouse and driving knobs
     // with them: the play launchers set different values of the first four
     // (mnk/pad, keys/xbox/playstation) and of the last two between them, and
@@ -403,6 +430,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // Background upload heap/arena pre-creation and single-maker coalescing
     // (`ahead`): changes when upload memory is created, never pipeline descriptions.
     "LARP_UPLOAD_AHEAD",
+    // The title's clzero loops run as stores of ours (`larp_loader::zeroloops`):
+    // CPU code only, never a pipeline's description or shader code.
+    "LARP_ZERO_LOOPS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -950,7 +980,7 @@ fn encode(identity: &[u8; IDENTITY], entries: Vec<([u8; 16], [u8; SCOPE], [u8; 1
 
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
 /// whole: the file under `path` is always a whole one.
-fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -976,7 +1006,7 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// 32 lower-case hex digits as 16 bytes; `None` for anything else.
-fn hex16(text: &str) -> Option<[u8; 16]> {
+pub(super) fn hex16(text: &str) -> Option<[u8; 16]> {
     let digits = text.as_bytes();
     if digits.len() != 32 {
         return None;
@@ -1476,6 +1506,7 @@ mod tests {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
         for (key, value) in [
+            ("LARP_DIAG_CHECKS", "1"),
             ("LARP_TRACY_FINE", "1"),
             ("LARP_TRACY_WAIT", "10"),
             ("LARP_ZONE_TRACE", "frames.jsonl"),
@@ -1769,6 +1800,27 @@ mod tests {
         }
     }
 
+    /// Turning the title's zero-loop patch off or on keeps the warm
+    /// manifest: it changes CPU code only.
+    #[test]
+    fn zero_loops_switch_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for value in ["0", "off", "1"] {
+            assert_eq!(
+                with(Some(("LARP_ZERO_LOOPS", value))),
+                base,
+                "LARP_ZERO_LOOPS={value} changed the identity"
+            );
+        }
+        assert_ne!(with(Some(("LARP_ZERO_LOOPS_2", "0"))), base);
+    }
+
     #[test]
     fn sound_threads_switch_preserves_the_warm_manifest() {
         let with = |extra: Option<(&str, &str)>| {
@@ -1786,6 +1838,27 @@ mod tests {
             );
         }
         assert_ne!(with(Some(("LARP_SOUND_THREADS_2", "0"))), base);
+    }
+
+    /// Enabling or disabling `LARP_STAGING_HOST` keeps the warm manifest:
+    /// upload buffer placement names no pipeline blob.
+    #[test]
+    fn staging_host_switch_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for value in ["1", "0"] {
+            assert_eq!(
+                with(Some(("LARP_STAGING_HOST", value))),
+                base,
+                "LARP_STAGING_HOST={value} changed the identity"
+            );
+        }
+        assert_ne!(with(Some(("LARP_STAGING_HOST_2", "1"))), base);
     }
 
     /// Enabling or disabling the opt-in subrender scheduler keeps the warm
@@ -1837,6 +1910,17 @@ mod tests {
     /// shader replacements, or the blobs' own switch.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
+        assert!(RUNTIME_ONLY.contains(&"LARP_DIAG_CHECKS"));
+        assert!(RUNTIME_ONLY.contains(&"LARP_DUMP_TARGETS"));
+        assert!(RUNTIME_ONLY.contains(&"LARP_CAPTURE_FRAMES"));
+        assert!(RUNTIME_ONLY.contains(&"LARP_CAPTURE_FULL"));
+        assert!(RUNTIME_ONLY.contains(&"LARP_RECORD_POOL"));
+        assert!(!affects_blobs(OsStr::new("larp_record_pool")));
+        assert!(RUNTIME_ONLY.contains(&"LARP_DEFER_LISTS"));
+        assert!(!affects_blobs(OsStr::new("LARP_DEFER_LISTS")));
+        // Night Drive: `LARP_SHADER_REPLACE` is one of PLACES (its folder is not
+        // part of the identity; the replacement files themselves are hashed per
+        // pipeline scope), so it is not asserted here as an identity input.
         let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_PIPELINE_BLOBS"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
@@ -2203,6 +2287,12 @@ mod tests {
         set_mtime(&id_1, base + std::time::Duration::from_secs(10));
         set_mtime(&id_2, base + std::time::Duration::from_secs(20));
         set_mtime(&id_3, base + std::time::Duration::from_secs(30));
+
+        // Reusing the newest identity cannot change the pruning order.
+        let newest = identity_path(&dir, &id_3);
+        let before = std::fs::metadata(&newest).unwrap().modified().unwrap();
+        assert_eq!(load_from_dir(&dir, &id_3).source, DiskSource::Identity);
+        assert_eq!(std::fs::metadata(&newest).unwrap().modified().unwrap(), before);
 
         // Loading id_1 refreshes its mtime so id_2 becomes the oldest.
         let bytes_1_before = std::fs::read(identity_path(&dir, &id_1)).unwrap();

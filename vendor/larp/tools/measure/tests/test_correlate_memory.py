@@ -62,6 +62,18 @@ class MemoryCorrelationTests(unittest.TestCase):
         self.assertEqual(rows[0]["process_private_working_set_bytes"], 524288)
         self.assertEqual(rows[0]["commit_used_bytes"], 8388608)
 
+    def test_pdh_invalid_value_keeps_its_row_number_after_blank_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "perfmon.csv"
+            path.write_text(
+                '"(PDH-CSV 4.0) (UTC)(0)","Memory\\Committed Bytes"\n'
+                '\n'
+                '"12/07/2026 22:00:00","bad"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "CSV row 3"):
+                MODULE.load_memory_samples(path)
+
     def test_correlator_uses_nearest_sample_and_rejects_stale_matches(self):
         base = MODULE.parse_timestamp("2026-12-07T19:00:00Z")
         samples = [
@@ -78,6 +90,25 @@ class MemoryCorrelationTests(unittest.TestCase):
         self.assertEqual(report["events"][0]["nearest_memory_sample"]["process_private_bytes"], 10 * 1024 * 1024)
         self.assertIsNone(report["events"][1]["nearest_memory_sample"])
         self.assertIsNone(report["events"][1]["sample_delta_ms"])
+
+    def test_nearest_match_keeps_order_at_ties_edges_and_duplicate_times(self):
+        base = MODULE.parse_timestamp("2026-12-07T19:00:00Z")
+        samples = [
+            {"timestamp_utc": base.replace(second=3), "id": "first at 3"},
+            {"timestamp_utc": base.replace(second=1), "id": "first at 1"},
+            {"timestamp_utc": base.replace(second=1), "id": "last at 1"},
+            {"timestamp_utc": base.replace(second=3), "id": "last at 3"},
+        ]
+        events = [
+            {"timestamp_utc": base.replace(second=second), "line": line, "kind": "memory", "message": ""}
+            for line, second in enumerate((0, 1, 2, 3, 4, 5), start=1)
+        ]
+        rows = MODULE.correlate(events, samples, window_seconds=1)["events"]
+        self.assertEqual(
+            [row["nearest_memory_sample"]["id"] if row["nearest_memory_sample"] else None for row in rows],
+            ["first at 1", "first at 1", "last at 1", "first at 3", "last at 3", None],
+        )
+        self.assertEqual([row["sample_delta_ms"] for row in rows], [1000, 0, 1000, 0, 1000, None])
 
     def test_log_events_are_timestamped_filtered_and_redacted(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -106,6 +137,18 @@ class MemoryCorrelationTests(unittest.TestCase):
         )
         self.assertIsNone(summary["peak_process_private_mib"])
         self.assertIsNone(summary["peak_pages_input_per_sec"])
+
+    def test_summary_extrema_ignore_nonfinite_and_use_fault_endpoints(self):
+        rows = [
+            {"commit_used_bytes": 4 * (1 << 20), "process_page_faults": 15},
+            {"commit_used_bytes": float("inf"), "process_page_faults": 90},
+            {"commit_used_bytes": float("nan"), "process_page_faults": float("nan")},
+            {"commit_used_bytes": 2 * (1 << 20), "process_page_faults": 22},
+        ]
+        summary = MODULE.summarize(rows)
+        self.assertEqual(summary["peak_system_commit_mib"], 4.0)
+        self.assertEqual(summary["process_page_faults_delta"], 7)
+        self.assertIsNone(MODULE.summarize(rows[:1])["process_page_faults_delta"])
 
     def test_report_is_json_serializable_and_includes_window(self):
         timestamp = MODULE.parse_timestamp("2026-12-07T19:00:00Z")

@@ -1637,7 +1637,9 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         return;
     };
-    let key = title_list as usize;
+    // (The list the submission will name: with calls written down, not the
+    // title's, `crate::list::thin`.)
+    let key = crate::list::submitted_as(title_list) as usize;
     let Some((copies, picked)) = input_copies(depth, vectors, key) else { return };
     // Frame generation may still read the set on the present queue: the
     // host queue that runs `list` waits for it first.
@@ -2309,6 +2311,13 @@ enum Shown {
     Kept,
 }
 
+#[derive(Clone, Copy)]
+enum PresentFrom {
+    Title,
+    Midframe,
+    Pacer,
+}
+
 /// A late pacer cannot display pictures at deadlines already passed.
 /// Keep the newest one due, but never skip the title's own picture.
 fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(Shown, u64)> {
@@ -2441,6 +2450,87 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
     assert!(q.is_empty());
 }
 
+#[derive(Clone, Copy)]
+struct FrameReset(bool);
+
+impl FrameReset {
+    fn ngx_value(self, index: u32) -> u32 {
+        u32::from(self.0 && index == 1)
+    }
+}
+
+fn frame_reset(generator: Generator, history: &mut DlssHistory, now: Instant, anew: bool) -> FrameReset {
+    FrameReset(if generator == Generator::Dlss {
+        history.needs_reset(now, anew)
+    } else {
+        *history = DlssHistory::default();
+        anew
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+struct DlssHistory {
+    previous: Option<Instant>,
+    usual: Duration,
+    slow: Option<Duration>,
+    slow_streak: u8,
+}
+
+impl DlssHistory {
+    fn needs_reset(&mut self, now: Instant, anew: bool) -> bool {
+        const FLOOR: Duration = Duration::from_millis(100);
+        const MAX_CADENCE: Duration = Duration::from_millis(500);
+        const GAP_INTERVALS: u32 = 3;
+        const EMA_WEIGHT: u32 = 8;
+        const SLOW_REBASE_STREAK: u8 = 3;
+
+        let previous = self.previous.replace(now);
+        let Some(last) = previous.filter(|_| !anew) else {
+            self.usual = Duration::ZERO;
+            self.slow = None;
+            self.slow_streak = 0;
+            return true;
+        };
+        let elapsed = now.saturating_duration_since(last);
+        // A stall advances the reference time without raising the threshold,
+        // unless repeated consistent slow intervals establish a new cadence.
+        let limit = FLOOR.max(self.usual.saturating_mul(GAP_INTERVALS)).min(MAX_CADENCE);
+        if elapsed > limit {
+            if elapsed <= MAX_CADENCE {
+                let consistent = self.slow.is_some_and(|anchor| {
+                    elapsed <= anchor.saturating_mul(2) && anchor <= elapsed.saturating_mul(2)
+                });
+                if consistent {
+                    self.slow_streak = self.slow_streak.saturating_add(1);
+                    if self.slow_streak >= SLOW_REBASE_STREAK {
+                        self.usual = elapsed;
+                        self.slow = None;
+                        self.slow_streak = 0;
+                        return false;
+                    }
+                } else {
+                    self.slow = Some(elapsed);
+                    self.slow_streak = 1;
+                }
+            } else {
+                self.slow = None;
+                self.slow_streak = 0;
+            }
+            return true;
+        }
+        self.slow = None;
+        self.slow_streak = 0;
+        if !elapsed.is_zero() {
+            self.usual = if self.usual.is_zero() {
+                elapsed
+            } else {
+                self.usual.saturating_mul(EMA_WEIGHT - 1).saturating_add(elapsed) / EMA_WEIGHT
+            };
+        }
+        false
+    }
+}
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
@@ -2484,6 +2574,7 @@ struct Presenting {
     /// The next evaluation starts anew: the frame before it was not given
     /// to the feature.
     anew: bool,
+    dlss_history: DlssHistory,
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
@@ -3035,7 +3126,9 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
     let Some((total, trigger_gen)) = midframe_record_lists(&MIDFRAME, n_lists) else {
         return;
     };
+    let wait = crate::framewaits::present_part(crate::framewaits::PresentPart::MidframeLockWait);
     let mut presenting = held(&PRESENTING);
+    drop(wait);
     let Some(p) = presenting.as_mut() else {
         disable_midframe();
         return;
@@ -3079,7 +3172,7 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
     if let Some((_, shown)) = p.waiting.pop_front() {
         p.let_go_of_anchor();
         let before = p.sent;
-        p.show(host, shown, None);
+        p.show(host, shown, None, PresentFrom::Midframe);
         if p.sent > before {
             p.mid.push_observe(p.sent, Instant::now(), false, true);
         }
@@ -3342,6 +3435,7 @@ impl Presenting {
             interval: Duration::from_micros(33_333),
             earlier: None,
             anew: true,
+            dlss_history: DlssHistory::default(),
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
@@ -3462,7 +3556,7 @@ impl Presenting {
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented. Returns `true`
     /// when `Present()` ran.
-    fn show(&mut self, host: &Host, shown: Shown, mut reflex: Option<&mut Presentation<'_>>) -> bool {
+    fn show(&mut self, host: &Host, shown: Shown, mut reflex: Option<&mut Presentation<'_>>, from: PresentFrom) -> bool {
         let generated = matches!(&shown, Shown::Generated(_));
         let Some(pictures) = self.pictures.clone() else {
             return false;
@@ -3525,7 +3619,7 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present(host, generated, reflex);
+            self.present(host, generated, reflex, from);
             // The first generated picture is counted when the card has made it
             // (`ShownMeter::anchored`), where the pacer waits for that.
             if !(shown == Shown::Generated(0) && pace_from_made()) {
@@ -3606,7 +3700,7 @@ impl Presenting {
             }
 
             fn show_blended(&mut self) -> bool {
-                self.presenting.show(self.host, Shown::Kept, Some(self.reflex))
+                self.presenting.show(self.host, Shown::Kept, Some(self.reflex), PresentFrom::Title)
             }
 
             fn get_buffer(&mut self) -> Option<ID3D12Resource> {
@@ -3669,7 +3763,7 @@ impl Presenting {
             }
 
             fn present(&mut self) {
-                self.presenting.present(self.host, false, Some(self.reflex));
+                self.presenting.present(self.host, false, Some(self.reflex), PresentFrom::Title);
             }
         }
         drive_proxy_show(&mut LiveProxyShow {
@@ -3691,12 +3785,25 @@ impl Presenting {
         host: &Host,
         #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))] generated: bool,
         reflex: Option<&mut Presentation<'_>>,
+        from: PresentFrom,
     ) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         // Serialize Present against concurrent GRAPHICS queue submissions
         // (`Host::graphics_queue_lock`) to avoid driver-internal queue races
         // (`nvwgf2umx.dll` crash #4785 / #2568).
-        if crate::host::presented(host.present_swap_chain(&self.swap_chain, reflex)) {
+        let presented = {
+            let _part = match from {
+                PresentFrom::Title => None,
+                PresentFrom::Midframe => Some(crate::framewaits::present_part(
+                    crate::framewaits::PresentPart::MidframePresent,
+                )),
+                PresentFrom::Pacer => Some(crate::framewaits::present_part(
+                    crate::framewaits::PresentPart::PacerPresent,
+                )),
+            };
+            host.present_swap_chain(&self.swap_chain, reflex)
+        };
+        if crate::host::presented(presented) {
             PRESENTED.fetch_add(1, Relaxed);
             #[cfg(feature = "diagnostics")]
             if generated {
@@ -3729,7 +3836,7 @@ impl Presenting {
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
-                    self.show(host, Shown::Kept, None);
+                    self.show(host, Shown::Kept, None, PresentFrom::Title);
                 }
             }
         }
@@ -4078,7 +4185,7 @@ struct Evaluation<'a> {
     view: &'a View,
     clip_to_earlier: [[f32; 4]; 4],
     earlier_to_clip: [[f32; 4]; 4],
-    reset: bool,
+    reset: FrameReset,
     count: u32,
     /// The colour without the interface (`crate::hudless`), read as
     /// `DLSSG.HUDLess`; none: the input stays empty.
@@ -4146,7 +4253,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     );
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
-    map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
+    map.set_u32(c"DLSSG.Reset", e.reset.ngx_value(index));
     map.set_u32(c"DLSSG.NotRenderingGameFrames", 0);
     map.set_u32(c"DLSSG.OrthoProjection", 0);
     map.set_u32(c"DLSSG.MvecDilated", 0);
@@ -4481,7 +4588,9 @@ fn switch(
             return None;
         }
     }
+    let wait = crate::framewaits::present_part(crate::framewaits::PresentPart::TitleLockWait);
     let mut presenting = held(&PRESENTING);
+    drop(wait);
     if wanted == current && running() == Some(generator) {
         return Some(presenting);
     }
@@ -4673,7 +4782,10 @@ pub(crate) fn present(
         );
         return aside(p, failed);
     };
-    let reset = p.anew || inputs.reset || p.earlier.is_none();
+    let anew = p.anew || inputs.reset || p.earlier.is_none();
+    let mut dlss_history = p.dlss_history;
+    let decision = frame_reset(generator, &mut dlss_history, now, anew);
+    let reset = decision.0;
     let earlier = p.earlier.unwrap_or(view);
     let mut feature = if use_proxy { None } else { p.feature.clone().filter(|f| f.made_for == wanted) };
     let mut made = None;
@@ -4721,7 +4833,9 @@ pub(crate) fn present(
         let mut owner = presenting.take().expect("presenting side in use");
         drop(presenting);
         let result = proxy.ensure_generator(size, inputs.render, format, wanted.flags, swap_chain, owner.wait());
+        let wait = crate::framewaits::present_part(crate::framewaits::PresentPart::TitleLockWait);
         presenting = held(&PRESENTING);
+        drop(wait);
         let p = presenting.insert(owner);
         match result {
             Ok(Some((provider, memory))) => {
@@ -4823,7 +4937,7 @@ pub(crate) fn present(
                             view: &view,
                             clip_to_earlier: single(&view.clip_to_clip_of(&earlier)),
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
-                            reset,
+                            reset: decision,
                             count: each,
                             hudless: hudless.as_ref(),
                         };
@@ -4991,7 +5105,7 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        p.show(host, Shown::Kept, Some(reflex));
+        p.show(host, Shown::Kept, Some(reflex), PresentFrom::Title);
         return true;
     }
     if let Some(proxy) = proxy.as_deref_mut().filter(|_| use_proxy) {
@@ -5004,6 +5118,7 @@ pub(crate) fn present(
                 p.failures = 0;
                 p.anew = false;
                 p.earlier = Some(view);
+                p.dlss_history = dlss_history;
                 RESETS.fetch_add(u64::from(reset), Relaxed);
                 crate::host::frames_generated();
                 log_fsr_status(true, over.len(), ui_separate, &p.swap_chain);
@@ -5037,13 +5152,14 @@ pub(crate) fn present(
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
+    p.dlss_history = dlss_history;
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     crate::host::frames_generated();
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     let before = p.sent;
-    p.show(host, Shown::Generated(0), Some(reflex));
+    p.show(host, Shown::Generated(0), Some(reflex), PresentFrom::Title);
     // On the queue from here; `now`, the title's present, is a generation's
     // preparation earlier and stays the start of the pictures' times.
     let sent = Instant::now();
@@ -5791,6 +5907,7 @@ fn pacer() {
     let fence_event = unsafe { CreateEventW(None, false, false, None) }.ok();
     let wake_event = pacer_wake_event();
     let mut presenting = held(&PRESENTING);
+    let mut pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
     loop {
         if let Some(p) = presenting.as_mut() {
             p.land();
@@ -5863,16 +5980,20 @@ fn pacer() {
                         }
                         .is_ok();
                         if armed {
+                            drop(pacer_hold);
                             drop(presenting);
                             let handles = [fe, we];
                             // SAFETY: valid event handles with finite wait.
                             unsafe { WaitForMultipleObjects(&handles, false, wait_ms) };
                             presenting = held(&PRESENTING);
+                            pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
                         } else {
+                            drop(pacer_hold);
                             presenting = WAITING
                                 .wait_timeout(presenting, anchor_poll(most, took))
                                 .unwrap_or_else(|e| e.into_inner())
                                 .0;
+                            pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
                         }
                     }
                     AnchorWait::Spin { wake: we } => {
@@ -5880,6 +6001,7 @@ fn pacer() {
                         // past `most`; poll with a zero-timeout wake check + bounded cooperative yield.
                         let fence = p.fence.clone();
                         let deadline = since + most;
+                        drop(pacer_hold);
                         drop(presenting);
                         while Instant::now() < deadline {
                             // SAFETY: our fence and live wake event handle; 0 ms timeout never blocks.
@@ -5891,12 +6013,15 @@ fn pacer() {
                             std::thread::yield_now();
                         }
                         presenting = held(&PRESENTING);
+                        pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
                     }
                     AnchorWait::Poll => {
+                        drop(pacer_hold);
                         presenting = WAITING
                             .wait_timeout(presenting, anchor_poll(most, took))
                             .unwrap_or_else(|e| e.into_inner())
                             .0;
+                        pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
                     }
                 }
                 continue;
@@ -5905,11 +6030,21 @@ fn pacer() {
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
         let observing = midframe_on(host) && presenting.as_ref().is_some_and(|p| !p.mid.observe.is_empty());
         presenting = match due {
-            None if observing => WAITING
-                .wait_timeout(presenting, Duration::from_micros(500))
-                .unwrap_or_else(|e| e.into_inner())
-                .0,
-            None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
+            None if observing => {
+                drop(pacer_hold);
+                let next = WAITING
+                    .wait_timeout(presenting, Duration::from_micros(500))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
+                next
+            }
+            None => {
+                drop(pacer_hold);
+                let next = WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner());
+                pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
+                next
+            }
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
@@ -5918,7 +6053,10 @@ fn pacer() {
                     } else {
                         at - now
                     };
-                    WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0
+                    drop(pacer_hold);
+                    let next = WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0;
+                    pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
+                    next
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
@@ -5927,7 +6065,7 @@ fn pacer() {
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
                         let before = p.sent;
                         p.meter.skipped += skipped;
-                        p.show(host, shown, None);
+                        p.show(host, shown, None, PresentFrom::Pacer);
                         if midframe_on(host) {
                             disarm_midframe_injection();
                             if p.sent > before && generated_each() == 1 && matches!(shown, Shown::Kept) {
@@ -6852,6 +6990,207 @@ mod streamline_camera_tests {
         assert_eq!(constants.to_clip, projection.to_clip);
         assert_eq!(constants.from_clip, projection.from_clip);
         assert_eq!(constants.axes, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]]);
+    }
+}
+
+#[cfg(test)]
+mod dlss_history_tests {
+    use super::{DlssHistory, Duration, Instant};
+
+    #[test]
+    fn steady_rates_reset_only_above_the_larger_limit() {
+        let us = Duration::from_micros;
+        for (frame, limit) in [(16_667, 100_000), (33_333, 100_000), (50_000, 150_000)] {
+            let mut history = DlssHistory::default();
+            let mut now = Instant::now();
+            assert!(history.needs_reset(now, false));
+            for _ in 0..60 {
+                now += us(frame);
+                assert!(!history.needs_reset(now, false));
+            }
+            assert_eq!(history.usual, us(frame));
+            for _ in 0..2 {
+                now += us(limit + 1);
+                assert!(history.needs_reset(now, false));
+                assert_eq!(history.usual, us(frame));
+            }
+            assert!(!history.needs_reset(now + us(limit), false));
+        }
+    }
+
+    #[test]
+    fn restart_discards_cadence_and_zero_deltas_do_not_change_it() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let mut history = DlssHistory::default();
+        assert!(history.needs_reset(start, true));
+        assert!(!history.needs_reset(start, false));
+        assert_eq!(history.usual, Duration::ZERO);
+        assert!(!history.needs_reset(start + ms(50), false));
+        assert!(!history.needs_reset(start + ms(50), false));
+        assert_eq!(history.usual, ms(50));
+        assert!(history.needs_reset(start + ms(70), true));
+        assert_eq!(history.usual, Duration::ZERO);
+        assert!(!history.needs_reset(start + ms(86), false));
+        assert_eq!(history.usual, ms(16));
+    }
+
+    #[test]
+    fn gradual_slowdown_raises_the_gap_limit() {
+        let mut history = DlssHistory::default();
+        let mut now = Instant::now();
+        assert!(history.needs_reset(now, true));
+        for ms in 16..=60 {
+            now += Duration::from_millis(ms);
+            assert!(!history.needs_reset(now, false));
+        }
+        assert!(!history.needs_reset(now + Duration::from_millis(140), false));
+    }
+
+    #[test]
+    fn sustained_slow_startup_rebases_after_consistent_intervals() {
+        let ms = Duration::from_millis;
+        let mut history = DlssHistory::default();
+        let mut now = Instant::now();
+        assert!(history.needs_reset(now, false));
+        assert_eq!(history.usual, Duration::ZERO);
+
+        now += ms(125);
+        assert!(history.needs_reset(now, false));
+        assert_eq!(history.usual, Duration::ZERO);
+
+        now += ms(125);
+        assert!(history.needs_reset(now, false));
+        assert_eq!(history.usual, Duration::ZERO);
+
+        now += ms(125);
+        assert!(!history.needs_reset(now, false));
+        assert_eq!(history.usual, ms(125));
+
+        for _ in 0..2 {
+            now += ms(125);
+            assert!(!history.needs_reset(now, false));
+            assert_eq!(history.usual, ms(125));
+        }
+
+        // An isolated hitch above 3 * 125 ms still resets without inflating `usual`.
+        now += ms(400);
+        assert!(history.needs_reset(now, false));
+        assert_eq!(history.usual, ms(125));
+        now += ms(125);
+        assert!(!history.needs_reset(now, false));
+    }
+
+    #[test]
+    fn long_pause_still_resets_after_rebasing_to_a_slow_cadence() {
+        use super::{Generator, frame_reset};
+        let ms = Duration::from_millis;
+        let mut history = DlssHistory::default();
+        let mut now = Instant::now();
+        assert!(frame_reset(Generator::Dlss, &mut history, now, true).0);
+        for expected in [1, 1, 0, 0] {
+            now += ms(300);
+            assert_eq!(frame_reset(Generator::Dlss, &mut history, now, false).ngx_value(1), expected);
+        }
+        assert_eq!(history.usual, ms(300));
+
+        now += ms(500);
+        assert_eq!(frame_reset(Generator::Dlss, &mut history, now, false).ngx_value(1), 0);
+        let usual = history.usual;
+        now += ms(600);
+        let reset = frame_reset(Generator::Dlss, &mut history, now, false);
+        assert_eq!(reset.ngx_value(1), 1);
+        assert_eq!(reset.ngx_value(2), 0);
+        assert_eq!(history.usual, usual);
+    }
+
+    #[test]
+    fn sustained_step_down_rebases_while_hitches_and_long_pauses_still_reset() {
+        let ms = Duration::from_millis;
+        let mut history = DlssHistory::default();
+        let mut now = Instant::now();
+        assert!(history.needs_reset(now, false));
+        for _ in 0..60 {
+            now += ms(16);
+            assert!(!history.needs_reset(now, false));
+        }
+        assert_eq!(history.usual, ms(16));
+
+        // Isolated hitch resets, and the normal frame clears the slow streak.
+        now += ms(125);
+        assert!(history.needs_reset(now, false));
+        assert_eq!(history.usual, ms(16));
+        now += ms(16);
+        assert!(!history.needs_reset(now, false));
+
+        // Sustained step-down to 125 ms rebases on the third consistent interval.
+        now += ms(125);
+        assert!(history.needs_reset(now, false));
+        assert_eq!(history.usual, ms(16));
+        now += ms(125);
+        assert!(history.needs_reset(now, false));
+        assert_eq!(history.usual, ms(16));
+        now += ms(125);
+        assert!(!history.needs_reset(now, false));
+        assert_eq!(history.usual, ms(125));
+        for _ in 0..2 {
+            now += ms(125);
+            assert!(!history.needs_reset(now, false));
+        }
+
+        // Repeated pauses above MAX_CADENCE (500 ms) never rebase.
+        let mut paused = DlssHistory::default();
+        let mut pnow = Instant::now();
+        assert!(paused.needs_reset(pnow, false));
+        for _ in 0..60 {
+            pnow += ms(16);
+            assert!(!paused.needs_reset(pnow, false));
+        }
+        for _ in 0..4 {
+            pnow += ms(600);
+            assert!(paused.needs_reset(pnow, false));
+            assert_eq!(paused.usual, ms(16));
+        }
+
+        // Erratic stalls (>2x apart) never build a streak and never rebase.
+        for gap in [120, 400, 120, 400] {
+            pnow += ms(gap);
+            assert!(paused.needs_reset(pnow, false));
+            assert_eq!(paused.usual, ms(16));
+        }
+    }
+
+    #[test]
+    fn jittery_step_down_resets_at_most_twice_and_hitches_reach_dlss_eval_only() {
+        use super::{Generator, frame_reset};
+        let ms = Duration::from_millis;
+        let mut history = DlssHistory::default();
+        let mut now = Instant::now();
+        assert!(frame_reset(Generator::Dlss, &mut history, now, true).0);
+        for _ in 0..60 {
+            now += ms(16);
+            assert_eq!(frame_reset(Generator::Dlss, &mut history, now, false).ngx_value(1), 0);
+        }
+
+        for (gap, expected) in [(110, 1), (150, 1), (120, 0), (170, 0), (130, 0), (160, 0)] {
+            now += ms(gap);
+            let reset = frame_reset(Generator::Dlss, &mut history, now, false);
+            assert_eq!(reset.ngx_value(1), expected, "gap {gap} ms");
+        }
+
+        now += ms(600);
+        assert!(!frame_reset(Generator::Fsr, &mut history, now, false).0);
+        assert_eq!(history.usual, Duration::ZERO);
+        assert!(history.previous.is_none());
+
+        // Only the first generated picture after each hitch drops history.
+        assert!(frame_reset(Generator::Dlss, &mut history, now, false).0);
+        for gap in [16; 60].into_iter().chain([300]).chain([16; 10]).chain([300, 16]) {
+            now += ms(gap);
+            let reset = frame_reset(Generator::Dlss, &mut history, now, false);
+            assert_eq!(reset.ngx_value(1), u32::from(gap == 300), "gap {gap} ms");
+            assert_eq!(reset.ngx_value(2), 0);
+        }
     }
 }
 

@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -25,11 +26,25 @@ def frames_in(directory):
     directory = external_path(directory)
     if not directory.is_dir():
         raise ValueError(f"capture directory not found: {directory}")
-    return {
-        path.relative_to(directory): external_path(path)
-        for path in directory.rglob("*")
-        if path.is_file() and path.suffix.lower() == ".png"
-    }
+    # Check each traversed directory once instead of resolving every PNG and
+    # walking all of its ancestors to look for the source-tree marker.
+    frames = {}
+    pending = [(directory, False)]
+    while pending:
+        current, protected = pending.pop()
+        protected = protected or (current / ".larp-root").is_file()
+        with os.scandir(current) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append((path, protected))
+                elif entry.is_file() and path.suffix.lower() == ".png":
+                    # Preserve support for external file symlinks, while still
+                    # rejecting PNGs inside a marked source subtree or a link
+                    # that resolves back into a source tree.
+                    resolved = external_path(path) if protected or entry.is_symlink() else path
+                    frames[path.relative_to(directory)] = resolved
+    return frames
 
 
 def validate_depth(path):

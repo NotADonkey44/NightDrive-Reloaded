@@ -143,9 +143,10 @@ const SWEEP_FRAMES: u64 = 4;
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
 const FRAMED_MOST: usize = 1 << 15;
-/// Changes of host copies kept for those that ask what was told since a
-/// count ([`met_since`], [`changes_in`]).
-const LOG: usize = 4096;
+/// Runs of host copy changes kept for those that ask what was told since a
+/// count ([`met_since`], [`changes_in`]). A run groups consecutive changes
+/// with identical `(range, taken)`.
+const LOG: usize = 1 << 16;
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
@@ -397,6 +398,8 @@ pub(crate) struct Framed {
     /// The host copy it reads, resolved at its making after `stamp` was
     /// taken (as [`Kept::resolved`]).
     resolved: Option<Resolved>,
+    /// Whether this framed resolution already names a non-uploaded shadow copy.
+    store_ready: bool,
     #[cfg(feature = "diagnostics")]
     why: u8,
 }
@@ -586,12 +589,14 @@ impl Drop for Live {
 }
 
 /// Changes of the host copies buffer views find by address: a count, and
-/// the last [`LOG`] of them, including which changed the gaps between taken buffers.
+/// the last [`LOG`] runs, including which changed the gaps between taken buffers.
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<Change>> = Mutex::new(VecDeque::new());
 
 struct Change {
-    seq: u64,
+    // Both ends are inclusive: a reader can sample either count mid-run.
+    first: u64,
+    last: u64,
     range: (u64, u64),
     taken: bool,
 }
@@ -627,11 +632,7 @@ fn record_change(start: u64, end: u64, taken: bool) {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
-        let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
-            log.pop_front();
-        }
-        log.push_back(Change { seq, range: (start, end), taken });
+        append_change(&mut log, &SEQ, (start, end), taken);
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
@@ -726,6 +727,19 @@ pub(crate) fn moved() -> u64 {
     MOVED.load(Acquire)
 }
 
+fn append_change(log: &mut VecDeque<Change>, count: &AtomicU64, range: (u64, u64), taken: bool) {
+    // Even a repeat invalidates answers made since the previous event.
+    let seq = count.fetch_add(1, SeqCst) + 1;
+    if let Some(tail) = log.back_mut().filter(|c| c.range == range && c.taken == taken) {
+        tail.last = seq;
+        return;
+    }
+    if log.len() == LOG {
+        log.pop_front();
+    }
+    log.push_back(Change { first: seq, last: seq, range, taken });
+}
+
 /// The count of changes told ([`changed`]): an answer of `crate::shadow`'s
 /// `find` taken while it was this count is what `find` gives while it still
 /// is.
@@ -733,20 +747,24 @@ pub(crate) fn seq() -> u64 {
     SEQ.load(SeqCst)
 }
 
-/// The changes told with counts in `(after, upto]` as (start, end); `None`
+/// One range per run intersecting `(after, upto]` as (start, end); `None`
 /// if the log no longer has them all. With `upto` a count read before a
 /// copy was found ([`seq`]), the changes that copy does not show are those
 /// of later counts.
 pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Changes> {
-    let mut changes = Changes::default();
     if upto <= after {
-        return Some(changes);
+        return Some(Changes::default());
     }
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|c| c.seq > after + 1) {
+    logged_changes(&log, after, upto)
+}
+
+fn logged_changes(log: &VecDeque<Change>, after: u64, upto: u64) -> Option<Changes> {
+    if log.front().is_none_or(|c| c.first > after + 1) {
         return None;
     }
-    for change in log.iter().rev().skip_while(|c| c.seq > upto).take_while(|c| c.seq > after) {
+    let mut changes = Changes::default();
+    for change in log.iter().rev().skip_while(|c| c.first > upto).take_while(|c| c.last > after) {
         changes.ranges.push(change.range);
         if change.taken {
             changes.taken.push(change.range);
@@ -767,10 +785,14 @@ pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (
 
 /// Whether a change told after `stamp` met `[start, end)`; true too if the
 /// log no longer has them all.
-pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
+pub(crate) fn met_since(stamp: u64, range: (u64, u64)) -> bool {
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    log.front().is_some_and(|c| c.seq > stamp + 1)
-        || log.iter().rev().take_while(|c| c.seq > stamp).any(|c| c.range.0 < end && start < c.range.1)
+    met_in(&log, stamp, range)
+}
+
+fn met_in(log: &VecDeque<Change>, stamp: u64, (start, end): (u64, u64)) -> bool {
+    log.front().is_some_and(|c| c.first > stamp + 1)
+        || log.iter().rev().take_while(|c| c.last > stamp).any(|c| c.range.0 < end && start < c.range.1)
 }
 
 /// Hashes a record's two words; and the keys of the per-list maps
@@ -824,6 +846,8 @@ pub(crate) struct Kept {
     /// outside buffers goes only when nothing holds either,
     /// `crate::shadow::let_go_idle`).
     resolved: Option<Resolved>,
+    /// A buffer UAV view is resolved for a store, or already names a host copy that is not uploaded.
+    store_ready: bool,
     /// Of a texture view: what a use of it finds it to be
     /// (`super::host::TextureUse`), found at its making after `stamp` was
     /// taken and after its host view was made. It stands while the view
@@ -1081,9 +1105,8 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
 pub(crate) fn left(start: u64, end: u64) {
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(named) = named.as_mut() else { return };
-    let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
-    for place in places {
-        for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
+    for (_, records) in named.by_place.extract_if(start..end, |_, _| true) {
+        for (i, key) in records {
             named.by_record.remove(&key);
             if let Some(e) = PLACED_TABLE.made(i) {
                 // The generation first: a making that stores its view after
@@ -1460,7 +1483,9 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
 fn take_carried(c: &Carried) -> Option<Taken> {
     let heap = heap()?;
     let framed = heap.framed.get(c.slot as usize)?.load(Acquire).cast_const();
-    (!framed.is_null() && live_ref(framed).slot == c.slot).then(|| Taken::framed(framed, Found::Carried, false))
+    (!framed.is_null() && live_ref(framed).slot == c.slot
+        && kept_view_usable(live_ref(framed).store_ready))
+        .then(|| Taken::framed(framed, Found::Carried, false))
 }
 
 /// The frame number a use is noted at.
@@ -1476,12 +1501,43 @@ fn touch(used: &AtomicU64, now: u64) {
     }
 }
 
+/// A second lookup can race a change of copy. Only trust a non-uploaded
+/// answer if it is the resource the descriptor actually shows.
+fn store_ready_for_view(view: &View, resource: &super::host::Kept, resolved: Option<&Resolved>) -> bool {
+    !matches!(view, View::Unordered(..) | View::Placed(true, ..))
+        || crate::draw::shader_stores()
+        || resolved.is_some_and(|(copy, _, _)| !copy.uploaded() && resource.as_ref() == Some(&copy.buffer))
+}
+
+/// Give the test buffer the same table entry a streamed piece carries.
+#[cfg(test)]
+pub(crate) fn name_test_piece(handle: u64, place: u64) {
+    let r = super::staged_record(handle).unwrap();
+    let (entry, generation) = named(u64::from(r.generation) << 32 | u64::from(r.i), place).unwrap();
+    super::write_words(handle, r.i, r.generation, Some(entry_words(&r, entry, generation)));
+}
+
+/// Eviction retires the newly made slot while the recording list still holds it.
+#[cfg(test)]
+pub(crate) fn retired_store_slot(index: u32, mirror: &crate::shadow::Shadow) -> bool {
+    let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    order.ended.iter().any(|(_, ended)| {
+        matches!(ended, Ended::Kept(k) if k.staged.index == index && k.store_ready
+            && k.staged.resource.as_ref() == Some(&mirror.buffer))
+    })
+}
+
+fn kept_view_usable(store_ready: bool) -> bool {
+    store_ready || !crate::draw::shader_stores()
+}
+
 /// Whether kept view `k` is the one an entry whose key is `key` answers
 /// with for records of `generation` (`words`: of an entry of
 /// [`PLACED_TABLE`], the record's words, whose view it must be).
 fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool {
     answers(key, generation)
         && k.staged.index == key as u32
+        && kept_view_usable(k.store_ready)
         && match words {
             Some(words) => k.key == words,
             None => (k.key >> 32) as u32 == generation,
@@ -1688,6 +1744,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
         let heap = heap()?;
         if let Some(f) = m.fallback.get(&key)
             && heap.owner[f.slot as usize].load(Acquire) == m.set.serial
+            && kept_view_usable(f.store_ready)
         {
             count(N::FallbackFound);
             return Some(Got::Staged(Taken::framed(Arc::as_ptr(f), Found::Fallback, false)));
@@ -1722,7 +1779,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     let shared = shared.get_or_insert_with(Map::default);
     if let Some(found) = shared.get(&key) {
         // (A change that met its range said so on it, [`changed`].)
-        if !found.met.load(Acquire) {
+        if !found.met.load(Acquire) && kept_view_usable(found.store_ready) {
             touch(&found.used, now);
             return Got::Staged(Taken::kept(found, Found::Fallback, false));
         }
@@ -1869,6 +1926,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         t.side.twin.is_none()
             && t.side.copy.as_ref().is_none_or(|c| Some(windows::core::Interface::as_raw(&c.texture)) == shows)
     });
+    let store_ready = !buffer || store_ready_for_view(&view, &resource, resolved.as_ref());
     let staged = Staged {
         slot,
         index: heap.base + slot,
@@ -1884,6 +1942,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         stamp,
         met: AtomicBool::new(false),
         resolved,
+        store_ready,
         texture,
         used: AtomicU64::new(0),
     }))
@@ -2079,6 +2138,7 @@ impl Mine {
         let resolved = super::host::buffer_copy_by(&view)
             .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
             .map(|((copy, at, len), _)| (copy.shared(), at, len));
+        let store_ready = store_ready_for_view(&view, &resource, resolved.as_ref());
         let framed = Framed {
             view,
             slot,
@@ -2086,6 +2146,7 @@ impl Mine {
             range,
             stamp,
             resolved,
+            store_ready,
             #[cfg(feature = "diagnostics")]
             why: crate::nullviews::last(),
         };
@@ -2741,6 +2802,65 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn met_since_handles_coalesced_runs_and_eviction() {
+        let mut log = VecDeque::new();
+        let count = AtomicU64::new(0);
+        for _ in 0..3 {
+            append_change(&mut log, &count, (10, 20), false);
+        }
+        assert_eq!(log.len(), 1);
+        assert!(met_in(&log, 0, (19, 21)));
+        assert!(met_in(&log, 2, (10, 20)));
+        assert!(!met_in(&log, 3, (10, 20)));
+        assert!(!met_in(&log, 0, (0, 10)));
+        assert!(!met_in(&log, 2, (20, 30)));
+
+        append_change(&mut log, &count, (30, 40), true);
+        log.pop_front();
+        assert!(met_in(&log, 2, (0, 10)));
+        assert!(!met_in(&log, 3, (0, 10)));
+    }
+
+    #[test]
+    fn change_log_keeps_large_bursts_until_eviction() {
+        let mut log = VecDeque::new();
+        let count = AtomicU64::new(0);
+        for i in 0..10_000 {
+            append_change(&mut log, &count, (i, i + 1), false);
+        }
+        let changes = logged_changes(&log, 0, 10_000).unwrap();
+        assert!(changes.ranges.into_iter().eq((0..10_000).rev().map(|i| (i, i + 1))));
+        for i in 10_000..65_537 {
+            append_change(&mut log, &count, (i, i + 1), false);
+        }
+        assert!(logged_changes(&log, 0, 65_537).is_none());
+        assert_eq!(logged_changes(&log, 1, 2).unwrap().ranges, [(1, 2)]);
+        assert_eq!(logged_changes(&log, 65_536, 65_537).unwrap().ranges, [(65_536, 65_537)]);
+    }
+
+    #[test]
+    fn change_log_repeats_reach_readers_inside_the_run() {
+        let mut log = VecDeque::new();
+        let count = AtomicU64::new(0);
+        let range = (10, 20);
+        for _ in 0..65_537 {
+            append_change(&mut log, &count, range, false);
+        }
+        assert_eq!(count.load(SeqCst), 65_537);
+        assert_eq!(log.len(), 1);
+        append_change(&mut log, &count, range, true);
+        assert_eq!(log.len(), 2);
+        for (after, upto) in [(0, 1), (1, 2), (0, 65_537), (65_536, 65_537)] {
+            let changes = logged_changes(&log, after, upto).unwrap();
+            assert_eq!(changes.ranges, [range]);
+            assert!(changes.taken.is_empty());
+        }
+        let changes = logged_changes(&log, 65_537, 65_538).unwrap();
+        assert_eq!(changes.ranges, [range]);
+        assert_eq!(changes.taken, [range]);
+    }
+
     fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
         Arc::new(Kept {
             staged: Staged {
@@ -2756,6 +2876,7 @@ mod tests {
             stamp: 0,
             met: AtomicBool::new(false),
             resolved: None,
+            store_ready: true,
             texture: None,
             used: AtomicU64::new(0),
         })

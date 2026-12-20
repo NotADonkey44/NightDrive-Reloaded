@@ -9,6 +9,18 @@ source "$SCRIPT_DIR/common.sh"
 REPO_ROOT="$(larp_repo_root)"
 larp_load_config "$REPO_ROOT"
 
+# launch.ini holds the LARP_* tuning switches, each explained in the file. A
+# copy next to linux.env (the user's) wins over the one shipped in linux/;
+# linux.env and the environment win over both. `LARP_LINUX_CONFIG=/dev/null`
+# says "read no configuration at all", the same opt-out `larp_load_config` takes
+# for linux.env, so neither file is looked for: not the packaged one, and not
+# the folder the configured path sits in.
+if [[ "${LARP_LINUX_CONFIG:-}" != "/dev/null" ]]; then
+  larp_load_launch_ini \
+    "$(dirname "${LARP_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/linux.env}")/launch.ini" \
+    "$SCRIPT_DIR/launch.ini"
+fi
+
 DRY_RUN=0
 RUN_SETUP=0
 NO_TAIL=0
@@ -33,6 +45,9 @@ Options:
   --no-tail                Do not stream play.log to stdout while running
   --print-env              Print resolved environment and command, then exit
   -h, --help               Show this help message
+
+Settings: edit linux/launch.ini (or ~/.config/larp/launch.ini, which survives
+package updates) for the LARP_* switches. Every switch is explained there.
 EOF
 }
 
@@ -237,7 +252,45 @@ if [[ -d "$SHADER_REPLACE_DIR" && -z "${LARP_SHADER_REPLACE:-}" ]]; then
   LARP_SHADER_REPLACE="$(larp_to_wine_path "$SHADER_REPLACE_DIR")"
 fi
 
+# The frame-rate cap and the stream budget from options.ini, as the Windows
+# launchers take them. LARP_FRAME_RATE still wins over the file; the budget
+# becomes --stream-budget unless the caller passes one of their own.
+OPTIONS_FRAME_RATE="$(larp_options_ini "$REPO_ROOT" frame_rate)"
+if [[ -n "$OPTIONS_FRAME_RATE" && -z "${LARP_FRAME_RATE:-}" ]]; then
+  # launch.ps1 takes 30, 40 and 60 only. LARP_FRAME_RATE itself takes any whole
+  # number from 1 to 1000 (docs/environment-variables.md), and the menu's cap
+  # row offers 15, 20 and 25, so those are accepted here too: a Linux user who
+  # names one gets it rather than a fallback to 60.
+  case "$OPTIONS_FRAME_RATE" in
+    15|20|25|30|40|60) LARP_FRAME_RATE="$OPTIONS_FRAME_RATE" ;;
+    *)
+      printf 'warning: %s: frame_rate is 15, 20, 25, 30, 40 or 60, not "%s"; using 60.\n' \
+        "$REPO_ROOT/options.ini" "$OPTIONS_FRAME_RATE" >&2
+      ;;
+  esac
+fi
 export LARP_FRAME_RATE="${LARP_FRAME_RATE:-60}"
+
+OPTIONS_STREAM_BUDGET="$(larp_options_ini "$REPO_ROOT" stream_budget)"
+STREAM_BUDGET_ARGS=()
+# launch.ps1 lowercases the value before it checks it, so `Default` is default.
+case "${OPTIONS_STREAM_BUDGET,,}" in
+  ''|default) ;;
+  *)
+    # The CLI's own ceiling, not just a digit count: larp.exe parses the budget
+    # as 1..=1048576 MB (apps/larp/src/main.rs's parse_budget_mb), so a value
+    # above it would turn an invalid file into a startup error instead of the
+    # warning and default every other invalid value gets.
+    if [[ "$OPTIONS_STREAM_BUDGET" =~ ^[1-9][0-9]{0,6}$ ]] &&
+      (( OPTIONS_STREAM_BUDGET <= 1048576 )); then
+      STREAM_BUDGET_ARGS=(--stream-budget "$OPTIONS_STREAM_BUDGET")
+    else
+      printf 'warning: %s: stream_budget is default or a number of MB from 1 to 1048576 (as 2000), not "%s".\n' \
+        "$REPO_ROOT/options.ini" "$OPTIONS_STREAM_BUDGET" >&2
+    fi
+    ;;
+esac
+
 # Leave LARP_PRELOAD_THREADS unset unless the user chose one so larp's
 # RAM- and UMA-aware worker cap protects 16 GB systems and handhelds (#456, #755).
 export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
@@ -330,7 +383,12 @@ RUN_ARGS=("run" "$GAME_EXE_WIN")
 if [[ "$DRY_RUN" -eq 0 ]]; then
   RUN_ARGS+=("--execute")
 fi
-RUN_ARGS+=("${PASS_ARGS[@]}")
+# options.ini's budget, unless the caller passed one of their own: clap takes
+# the flag once, and it takes it in both the separate and the `=` form.
+if larp_has_stream_budget "${PASS_ARGS[@]}"; then
+  STREAM_BUDGET_ARGS=()
+fi
+RUN_ARGS+=("${STREAM_BUDGET_ARGS[@]}" "${PASS_ARGS[@]}")
 
 if [[ "$PRINT_ENV" -eq 1 ]]; then
   cat <<EOF
@@ -344,18 +402,31 @@ LARP_CACHE_DIR:               $LARP_CACHE_DIR
 LARP_DATA_DIR:                $LARP_DATA_DIR
 LARP_SHADER_REPLACE:          ${LARP_SHADER_REPLACE:-}
 LARP_DLSS_PATH:               ${LARP_DLSS_PATH:-}
-LARP_UPSCALER:                ${LARP_UPSCALER:-}
-LARP_UPSCALER_SCALE:          ${LARP_UPSCALER_SCALE:-}
-LARP_FRAME_GENERATION:        ${LARP_FRAME_GENERATION:-}
-LARP_FRAME_GENERATOR:         ${LARP_FRAME_GENERATOR:-}
-LARP_REFLEX:                  ${LARP_REFLEX:-}
-LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE:-}
-LARP_PRELOAD_THREADS:         ${LARP_PRELOAD_THREADS:-}
+LARP_UPSCALER:                ${LARP_UPSCALER-(unset)}
+LARP_UPSCALER_SCALE:          ${LARP_UPSCALER_SCALE-(unset)}
+LARP_FRAME_GENERATION:        ${LARP_FRAME_GENERATION-(unset)}
+LARP_FRAME_GENERATOR:         ${LARP_FRAME_GENERATOR-(unset)}
+LARP_REFLEX:                  ${LARP_REFLEX-(unset)}
+LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE-(unset)}
+LARP_PRELOAD_THREADS:         ${LARP_PRELOAD_THREADS-(unset)}
 LARP_DSTORAGE_WORKERS:        ${LARP_DSTORAGE_WORKERS:-}
 LARP_EXE_WIN:                 $LARP_EXE_WIN
 GAME_EXE_WIN:                 $GAME_EXE_WIN
 LOG_WIN:                      $LOG_WIN
 EOF
+  # Every switch launch.ini is allowed to set, so the diagnostic shows which
+  # ones a launch.ini or linux.env loaded and which stay the title's own
+  # defaults. An unset switch prints as `(unset)`, not as a blank value: a
+  # blank one and a switch set to the empty string would otherwise look alike.
+  # The switches printed above are not repeated here.
+  for larp_switch in "${LARP_LAUNCH_INI_KEYS[@]}"; do
+    case "$larp_switch" in
+      LARP_UPSCALER | LARP_UPSCALER_SCALE | LARP_FRAME_GENERATION | \
+        LARP_FRAME_GENERATOR | LARP_REFLEX | LARP_DISPLAY_MODE | \
+        LARP_PRELOAD_THREADS) continue ;;
+    esac
+    printf '%-28s %s\n' "$larp_switch:" "${!larp_switch-(unset)}"
+  done
   exit 0
 fi
 

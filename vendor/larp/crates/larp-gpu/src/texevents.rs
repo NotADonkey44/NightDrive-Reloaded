@@ -234,6 +234,7 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
         if bytes == 0 || bytes == u64::MAX {
             return None;
         }
+        let added = parts.len();
         for (i, (mut footprint, rows)) in footprints.into_iter().zip(rows).enumerate() {
             footprint.Offset = footprint.Offset.checked_add(total)?;
             let sub = start + i as u32;
@@ -241,7 +242,8 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
             parts.push(crate::texture::Part { mip: base + mip, slice, footprint, rows });
             subs.push(sub);
         }
-        total = crate::texture::detile_upload_bytes(total.checked_add(bytes)?, &parts)?;
+        // total already includes the padded ends of all previous ranges.
+        total = crate::texture::detile_upload_bytes(total.checked_add(bytes)?, &parts[added..])?;
     }
     Some(Footprints { parts, subresources: subs, total })
 }
@@ -1238,6 +1240,9 @@ struct Entry {
     kind: usize,
     shape: Arc<Shape>,
     hosted: Arc<Hosted>,
+    /// Drain-only read for writes in this event, reset even on a refill
+    /// that reuses the same host texture.
+    last_write: std::sync::Weak<Late>,
     /// For the check: the hash of the bytes read for its last upload, and
     /// the frame of its last event.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -1311,14 +1316,27 @@ impl Registry {
     /// The entry at `address` leaves the registry, and those waiting
     /// behind it (a mip handle's, [`handle_shows`]).
     fn remove_entry(&mut self, address: u64) {
+        self.remove_entry_with(address, |_| {});
+    }
+
+    /// The entry at `address` leaves the registry, and those waiting
+    /// behind it (a mip handle's, [`handle_shows`]), moving each removed
+    /// handle into `removed` without dropping it.
+    fn remove_entry_into(&mut self, address: u64, removed: &mut Vec<Arc<Hosted>>) {
+        self.remove_entry_with(address, |hosted| removed.push(hosted));
+    }
+
+    fn remove_entry_with(&mut self, address: u64, mut take: impl FnMut(Arc<Hosted>)) {
         if let Some(e) = self.entries.remove(&address) {
             e.hosted.leave();
+            take(e.hosted);
         }
         if !self.waiting.is_empty()
             && let Some(waiting) = self.waiting.remove(&address)
         {
             for e in waiting {
                 e.hosted.leave();
+                take(e.hosted);
             }
         }
     }
@@ -1636,24 +1654,29 @@ const LATE_MAX_WORKERS: usize = 3;
 /// Uploads each of the pool's workers awake is left with before another is
 /// woken: none, an upload is long enough to be worth a worker of its own.
 const LATE_BACKLOG: usize = 0;
+/// Bound speculative work independently of the upload byte budget. The
+/// ordered pending queue owns the jobs and the drain handles overflow.
+const LATE_QUEUE_CAP: usize = 1024;
 
 fn late_pool_workers(logical_cpus: usize) -> usize {
     crate::work_queue::pool_workers(logical_cpus, LATE_MAX_WORKERS)
 }
 
 /// Ensures the `larp-textures` detiling pool is initialized outside locks.
-fn late_pool() -> Option<&'static Arc<crate::work_queue::WorkQueue<Arc<Late>>>> {
-    static POOL: OnceLock<Option<Arc<crate::work_queue::WorkQueue<Arc<Late>>>>> = OnceLock::new();
+fn late_pool() -> Option<&'static Arc<crate::work_queue::WorkQueue<std::sync::Weak<Late>>>> {
+    static POOL: OnceLock<Option<Arc<crate::work_queue::WorkQueue<std::sync::Weak<Late>>>>> = OnceLock::new();
     POOL.get_or_init(|| {
         let workers = late_pool_workers(crate::work_queue::available_parallelism());
         crate::work_queue::spawn_pool(
             "larp-textures",
             workers,
-            None,
+            Some(LATE_QUEUE_CAP),
             LATE_BACKLOG,
             crate::host::frame_thread,
-            |late: Arc<Late>| {
-                read_late(&late, false);
+            |late: std::sync::Weak<Late>| {
+                if let Some(late) = late.upgrade() {
+                    read_late(&late, false);
+                }
             },
         )
     })
@@ -1662,9 +1685,12 @@ fn late_pool() -> Option<&'static Arc<crate::work_queue::WorkQueue<Arc<Late>>>> 
 
 /// Hands `late` to the texture worker pool, initialized ahead of `REGISTRY`.
 /// Without workers, the drain reads it.
-fn send_late(late: &Arc<Late>) {
-    if let Some(pool) = late_pool() {
-        let _ = pool.push(late.clone());
+fn send_late(late: Arc<Late>, frame: u64, pool: Option<&crate::work_queue::WorkQueue<std::sync::Weak<Late>>>) {
+    late.hosted.queued.fetch_add(1, Relaxed);
+    with_queue(|q| q.pending.push(Pending { late: late.clone(), frame }));
+    let _zone = larp_tracy::zone!("texture events: the placement handed to the reader");
+    if pool.is_some_and(|pool| !pool.push(Arc::downgrade(&late))) {
+        add(POOL_SKIPPED, 1);
     }
 }
 
@@ -2072,7 +2098,8 @@ where
             }
             None => match turn_gate() {
                 crate::ahead::Turn::Make(ticket) => turn = Some(ticket),
-                crate::ahead::Turn::Again => {}
+                // The gate was already consulted; don't serialize a second wait.
+                crate::ahead::Turn::Again => turn = Some(None),
             },
         }
     }
@@ -2161,10 +2188,11 @@ fn lock_queue() -> QueueGuard<'static> {
 ///
 /// `QUEUE` protects the queue only: memory to be made (a new arena, or a
 /// buffer of its own over [`OWN_UPLOAD`]) is made unlocked via [`upload_then_with`],
-/// coalesced per arena behind [`ARENA_GATE`] (`crate::ahead`) with a post-ticket
-/// re-check under `QUEUE`, so that drains are not held up by creation and
-/// concurrent exhaustion never double-allocates; any discarded or replaced
-/// buffer is dropped outside `QUEUE`.
+/// coalesced per arena behind [`ARENA_GATE`] (`crate::ahead`) with a bounded
+/// wait and post-ticket re-check under `QUEUE`; a timeout falls back to inline
+/// creation. Drains are not held up by creation, and any discarded or replaced
+/// buffer is dropped outside `QUEUE`. Pinned-ring singleflight is opt-in;
+/// `LARP_UPLOAD_AHEAD` also enables coalescing and the background worker.
 fn upload_then<R>(
     len: u64,
     may: impl Fn(&Queue) -> bool,
@@ -2179,7 +2207,7 @@ fn upload_then<R>(
         crate::host::now_ms,
         may,
         then,
-        || crate::ahead::turn(ARENA_GATE),
+        || crate::ahead::turn_pinned(ARENA_GATE),
         |want| {
             let made = want.make()?;
             if ahead_on && made.is_arena() {
@@ -2469,7 +2497,7 @@ pub(crate) fn placed(view: &View) {
     };
     // Initialize the texture worker pool before taking `REGISTRY` so thread
     // spawning never runs under the registry lock.
-    let _ = late_pool();
+    let pool = late_pool().map(Arc::as_ref);
     let (kind, refill, others) = with_registry(|r| {
         let found = match r.entries.get(&address) {
             Some(e) if e.key == key && e.first == first => (AGAIN, Some(e.hosted.clone())),
@@ -2527,6 +2555,7 @@ pub(crate) fn placed(view: &View) {
                     kind,
                     shape: shape.clone(),
                     hosted: hosted.clone(),
+                    last_write: Default::default(),
                     hash,
                     frame,
                     #[cfg(feature = "diagnostics")]
@@ -2541,6 +2570,7 @@ pub(crate) fn placed(view: &View) {
             && Arc::ptr_eq(&e.hosted, &hosted)
         {
             (e.hash, e.frame, e.serial, e.kind) = (hash, frame, serial, kind);
+            e.last_write = Default::default();
             #[cfg(feature = "diagnostics")]
             {
                 e.chain = chain;
@@ -2562,11 +2592,7 @@ pub(crate) fn placed(view: &View) {
             let _ = hosted.first_view.set(words);
         }
         // Under the registry's lock: the queue's order is the registry's.
-        hosted.queued.fetch_add(1, Relaxed);
-        let late = Late::new(hosted, shape, address);
-        with_queue(|q| q.pending.push(Pending { late: late.clone(), frame }));
-        let _zone = larp_tracy::zone!("texture events: the placement handed to the reader");
-        send_late(&late);
+        send_late(Late::new(hosted, shape, address), frame, pool);
     });
     #[cfg(not(feature = "diagnostics"))]
     let _ = others;
@@ -3601,19 +3627,54 @@ pub(crate) fn flips_took(_us: u64) {
     add(FLIP_US, _us);
 }
 
+/// Deferred drops from releasing memory while an external lock (such as
+/// `crate::pager`'s) is held. Call [`Self::reap`] after releasing those locks
+/// so destructors and `crate::host::reap_now` run outside them.
+#[must_use = "call reap() after releasing the caller's locks"]
+#[derive(Default)]
+pub struct UnmapReap {
+    displaced: Vec<ReadUpload>,
+    owners: Vec<Hosted>,
+    upload_bytes: usize,
+    owner_bytes: usize,
+}
+
+impl UnmapReap {
+    /// Appends another deferred batch to this one.
+    pub fn extend(&mut self, other: Self) {
+        self.upload_bytes = self.upload_bytes.saturating_add(other.upload_bytes);
+        self.owner_bytes = self.owner_bytes.saturating_add(other.owner_bytes);
+        self.displaced.extend(other.displaced);
+        self.owners.extend(other.owners);
+    }
+
+    /// Offloads the deferred drops to the bounded reaper (falling back to
+    /// inline drops outside any caller lock).
+    pub fn reap(self) {
+        // These cuts were never submitted. A Hosted still performs normal
+        // fence retirement on final drop. Offload both drops when the bounded
+        // reaper has room, including on an idle card where retire drops inline.
+        crate::host::reap_now(self.upload_bytes, self.displaced);
+        crate::host::reap_now(self.owner_bytes, self.owners);
+    }
+}
+
 /// The title gave the placed chunk `[start, start + len)` (window-B
 /// address) back to the pager (`crate::streamed::released`).
 pub(crate) fn released(start: usize, len: usize) {
-    let _ = release(start as u64, len as u64, RELEASES);
+    let (_, reap) = release(start as u64, len as u64, RELEASES);
+    reap.reap();
 }
 
 /// GPU memory `[at, at + len)` of the streaming allocator's arena went
 /// back (`crate::pager`: a release of GPU chunks, or the mip code's unmap).
 /// Called with the allocator's lock held: this takes the lock of the
-/// staged views' entries, then two locks of its own, and calls nothing
-/// else.
-pub fn unmapped(at: usize, len: usize) {
-    let _ = release(at as u64, len as u64, UNMAPS);
+/// staged views' entries, then two locks of its own, and does not drop
+/// displaced uploads or sole-owner textures inline. Call
+/// [`UnmapReap::reap`] after releasing the allocator's locks.
+pub fn unmapped(at: usize, len: usize) -> UnmapReap {
+    let (_, reap) = release(at as u64, len as u64, UNMAPS);
+    reap
 }
 
 /// The title is giving the view slot at `handle` back to its pool of
@@ -3783,7 +3844,11 @@ pub(crate) fn freed_held(handle: u64, view: Option<&View>, for_draw: bool) -> bo
 /// entry leaves, and the slots showing its texture show a released texture
 /// from here on ([`linger`]).
 pub(crate) fn handle_released(handle: u64) {
-    let _ = release(handle, 1, HANDLE_RELEASES);
+    // Called under `crate::mips`'s handles lock: drop inline instead of taking
+    // the reaper lock beneath it; `release` still collects sole owners outside
+    // `REGISTRY`.
+    let (_, reap) = release(handle, 1, HANDLE_RELEASES);
+    drop(reap);
 }
 
 /// The mip handle `handle` (`crate::mips`) shows `hosted`, of `shape`, of
@@ -3829,6 +3894,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
             kind: LEVELS,
             shape,
             hosted,
+            last_write: Default::default(),
             hash: None,
             frame,
             #[cfg(feature = "diagnostics")]
@@ -4026,10 +4092,11 @@ pub(crate) fn line() {
 /// The memory `[start, start + len)` holds no texture any more: the entries
 /// starting there leave the registry, their queued uploads are dropped,
 /// and the slots showing textures of the range show released textures from
-/// here on ([`linger`], from the next drain). The entries removed.
-fn release(start: u64, len: u64, why: usize) -> u64 {
+/// here on ([`linger`], from the next drain). Returns the entries removed
+/// and the deferred drops to reap outside the caller's locks.
+fn release(start: u64, len: u64, why: usize) -> (u64, UnmapReap) {
     if len == 0 {
-        return 0;
+        return (0, UnmapReap::default());
     }
     add(why, 1);
     let end = start.saturating_add(len);
@@ -4037,20 +4104,23 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
     // whether or not the registry has an entry there.
     crate::descriptor::stage::left(start, end);
     let mut displaced = Vec::new();
+    let mut removed = Vec::new();
+    let mut owners = Vec::new();
+    let mut upload_bytes = 0usize;
+    let mut owner_bytes = 0usize;
     let gone = with_registry(|r| {
         let gone: Vec<u64> = r.entries.range(start..end).map(|(a, _)| *a).collect();
         for a in &gone {
-            r.remove_entry(*a);
+            r.remove_entry_into(*a, &mut removed);
             told(*a);
         }
         add(REMOVED, gone.len() as u64);
         if r.entries.range(..start).next_back().is_some_and(|(a, e)| e.shape.meets(*a, start, end)) {
             add(OVERLAP_LEFT, 1);
         }
-        let addresses: Vec<u64> = r.by_address.range(start..end).map(|(a, _)| *a).collect();
         let mut unbind = Vec::new();
-        for a in addresses {
-            for (handle, hosted) in r.by_address.remove(&a).unwrap_or_default() {
+        for (_, bindings) in r.by_address.extract_if(start..end, |_, _| true) {
+            for (handle, hosted) in bindings {
                 if let Some(shown) = r.by_handle.remove(&handle) {
                     r.lingering.insert(handle, (shown, hosted.clone()));
                 }
@@ -4066,7 +4136,10 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
                     continue;
                 };
                 freed += bytes;
-                displaced.push(old);
+                if let Bytes::Read(Some(upload), _) = old {
+                    upload_bytes = upload_bytes.saturating_add(bytes as usize);
+                    displaced.push(upload);
+                }
                 add(DROPPED, 1);
             }
             q.bytes = q.bytes.saturating_sub(freed);
@@ -4074,8 +4147,15 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
         });
         gone.len() as u64
     });
-    drop(displaced);
-    gone
+    for arc in removed {
+        // Atomically claim sole ownership after REGISTRY is released; shared
+        // Arcs stay alive elsewhere and must not be charged to this batch.
+        if let Some(hosted) = Arc::into_inner(arc) {
+            owner_bytes = owner_bytes.saturating_add(hosted.bytes().unwrap_or(0) as usize);
+            owners.push(hosted);
+        }
+    }
+    (gone, UnmapReap { displaced, owners, upload_bytes, owner_bytes })
 }
 
 /// A write of the layer's own into title memory `[at, at + len)`
@@ -4100,7 +4180,7 @@ pub(crate) fn ours(at: usize, len: usize) {
         with_queue(|q| {
             for (_start, _end, hit) in std::iter::once((start, end, hit)).chain(alias_hit) {
                 for a in hit {
-                    let Some(e) = r.entries.get(&a) else { continue };
+                    let Some(e) = r.entries.get_mut(&a) else { continue };
                     add(OWN_WRITES, 1);
                     // Followed until the entry has a later event or leaves.
                     #[cfg(feature = "diagnostics")]
@@ -4111,12 +4191,16 @@ pub(crate) fn ours(at: usize, len: usize) {
                         crate::frame::current(),
                         format!("write {_start:#x}+{:#x}", _end - _start),
                     );
+                    // Lock order: registry, queue, read state. A read still
+                    // waiting will see this write too. A reader that already
+                    // claimed it may have captured the previous bytes.
+                    if e.last_write.upgrade().is_some_and(|late| matches!(*late.state(), Bytes::Waiting)) {
+                        continue;
+                    }
                     e.hosted.queued.fetch_add(1, Relaxed);
-                    // (Read at the drain, after the write.)
-                    q.pending.push(Pending {
-                        late: Late::new(e.hosted.clone(), e.shape.clone(), a),
-                        frame: crate::frame::current(),
-                    });
+                    let late = Late::new(e.hosted.clone(), e.shape.clone(), a);
+                    e.last_write = Arc::downgrade(&late);
+                    q.pending.push(Pending { late, frame: crate::frame::current() });
                 }
             }
         });
@@ -4254,11 +4338,46 @@ struct Objects {
     fed: crate::host::FastMap<usize, Fed>,
     /// By resource: Maps not yet closed by an Unmap.
     open: crate::host::FastMap<usize, Open>,
-    /// Each video player's set at its last write-back.
-    last_set: crate::host::FastMap<usize, u32>,
+    /// Monotonic insertion sequence for the diagnostics-only video-set cache.
+    last_set_sequence: u64,
+    /// Diagnostic-only cache used to avoid counting the same video set repeatedly.
+    last_set: crate::host::FastMap<usize, VideoSet>,
     /// With diagnostics: what is known of each title texture, by resource.
     #[cfg(feature = "diagnostics")]
     seen: crate::host::FastMap<usize, Seen>,
+}
+
+
+const MAX_VIDEO_SETS: usize = 64;
+
+struct VideoSet {
+    set: Option<u32>,
+    sequence: u64,
+}
+
+impl Objects {
+    /// Tracks the most recent set for the diagnostics-only VIDEO_SAME_SET counter.
+    fn record_video_set(&mut self, player: usize, set: u32) -> bool {
+        self.last_set_sequence = self.last_set_sequence.wrapping_add(1);
+        let sequence = self.last_set_sequence;
+        let entry = self
+            .last_set
+            .entry(player)
+            .or_insert(VideoSet { set: None, sequence });
+        let same = entry.set == Some(set);
+        entry.set = Some(set);
+        entry.sequence = sequence;
+        if self.last_set.len() > MAX_VIDEO_SETS
+            && let Some(oldest) = self
+                .last_set
+                .iter()
+                .min_by_key(|(_, video)| video.sequence)
+                .map(|(&key, _)| key)
+        {
+            self.last_set.remove(&oldest);
+        }
+        same
+    }
 }
 
 static OBJECTS: Mutex<Option<Objects>> = Mutex::new(None);
@@ -4464,12 +4583,7 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
     let found = if crate::resource::addressed(resource) {
         crate::resource::textures_at(address)
     } else {
-        vec![crate::resource::AtAddress {
-            resource,
-            placed: false,
-            desc,
-            host: crate::resource::host_copy_made(resource),
-        }]
+        vec![crate::resource::AtAddress::unpinned(resource, false, desc, crate::resource::host_copy_made(resource))]
     };
     if feed(address, found, Fill::Unmap, &UNMAP_COUNTS, 0) == 0 {
         add(UNMAP_NO_HOST, 1);
@@ -4576,13 +4690,13 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
         add(LOCK_NO_HOST, 1);
         return;
     };
-    let t = crate::resource::AtAddress { resource, placed: false, desc, host: Some(host) };
+    let t = crate::resource::AtAddress::unpinned(resource, false, desc, Some(host));
     feed(address, vec![t], Fill::Unmap, &LOCK_COUNTS, 0);
 }
 
 /// The host copy `host` of texture `resource`, whose contents come from the
-/// title's events, was just made (`crate::resource` `hosted`, under its
-/// lock): it is filled whole from the texture's memory, which holds what
+/// title's events, was just made (`crate::resource` `hosted`, before
+/// publication): it is filled whole from the texture's memory, which holds what
 /// its last event left there, ahead of the next submission's lists, and is
 /// fed from then on. One the host wrote is left to the host.
 pub(crate) fn object_made(resource: crate::object::This, host: &Arc<crate::resource::HostTexture>) {
@@ -4600,12 +4714,8 @@ pub(crate) fn object_made(resource: crate::object::This, host: &Arc<crate::resou
     };
     let kind = crate::resource::creation(resource);
     add(OBJECT_MADE + kind.index(), 1);
-    let t = crate::resource::AtAddress {
-        resource,
-        placed: kind == crate::resource::Creation::PlacedView,
-        desc,
-        host: Some(host.clone()),
-    };
+    let placed = kind == crate::resource::Creation::PlacedView;
+    let t = crate::resource::AtAddress::unpinned(resource, placed, desc, Some(host.clone()));
     feed(memory as u64, vec![t], Fill::Made, &MADE_COUNTS, from);
 }
 
@@ -4873,7 +4983,7 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     add(VIDEO_WRITEBACKS, 1);
-    if with_objects(|o| o.last_set.insert(player, set)) == Some(set) {
+    if with_objects(|o| o.record_video_set(player, set)) {
         add(VIDEO_SAME_SET, 1);
     }
     for &(plane, at) in planes {
@@ -5712,7 +5822,8 @@ mod at {
     /// Of the slots made null at the end of a linger, those whose record
     /// names a mip handle the registry has a texture for (`super::nulled_naming`).
     pub(super) const NULLED_NAMING: usize = 169;
-    pub(super) const COUNTS: usize = 170;
+    pub(super) const POOL_SKIPPED: usize = 170;
+    pub(super) const COUNTS: usize = 171;
 }
 use at::*;
 
@@ -5764,7 +5875,7 @@ pub(crate) fn report(frames: f64) {
         "  texture events per frame, placed views: new address {:.1}, same address other \
          levels {:.1}, same address another texture {:.1}, same texture again {:.1}; read and detiled {:.2} MB by the \
          texture thread in {:.2} ms, {:.2} MB by a drain in {:.2} ms ({:.1} uploads a drain reached first or over \
-         the upload bound), {:.2} reads thrown away (their memory released meanwhile); {:.2} ms in events; left to \
+         the upload bound, {:.2} jobs not admitted by the pool), {:.2} reads thrown away (their memory released meanwhile); {:.2} ms in events; left to \
          the texture object at their address: {:.1} of a texture the host writes, {:.1} of a resource object's memory; no \
          console layout {:.2}, host texture refused {:.2}, not detiled {:.2}; reads of pieces not all there: an entry's \
          by the texture thread {:.2}, by a drain {:.2}, a texture object's host copy's {:.2}, the check's {:.2}; entries read \
@@ -5780,6 +5891,7 @@ pub(crate) fn report(frames: f64) {
         mb(BYTES_AT_DRAIN),
         c[DRAIN_READ_US] as f64 / 1e3 / frames,
         per(DEFERRED),
+        per(POOL_SKIPPED),
         per(READ_RELEASED),
         c[EVENT_US] as f64 / 1e3 / frames,
         per(LEFT_HOST_WRITTEN),
@@ -6526,6 +6638,16 @@ pub(crate) struct TestEntryGuard {
 }
 
 #[cfg(test)]
+impl TestEntryGuard {
+    pub(crate) fn on_drop(&self, probe: impl FnOnce() + Send + Sync + 'static) {
+        with_registry(|r| {
+            let entry = r.entries.get_mut(&self.address).expect("registered test entry");
+            Arc::get_mut(&mut entry.hosted).expect("unique test owner").on_drop = Some(Box::new(probe));
+        });
+    }
+}
+
+#[cfg(test)]
 impl Drop for TestEntryGuard {
     fn drop(&mut self) {
         with_registry(|r| r.remove_entry(self.address));
@@ -6560,27 +6682,7 @@ pub(crate) fn test_register_entry(address: u64, len: u64) -> TestEntryGuard {
         desc: [0; 14],
         footprints: OnceLock::new(),
     });
-    let hosted = Arc::new(Hosted {
-        desc: D3D12_RESOURCE_DESC::default(),
-        title: [0; 14],
-        made: OnceLock::new(),
-        making: HostedMaking::default(),
-        ahead: OnceLock::new(),
-        kind: NEW,
-        ready: AtomicBool::new(false),
-        sent: AtomicU64::new(0),
-        placement: OnceLock::new(),
-        #[cfg(test)]
-        on_drop: None,
-        queued: Default::default(),
-        left: AtomicBool::new(false),
-        entries: Default::default(),
-        rest: SHADER_READ,
-        viewed: Mutex::new(Vec::new()),
-        first_view: OnceLock::new(),
-        #[cfg(feature = "diagnostics")]
-        present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
-    });
+    let hosted = Arc::new(Hosted::described(Default::default(), [0; 14], NEW));
     let serial = SERIAL.fetch_add(1, Relaxed);
     with_registry(|r| {
         hosted.enter();
@@ -6593,6 +6695,7 @@ pub(crate) fn test_register_entry(address: u64, len: u64) -> TestEntryGuard {
                 kind: NEW,
                 shape,
                 hosted,
+                last_write: Default::default(),
                 hash: None,
                 frame: 0,
                 #[cfg(feature = "diagnostics")]
@@ -6646,6 +6749,217 @@ mod tests {
         let late = Late::new(hosted, shape, address);
         *late.state() = state;
         late
+    }
+
+    #[test]
+    fn full_detile_pool_leaves_upload_for_take() {
+        use crate::pieces::test_support::counted_resource;
+
+        // take drains the process-wide queue. Isolate the fake mapped arena
+        // and the worker (which lives until process exit) from other tests.
+        const CHILD: &str = "TEXEVENTS_FULL_POOL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "texevents::tests::full_detile_pool_leaves_upload_for_take"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("test result: ok. 1 passed"),
+                "isolated drain failed: {out:?}");
+            return;
+        }
+
+        // Hold the worker before its first pop so the one slot stays full.
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().unwrap();
+        let start = gate.clone();
+        let pool = crate::work_queue::spawn_pool(
+            "test-detile", 1, Some(1), super::LATE_BACKLOG,
+            move || drop(start.lock().unwrap()), |_| {},
+        ).expect("one detile worker");
+        assert!(pool.push(std::sync::Weak::new()));
+
+        let source = vec![0x5au8; 256 * 256 * 4];
+        let template = upload(source.as_ptr() as u64, false, Bytes::Waiting);
+        let shape = template.shape.clone();
+        assert_eq!(shape.size, source.len());
+        let mut footprint = super::D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        footprint.Footprint.Width = 256;
+        footprint.Footprint.Height = 256;
+        footprint.Footprint.Depth = 1;
+        footprint.Footprint.RowPitch = 1024;
+        let part = crate::texture::Part { mip: 0, slice: 0, footprint, rows: 256 };
+        assert!(shape.footprints.set(Some(super::Footprints {
+            parts: vec![part], subresources: vec![0], total: source.len() as u64,
+        })).is_ok());
+        let hosted = Hosted::with_test_texture(counted_resource().0, source.len() as u64);
+        let late = Late::new(hosted.clone(), shape, template.address);
+        let mut memory = vec![0u8; super::ARENA as usize];
+        let made = crate::staging::PinnedMade::test_arena(counted_resource().0, memory.as_mut_ptr());
+        let _first = super::with_queue(|q| q.uploads.cut_with(super::PLACEMENT, made, 0).ok().unwrap());
+        super::send_late(late.clone(), 0, Some(&pool));
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(super::FRAME[super::POOL_SKIPPED].load(Relaxed), 1);
+        super::with_queue(|q| {
+            assert_eq!(q.pending.len(), 1);
+            assert!(Arc::ptr_eq(&q.pending[0].late, &late));
+        });
+        assert!(matches!(*late.state(), Bytes::Waiting));
+        drop(held);
+
+        let drained = super::take(1).expect("the drain reads the refused job");
+        assert_eq!(drained.uploads.len(), 1);
+        let upload = &drained.uploads[0];
+        assert!(Arc::ptr_eq(&upload.hosted, &hosted));
+        let (_, copies) = upload.copies().expect("detiled upload");
+        assert_eq!(copies.len(), 1);
+        let offset = copies[0].1.Offset as usize;
+        assert_eq!(&memory[offset..offset + source.len()], source.as_slice());
+        assert_eq!(hosted.queued.load(Relaxed), 0);
+        assert!(super::take(2).is_none());
+        // An absent pool also leaves work to the drain, without a refusal.
+        super::send_late(Late::new(hosted, late.shape.clone(), late.address), 0, None);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(super::FRAME[super::POOL_SKIPPED].load(Relaxed), 1);
+        assert!(super::take(3).unwrap().uploads[0].copies().is_some());
+        drop(QUEUE.lock().unwrap().take());
+    }
+
+    #[test]
+    fn writes_share_only_unstarted_reads_in_the_same_event() {
+        const A: u64 = 0x7e57_1100_0000;
+        let _entry = super::test_register_entry(A, 4096);
+        let write = || super::ours(A as usize, 32);
+        write();
+        write();
+        assert_eq!(super::test_pending_count(A), 1);
+        let first = super::with_queue(|q| q.pending.iter().find(|p| p.late.address == A).unwrap().late.clone());
+        *first.state() = Bytes::Reading;
+        write();
+        assert_eq!(super::test_pending_count(A), 2);
+        // A new placement at the same address owns a different generation.
+        let _replacement = super::test_register_entry(A, 4096);
+        write();
+        assert_eq!(super::test_pending_count(A), 3);
+    }
+
+    #[test]
+    fn unmapped_defers_sole_owner_drop_and_skips_shared_owners() {
+        use std::time::Duration;
+
+        const SOLE: u64 = 0x7e57_1400_0000;
+        const SHARED: u64 = 0x7e57_1401_0000;
+        let _sole = super::test_register_entry(SOLE, 4096);
+        let _shared = super::test_register_entry(SHARED, 4096);
+        let (sole_tx, sole_rx) = mpsc::channel();
+        let (shared_tx, shared_rx) = mpsc::channel();
+        let shared_holder = with_registry(|r| {
+            let sole = r.entries.get_mut(&SOLE).unwrap();
+            Arc::get_mut(&mut sole.hosted).unwrap().on_drop = Some(Box::new(move || {
+                let _ = sole_tx.send(());
+            }));
+            let shared = r.entries.get_mut(&SHARED).unwrap();
+            Arc::get_mut(&mut shared.hosted).unwrap().on_drop = Some(Box::new(move || {
+                let _ = shared_tx.send(());
+            }));
+            shared.hosted.clone()
+        });
+
+        let reap_sole = super::unmapped(SOLE as usize, 4096);
+        assert_eq!(reap_sole.owners.len(), 1);
+        assert!(with_registry(|r| !r.entries.contains_key(&SOLE)));
+        assert_eq!(sole_rx.try_recv(), Err(mpsc::TryRecvError::Empty), "sole owner must not drop inside unmapped");
+
+        let reap_shared = super::unmapped(SHARED as usize, 4096);
+        assert!(reap_shared.owners.is_empty(), "shared Arc must not enter UnmapReap owners");
+        assert!(with_registry(|r| !r.entries.contains_key(&SHARED)));
+        assert_eq!(shared_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        reap_shared.reap();
+        assert_eq!(shared_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        reap_sole.reap();
+        sole_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("reap() drops the deferred sole owner");
+        drop(shared_holder);
+        shared_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("shared owner drops when its last holder leaves");
+    }
+
+    #[test]
+    fn unmapped_concurrent_external_drop_never_drops_hosted_inside_unmapped() {
+        use std::cell::Cell;
+        use std::sync::{Barrier, atomic::{AtomicBool, AtomicUsize}};
+
+        thread_local! {
+            static IN_UNMAPPED: Cell<bool> = const { Cell::new(false) };
+            static IN_REAP: Cell<bool> = const { Cell::new(false) };
+        }
+
+        const BASE: u64 = 0x7e57_1500_0000;
+        const ITERATIONS: usize = 512;
+
+        let barrier = Arc::new(Barrier::new(2));
+        let (tx, rx) = mpsc::channel::<Option<Arc<Hosted>>>();
+        let worker_barrier = Arc::clone(&barrier);
+        let worker = std::thread::spawn(move || {
+            while let Ok(Some(external)) = rx.recv() {
+                worker_barrier.wait();
+                drop(external);
+                worker_barrier.wait();
+            }
+        });
+
+        for i in 0..ITERATIONS {
+            let addr = BASE + (i as u64) * 4096;
+            let _entry = super::test_register_entry(addr, 4096);
+            let dropped_in_unmapped = Arc::new(AtomicBool::new(false));
+            let dropped_on_reap = Arc::new(AtomicBool::new(false));
+            let drops = Arc::new(AtomicUsize::new(0));
+            let flag_unmapped = Arc::clone(&dropped_in_unmapped);
+            let flag_reap = Arc::clone(&dropped_on_reap);
+            let drop_count = Arc::clone(&drops);
+            let external = with_registry(|r| {
+                let entry = r.entries.get_mut(&addr).expect("registered test entry");
+                Arc::get_mut(&mut entry.hosted).expect("unique test entry").on_drop = Some(Box::new(move || {
+                    drop_count.fetch_add(1, Relaxed);
+                    if IN_UNMAPPED.get() {
+                        flag_unmapped.store(true, Relaxed);
+                    } else if IN_REAP.get() {
+                        flag_reap.store(true, Relaxed);
+                    }
+                }));
+                entry.hosted.clone()
+            });
+
+            tx.send(Some(external)).expect("worker alive");
+            barrier.wait();
+            IN_UNMAPPED.set(true);
+            let reap = super::unmapped(addr as usize, 4096);
+            IN_UNMAPPED.set(false);
+
+            assert!(
+                !dropped_in_unmapped.load(Relaxed),
+                "iteration {i}: Hosted::drop ran inline during unmapped()"
+            );
+            let expected_owners = reap.owners.len();
+            assert!(expected_owners <= 1, "iteration {i}: at most one owner per entry");
+            IN_REAP.set(true);
+            drop(reap);
+            IN_REAP.set(false);
+            barrier.wait();
+
+            assert_eq!(
+                usize::from(dropped_on_reap.load(Relaxed)),
+                expected_owners,
+                "iteration {i}: deferred owner count must match drops during drop(reap)"
+            );
+            assert_eq!(drops.load(Relaxed), 1, "iteration {i}: Hosted must drop exactly once");
+        }
+
+        tx.send(None).expect("worker alive");
+        worker.join().expect("worker joined cleanly");
     }
 
     fn panic_during_read(reading: super::Reading<'_, impl Fn(u64, u64)>) {
@@ -6708,6 +7022,7 @@ mod tests {
                 kind: NEW,
                 shape: late.shape.clone(),
                 hosted: late.hosted.clone(),
+                last_write: Default::default(),
                 hash: None,
                 frame: 0,
                 #[cfg(feature = "diagnostics")]
@@ -7601,6 +7916,7 @@ mod upload_ahead_tests {
         ahead: AheadArenaSlot<LockCheckedArena, ()>,
         wants_ahead_calls: AtomicUsize,
         wants_ahead_reply: bool,
+        reject_made: bool,
     }
 
     impl TestUploadQueue {
@@ -7610,6 +7926,7 @@ mod upload_ahead_tests {
                 ahead: AheadArenaSlot::new(),
                 wants_ahead_calls: AtomicUsize::new(0),
                 wants_ahead_reply: false,
+                reject_made: false,
             }
         }
     }
@@ -7646,6 +7963,9 @@ mod upload_ahead_tests {
             made: Self::Made,
             _finished: u64,
         ) -> Result<(Self::Cut, Option<Self::Made>), Self::Made> {
+            if self.reject_made {
+                return Err(made);
+            }
             if let Some((ref arena, ref mut used)) = self.active
                 && *used + len <= ARENA
             {
@@ -7829,6 +8149,109 @@ mod upload_ahead_tests {
     }
 
     #[test]
+    fn upload_then_does_not_reenter_gate_after_maker_returns_none() {
+        const SIBLINGS: usize = 4;
+        const CUT: u64 = 1 << 20;
+
+        let queue = Arc::new(Mutex::new({
+            let mut queue = TestUploadQueue::new();
+            queue.reject_made = true;
+            queue
+        }));
+        let gate = Arc::new(crate::ahead::Gate::new());
+        let drops_unlocked = Arc::new(AtomicUsize::new(0));
+        let sibling_turn_calls = Arc::new(AtomicUsize::new(0));
+        let inline_makes = Arc::new(AtomicUsize::new(0));
+        let (ticket_tx, ticket_rx) = std::sync::mpsc::channel();
+
+        let maker_queue = Arc::clone(&queue);
+        let maker_gate = Arc::clone(&gate);
+        let maker = std::thread::spawn(move || {
+            let result = upload_then_with(
+                CUT,
+                true,
+                || maker_queue.lock().unwrap(),
+                || 0,
+                || 1_000,
+                |_| true,
+                |_, cut| cut,
+                || {
+                    let turn = maker_gate.turn_with(
+                        "test-maker-failure",
+                        Duration::from_secs(30),
+                        |_| {},
+                    );
+                    if matches!(&turn, crate::ahead::Turn::Make(Some(_))) {
+                        ticket_tx.send(()).unwrap();
+                    }
+                    turn
+                },
+                |_want| {
+                    assert!(
+                        maker_gate.wait_until_waiting(SIBLINGS, Duration::from_secs(5)),
+                        "all siblings must park before the maker reports allocation failure"
+                    );
+                    None
+                },
+            );
+            assert!(result.is_none(), "the first maker deliberately returns no arena");
+        });
+
+        ticket_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first maker must own the gate before siblings start");
+
+        let siblings: Vec<_> = (0..SIBLINGS)
+            .map(|id| {
+                let queue = Arc::clone(&queue);
+                let gate = Arc::clone(&gate);
+                let drops_unlocked = Arc::clone(&drops_unlocked);
+                let sibling_turn_calls = Arc::clone(&sibling_turn_calls);
+                let inline_makes = Arc::clone(&inline_makes);
+                std::thread::spawn(move || {
+                    let result = upload_then_with(
+                        CUT,
+                        true,
+                        || queue.lock().unwrap(),
+                        || 0,
+                        || 1_000,
+                        |_| true,
+                        |_, cut| cut,
+                        || {
+                            sibling_turn_calls.fetch_add(1, Ordering::Relaxed);
+                            gate.turn_with(
+                                "test-maker-failure",
+                                Duration::from_secs(30),
+                                |_| {},
+                            )
+                        },
+                        |_want| {
+                            inline_makes.fetch_add(1, Ordering::Relaxed);
+                            Some(LockCheckedArena {
+                                id,
+                                queue_lock: Arc::clone(&queue),
+                                drops_unlocked: Arc::clone(&drops_unlocked),
+                            })
+                        },
+                    );
+                    assert!(result.is_none(), "the test queue rejects every inline arena");
+                })
+            })
+            .collect();
+
+        for sibling in siblings {
+            sibling.join().unwrap();
+        }
+        maker.join().unwrap();
+
+        assert_eq!(sibling_turn_calls.load(Ordering::Relaxed), SIBLINGS);
+        assert_eq!(inline_makes.load(Ordering::Relaxed), SIBLINGS);
+        assert_eq!(drops_unlocked.load(Ordering::Relaxed), SIBLINGS);
+        assert_eq!(gate.waits(), SIBLINGS as u64);
+        assert_eq!(gate.timeouts(), 0, "a completed maker must wake waiters, not time them out");
+    }
+
+    #[test]
     fn upload_then_skips_clock_and_wants_ahead_when_ahead_is_off() {
         const CUT: u64 = 1 << 20;
 
@@ -7927,5 +8350,26 @@ mod upload_ahead_tests {
             q.active.take()
         };
         drop(active);
+    }
+}
+
+#[cfg(test)]
+mod video_set_cache_tests {
+    use super::{MAX_VIDEO_SETS, Objects};
+
+    #[test]
+    fn video_set_cache_is_bounded_and_evicts_the_least_recent_player() {
+        let mut objects = Objects::default();
+        for player in 0..MAX_VIDEO_SETS {
+            assert!(!objects.record_video_set(player, 1));
+        }
+        assert_eq!(objects.last_set.len(), MAX_VIDEO_SETS);
+        assert!(objects.record_video_set(0, 1));
+
+        assert!(!objects.record_video_set(MAX_VIDEO_SETS, 1));
+        assert_eq!(objects.last_set.len(), MAX_VIDEO_SETS);
+        assert!(objects.last_set.contains_key(&0));
+        assert!(!objects.last_set.contains_key(&1));
+        assert!(objects.last_set.contains_key(&MAX_VIDEO_SETS));
     }
 }

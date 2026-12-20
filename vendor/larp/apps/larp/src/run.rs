@@ -59,8 +59,9 @@ pub fn run(
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
 
-    // The mapped image is backed by the file `load` wrote. Only the optional
-    // virtual HUD needs the unpatched bytes, which it reads again on demand.
+    // Keep just the allocator instructions for comparison after the other
+    // hooks. The optional virtual HUD rereads the original file on demand.
+    let record_room = crate::record_room::plan(&prepared);
     drop(prepared);
     larp_hle::runtime::set_main_image(image.base());
     larp_hle::runtime::set_image_path(image.base(), exe);
@@ -225,6 +226,8 @@ pub fn run(
             tracing::warn!(why, "pause menu: installation skipped");
         }
     }
+    // Register the binary's mimalloc subprocess commit reader for the periodic memory report.
+    larp_gpu::on_allocator_commit(crate::mimalloc_commit);
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
     // heap reservation always fits.
@@ -247,6 +250,8 @@ pub fn run(
     if execute {
         larp_hle::settings::recommend::offer();
     }
+    // Without a chosen size the title keeps its own pool and planes, at 3840x2160
+    // too: that is the way back when it stops at start.
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if uses_native_ultrawide(res) {
@@ -265,7 +270,10 @@ pub fn run(
             let _ = larp_core::NATIVE_OUTPUT.set(res);
             println!("resolution     native SDR display mode {}x{}", res.0, res.1);
         } else {
-            crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
+            let holds_both = crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
+            if interface_plane_at_4k(series_s, res, holds_both) {
+                larp_hle::settings::interface_plane_at_4k();
+            }
         }
     } else if matches!(console, Console::SeriesS) {
         larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
@@ -290,6 +298,7 @@ pub fn run(
     if crate::hooks::record_set_guard_enabled(std::env::var_os("LARP_RECORD_SET_GUARD").as_deref()) {
         crate::hooks::record_set_guard(&hash, image.base(), image.info().size_of_image as usize);
     }
+    crate::hooks::frame_batch_take(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -339,6 +348,10 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
+    if let Some(plan) = record_room {
+        // SAFETY: this is the image loaded from the plan's input, before title execution.
+        unsafe { plan.install(&image) };
+    }
     crate::heap_events::heap_events(&hash, image.base());
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -346,6 +359,11 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // The title's clzero zeroing loops as stores of ours, on processors without
+    // clzero (LARP_ZERO_LOOPS). Last of the patches, so that every byte-checked
+    // hook above was placed on the title's own bytes.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_loader::zeroloops::install(image.base(), image.info()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -413,6 +431,21 @@ fn virtual_hud_requires_the_original_bytes_after_owned_preparation() -> Result<(
     let error = changed.expect_err("the patched image must not pass as the original");
     assert!(error.to_string().contains("executable changed"), "{error}");
     Ok(())
+}
+
+/// Whether the title is to give the interface a plane of its own at Series X's
+/// stock output size; at the others the settings turn it on by themselves.
+fn interface_plane_at_4k(series_s: bool, chosen: (u32, u32), pool_holds_both: bool) -> bool {
+    pool_holds_both && !series_s && chosen == (3840, 2160)
+}
+
+#[cfg(test)]
+#[test]
+fn the_interface_plane_at_4k_needs_series_x_and_the_pool() {
+    assert!(interface_plane_at_4k(false, (3840, 2160), true));
+    assert!(!interface_plane_at_4k(false, (3840, 2160), false));
+    assert!(!interface_plane_at_4k(true, (3840, 2160), true));
+    assert!(!interface_plane_at_4k(false, (2560, 1440), true));
 }
 
 fn uses_native_ultrawide(size: (u32, u32)) -> bool {

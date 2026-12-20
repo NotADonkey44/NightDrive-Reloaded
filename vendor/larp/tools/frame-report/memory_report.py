@@ -30,18 +30,19 @@ FIELDS = (
     "card_buffers_mb",
 )
 
+MEMORY_MARKER = "memory:"
 MEMORY_LINE = re.compile(
-    r"memory:\s+([\d.]+) MB private "
+    rf"{MEMORY_MARKER}\s+([\d.]+) MB private "
     r"\(([\d.]+) MB of it in memory; the PC has "
     r"([\d.]+) MB free and ([\d.]+) MB left to commit\)"
 )
 OPTIONAL = {
-    "host_copies_mb": r"host copies of title memory: \d+ alive ([\d.]+) MB",
-    "snapshot_buffers_mb": r"snapshot buffers kept: \d+ reserving ([\d.]+) MB",
-    "host_textures_mb": r"host textures: \d+ alive ([\d.]+) MB",
-    "upload_buffers_mb": r"made so far: \d+ upload buffers ([\d.]+) MB",
-    "shared_buffers_mb": r"\d+ shared buffers ([\d.]+) MB",
-    "card_buffers_mb": r"\d+ card buffers ([\d.]+) MB",
+    "host_copies_mb": re.compile(r"host copies of title memory: \d+ alive ([\d.]+) MB"),
+    "snapshot_buffers_mb": re.compile(r"snapshot buffers kept: \d+ reserving ([\d.]+) MB"),
+    "host_textures_mb": re.compile(r"host textures: \d+ alive ([\d.]+) MB"),
+    "upload_buffers_mb": re.compile(r"made so far: \d+ upload buffers ([\d.]+) MB"),
+    "shared_buffers_mb": re.compile(r"\d+ shared buffers ([\d.]+) MB"),
+    "card_buffers_mb": re.compile(r"\d+ card buffers ([\d.]+) MB"),
 }
 
 
@@ -49,6 +50,8 @@ def memory_samples(lines, start=None, end=None, *, require_records=False):
     """Yield detailed samples in [start, end). The CLI also checks the capture format."""
     seen_record = False
     for lineno, line in _logical_lines(lines):
+        if MEMORY_MARKER not in line:
+            continue
         match = MEMORY_LINE.search(line)
         if not match:
             continue
@@ -69,7 +72,7 @@ def memory_samples(lines, start=None, end=None, *, require_records=False):
             "commit_headroom_mb": values[3],
         }
         for field, pattern in OPTIONAL.items():
-            value = re.search(pattern, line)
+            value = pattern.search(line)
             sample[field] = float(value[1]) if value else None
         yield sample
     if require_records and not seen_record:
@@ -83,31 +86,29 @@ def summarize(samples):
     if not samples:
         raise ValueError("No matching host memory samples")
 
-    def peak(field):
-        values = [sample[field] for sample in samples if sample.get(field) is not None]
-        return round(max(values), 2) if values else None
-
-    def minimum(field):
-        values = [sample[field] for sample in samples if sample.get(field) is not None]
-        return round(min(values), 2) if values else None
-
-    return {
+    minimum_fields = {"available_physical_mb", "commit_headroom_mb"}
+    result = {
         "start": samples[0]["utc"],
         "end": samples[-1]["utc"],
         "samples": len(samples),
-        "peak_private_commit_mb": peak("private_commit_mb"),
-        "peak_working_set_mb": peak("working_set_mb"),
-        "minimum_available_physical_mb": minimum("available_physical_mb"),
-        "minimum_commit_headroom_mb": minimum("commit_headroom_mb"),
-        "peak_host_copies_mb": peak("host_copies_mb"),
-        "peak_snapshot_buffers_mb": peak("snapshot_buffers_mb"),
-        "peak_host_textures_mb": peak("host_textures_mb"),
-        "peak_upload_buffers_mb": peak("upload_buffers_mb"),
-        "peak_shared_buffers_mb": peak("shared_buffers_mb"),
-        "peak_card_buffers_mb": peak("card_buffers_mb"),
-        "coverage": {field: sum(sample.get(field) is not None for sample in samples)
-                     for field in FIELDS},
     }
+    coverage = {}
+    for field in FIELDS:
+        find_minimum = field in minimum_fields
+        extreme = None
+        count = 0
+        for sample in samples:
+            value = sample.get(field)
+            if value is None:
+                continue
+            count += 1
+            if extreme is None or (value < extreme if find_minimum else value > extreme):
+                extreme = value
+        prefix = "minimum" if find_minimum else "peak"
+        result[f"{prefix}_{field}"] = round(extreme, 2) if extreme is not None else None
+        coverage[field] = count
+    result["coverage"] = coverage
+    return result
 
 
 def main(argv=None):

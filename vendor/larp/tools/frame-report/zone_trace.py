@@ -6,19 +6,21 @@ import heapq
 import json
 import math
 import sys
+from array import array
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
 NS_PER_MS = 1_000_000
+U64_MAX = (1 << 64) - 1
 
 
-def percentile(values, percent, count=None):
-    """Nearest rank, with absent zone samples implicitly zero."""
-    count = len(values) if count is None else count
+def percentile(sorted_values, percent, count=None):
+    """Nearest rank from sorted samples, with absent zone samples implicitly zero."""
+    count = len(sorted_values) if count is None else count
     rank = (percent * count + 99) // 100
-    index = rank - 1 - (count - len(values))
-    return sorted(values)[index] if index >= 0 else 0
+    index = rank - 1 - (count - len(sorted_values))
+    return sorted_values[index] if index >= 0 else 0
 
 
 @dataclass
@@ -81,9 +83,9 @@ def atoms(record, thread_names=None):
 
 
 class Trace:
-    def __init__(self, path, hitches=0):
+    def __init__(self, path, hitches=0, *, collect_samples=True):
         self.times = []
-        self.samples = defaultdict(list)
+        self.samples = defaultdict(lambda: array("Q"))
         self.worst = []
         self.summary = None
         self.thread_names = {}
@@ -127,7 +129,7 @@ class Trace:
                         # Includes late deltas and frames missed by the file writer.
                         self.totals = atoms(record, self.thread_names)
                     elif record["kind"] == "frame":
-                        self._frame(record, number, hitches)
+                        self._frame(record, number, hitches, collect_samples)
                     else:
                         raise ValueError("unknown record kind")
                 except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
@@ -135,7 +137,7 @@ class Trace:
         if not self.frames:
             raise ValueError(f"{path}: no presented frames")
 
-    def _frame(self, record, number, hitches):
+    def _frame(self, record, number, hitches, collect_samples):
         frame_number = record["frame"]
         if type(frame_number) is not int or frame_number < 1:
             raise ValueError("invalid frame number")
@@ -153,7 +155,12 @@ class Trace:
         self.frames = self.seen
         for key, row in parsed_atoms.items():
             self.totals[key].add(vars(row))
-            self.samples[key].append(row.self_ns)
+            if collect_samples:
+                samples = self.samples[key]
+                # Same-name site aggregation can exceed a single recorder u64.
+                if row.self_ns > U64_MAX and isinstance(samples, array):
+                    samples = self.samples[key] = list(samples)
+                samples.append(row.self_ns)
         if ms is None:  # The first present has no previous present to time.
             return
         self.times.append(ms)
@@ -205,8 +212,9 @@ def overview(trace):
         if extras:
             print(" ".join(extras))
     if trace.times:
-        ranks = " ".join(f"P{p}={percentile(trace.times, p):.3f}" for p in (50, 95, 99))
-        print(f"frame ms (n={len(trace.times)}) {ranks} max={max(trace.times):.3f}")
+        times = sorted(trace.times)
+        ranks = " ".join(f"P{p}={percentile(times, p):.3f}" for p in (50, 95, 99))
+        print(f"frame ms (n={len(times)}) {ranks} max={times[-1]:.3f}")
     else:
         print("frame ms unavailable")
 
@@ -218,9 +226,9 @@ def report(trace, top):
         print(f"\n{title}")
         print(" self ms/f  total ms/f    calls/f     max ms  P95 self ms  zone")
         keys = [key for key in trace.totals if key[0] == kind and (key[1] is not None) == lanes]
-        for key in sorted(keys, key=lambda k: sort_key(trace, k))[:top]:
+        for key in heapq.nsmallest(top, keys, key=lambda k: sort_key(trace, k)):
             row = trace.totals[key]
-            p95 = percentile(trace.samples[key], 95, trace.seen) / NS_PER_MS
+            p95 = percentile(sorted(trace.samples[key]), 95, trace.seen) / NS_PER_MS
             print(f"{trace.mean(key):10.4f} {row.total_ns / NS_PER_MS / trace.frames:11.4f} "
                   f"{row.calls / trace.frames:10.2f} {row.max_ns / NS_PER_MS:10.4f} "
                   f"{p95:12.4f}  {label(key, trace.thread_names)}")
@@ -271,7 +279,7 @@ def main(argv=None):
         parser.error("use positive --top and nonnegative --hitches with a single trace")
     try:
         if args.compare:
-            compare(*(Trace(path) for path in args.compare))
+            compare(*(Trace(path, collect_samples=False) for path in args.compare))
         else:
             report(Trace(args.trace, args.hitches), args.top)
     except (ValueError, OSError) as error:

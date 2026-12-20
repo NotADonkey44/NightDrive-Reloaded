@@ -52,6 +52,7 @@ mod console_insn;
 mod crash;
 mod crash_dump;
 mod detour;
+pub mod frame_batch_take;
 mod hooks;
 pub mod prepare;
 pub mod ps5_rumble;
@@ -68,10 +69,12 @@ mod tls;
 mod tls_watch;
 pub mod vehicle_notch;
 mod windows;
+pub mod zeroloops;
 
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
+pub use crash_dump::crash_dump_helper;
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, jmp_site, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare, prepare_owned};

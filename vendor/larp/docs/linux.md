@@ -73,6 +73,8 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
 
    Full output is written to `play.log` inside your data directory and streamed to the terminal (`--no-tail` disables streaming; `--dry-run` skips `--execute`).
 
+   The Linux launcher also reads the package's `options.ini`: `frame_rate` (15, 20, 25, 30, 40 or 60) sets the frame cap and `stream_budget` (MB from 1 to 1048576, as `2000`, or `default`) becomes `--stream-budget`; `LARP_FRAME_RATE` and your own `--stream-budget` win over the file.
+
 ---
 
 ## Persistent Configuration (`~/.config/larp/linux.env`)
@@ -98,9 +100,26 @@ Once configured, you can start the game simply with:
 
 `linux/run.sh` automatically exposes non-standard directories (and any resolved symlink targets, such as external DLSS DLLs) to Proton's `steamrt4` container via `PRESSURE_VESSEL_FILESYSTEMS_RW`.
 
-`options.ini` in the package folder is read only by the Windows launchers (`series-x.cmd` / `series-s.cmd`, through `bin\launch.ps1`); `linux/run.sh` does not read it, so its `stream_budget` and `frame_rate` have no effect on Linux. Set the streaming budget in `F10` → **Memory** → **Memory budgets** → **Streaming budget** (a tab of the new menu look: `F10` → Picture → **Menu style** → new), or pass it to `larp.exe` after `--`, as `./linux/run.sh -- --stream-budget 3000`; either takes effect at the next start. The frame rate is `LARP_FRAME_RATE` in `linux.env` (default `60`).
+`options.ini` in the package folder is read by the Windows launchers (`series-x.cmd` / `series-s.cmd`, through `bin\launch.ps1`) and by `linux/run.sh`, which applies its `frame_rate` and `stream_budget` as above. The file's `stream_budget` becomes `--stream-budget` and so wins over the **Streaming budget** row in `F10` → **Memory** → **Memory budgets** (a tab of the new menu look: `F10` → Picture → **Menu style** → new); `--stream-budget` after `--`, as in `./linux/run.sh -- --stream-budget 3000`, overrides both, and the F10 row applies only when neither names a budget. The frame rate can also be set as `LARP_FRAME_RATE` in `linux.env` (default `60`), which likewise wins over the file.
 
 The [environment-variable reference](environment-variables.md) lists accepted values. Use `LARP_RESOLUTION=720p` for 1280×720 output, quote values with spaces such as `LARP_UPSCALER_SCALE="ultra performance"`, use `LARP_FRAME_GENERATION=off` to disable generated frames, and use `LARP_TEXTURE_DETAIL=2` for two levels down. `--print-env` shows what the launcher passes. Check the startup settings summary and the warning for rejected overrides in `play.log` to see what the application used.
+
+## Tuning Switches (`linux/launch.ini`)
+
+[linux/launch.ini](../linux/launch.ini) holds the `LARP_*` tuning switches, one `key = value` line each, every one explained in a comment above it: upscaler and frame generation, texture detail, the stutter workarounds (`LARP_QUAD_VARIANT_WAIT`, `LARP_PIPELINE_WAIT_MS`, `LARP_KEEP_WORLD_LOAD`), the Proton memory workarounds, and the diagnostic switches. Every line is commented out, so an untouched file changes nothing. A `;` anywhere on a line starts a comment, so a value cannot hold one; a value with spaces in it may be quoted, and the quotes are taken off before the value is passed on. Delete the leading `;` from the switches you want:
+
+```ini
+; Render a quarter fewer pixels at a 4K output (2224x1248 -> 1920x1080):
+LARP_UPSCALER_SCALE = performance
+```
+
+The file is read at each launch. A copy in `~/.config/larp/launch.ini` wins over the one shipped in `linux/` and survives package updates:
+
+```bash
+cp linux/launch.ini ~/.config/larp/launch.ini
+```
+
+A `LARP_*` variable already in your environment, or set in `linux.env`, wins over both files. A switch named in a file wins over `settings.ini` for the run, and where it is one of `F10`'s rows it fixes that row, so `F10` cannot change it until the next launch. A commented line supplies no override, but the launcher still supplies its own defaults: a 60 FPS cap when nothing sets `LARP_FRAME_RATE`, plus `LARP_REFLEX=boost` when the DLSS library is present and `LARP_FRAME_GENERATION=2x` when both DLSS libraries are present. Only the switches named in `launch.ini` are read: a variable that names a file or folder (`LARP_SDL_PATH`, `LARP_DLSS_PATH`, `LARP_FSR_PATH`, `LARP_DITTOSR_PATH`, `LARP_GAME_EXE`, `LARP_HOME`, `LARP_PIPELINE_CACHE_DIR`, `LARP_CONTROLS_INI`, the `LARP_LINUX_*` folders) is refused with a warning and belongs in `linux.env`, since it says what `larp` opens rather than how it behaves. `linux/run.sh --print-env` prints what a run will actually use: every switch `launch.ini` may set, with the ones nothing set marked `(unset)` so a blank value and an unset one are told apart.
 
 ---
 

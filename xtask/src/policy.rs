@@ -205,6 +205,8 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         || matches!(path, "vendor/larp/docs/options-16gb-8gb.example.ini" | "vendor/larp/docs/settings-16gb-8gb.example.ini")
         || matches!(path, "vendor/larp/.larp-root" | "vendor/larp/.github/CODEOWNERS" | "vendor/larp/docs/controls.example.ini" | "vendor/larp/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp" | "vendor/larp/crates/larp-gpu/d3d12ma/D3D12MemAlloc.h" | "vendor/larp/crates/larp-gpu/d3d12ma/shim.cpp" | "vendor/larp/crates/larp-gpu/d3d12ma/test_shim.cpp" | "vendor/larp/crates/larp-gpu/src/nis/NIS_Scaler.h")
         || (path.starts_with("vendor/larp/docs/launchers/") && ext.as_deref() == Some("bat"))
+        // Upstream's documented Linux launch options template; binary checks still apply below.
+        || path == "vendor/larp/linux/launch.ini"
         // Upstream's CI test sources are Node scripts; binary checks still apply below.
         || (path.starts_with("vendor/larp/.github/tests/") && ext.as_deref() == Some("cjs"))
         // Upstream's HLE keymap tables: its own input-mapping data (context to
@@ -229,7 +231,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         4 * MAX_FILE_SIZE
     } else if path == "vendor/larp/crates/larp-gpu/src/host.rs" {
         // Larp's host module exceeds the default limit; all other checks still apply.
-        MAX_FILE_SIZE + 480 * 1024
+        MAX_FILE_SIZE + 600 * 1024
     } else if path == "vendor/larp/crates/larp-shader/src/emit/lower.rs" {
         MAX_FILE_SIZE + 128 * 1024
     } else {
@@ -379,6 +381,22 @@ mod tests {
         assert!(check("tools/launcher/larp/NightDriveLauncher.csproj", b"<Project Sdk=\"Microsoft.NET.Sdk\" />").is_empty());
         assert!(!check("tools/launcher/larp/NightDriveLauncher.csproj", b"DXBC\0").is_empty());
         assert!(!check("tools/launcher/profile.xml", b"<profile />").is_empty());
+    }
+
+    #[test]
+    fn upstream_linux_launch_template_is_scoped_to_its_path_and_refuses_binaries() {
+        assert!(check("vendor/larp/linux/launch.ini", b"[larp]\nnetwork = 1\n").is_empty());
+        assert!(!check("vendor/larp/linux/other.ini", b"[larp]\nnetwork = 1\n").is_empty());
+        assert!(!check("vendor/larp/linux/launch.ini", b"MZ\x90\0").is_empty());
+    }
+
+    #[test]
+    fn upstream_host_module_size_allowance_still_refuses_game_sized_blobs() {
+        let host = format!("vendor/larp/crates/larp-gpu/src/host.rs");
+        let just_under = vec![b' '; 1024 * 1024 + 600 * 1024];
+        assert!(check(&host, &just_under).is_empty());
+        let over = vec![b' '; 1024 * 1024 + 600 * 1024 + 1];
+        assert!(!check(&host, &over).is_empty());
     }
 
     #[test]

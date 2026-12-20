@@ -65,6 +65,138 @@ larp_wine_dir_on_host() {
   fi
 }
 
+# The switches launch.ini may set: the tuning knobs docs/environment-variables.md
+# describes and linux/launch.ini explains. Loader and path variables are
+# deliberately not here: `LARP_SDL_PATH` reaches `LoadLibraryW`,
+# `LARP_DLSS_PATH`/`LARP_FSR_PATH`/`LARP_DITTOSR_PATH` name the folders NGX and
+# FSR load models from, and `LARP_GAME_EXE`, `LARP_HOME`,
+# `LARP_PIPELINE_CACHE_DIR`, `LARP_CONTROLS_INI` and the `LARP_LINUX_*` folders
+# say what larp opens. Those belong in linux.env, the shell file a user writes
+# themselves, not in a settings file that may be copied from somewhere.
+# linux/tests/launch-ini.sh keeps this list in step with linux/launch.ini.
+LARP_LAUNCH_INI_KEYS=(
+  LARP_CVV
+  LARP_D3D12_DRED
+  LARP_DISPLAY_MODE
+  LARP_FRAME_GENERATION
+  LARP_FRAME_GENERATOR
+  LARP_FRAME_RATE
+  LARP_GUARD_HOT
+  LARP_HDR
+  LARP_HOST_RAM_FLOOR_MB
+  LARP_KEEP_DRAWN_PIPELINES
+  LARP_KEEP_GRAPHICS_PIPELINES
+  LARP_KEEP_WORLD_LOAD
+  LARP_LANGUAGE
+  LARP_LOG
+  LARP_MEMORY_ORPHANS
+  LARP_NO_TEARING
+  LARP_PERF_OVERLAY
+  LARP_PIPELINE_BLOBS
+  LARP_PIPELINE_HOLD_PRIORITY
+  LARP_PIPELINE_WAIT_MS
+  LARP_PRELOAD
+  LARP_PRELOAD_THREADS
+  LARP_PROMPTS
+  LARP_QUAD_VARIANT_WAIT
+  LARP_RADV_TRANSFER_QUEUE
+  LARP_REFLEX
+  LARP_REFLEX_SLEEP
+  LARP_RESOLUTION
+  LARP_SHARPENING
+  LARP_STACKS_AT_KILL
+  LARP_TEXTURE_DETAIL
+  LARP_TITLE_MEMORY
+  LARP_UMA
+  LARP_UPSCALER
+  LARP_UPSCALER_SCALE
+  LARP_WINE_NO_SPARSE
+  LARP_WORKER_STACK_MB
+)
+
+# Exports the switches from launch.ini files: `key = value` lines, `;` starts a
+# comment anywhere on the line (so a value cannot hold one), spaces around the
+# `=` and at the ends of the value are not part of it, and a file copied from a
+# Windows install keeps its CRLF line ends. Needs bash 4 or newer (`local -A`).
+# Only a key in LARP_LAUNCH_INI_KEYS above is exported; any other LARP_* name is
+# named in a warning and left to linux.env. Values already set in the
+# environment, or by linux.env, win; the files are read in the order given, so a
+# key set by an earlier file wins over a later one. This is a parser, not
+# `source`: the file cannot run code.
+larp_load_launch_ini() {
+  local file line key value n
+  local -A allowed=()
+  local -A chosen=()
+  for key in "${LARP_LAUNCH_INI_KEYS[@]}"; do
+    allowed["$key"]=1
+  done
+  for file in "$@"; do
+    [[ -f "$file" ]] || continue
+    local -A vals=()
+    n=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      n=$((n + 1))
+      line="${line%$'\r'}"
+      # A file edited on Windows can carry a UTF-8 BOM. U+FEFF is not a POSIX
+      # space, so on line 1 it would make a comment look like a bad line and a
+      # switch look like a name that is not LARP_*.
+      if [[ "$n" -eq 1 ]]; then
+        line="${line#$'\xef\xbb\xbf'}"
+      fi
+      line="${line#"${line%%[![:space:]]*}"}"
+      case "$line" in
+        ''|';'*) continue ;;
+      esac
+      line="${line%%;*}"
+      line="${line%"${line##*[![:space:]]}"}"
+      if [[ "$line" != *=* ]]; then
+        # shellcheck disable=SC2016  # the backticks are the message's.
+        printf 'warning: %s:%s: expected `key = value`, not "%s"; ignored.\n' \
+          "$file" "$n" "$line" >&2
+        continue
+      fi
+      key="${line%%=*}"
+      value="${line#*=}"
+      key="${key%"${key##*[![:space:]]}"}"
+      value="${value#"${value%%[![:space:]]*}"}"
+      value="${value%"${value##*[![:space:]]}"}"
+      # docs/linux.md tells users to quote a value that has spaces in it. Left
+      # quoted, larp reads the quotes as part of the value and rejects it, so
+      # one matching pair of outer quotes is taken off here; an unbalanced
+      # quote stays as written, because the user meant what they typed.
+      case "$value" in
+        '"'*'"') value="${value:1:${#value}-2}" ;;
+        "'"*"'") value="${value:1:${#value}-2}" ;;
+      esac
+      value="${value#"${value%%[![:space:]]*}"}"
+      value="${value%"${value##*[![:space:]]}"}"
+      if [[ ! "$key" =~ ^LARP_[A-Z0-9_]+$ ]]; then
+        printf 'warning: %s:%s: "%s" is not a LARP_* switch; ignored.\n' \
+          "$file" "$n" "$key" >&2
+        continue
+      fi
+      if [[ -z "${allowed[$key]:-}" ]]; then
+        printf 'warning: %s:%s: "%s" is not a switch launch.ini sets (the loader and path variables belong in linux.env); ignored.\n' \
+          "$file" "$n" "$key" >&2
+        continue
+      fi
+      vals["$key"]="$value"
+    done < "$file"
+    # An empty array expanded as `"${!vals[@]}"` is an unset-variable error on
+    # Bash before 4.4, and this file may name no switch at all.
+    if [[ "${#vals[@]}" -eq 0 ]]; then
+      continue
+    fi
+    for key in "${!vals[@]}"; do
+      [[ -n "${chosen[$key]:-}" ]] && continue
+      chosen["$key"]=1
+      # An explicit value from the environment or linux.env wins over the file.
+      [[ -n "${!key+x}" ]] && continue
+      export "$key=${vals[$key]}"
+    done
+  done
+}
+
 # Sources linux.env (caller-provided values are kept, except that a configured
 # PROTONPATH takes precedence), then sets LARP_LINUX_DATA and LARP_LINUX_CACHE
 # where they are still unset. One function, so that a `declare` in linux.env
@@ -429,6 +561,69 @@ larp_find_fsr4_proton() {
     done | sort -t$'\t' -k1,1nr -k2,2Vr
   )
   return 1
+}
+
+# Does a `larp run` command line already set the stream budget? Clap takes the
+# flag in both forms: `--stream-budget 3000` and `--stream-budget=3000`, and it
+# rejects the flag twice, so the launcher's own budget has to step aside for
+# either one. Past `--` the arguments belong to the title, not to larp, so the
+# scan stops there.
+larp_has_stream_budget() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --) return 1 ;;
+      --stream-budget | --stream-budget=*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# A key from the package's options.ini: `key = value` lines, `;` or `#` starts a
+# comment, keys and values in any case, and a key named twice takes its last
+# value -- the rules bin\launch.ps1 reads the file by, which trims each line,
+# splits it at the first `=` and lowercases both halves. Skipping sections is a
+# deliberate difference from it, and the two do not behave the same way:
+# launch.ps1 has no section tracking, so a `[menu]` header is just a line with
+# no `=`, and the packaged script throws on such a line ("not an option"), which
+# ends the launch. This reader reads only the keys above the first header and
+# passes a line with no `=` over, so a key pasted from a settings export's
+# `[menu]` block is not taken as this file's option and the launch goes on.
+# Prints nothing when the file or the key is not there. Spaces
+# around the `=` are not part of the value; spaces inside one are, as in
+# launch.ps1, so `stream_budget = 2 500` is not read as 2500 -- the caller who
+# reads the value warns about it and keeps the default, where launch.ps1
+# refuses the launch outright.
+larp_options_ini() {
+  local repo_root="$1" key="${2,,}" line key_part value="" found="" in_section="" n=0
+  [[ -f "$repo_root/options.ini" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    n=$((n + 1))
+    # Notepad and PowerShell 5.1 save a UTF-8 file with a byte-order mark on the
+    # first line. It is not a space, so on line 1 it would hide the first key's
+    # name and let a leading `[section]` header look like ordinary text.
+    if [[ "$n" -eq 1 ]]; then
+      line="${line#$'\xef\xbb\xbf'}"
+    fi
+    line="${line%%[;#]*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    if [[ "$line" == "["*"]" ]]; then
+      in_section=1
+      continue
+    fi
+    [[ -z "$in_section" ]] || continue
+    [[ "$line" == *=* ]] || continue
+    key_part="${line%%=*}"
+    key_part="${key_part%"${key_part##*[![:space:]]}"}"
+    if [[ "${key_part,,}" == "$key" ]]; then
+      value="${line#*=}"
+      value="${value#"${value%%[![:space:]]*}"}"
+      value="${value%"${value##*[![:space:]]}"}"
+      found=1
+    fi
+  done < "$repo_root/options.ini"
+  [[ -z "$found" ]] || printf '%s\n' "$value"
 }
 
 # Whether the Proton directory $1 is skipped on RADV ($2 = 1 when RADV is in

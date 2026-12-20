@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import queue_timing
 from queue_timing import summarize
@@ -99,6 +100,12 @@ class QueueTests(unittest.TestCase):
     def test_changed_layout(self):
         with self.assertRaises(ValueError):
             summarize([histogram(2, "1 " * 49, "0")], "2026", "2027")
+
+    def test_wrapped_histogram_locates_join_offsets_once(self):
+        with patch.object(queue_timing, "joins", wraps=queue_timing.joins) as locate:
+            result = summarize(WRAPPED_REPORT, "2026-01-01T00:00:00", "2026-01-02T00:00:00")
+        self.assertEqual(result["histogram_frames"], 2)
+        self.assertEqual(locate.call_count, 1)
 
     def test_wrapped_report_is_rejoined(self):
         result = summarize(WRAPPED_REPORT, "2026-01-01T00:00:00", "2026-01-02T00:00:00")
@@ -231,6 +238,14 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(summary["histogram_frames"], 2)
             self.assertEqual(summary["approx_pct_records_from_ms_47"], 75)
             self.assertEqual(summary["approx_pct_submits_from_ms_47"], 16.7)
+
+    def test_unwrap_distinguishes_decorated_timestamp_from_continuation(self):
+        wide = "2026-01-01T12:00:00  INFO " + "x" * 80
+        decorated = "pYtHon.ExE : 2026-01-01T12:00:01  INFO next"
+        wrapped = "    continued"
+        lines = [wide + "\r\n", wrapped + "\n", "\x1b[2m" + decorated + "\x1b[0m\n"]
+        self.assertEqual(list(queue_timing.unwrap(lines)),
+                         [wide + queue_timing.JOIN + wrapped, decorated])
 
     def test_short_line_is_not_joined(self):
         lines = [
