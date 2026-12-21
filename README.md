@@ -123,7 +123,7 @@ These are Night Drive's own interface, captured from the launcher itself. No gam
 - [Community compatibility and rights notice](COMMUNITY-POLICY.md)
 - [Launcher guide](tools/launcher/README.md)
 - [Build and package Night Drive](docs/release-packaging.md)
-- [larp runtime settings](https://git.larpcity.xyz/larpcity/larp/src/commit/21dda7b2cc350624ed8304ddb795738ec942cf43/docs/environment-variables.md)
+- [larp runtime settings](https://git.larpcity.xyz/larpcity/larp/src/commit/ba7841bca47d82c9a2a99d0aab3a1f8021299645/docs/environment-variables.md)
 - [Asset policy](docs/asset-policy.md)
 
 ## Credits
@@ -167,7 +167,6 @@ Night Drive carries the following `larp` patches separately from its upstream pi
 | [#4241](https://github.com/larpcity/larp/pull/4241) | [sagita88123](https://github.com/sagita88123) | Deduplicates and batches read-only texture `SHADER_READ` transitions: 19.1 to 5.8 ns per read |
 | [#3092](https://github.com/larpcity/larp/pull/3092) | [muffincobra](https://github.com/muffincobra) | Bounds the textures made ahead of the mip drain by count and size, so a burst of large streamed textures is not queued whole |
 | [#6390](https://github.com/larpcity/larp/pull/6390) | [Yahiake](https://github.com/Yahiake) | Caps the in-play pipeline-compiler workers at 2 and retires the excess on a phase transition |
-| [#5404](https://github.com/larpcity/larp/pull/5404) | [snakeed](https://github.com/snakeed) | Places the buffers a copy passes through in a reused 128 MiB heap instead of committing one per copy |
 | [#6472](https://github.com/larpcity/larp/pull/6472) | [mihalij](https://github.com/mihalij) | Shares exact packed-index decodes within a ray-tracing batch |
 | [#6086](https://github.com/larpcity/larp/pull/6086) | [RedactedMule](https://github.com/RedactedMule) | Gates residency priority on the local memory budget: on at 7 GiB and above, off below |
 | [#5631](https://git.larpcity.xyz/larpcity/larp/pulls/5631) | [vezlin1](https://github.com/vezlin1) | Prioritizes ray traversal speed when building static bottom-level acceleration structures |

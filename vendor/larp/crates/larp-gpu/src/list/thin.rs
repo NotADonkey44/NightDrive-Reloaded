@@ -1,6 +1,6 @@
-//! List calls that only write down their arguments when `LARP_DEFER_LISTS`
-//! is enabled (opt-in);
-//! what they mean is worked out by threads of ours, beside the title's.
+//! Buffered list calls. Native compute uses the first chunk to choose a
+//! legal list type before Reset. LARP_DEFER_LISTS additionally enables
+//! background translation for all lists.
 //!
 //! Why: the title's render workers spend most of their time inside our
 //! translation of its list calls. An xperf at a heavy spot (12/07,
@@ -63,6 +63,13 @@ fn chunk() -> usize {
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
 /// more share the last.
 const MOST_THREADS: usize = 32;
+
+/// Buffer compute calls until their first chunk can be classified. Keep
+/// translation on the caller unless deferred translation was requested.
+pub(super) fn native_compute(kind: u32) -> bool {
+    kind == 2 && crate::queues::compute_type() == crate::queues::COMPUTE_TYPE
+        && crate::host::late() && crate::host::host().is_some()
+}
 
 /// Whether list calls are only written down when `LARP_DEFER_LISTS` is
 /// enabled (with a host device).
@@ -127,6 +134,8 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[derive(Default)]
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
+    // Keep an eligible recording together until Close, bounded by BACKLOG.
+    classify_whole: bool,
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
@@ -168,6 +177,7 @@ impl Front {
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
         self.leave();
         let recording = Arc::new(Recording::new(kind));
+        self.classify_whole = native_compute(kind);
         self.recording = Some(recording);
         self.unrecorded.clear();
         self.closed = false;
@@ -195,6 +205,9 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        if self.classify_whole && self.words.len().saturating_add(1 + args.len()) > BACKLOG && !holding() {
+            self.give(true);
+        }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= chunk() {
@@ -208,9 +221,15 @@ impl Front {
             return;
         }
         let need = 1 + args.len() + blobs.iter().map(|blob| blob.len().div_ceil(8)).sum::<usize>();
-        if need > chunk() && !holding() {
-            // Barriers of up to 16 MiB in one call: room is made first.
-            self.hand_over();
+        let overflow = self.classify_whole && self.words.len().saturating_add(need) > BACKLOG;
+        if (need > chunk() || overflow) && !holding() {
+            // A single barrier call can exceed the budget. It must wait
+            // alone, without the deferred prefix in its allocation.
+            if overflow {
+                self.give(true);
+            } else {
+                self.hand_over();
+            }
             if let Some(recording) = &self.recording {
                 recording.keep_up(need);
             }
@@ -237,7 +256,7 @@ impl Front {
     /// rewrite that holds tables they stay here until it ends: a thread of
     /// ours stopped at one of those tables makes no room before.
     fn hand_over(&mut self) {
-        if !holding() {
+        if !defer_chunk(self.classify_whole, self.words.len()) && !holding() {
             self.give(true);
         }
     }
@@ -256,6 +275,7 @@ impl Front {
         if wait {
             recording.keep_up(self.words.len());
         }
+        self.classify_whole = false;
         let fresh = held(&WORDS).take().unwrap_or_else(|| Vec::with_capacity(chunk() + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         if !self.retained.refs.is_empty() {
@@ -269,7 +289,9 @@ impl Front {
         };
         // (Else a thread, of ours or the title's, is on it and takes this
         // chunk too, in order.)
-        if schedule {
+        if schedule && recording.kind == 2 && !asked() && !holding() {
+            recording.run_guarded();
+        } else if schedule {
             held(&READY).push_back(recording.clone());
             WORK.notify_one();
         }
@@ -338,7 +360,7 @@ static WORK: Condvar = Condvar::new();
 
 
 /// Lists of ours no recording uses.
-static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static BACKS: [Mutex<Vec<usize>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
 
 /// An AddRef'd COM interface retained by a deferred recording.
 struct ComHold(This);
@@ -429,6 +451,8 @@ struct Inner {
     scheduled: bool,
     /// The list of ours (0: none yet).
     back: usize,
+    #[cfg(feature = "diagnostics")]
+    route: Option<Route>,
     /// That list was closed by the stream.
     closed: bool,
     /// The most words that waited.
@@ -453,6 +477,10 @@ impl Inner {
 /// Words of one list waiting for a thread of ours past which the title's
 /// thread that writes it down waits (3 MiB).
 const BACKLOG: usize = if cfg!(test) { 4 * CHUNK } else { 1024 * CHUNK };
+
+fn defer_chunk(classify_whole: bool, words: usize) -> bool {
+    classify_whole && words < BACKLOG
+}
 
 impl Recording {
     /// Waits while the words waiting to be translated, and `need` more, are
@@ -535,7 +563,7 @@ impl Recording {
     /// Translates what there is.
     fn run(self: &Arc<Self>) {
         loop {
-            let (chunk, back) = {
+            let (chunk, mut back, compute, idle) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
@@ -545,15 +573,45 @@ impl Recording {
                 inner.queued -= chunk.len();
                 // Room for a writer waiting ([`Self::keep_up`]) while this one translates.
                 self.moved.notify_all();
+                let mut compute = false;
+                let mut idle = false;
                 if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
+                    let route = if native_compute(self.kind) { classify(&chunk) } else { Route::DirectEnv };
+                    compute = route.native();
+                    idle = route == Route::Idle;
+                    #[cfg(feature = "diagnostics")]
+                    { inner.route = Some(route); }
+                    inner.back = back_list(self.kind, compute) as usize;
                 }
-                (chunk, inner.back as This)
+                (chunk, inner.back as This, compute, idle)
             };
             // (A global table is read under [`reading`], at each draw.)
             let translating = held(&self.translating);
             let translating_for = TranslatingFor::set(&self.abandoned);
-            let (_calls, closed) = translate(back, &chunk, &self.abandoned);
+            let (_calls, mut closed) = translate_with(back, &chunk, &self.abandoned, !compute);
+            if compute {
+                if super::compute_fallback(back) {
+                    let old = back;
+                    let direct = back_list(self.kind, false);
+                    {
+                        let mut inner = held(&self.inner);
+                        inner.back = direct as usize;
+                        #[cfg(feature = "diagnostics")]
+                        { inner.route = Some(Route::GraphicsCmd); }
+                    }
+                    super::discard_back(old, closed);
+                    return_back(old as usize);
+                    back = direct;
+                    (_, closed) = translate_with(back, &chunk, &self.abandoned, true);
+                } else {
+                    take_uploads(back, &chunk);
+                }
+            }
+            if idle && closed {
+                for part in super::host_lists_of(back) {
+                    part.mark_binding_only();
+                }
+            }
             drop(translating_for);
             #[cfg(test)]
             let_go_tests::translated(&self.abandoned);
@@ -594,30 +652,34 @@ impl Drop for Recording {
                 // Left in the middle.
                 super::close(inner.back as This);
             }
-            const BACKS_MOST: usize = 256;
-            // One without a host side (none could be made, or a test's) is not handed out again.
-            // SAFETY: a list of ours nobody uses.
-            let usable = unsafe { (*(inner.back as *const List)).host.is_some() };
-            let keep = usable && {
-                let mut backs = held(&BACKS);
-                (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
-            };
-            if !keep {
-                // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
-                unsafe { drop(Box::from_raw(inner.back as *mut List)) };
-            }
+            return_back(inner.back);
         }
     }
 }
 
+fn return_back(back: usize) {
+    const BACKS_MOST: usize = 256;
+    // One without a host side (none could be made, or a test's) is not handed out again.
+    // SAFETY: a list of ours nobody uses.
+    let host = unsafe { &(*(back as *const List)).host };
+    let keep = host.as_ref().is_some_and(|h| {
+        let mut backs = held(&BACKS[usize::from(h.compute_list)]);
+        (backs.len() < BACKS_MOST).then(|| backs.push(back)).is_some()
+    });
+    if !keep {
+        // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
+        unsafe { drop(Box::from_raw(back as *mut List)) };
+    }
+}
+
 /// A list of ours, closed (opened by its stream's first call, a reset).
-fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
+fn back_list(kind: u32, compute: bool) -> This {
+    if let Some(back) = held(&BACKS[usize::from(compute)]).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    Box::into_raw(super::back_list_boxed(kind)).cast_const().cast()
+    Box::into_raw(super::back_list_boxed(kind, compute)).cast_const().cast()
 }
 
 thread_local! {
@@ -687,13 +749,36 @@ pub(crate) fn for_external(this: This) -> This {
     if !is_front(this) {
         return this;
     }
-    let front = front(this);
-    front.hand_over_now();
-    let Some(recording) = front.recording.clone() else {
-        return std::ptr::null();
-    };
-    recording.wait(false);
-    recording.back()
+    front(this).external(false)
+}
+
+/// Flush the stream for an external ray tracing build or dispatch.
+pub(super) fn for_rt(this: This) -> This {
+    if !is_front(this) {
+        return this;
+    }
+    front(this).external(true)
+}
+
+impl Front {
+    fn external(&mut self, _rt: bool) -> This {
+        #[cfg(feature = "diagnostics")]
+        let rt_first = _rt && self.classify_whole && !self.words.is_empty();
+        self.hand_over_now();
+        let Some(recording) = &self.recording else { return std::ptr::null() };
+        recording.wait(false);
+        // Only this first handoff can select DIRECT. Classification of
+        // earlier commands in the prefix takes precedence over the RT call.
+        #[cfg(feature = "diagnostics")]
+        if rt_first {
+            let mut inner = held(&recording.inner);
+            if inner.route == Some(Route::EarlyFed) {
+                inner.route = Some(Route::Rt);
+            }
+            return inner.back as This;
+        }
+        recording.back()
+    }
 }
 
 /// The list a submission of `this` will name in its place ([`submitted`]):
@@ -714,6 +799,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut out = Vec::with_capacity(lists.len());
     for &l in lists {
         if !is_front(l) {
+            #[cfg(feature = "diagnostics")]
+            if super::kind_of(l) == Some(2) {
+                count_route(Route::DirectEnv);
+            }
             out.push(l);
             continue;
         }
@@ -726,6 +815,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
         let back = recording.back();
         if !back.is_null() {
+            #[cfg(feature = "diagnostics")]
+            if recording.kind == 2 {
+                count_route(held(&recording.inner).route.unwrap_or(Route::EarlyFed));
+            }
             out.push(back);
         }
     }
@@ -1025,6 +1118,446 @@ const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
+
+// A list cannot change type after Reset. Only a complete recording can
+// prove that a later chunk or external call will not require graphics.
+// Texture barriers can expand to depth-twin draws and clears. Indirect
+// signatures, queries and foreign passes can also need DIRECT.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Route {
+    Native,
+    Idle,
+    EarlyFed,
+    GraphicsCmd,
+    LegacyBarrier,
+    Indirect,
+    #[cfg(feature = "diagnostics")]
+    Rt,
+    Copyback,
+    DirectEnv,
+}
+
+impl Route {
+    fn native(self) -> bool {
+        matches!(self, Self::Native | Self::Idle)
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+static ROUTES: RouteCounts = [const { AtomicU64::new(0) }; Route::DirectEnv as usize + 1];
+
+#[cfg(feature = "diagnostics")]
+type RouteCounts = [AtomicU64; Route::DirectEnv as usize + 1];
+
+#[cfg(feature = "diagnostics")]
+fn count_route(route: Route) {
+    route.count(&ROUTES);
+}
+
+#[cfg(feature = "diagnostics")]
+impl Route {
+    fn count(self, counters: &RouteCounts) {
+        counters[self as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+#[test]
+fn compute_route_counters_separate_fallbacks() {
+    let counters = RouteCounts::default();
+    for (i, route) in [Route::Native, Route::Idle, Route::EarlyFed, Route::GraphicsCmd,
+        Route::LegacyBarrier, Route::Indirect, Route::Rt, Route::Copyback, Route::DirectEnv].into_iter().enumerate() {
+        for _ in 0..=i {
+            route.count(&counters);
+        }
+    }
+    assert_eq!(counters.map(AtomicU64::into_inner), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+}
+
+/// Submitted compute title lists since the previous report, including repeats.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn report_routes() {
+    let [native, idle, early, graphics, barriers, indirect, rt, copy, env] =
+        ROUTES.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed));
+    let [dispatch, single, gfx, invalid, payload, split, alias, unknown, resource, twin, uav, state, after_i, after_b] =
+        DETAILS.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed));
+    tracing::debug!("compute scan: indirect_dispatch={dispatch} indirect_single={single} indirect_graphics={gfx} indirect_invalid={invalid} blocked_after_indirect={after_i} blocked_after_legacy={after_b} legacy_barrier payload={payload} split={split} alias={alias} unknown={unknown} resource={resource} twin={twin} texture_uav={uav} state={state}");
+    tracing::debug!("compute lists: native={} DIRECT early_fed={early} graphics_cmd={graphics} legacy_barrier={barriers} indirect={indirect} rt={rt} copyback={copy} direct_env={env}", native + idle);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Detail {
+    Dispatch, Single, Graphics, Invalid,
+    Payload, Split, Alias, Unknown, Resource, Twin, TextureUav, State,
+    #[cfg(feature = "diagnostics")]
+    AfterIndirect,
+    #[cfg(feature = "diagnostics")]
+    AfterLegacy,
+}
+
+#[cfg(feature = "diagnostics")]
+static DETAILS: [AtomicU64; Detail::AfterLegacy as usize + 1] = [const { AtomicU64::new(0) }; Detail::AfterLegacy as usize + 1];
+
+#[cfg(feature = "diagnostics")]
+fn detail(reason: Detail) {
+    DETAILS[reason as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn compute_indirect(words: &[u64]) -> Detail {
+    let &[sig, max, arguments, offset, count, count_offset] = words else { return Detail::Invalid };
+    let Ok(max) = u32::try_from(max) else { return Detail::Invalid };
+    let Some((stride, args)) = crate::signature::layout(sig as This) else { return Detail::Invalid };
+    let Some(bytes) = super::indirect_record_bytes(args, stride, max.max(1)) else { return Detail::Invalid };
+    let kind = args[0][0];
+    if super::host_argument(kind) != 2 {
+        return Detail::Graphics;
+    }
+    if max != 0 && (bytes > u64::from(u32::MAX)
+        || super::indirect_address(arguments as This, offset, bytes).is_none()
+        || (count != 0 && super::indirect_address(count as This, count_offset, 4).is_none()))
+    {
+        return Detail::Invalid;
+    }
+    if kind == 105 { Detail::Single } else { Detail::Dispatch }
+}
+
+fn compute_transition(states: [u32; 2], buffer: bool) -> bool {
+    const COMPUTE_TEXTURE_STATES: u32 = 0x008 | 0x040 | 0x400 | 0x800;
+    const COMPUTE_BUFFER_STATES: u32 = COMPUTE_TEXTURE_STATES | 1 | 0x200;
+    let mask = if buffer { COMPUTE_BUFFER_STATES } else { COMPUTE_TEXTURE_STATES };
+    // state_layout folds PIXEL_SHADER_RESOURCE into the same layout as non-pixel.
+    states.into_iter().all(|s| s & !mask == 0 && (s & 0x408 == 0 || s.is_power_of_two()))
+        && (buffer || crate::barriers::compute_layouts(states.map(crate::barriers::state_layout)))
+}
+
+fn compute_legacy(words: &[u64]) -> Result<(), Detail> {
+    for b in Barrier::decode(words).ok_or(Detail::Payload)? {
+        if b.flags != 0 { return Err(Detail::Split); }
+        match b.kind {
+            1 => return Err(Detail::Alias),
+            2 if b.first.is_null() => continue,
+            0 | 2 => {}
+            _ => return Err(Detail::Unknown),
+        }
+        if !crate::resource::is_resource(b.first) { return Err(Detail::Resource); }
+        let buffer = crate::resource::buffer_bytes(b.first).is_some();
+        let texture = if buffer {
+            None
+        } else {
+            let (_, desc) = crate::resource::texture_memory(b.first).ok_or(Detail::Resource)?;
+            if crate::resource::depth_and_unordered(b.first) { return Err(Detail::Twin); }
+            if b.kind == 2 { return Err(Detail::TextureUav); }
+            Some(desc)
+        };
+        if b.kind == 0 {
+            let states = [(b.second >> 32) as u32, b.last as u32];
+            if !compute_transition(states, buffer) { return Err(Detail::State); }
+            if (states[0] | states[1]) & 0x008 != 0 && texture.is_some_and(|desc| desc.flags() & 0x4 == 0) {
+                return Err(Detail::TextureUav);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn classify(words: &[u64]) -> Route {
+    #[cfg(feature = "diagnostics")]
+    let mut allowed = [false; 2];
+    let route = scan(words, #[cfg(feature = "diagnostics")] &mut allowed);
+    #[cfg(feature = "diagnostics")]
+    if !route.native() {
+        if allowed[0] { detail(Detail::AfterIndirect); }
+        if allowed[1] { detail(Detail::AfterLegacy); }
+    }
+    route
+}
+
+fn scan(mut words: &[u64], #[cfg(feature = "diagnostics")] allowed: &mut [bool; 2]) -> Route {
+    #[cfg(feature = "diagnostics")]
+    if crate::passrec::on() {
+        return Route::DirectEnv;
+    }
+    let mut route = Route::Idle;
+    while let Some((&header, rest)) = words.split_first() {
+        let Some((args, remaining)) = rest.split_at_checked((header >> 16) as usize) else { return Route::EarlyFed };
+        words = remaining;
+        match header & 0xffff {
+            CLOSE if words.is_empty() => return route,
+            RESET | UPLOAD | HEAPS | COMPUTE_CONSTANTS => {}
+            TABLE | ROOT_VIEW if args.first().is_some_and(|v| v & 1 != 0) => {}
+            BARRIER_GROUPS if compute_groups(args) => route = Route::Native,
+            BARRIER => {
+                if let Err(_reason) = compute_legacy(args) {
+                    #[cfg(feature = "diagnostics")]
+                    detail(_reason);
+                    return Route::LegacyBarrier;
+                }
+                #[cfg(feature = "diagnostics")]
+                { allowed[1] = true; }
+                route = Route::Native;
+            }
+            op if op == Plain::EXECUTE_INDIRECT as u64 => {
+                let reason = compute_indirect(args);
+                #[cfg(feature = "diagnostics")]
+                detail(reason);
+                if !matches!(reason, Detail::Dispatch | Detail::Single) {
+                    return Route::Indirect;
+                }
+                #[cfg(feature = "diagnostics")]
+                { allowed[0] = true; }
+                route = Route::Native;
+            }
+            op if [COPY_TEXTURE, Plain::COPY_BUFFER as u64, Plain::COPY_RESOURCE as u64,
+                Plain::COPY_RESOURCE_X as u64, Plain::COPY_MEMORY as u64].contains(&op) => return Route::Copyback,
+            op if [Plain::COMPUTE_CONSTANT, Plain::COMPUTE_VIEW, Plain::SET_PIPELINE, Plain::SYNC_CACHE]
+                .into_iter().any(|plain| plain as u64 == op) => {}
+            op if [Plain::DISPATCH, Plain::DISPATCH_X, Plain::WRITE32, Plain::WRITE64,
+                Plain::WAIT_VALUE, Plain::WAIT_VALUE64, Plain::SYNC_WAIT]
+                .into_iter().any(|plain| plain as u64 == op) => route = Route::Native,
+            _ => return Route::GraphicsCmd,
+        }
+    }
+    Route::EarlyFed
+}
+
+#[test]
+fn compute_chunk_budget_and_routes() {
+    let mut front = Front::default();
+    front.recording = Some(Arc::new(Recording::new(2)));
+    front.classify_whole = true;
+    for _ in 0..CHUNK {
+        front.put(Plain::DISPATCH as u64, &[]);
+    }
+    assert_eq!(front.words.len(), CHUNK);
+    assert_eq!(front.recording.as_ref().unwrap().handed.load(Acquire), 0);
+    front.words.push(CLOSE);
+    assert_eq!(classify(&front.words), Route::Native);
+    front.words.clear();
+    assert!(!defer_chunk(false, CHUNK));
+    assert!(!defer_chunk(true, BACKLOG));
+    assert_eq!(classify(&[RESET, CLOSE]), Route::Idle);
+    for (op, route) in [(BARRIER, Route::LegacyBarrier), (Plain::EXECUTE_INDIRECT as u64, Route::Indirect),
+        (COPY_TEXTURE, Route::Copyback), (TARGETS, Route::GraphicsCmd), (Plain::DISPATCH as u64, Route::Native)] {
+        assert_eq!(classify(&[RESET, op, CLOSE]), route);
+    }
+    assert_eq!(classify(&[RESET, Plain::DISPATCH as u64]), Route::EarlyFed);
+}
+
+#[cfg(test)]
+fn compute_stream(words: &[u64]) -> bool {
+    classify(words).native()
+}
+
+// The packed stream stores a group's sync and access pairs as two words.
+fn compute_groups(args: &[u64]) -> bool {
+    let [n, 1, rest @ ..] = args else { return false };
+    let Some((headers, mut records)) = rest.split_at_checked(*n as usize) else { return false };
+    for &header in headers {
+        let kind = header as u32;
+        let Some((bytes, _)) = record_layout(kind) else { return false };
+        for _ in 0..(header >> 32) {
+            let Some((record, tail)) = records.split_at_checked(bytes.div_ceil(8)) else { return false };
+            if !crate::barriers::compute_record(kind, record) {
+                return false;
+            }
+            records = tail;
+        }
+    }
+    records.is_empty()
+}
+
+#[test]
+fn compute_requires_a_complete_graphics_free_recording() {
+    let dispatch = Plain::DISPATCH as u64;
+    assert!(compute_stream(&[RESET | 1 << 16, 0, dispatch | 3 << 16, 1, 1, 1, CLOSE]));
+    assert!(!compute_stream(&[RESET, dispatch]));
+    for op in [TARGETS, CLEAR_DSV, CLEAR_RTV, Plain::DRAW as u64, Plain::BEGIN_QUERY as u64,
+        Plain::EXECUTE_INDIRECT as u64, BARRIER] {
+        assert!(!compute_stream(&[RESET, dispatch, op, CLOSE]));
+    }
+    assert!(compute_groups(&[1, 1, 1 << 32, 0x80_0000_0080, 0]));
+    assert!(!compute_groups(&[1, 1, 1 << 32, 0x40_0000_0080, 0]));
+    assert!(compute_groups(&[1, 1, (1 << 32) | 2, 0x80_0000_0080, 0, 0, 0, 0]));
+    assert!(!compute_groups(&[1, 1, (1 << 32) | 1, 0x80_0000_0080, 0, 2, 0, 0, 0, 0, 0]));
+}
+
+#[cfg(test)]
+fn guest_resource(texture: bool, flags: u32) -> windows::core::IUnknown {
+    use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+    use windows::core::Interface;
+    use std::ptr::{from_ref, null};
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT, CreationNodeMask: 1, VisibleNodeMask: 1, ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: if texture { D3D12_RESOURCE_DIMENSION_TEXTURE2D } else { D3D12_RESOURCE_DIMENSION_BUFFER },
+        Width: 64, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+        Layout: if texture { D3D12_TEXTURE_LAYOUT_UNKNOWN } else { D3D12_TEXTURE_LAYOUT_ROW_MAJOR },
+        Format: if !texture { DXGI_FORMAT_UNKNOWN } else if flags == 6 { DXGI_FORMAT_D32_FLOAT } else { DXGI_FORMAT_R8G8B8A8_UNORM },
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAGS(flags as i32), ..Default::default()
+    };
+    let mut raw = null();
+    assert_eq!(crate::resource::create_committed(null(), from_ref(&heap).cast(), 0, from_ref(&desc).cast(),
+        0, null(), &crate::resource::PAGEABLE_IIDS[0], &mut raw), S_OK);
+    // SAFETY: successful creation transfers an owned guest COM reference.
+    unsafe { windows::core::IUnknown::from_raw(raw.cast_mut().cast()) }
+}
+
+#[test]
+fn indirect_requires_dispatch_and_complete_ranges() {
+    use windows::core::Interface;
+    let buffer = guest_resource(false, 0);
+    let b = buffer.as_raw() as u64;
+    assert_eq!(compute_indirect(&[0; 5]), Detail::Invalid);
+    assert_eq!(compute_indirect(&[0; 6]), Detail::Invalid);
+    for (kind, expected) in [(0, Detail::Graphics), (1, Detail::Graphics), (10, Detail::Graphics),
+        (99, Detail::Invalid), (2, Detail::Dispatch), (105, Detail::Single)] {
+        let sig = crate::signature::test_signature(20, vec![[kind, 0, 0, 0]]);
+        let ptr = std::ptr::from_ref(sig.as_ref()) as u64;
+        let args = [ptr, 3, b, 4, b, 60];
+        assert_eq!(compute_indirect(&args), expected);
+        if matches!(kind, 2 | 105) {
+            let op = Plain::EXECUTE_INDIRECT as u64 | (6 << 16);
+            let mut words = vec![op];
+            words.extend(args);
+            words.push(CLOSE);
+            assert_eq!(classify(&words), Route::Native);
+            words.insert(7, Plain::DRAW as u64);
+            assert_eq!(classify(&words), Route::GraphicsCmd);
+            for (slot, bad) in [(1, u32::MAX as u64), (1, u64::MAX), (2, 0), (3, 2), (3, 8),
+                (3, u64::MAX - 3), (5, 1), (5, 64), (5, u64::MAX - 3)] {
+                let mut invalid = args;
+                invalid[slot] = bad;
+                assert_eq!(compute_indirect(&invalid), Detail::Invalid, "{invalid:?}");
+            }
+            assert_eq!(compute_indirect(&[ptr, 0, 0, 0, 0, 0]), expected);
+        }
+    }
+    for (stride, count) in [(8, 1), (13, 1), (24, 2), (12, 0)] {
+        let sig = crate::signature::test_signature(stride, vec![[2, 0, 0, 0]; count]);
+        assert_eq!(compute_indirect(&[std::ptr::from_ref(sig.as_ref()) as u64, 1, b, 0, 0, 0]), Detail::Invalid);
+    }
+}
+
+#[test]
+fn legacy_texture_uav_entry_requires_flag() {
+    use windows::core::Interface;
+    let texture = guest_resource(true, 0);
+    assert_eq!(compute_legacy(&[1, 0, texture.as_raw() as u64, 0, 0x008]), Err(Detail::TextureUav));
+}
+
+#[test]
+fn legacy_texture_uav_exit_requires_flag() {
+    use windows::core::Interface;
+    let texture = guest_resource(true, 0);
+    assert_eq!(compute_legacy(&[1, 0, texture.as_raw() as u64, 0x008 << 32, 0]), Err(Detail::TextureUav));
+}
+
+#[test]
+fn legacy_texture_uav_allows_flagged_transitions() {
+    use windows::core::Interface;
+    let texture = guest_resource(true, 0x4);
+    let t = texture.as_raw() as u64;
+    assert_eq!(compute_legacy(&[2, 0, t, 0, 0x008, 0, t, 0x008 << 32, 0]), Ok(()));
+}
+
+#[test]
+fn legacy_validates_every_raw_state_before_layout_conversion() {
+    use windows::core::Interface;
+    let buffer = guest_resource(false, 0);
+    let texture = guest_resource(true, 0);
+    let twin = guest_resource(true, 6);
+    let (b, t) = (buffer.as_raw() as u64, texture.as_raw() as u64);
+    assert_eq!(compute_legacy(&[0]), Ok(()));
+    assert_eq!(compute_legacy(&[2, 2, 0, 0, 0, 2, b, 0, 0]), Ok(()));
+    assert_eq!(compute_legacy(&[2, 0, b, 0x201 << 32, 8, 0, t, 0x40 << 32, 0x400]), Ok(()));
+    for state in [0x80, 0xc0, 0x4, 0x408, 0x48, 0x400000, 0x80000000] {
+        assert_eq!(compute_legacy(&[2, 2, b, 0, 0, 0, t, state << 32, 0]), Err(Detail::State));
+        assert_eq!(compute_legacy(&[1, 0, b, 0, state]), Err(Detail::State));
+    }
+    assert_eq!(compute_legacy(&[1, 0, t, 0, 0x200]), Err(Detail::State));
+    assert_eq!(compute_legacy(&[1, 0, twin.as_raw() as u64, 0, 8]), Err(Detail::Twin));
+    assert_eq!(compute_legacy(&[1, 2, t, 0, 0]), Err(Detail::TextureUav));
+    assert_eq!(compute_legacy(&[1, 1, b, 0, 0]), Err(Detail::Alias));
+    assert_eq!(compute_legacy(&[1, 1 << 32, b, 0, 0]), Err(Detail::Split));
+    assert_eq!(compute_legacy(&[1, 9, b, 0, 0]), Err(Detail::Unknown));
+    for bad in [&[0, 0][..], &[1, 2, b, 0], &[u64::MAX]] {
+        assert_eq!(compute_legacy(bad), Err(Detail::Payload));
+    }
+    assert_eq!(classify(&[BARRIER | 1 << 16, 0, Plain::DRAW as u64, CLOSE]), Route::GraphicsCmd);
+}
+
+/// Run with native_compute -- --ignored --test-threads=1 --nocapture.
+#[test]
+#[ignore = "requires native D3D12 compute and the Debug Layer"]
+fn native_compute_legacy_barriers() {
+    use windows::core::Interface;
+    if !native_compute(2) || matches!(crate::host::host_vendor(), 0 | 0x1414) {
+        eprintln!("SKIPPED: no native compute hardware route");
+        return;
+    }
+    let host = crate::host::host().expect("native route has a host");
+    let debug = crate::barriers::scope_hardware_test::Callback::strict(host).expect("enable Debug Layer");
+    let buffer = guest_resource(false, 0);
+    let texture = guest_resource(true, 0);
+    let mut list = super::boxed(2, std::ptr::null(), super::Made::Front);
+    let this = std::ptr::from_mut(&mut *list).cast_const().cast();
+    list.thin.begin(2, std::ptr::null());
+    let entries = [UAV_BARRIER, Barrier { first: buffer.as_raw().cast(), ..UAV_BARRIER },
+        Barrier { kind: 0, first: buffer.as_raw().cast(), last: 0x200, ..UAV_BARRIER },
+        Barrier { kind: 0, first: texture.as_raw().cast(), last: 0x800, ..UAV_BARRIER },
+        Barrier { kind: 0, first: texture.as_raw().cast(), second: 0x800 << 32, ..UAV_BARRIER }];
+    barrier(this, entries.len() as u32, entries.as_ptr());
+    barrier(this, 0, std::ptr::null());
+    list_close(this);
+    let translated = submitted(&[this]);
+    let runs = super::host_lists_of(translated[0]);
+    assert!(!runs.is_empty() && runs.iter().all(|l| l.compute_list));
+    host.execute(&runs);
+    debug.assert_no_warnings();
+}
+
+/// Run alone with cargo test -p larp-gpu --lib native_compute_stream -- --ignored --nocapture
+#[test]
+#[ignore = "requires a compatible D3D12 hardware device"]
+fn native_compute_stream() {
+    if !native_compute(2) || matches!(crate::host::host_vendor(), 0 | 0x1414) {
+        eprintln!("SKIPPED: no native compute hardware route");
+        return;
+    }
+    let host = crate::host::host().expect("native route has a host");
+    let debug = crate::barriers::scope_hardware_test::Callback::strict(host);
+    if crate::host::d3d12_debug_on() {
+        assert!(debug.is_some(), "D3D12 Debug Layer unavailable");
+    }
+    // Run each route twice so that resetting a pooled back is covered too.
+    for fallback in [false, true, false, true] {
+        let mut list = super::boxed(2, std::ptr::null(), super::Made::Front);
+        let this = std::ptr::from_mut(&mut *list).cast_const().cast();
+        list.thin.begin(2, std::ptr::null());
+        if fallback {
+            // Fixed-function state is sufficient to require DIRECT.
+            topology(this, 4);
+        }
+        sync_wait(this, 0, 0, 0, 0);
+        list_close(this);
+        let translated = submitted(&[this]);
+        let runs = super::host_lists_of(translated[0]);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].compute_list, !fallback);
+        // Give the stream's global barrier a real copy to synchronize.
+        let work = host.counted_list(true, super::native_kind(!fallback)).unwrap();
+        let _textures = crate::barriers::scope_hardware_test::copy_work(&work);
+        work.close();
+        host.execute(&[&work, runs[0]]);
+        // SAFETY: the synchronous submission has completed on this live device.
+        unsafe { host.device.GetDeviceRemovedReason() }.expect("submission completed");
+        if let Some(callback) = &debug {
+            callback.assert_no_warnings();
+        }
+    }
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -1419,10 +1952,28 @@ extern "system" fn copy_texture_region_x(
 // ---------------------------------------------------------------------------
 // The calls made of the words.
 
+/// Moves the `UPLOAD` blocks borrowed during a speculative compute pass
+/// onto `list` once that pass succeeds without falling back to DIRECT.
+fn take_uploads(list: This, words: &[u64]) {
+    // SAFETY: a back list owned exclusively by this translating thread.
+    let back = unsafe { &mut *list.cast_mut().cast::<List>() };
+    let mut uploads = back.uploads.lock().unwrap_or_else(|e| e.into_inner());
+    let before = uploads.len();
+    keep_uploads(words, &mut uploads);
+    if uploads.len() > before {
+        back.has_uploads.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
+#[cfg(test)]
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+    translate_with(list, stream, abandoned, true)
+}
+
+fn translate_with(list: This, stream: &[u64], abandoned: &AtomicBool, consume_uploads: bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = abandoned.load(Acquire);
     #[cfg(test)]
@@ -1436,115 +1987,129 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
         // rewrite's locks), gets its list back as soon as it may.
         skip = skip || abandoned.load(Acquire);
         if op == UPLOAD {
-            // SAFETY: made by `allocate_upload`, named once.
-            let Upload(block, place, size) = *unsafe { Box::from_raw(w[0] as *mut Upload) };
-            // SAFETY: a list of ours, which this thread translates.
-            let back = unsafe { &mut *list.cast_mut().cast::<List>() };
-            back.uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
-            back.has_uploads.store(true, std::sync::atomic::Ordering::Relaxed);
-            if back.host.is_some() && !skip {
-                back.state.with(|state| state.upload_block(place, size));
+            if consume_uploads {
+                // SAFETY: made by `allocate_upload`, named once.
+                let Upload(block, place, size) = *unsafe { Box::from_raw(w[0] as *mut Upload) };
+                // SAFETY: a list of ours, which this thread translates.
+                let back = unsafe { &mut *list.cast_mut().cast::<List>() };
+                back.uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+                back.has_uploads.store(true, std::sync::atomic::Ordering::Relaxed);
+                if back.host.is_some() && !skip {
+                    back.state.with(|state| state.upload_block(place, size));
+                }
+            } else {
+                // SAFETY: borrowed for the speculative pass; owned until `take_uploads`
+                // or a DIRECT replay consumes it once.
+                let Upload(_, place, size) = unsafe { &*(w[0] as *const Upload) };
+                let back = unsafe { &mut *list.cast_mut().cast::<List>() };
+                if back.host.is_some() && !skip {
+                    back.state.with(|state| state.upload_block(*place, *size));
+                }
             }
             continue;
         }
         if skip && op != CLOSE && op != RESET {
             continue;
         }
-        if run_plain(op, list, w) {
-            continue;
-        }
-        let n = w.first().map_or(0, |&n| n as usize);
-        match op {
-            RESET => super::reset_list(list, w[0] as This),
-            CLOSE => {
-                super::close(list);
-                closed = true;
-            }
-            BARRIER => {
-                super::barrier(list, n as u32, at_or(w, 1));
-            }
-            BARRIER_GROUPS => {
-                let carried = w.get(1) == Some(&1);
-                if !carried || n > MOST_GROUPS as usize {
-                    super::barrier_groups(list, n as u32, std::ptr::null());
-                    continue;
+        if !run_plain(op, list, w) {
+            let n = w.first().map_or(0, |&n| n as usize);
+            match op {
+                RESET => super::reset_list(list, w[0] as This),
+                CLOSE => {
+                    super::close(list);
+                    closed = true;
                 }
-                let mut groups = [const { std::mem::MaybeUninit::<Group>::uninit() }; MOST_GROUPS as usize];
-                let mut from = 2 + n;
-                for k in 0..n {
-                    let head = w[2 + k];
-                    let (kind, count) = (head as u32, (head >> 32) as u32);
-                    let bytes = record_layout(kind).map_or(0, |(size, _)| size) * count as usize;
-                    groups[k].write(Group { kind, count, records: at(w, from, bytes) });
-                    from += bytes.div_ceil(8);
-                }
-                // SAFETY: the first `n` entries were initialized above.
-                super::barrier_groups(list, n as u32, groups.as_ptr().cast());
-            }
-            VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
-            SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
-            BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
-            HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
-            COMPUTE_CONSTANTS => {
-                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            GRAPHICS_CONSTANTS => {
-                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            TABLE => {
-                let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
-                let (handle, layout) = (w[1], noted.then_some(w[2]));
-                with_state(list, |_, s| s.set_table_noted(compute, slot, handle, layout));
-            }
-            ROOT_VIEW => {
-                let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
-                let (address, size) = (w[1], w[2]);
-                with_state(list, |_, s| s.set_view(compute, slot, address, size));
-            }
-            INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
-            VERTEX_BUFFERS => {
-                let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
-                state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
-            }
-            TARGETS => {
-                let mut handles = [0u64; 8];
-                let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
-                for (k, h) in handles.iter_mut().enumerate().take(n) {
-                    if w[1] >> k & 1 != 0 {
-                        *h = place(k);
+                BARRIER => {
+                    if let Some(entries) = Barrier::decode(w) {
+                        super::barrier(list, entries.len() as u32, entries.as_ptr());
                     }
                 }
-                let depth = if w[2] != 0 { place(n) } else { 0 };
-                state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+                BARRIER_GROUPS => {
+                    let carried = w.get(1) == Some(&1);
+                    if !carried || n > MOST_GROUPS as usize {
+                        super::barrier_groups(list, n as u32, std::ptr::null());
+                    } else {
+                        let mut groups = [const { std::mem::MaybeUninit::<Group>::uninit() }; MOST_GROUPS as usize];
+                        let mut from = 2 + n;
+                        for k in 0..n {
+                            let head = w[2 + k];
+                            let (kind, count) = (head as u32, (head >> 32) as u32);
+                            let bytes = record_layout(kind).map_or(0, |(size, _)| size) * count as usize;
+                            groups[k].write(Group { kind, count, records: at(w, from, bytes) });
+                            from += bytes.div_ceil(8);
+                        }
+                        // SAFETY: the first `n` entries were initialized above.
+                        super::barrier_groups(list, n as u32, groups.as_ptr().cast());
+                    }
+                }
+                VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
+                SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
+                BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
+                HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
+                COMPUTE_CONSTANTS => {
+                    state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+                }
+                GRAPHICS_CONSTANTS => {
+                    state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+                }
+                TABLE => {
+                    let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
+                    let (handle, layout) = (w[1], noted.then_some(w[2]));
+                    with_state(list, |_, s| s.set_table_noted(compute, slot, handle, layout));
+                }
+                ROOT_VIEW => {
+                    let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
+                    let (address, size) = (w[1], w[2]);
+                    with_state(list, |_, s| s.set_view(compute, slot, address, size));
+                }
+                INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
+                VERTEX_BUFFERS => {
+                    let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
+                    state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
+                }
+                TARGETS => {
+                    let mut handles = [0u64; 8];
+                    let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
+                    for (k, h) in handles.iter_mut().enumerate().take(n) {
+                        if w[1] >> k & 1 != 0 {
+                            *h = place(k);
+                        }
+                    }
+                    let depth = if w[2] != 0 { place(n) } else { 0 };
+                    state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+                }
+                CLEAR_RTV => {
+                    super::clear_rtv(list, w[1..].as_ptr() as u64, at_or(w, 1 + RECORD), n as u32, at(w, 1 + RECORD + 2, n));
+                }
+                CLEAR_DSV => {
+                    super::clear_dsv(
+                        list,
+                        w[3..].as_ptr() as u64,
+                        w[1] as u32,
+                        Word::unword(w[2]),
+                        (w[1] >> 32) as u8,
+                        n as u32,
+                        at(w, 3 + RECORD, n),
+                    );
+                }
+                COPY_TEXTURE => {
+                    let step = size_of::<CopyLocation>().div_ceil(8);
+                    let boxed = (w[1] >> 32) as usize;
+                    super::copy_texture_region(
+                        list,
+                        at_or(w, 2),
+                        w[0] as u32,
+                        (w[0] >> 32) as u32,
+                        w[1] as u32,
+                        at_or(w, 2 + step),
+                        at(w, 2 + 2 * step, boxed),
+                    );
+                }
+                _ => {}
             }
-            CLEAR_RTV => {
-                super::clear_rtv(list, w[1..].as_ptr() as u64, at_or(w, 1 + RECORD), n as u32, at(w, 1 + RECORD + 2, n));
-            }
-            CLEAR_DSV => {
-                super::clear_dsv(
-                    list,
-                    w[3..].as_ptr() as u64,
-                    w[1] as u32,
-                    Word::unword(w[2]),
-                    (w[1] >> 32) as u8,
-                    n as u32,
-                    at(w, 3 + RECORD, n),
-                );
-            }
-            COPY_TEXTURE => {
-                let step = size_of::<CopyLocation>().div_ceil(8);
-                let boxed = (w[1] >> 32) as usize;
-                super::copy_texture_region(
-                    list,
-                    at_or(w, 2),
-                    w[0] as u32,
-                    (w[0] >> 32) as u32,
-                    w[1] as u32,
-                    at_or(w, 2 + step),
-                    at(w, 2 + 2 * step, boxed),
-                );
-            }
-            _ => {}
+        }
+        if !consume_uploads && super::compute_fallback(list) {
+            break;
         }
     }
     (calls, closed)
@@ -2012,6 +2577,198 @@ mod let_go_tests {
     /// that one call, and its calls keep their order.
     #[test]
     fn a_call_bigger_than_the_backlog_waits_for_room_before_it_is_copied() {
+        check_large_call(false);
+    }
+
+    #[test]
+    fn oversized_call_flushes_deferred_prefix_before_copying() {
+        check_large_call(true);
+    }
+
+    #[test]
+    fn prefix_plus_call_exceeding_backlog_flushes_deferred_prefix_before_copying() {
+        let _pausing = held(&PAUSING);
+        let recording = Arc::new(Recording::new(0));
+        held(&recording.inner).back = hostless_back() as usize;
+        let gone = Arc::downgrade(&recording);
+        let mut front = Front::default();
+        front.recording = Some(recording.clone());
+        front.classify_whole = true;
+        for _ in 0..BACKLOG / 3 - 1 {
+            front.put(Plain::COPY_RESOURCE as u64, &[0, 0]);
+        }
+        let prefix = front.words.len();
+        assert_eq!(prefix, BACKLOG - 3);
+        assert_eq!(held(&recording.inner).queued, 0);
+
+        const COUNT: u32 = 16;
+        let need = 3 + 1 + COUNT as usize * 8;
+        assert!(need <= BACKLOG);
+        assert!(prefix + need > BACKLOG);
+        let (copied_tx, copied) = channel();
+        let title = std::thread::spawn(move || {
+            let records = [0u8; COUNT as usize * 64];
+            let group = Group { kind: 1, count: COUNT, records: records.as_ptr() };
+            record_barrier_groups(&mut front, &[group]);
+            copied_tx.send(()).unwrap();
+            front
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while held(&recording.inner).queued == 0 {
+            assert!(std::time::Instant::now() < deadline, "the deferred prefix is handed over");
+            std::thread::yield_now();
+        }
+        {
+            let inner = held(&recording.inner);
+            assert_eq!(inner.queued, prefix);
+            assert_eq!(inner.chunks[0].len(), prefix);
+            assert_eq!(inner.chunks[0][0] & 0xffff, Plain::COPY_RESOURCE as u64);
+            assert!(matches!(copied.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        }
+
+        let (inside, go, _order) = watch(&recording);
+        let (finished_tx, finished) = channel();
+        let worker = {
+            let recording = recording.clone();
+            std::thread::spawn(move || {
+                recording.run();
+                finished_tx.send(()).unwrap();
+            })
+        };
+        inside.recv_timeout(Duration::from_secs(30)).expect("the worker takes the prefix");
+        copied.recv_timeout(Duration::from_secs(30)).expect("the barrier now fits");
+        let mut front = title.join().unwrap();
+        assert_eq!(front.words.len(), need);
+        assert_eq!(front.words[0] & 0xffff, BARRIER_GROUPS);
+        front.hand_over();
+        assert_eq!(held(&recording.inner).queued, need);
+        front.close();
+        go.send(()).unwrap();
+        finished.recv_timeout(Duration::from_secs(30)).expect("the worker drains the recording");
+        worker.join().unwrap();
+        assert!(recording.done());
+        assert_eq!(held(&recording.inner).queued, 0);
+        held(&READY).retain(|r| !Arc::ptr_eq(r, &recording));
+        front.submitted = true;
+        drop((front, recording));
+        assert!(gone.upgrade().is_none(), "the recording is dropped");
+    }
+
+    /// Walks an encoded word stream and returns whether it contains a `CLOSE` op.
+    fn stream_has_close(words: &[u64]) -> bool {
+        let mut i = 0;
+        while i < words.len() {
+            let op = words[i] & 0xffff;
+            if op == CLOSE {
+                return true;
+            }
+            i += 1 + (words[i] >> 16) as usize;
+        }
+        false
+    }
+
+    #[test]
+    fn kind2_put_and_barrier_overflow_flush_early_fed_and_clear_classify_whole() {
+        let _pausing = held(&PAUSING);
+
+        // 1. Small-op overflow branch in `Front::put`.
+        let recording = Arc::new(Recording::new(2));
+        held(&recording.inner).scheduled = true;
+        let gone = Arc::downgrade(&recording);
+        let mut front = Front::default();
+        front.recording = Some(recording.clone());
+        front.classify_whole = true;
+        front.put(RESET, &[0]);
+        for _ in 0..(BACKLOG - 2) / 4 {
+            front.put(Plain::DISPATCH as u64, &[1, 1, 1]);
+        }
+        let prefix = front.words.len();
+        assert_eq!(prefix, BACKLOG - 2);
+        assert_eq!(recording.handed.load(Acquire), 0);
+        assert!(front.classify_whole);
+        assert_eq!(held(&recording.inner).back, 0);
+
+        // Next 4-word dispatch overflows BACKLOG and flushes the prefix.
+        front.put(Plain::DISPATCH as u64, &[1, 1, 1]);
+        assert!(!front.classify_whole, "put overflow must clear classify_whole");
+        assert_eq!(recording.handed.load(Acquire), 1);
+        assert_eq!(front.words.len(), 4);
+        assert_eq!(front.words[0] & 0xffff, Plain::DISPATCH as u64);
+        {
+            let mut inner = held(&recording.inner);
+            assert_eq!(inner.back, 0);
+            assert_eq!(inner.chunks.len(), 1);
+            let first = inner.chunks.pop_front().unwrap();
+            inner.queued = 0;
+            inner.scheduled = false;
+            assert_eq!(first.len(), prefix);
+            assert!(!stream_has_close(&first), "first handed-over chunk must not contain CLOSE");
+            assert_eq!(classify(&first), Route::EarlyFed);
+            assert!(!classify(&first).native());
+        }
+        front.words.clear();
+        front.submitted = true;
+        drop((front, recording));
+        assert!(gone.upgrade().is_none(), "put overflow recording is dropped");
+
+        // 2. Large-op (`put_with` / `record_barrier_groups`) overflow branch.
+        let recording = Arc::new(Recording::new(2));
+        held(&recording.inner).scheduled = true;
+        let gone = Arc::downgrade(&recording);
+        let mut front = Front::default();
+        front.recording = Some(recording.clone());
+        front.classify_whole = true;
+        front.put(RESET, &[0]);
+        for _ in 0..360 {
+            front.put(Plain::DISPATCH as u64, &[1, 1, 1]);
+        }
+        let prefix = front.words.len();
+        const COUNT: u32 = 16;
+        let need = 3 + 1 + COUNT as usize * 8;
+        assert!(prefix <= BACKLOG && need <= BACKLOG && prefix + need > BACKLOG);
+        assert_eq!(recording.handed.load(Acquire), 0);
+        assert!(front.classify_whole);
+
+        let (copied_tx, copied) = channel();
+        let title = std::thread::spawn(move || {
+            let records = [0u8; COUNT as usize * 64];
+            let group = Group { kind: 1, count: COUNT, records: records.as_ptr() };
+            record_barrier_groups(&mut front, &[group]);
+            copied_tx.send(()).unwrap();
+            front
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while recording.handed.load(Acquire) == 0 {
+            assert!(std::time::Instant::now() < deadline, "deferred prefix is handed over");
+            std::thread::yield_now();
+        }
+        {
+            let mut inner = held(&recording.inner);
+            assert_eq!(inner.back, 0);
+            assert_eq!(inner.chunks.len(), 1);
+            let first = inner.chunks.pop_front().unwrap();
+            inner.queued = 0;
+            inner.scheduled = false;
+            assert_eq!(first.len(), prefix);
+            assert!(!stream_has_close(&first), "first handed-over chunk must not contain CLOSE");
+            assert_eq!(classify(&first), Route::EarlyFed);
+            assert!(!classify(&first).native());
+        }
+        recording.moved.notify_all();
+        copied.recv_timeout(Duration::from_secs(30)).expect("barrier now fits after prefix drains");
+        let mut front = title.join().unwrap();
+        assert!(!front.classify_whole, "barrier overflow must clear classify_whole");
+        assert_eq!(front.words.len(), need);
+        assert_eq!(front.words[0] & 0xffff, BARRIER_GROUPS);
+        front.words.clear();
+        front.submitted = true;
+        drop((front, recording));
+        assert!(gone.upgrade().is_none(), "barrier overflow recording is dropped");
+    }
+
+    fn check_large_call(deferred: bool) {
         let _pausing = held(&PAUSING);
         const GROUPS: usize = 4;
         let recording = Arc::new(Recording::new(0));
@@ -2024,8 +2781,14 @@ mod let_go_tests {
             let mut front = Front::default();
             front.recording = Some(recording.clone());
             std::thread::spawn(move || {
-                front.put(Plain::COPY_RESOURCE as u64, &[0, 0]);
-                front.hand_over();
+                front.classify_whole = deferred;
+                let calls = if deferred { BACKLOG / 3 - 1 } else { 1 };
+                for _ in 0..calls {
+                    front.put(Plain::COPY_RESOURCE as u64, &[0, 0]);
+                }
+                if !deferred {
+                    front.hand_over();
+                }
                 record_barrier_groups(&mut front, &many_barriers(&records, GROUPS));
                 done_tx.send(()).unwrap();
                 (front, records)
@@ -2033,7 +2796,8 @@ mod let_go_tests {
         };
         let first_op = |r: &Recording| held(&r.inner).chunks.front().map(|c| c[0] & 0xffff);
         assert!(done.recv_timeout(Duration::from_millis(300)).is_err(), "the big call waits");
-        assert_eq!(held(&recording.inner).queued, 3, "and is not copied yet");
+        let prefix = if deferred { BACKLOG - 3 } else { 3 };
+        assert_eq!(held(&recording.inner).queued, prefix, "and is not copied yet");
         assert_eq!(first_op(&recording), Some(Plain::COPY_RESOURCE as u64));
         // The first chunk is taken and held in translation: none waits.
         let (inside_rx, go_tx, _order) = watch(&recording);
@@ -2057,6 +2821,69 @@ mod let_go_tests {
         held(&READY).retain(|r| !Arc::ptr_eq(r, &recording));
         front.submitted = true;
         drop(front);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn rt_only_accounts_for_the_first_direct_handoff() {
+        for (early, expected) in [(true, Route::EarlyFed), (false, Route::Rt)] {
+            let recording = Arc::new(Recording::new(2));
+            {
+                // A hostless back skips the device-dependent classifier.
+                let mut inner = held(&recording.inner);
+                inner.back = hostless_back() as usize;
+                inner.route = Some(Route::EarlyFed);
+            }
+            let mut front = Front::default();
+            front.recording = Some(recording.clone());
+            front.classify_whole = true;
+            front.put(Plain::DISPATCH as u64, &[1, 1, 1]);
+            if early {
+                front.external(false); // PIX flushed the stream first.
+                front.put(Plain::DISPATCH as u64, &[1, 1, 1]);
+            }
+            front.external(true);
+            assert_eq!(held(&recording.inner).route, Some(expected));
+        }
+    }
+
+    #[test]
+    fn closing_compute_with_a_rewritten_dispatch_table_defers_translation() {
+        let _pausing = held(&PAUSING);
+        const INDEX: u32 = 125;
+        let mut front = Front::default();
+        let recording = Arc::new(Recording::new(2));
+        held(&recording.inner).back = hostless_back() as usize;
+        front.recording = Some(recording.clone());
+        let rewrite = Rewriting::begin();
+        table_writing(INDEX);
+        front.put(TABLE, &[1, u64::from(INDEX), 0]);
+        front.put(Plain::DISPATCH as u64, &[1, 1, 1]);
+        front.close();
+        assert!(recording.claim(), "close must leave the dispatch for a translator");
+        assert!(!recording.done());
+        // A hostless back has no shader reflection. Model the dispatch's
+        // persistent read from the table binding in the queued chunk.
+        let (blocked_tx, blocked) = channel();
+        let (done_tx, done) = channel();
+        let worker = std::thread::spawn(move || {
+            let index = {
+                let inner = held(&recording.inner);
+                let words = &inner.chunks[0];
+                assert_eq!(words[0] & 0xffff, TABLE);
+                assert_eq!(words[4] & 0xffff, Plain::DISPATCH as u64);
+                words[2] as u32
+            };
+            let lock = table_lock(index);
+            blocked_tx.send(lock.try_read().is_err()).unwrap();
+            let _read = read_or_let_go(lock).expect("rewrite released the table");
+            recording.run();
+            done_tx.send(recording.done()).unwrap();
+        });
+        assert!(blocked.recv_timeout(Duration::from_secs(30)).unwrap());
+        drop(rewrite);
+        assert!(done.recv_timeout(Duration::from_secs(30)).unwrap());
+        worker.join().unwrap();
     }
 
     /// A rewrite holding a table hands nothing over, as a thread of ours
@@ -2280,6 +3107,68 @@ mod upload_tests {
         assert_eq!(back.uploads.get_mut().unwrap().len(), 1);
         assert!(*back.has_uploads.get_mut(), "reset_list clears uploads only when this is set");
     }
+
+    #[test]
+    fn compute_fallback_replays_chunk_on_direct_and_consumes_uploads_once() {
+        // 1. Speculative pass hits compute fallback: upload stays borrowed,
+        //    loop breaks before CLOSE, discard_back clears the flag, and
+        //    replaying on DIRECT consumes the upload once and closes.
+        let (mut compute_host, _compute_log) = crate::host::pix_test_support::mock_host_list();
+        compute_host.compute_list = true;
+        let tex = crate::resource::copyback_tests::mock_resting_texture(0x8C0, 0x4);
+        let mut compute_back = super::list_for_test(Object::new(&NEWER_LIST_FUNCTIONS), Some(compute_host));
+        let compute_this: This = std::ptr::from_mut::<List>(&mut *compute_back).cast();
+        let upload = Box::into_raw(Box::new(super::Upload(vec![0; 64], 0, 64)));
+        let stream = [
+            super::UPLOAD | 1 << 16,
+            upload as u64,
+            super::Plain::DISPATCH as u64,
+            super::CLOSE,
+        ];
+        compute_back.host.as_ref().unwrap().uses(std::ptr::null(), &tex, 0x8);
+        assert!(super::compute_fallback(compute_this));
+        let (calls, closed) = super::translate_with(
+            compute_this,
+            &stream,
+            &std::sync::atomic::AtomicBool::new(false),
+            false,
+        );
+        assert_eq!(calls, 2, "speculative pass must stop immediately on compute_fallback");
+        assert!(!closed);
+        assert!(compute_back.uploads.get_mut().unwrap().is_empty());
+        assert!(!*compute_back.has_uploads.get_mut());
+        super::discard_back(compute_this, closed);
+        assert!(!super::compute_fallback(compute_this));
+
+        let mut direct_back = super::list_for_test(Object::new(&NEWER_LIST_FUNCTIONS), None);
+        let direct_this: This = std::ptr::from_mut::<List>(&mut *direct_back).cast();
+        let (_, closed) = super::translate_with(
+            direct_this,
+            &stream,
+            &std::sync::atomic::AtomicBool::new(false),
+            true,
+        );
+        assert!(closed);
+        assert_eq!(direct_back.uploads.get_mut().unwrap().len(), 1);
+        assert!(*direct_back.has_uploads.get_mut());
+
+        // 2. Clean speculative pass moves borrowed uploads onto the list via take_uploads.
+        let mut clean_back = super::list_for_test(Object::new(&NEWER_LIST_FUNCTIONS), None);
+        let clean_this: This = std::ptr::from_mut::<List>(&mut *clean_back).cast();
+        let upload2 = Box::into_raw(Box::new(super::Upload(vec![0; 32], 0, 32)));
+        let stream2 = [super::UPLOAD | 1 << 16, upload2 as u64, super::CLOSE];
+        let (_, closed2) = super::translate_with(
+            clean_this,
+            &stream2,
+            &std::sync::atomic::AtomicBool::new(false),
+            false,
+        );
+        assert!(closed2);
+        assert!(clean_back.uploads.get_mut().unwrap().is_empty());
+        super::take_uploads(clean_this, &stream2);
+        assert_eq!(clean_back.uploads.get_mut().unwrap().len(), 1);
+        assert!(*clean_back.has_uploads.get_mut());
+    }
 }
 
 #[cfg(test)]
@@ -2332,6 +3221,26 @@ mod marker_tests {
 #[cfg(test)]
 mod kind_tests {
     use super::super::*;
+
+    #[test]
+    fn compute_front_selects_its_back_list_kind_from_the_complete_stream() {
+        for graphics in [false, true] {
+            let mut list = boxed(2, std::ptr::null(), Made::Front);
+            let this: This = std::ptr::from_mut(&mut *list).cast_const().cast();
+            list.thin.begin(2, std::ptr::null());
+            assert!(super::is_front(this));
+            assert_eq!(kind_of(this), Some(2));
+            assert!(host_for_barriers(this).is_none());
+            if graphics {
+                super::topology(this, 4);
+            }
+            super::dispatch(this, 1, 1, 1);
+            list.thin.put(super::CLOSE, &[]);
+            let compute = super::compute_stream(&list.thin.words);
+            assert_eq!(native_kind(compute), if graphics { crate::allocators::DIRECT } else { crate::allocators::COMPUTE });
+            assert_eq!(crate::queues::physical(1, compute, true), usize::from(!graphics));
+        }
+    }
 
     /// A title list written down tells the type it was made with, as one not
     /// written down does: ray reconstruction asks it of the title's list.

@@ -701,17 +701,17 @@ impl TexReadCache {
         copy: &std::sync::Arc<crate::resource::HostTexture>,
         batch: bool,
     ) {
-        const SHADER_READ: u32 = 0x40 | 0x80;
+        let state = list.shader_read_state();
         #[cfg(feature = "diagnostics")]
         {
             let _ = (self, batch);
-            list.uses(resource, copy, SHADER_READ);
+            list.uses(resource, copy, state);
         }
         #[cfg(not(feature = "diagnostics"))]
         {
             if copy.rest().is_some() {
                 self.flush(list);
-                list.uses(resource, copy, SHADER_READ);
+                list.uses(resource, copy, state);
                 return;
             }
             let key = (list.id(), list.texture_writes());
@@ -723,7 +723,7 @@ impl TexReadCache {
                 if batch {
                     self.pending.push(copy.clone());
                 } else {
-                    list.uses(resource, copy, SHADER_READ);
+                    list.uses(resource, copy, state);
                 }
             }
         }
@@ -5980,6 +5980,11 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        // A compute list has no fixed-function state to restore, including
+        // the empty OM binding normally emitted after a cut.
+        if list.compute_list {
+            return;
+        }
         if self.targets_set {
             self.targets_viewed(list, false);
         } else {
@@ -10552,6 +10557,10 @@ impl State {
             return Prepare::Dropped;
         };
         let offset = args.offset(arguments);
+        if !offset.is_multiple_of(4) || counter.as_ref().is_some_and(|(s, at)| !s.offset(*at).is_multiple_of(4)) {
+            why("unaligned host indirect offset");
+            return Prepare::Dropped;
+        }
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that, else as made.
@@ -10855,7 +10864,7 @@ pub(crate) fn split_signature() -> Option<ID3D12CommandSignature> {
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+pub(crate) fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
     // Each thread keeps the ones it asked for: the lock is taken at a
     // thread's first ask of a kind only.
@@ -11406,11 +11415,10 @@ fn readable(
                 // reads the memory as it is.
                 let written_here = side.cast && CAST_USE.with_borrow_mut(|c| c.read(*resource));
                 if !written_here {
-                    const SHADER_READ: u32 = 0x40 | 0x80;
                     if let Some(cache) = tex_reads.as_deref_mut() {
                         cache.note_shader_read(list, this, copy, batch_tex_reads);
                     } else {
-                        list.uses(this, copy, SHADER_READ);
+                        list.uses(this, copy, list.shader_read_state());
                     }
                 }
                 // Read again in the list, the note stands until a texture

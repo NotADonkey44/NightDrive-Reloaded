@@ -286,6 +286,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // single graphics queue. Present timing only; no pipeline's description
     // or translation follows from it.
     "LARP_FG_MIDFRAME",
+    // Whether the interface alone is drawn and tagged for Streamline's DLSS-G
+    // (`slfg` `ui_wanted`): a texture of larp's own, beside the title's
+    // pipelines, so no pipeline's description or translation follows from it.
+    "LARP_SL_UI",
     // Whether Streamline's swap chain presents on its own direct queue
     // (`slfg` `own_present_queue`): queue and present synchronization only;
     // no pipeline's description or translation follows from it.
@@ -327,6 +331,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Recording and submission queue selection leave the PSO unchanged.
     "LARP_ASYNC_COMPUTE",
     "LARP_ONE_QUEUE",
+    "LARP_NATIVE_COMPUTE_QUEUE",
     // The recording threads' priority (`larp-gpu` `list`): raising them
     // changes when lists are recorded, never what a pipeline's description
     // is, so an `=ab` A/B run keeps the manifest (and its A/B segments
@@ -433,6 +438,13 @@ const RUNTIME_ONLY: &[&str] = &[
     // The title's clzero loops run as stores of ours (`larp_loader::zeroloops`):
     // CPU code only, never a pipeline's description or shader code.
     "LARP_ZERO_LOOPS",
+    // Documented as having no effect: the legacy multiply's lowering in
+    // `larp_shader` does not read them, and the translation cache leaves them
+    // out. A launch script that still sets them keeps the warm manifest.
+    // Neither is in `larp_shader::SWITCHES`; one that reads them again must go
+    // there and leave this list.
+    "LARP_IEEE_MUL",
+    "LARP_IEEE_MUL_KEEP",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -1872,12 +1884,18 @@ mod tests {
             p.identity()
         };
         let base = with(None);
-        for name in ["LARP_REA_SCHED", "LARP_ASYNC_COMPUTE", "LARP_ONE_QUEUE"] {
+        for name in [
+            "LARP_REA_SCHED",
+            "LARP_ASYNC_COMPUTE",
+            "LARP_ONE_QUEUE",
+            "LARP_NATIVE_COMPUTE_QUEUE",
+        ] {
             for value in ["1", "0"] {
                 assert_eq!(with(Some((name, value))), base, "{name}={value} changed the identity");
             }
         }
         assert_ne!(with(Some(("LARP_ONE_QUEUE_2", "1"))), base);
+        assert_ne!(with(Some(("LARP_NATIVE_COMPUTE_QUEUE_2", "1"))), base);
         assert_ne!(with(Some(("LARP_ASYNC_COMPUTE_2", "1"))), base);
         assert_ne!(with(Some(("LARP_REA_SCHED_2", "1"))), base);
     }
@@ -1934,6 +1952,8 @@ mod tests {
         }
         // Whole names only: a longer name that starts with one still counts.
         assert!(affects_blobs(OsStr::new("LARP_INPUT_SCRIPT_2")));
+        // Streamline's interface texture is larp's own: an A/B keeps the manifest.
+        assert!(!affects_blobs(OsStr::new("LARP_SL_UI")));
         assert!(affects_blobs(OsStr::new("LARP_CAPTURE_WORLD")));
     }
 
@@ -2038,6 +2058,39 @@ mod tests {
                 .expect("scheduler/denormal switch invalidated the manifest");
             assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
         }
+    }
+
+    /// `LARP_IEEE_MUL` and `LARP_IEEE_MUL_KEEP` have no effect
+    /// (`docs/environment-variables.md`): a run that still sets either, in
+    /// any spelling or value, reads the manifest made without them. Only
+    /// those names are left out: a longer one still changes the identity.
+    #[test]
+    fn retired_float_switches_preserve_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
+        for (key, value) in [
+            ("LARP_IEEE_MUL", "1"),
+            ("LARP_IEEE_MUL", "0x0,0123456789abcdef"),
+            ("Larp_Ieee_Mul", "on"),
+            ("LARP_IEEE_MUL_KEEP", "fedcba9876543210"),
+        ] {
+            let mut set = base.clone();
+            set.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            let entries = decode(&bytes, &set.identity())
+                .unwrap_or_else(|| panic!("{key}={value:?} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
+        }
+        // Listed as runtime-only, a translator switch would keep stale names.
+        for retired in ["LARP_IEEE_MUL", "LARP_IEEE_MUL_KEEP"] {
+            assert!(
+                !larp_shader::SWITCHES.contains(&retired),
+                "{retired} is a translator switch again"
+            );
+        }
+        let mut longer = base.clone();
+        let decoy = [(OsString::from("LARP_IEEE_MUL_2"), OsString::from("1"))];
+        longer.env.extend(blob_env(decoy.into_iter()));
+        assert!(decode(&bytes, &longer.identity()).is_none(), "a longer name changes the identity");
     }
 
     fn name(n: u8) -> [u8; 16] {

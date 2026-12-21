@@ -583,7 +583,7 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
 /// command stream. The callback reports whether it replaced the compute
 /// bindings, so the state lock is only needed after the host calls.
 pub(crate) fn with_recording(this: This, f: impl FnOnce(&crate::host::HostList) -> bool) -> Option<()> {
-    let this = if this.is_null() { this } else { thin::for_external(this) };
+    let this = if this.is_null() { this } else { thin::for_rt(this) };
     if this.is_null() {
         return None;
     }
@@ -794,7 +794,7 @@ fn maybe_cut(this: This, units: u32) {
         list.cut_units = units;
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(current.compute_list) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!("command lists: no host list for cutting a long list (said once)");
@@ -842,24 +842,29 @@ fn spare_state() -> crate::draw::State {
     SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
 }
 
+fn native_kind(compute: bool) -> usize {
+    if compute { crate::allocators::COMPUTE } else { crate::allocators::DIRECT }
+}
+
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
-fn idle_list() -> Option<crate::host::HostList> {
+fn idle_list(compute: bool) -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Idle(list, bytes) = idle.0.pop()?;
+    let index = idle.0.iter().rposition(|Idle(list, _)| list.compute_list == compute)?;
+    let Idle(list, bytes) = idle.0.swap_remove(index);
     idle.1 -= bytes;
     Some(list)
 }
 
 /// A host list open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
-fn fresh_list() -> Option<crate::host::HostList> {
-    match idle_list() {
+fn fresh_list(compute: bool) -> Option<crate::host::HostList> {
+    match idle_list(compute) {
         Some(list) => {
             list.open();
             Some(list)
         }
         None => crate::host::host().and_then(|h| {
-            let mut list = h.new_list().ok()?;
+            let mut list = h.counted_list(true, native_kind(compute)).ok()?;
             list.mark_title();
             Some(list)
         }),
@@ -870,10 +875,14 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| {
+fn spare_list(compute: bool) -> Option<crate::host::HostList> {
+    idle_list(compute).or_else(|| {
         crate::host::host().and_then(|h| {
-            let mut list = h.new_closed_list().ok()?;
+            let mut list = if compute {
+                h.counted_list(false, crate::allocators::COMPUTE)
+            } else {
+                h.new_closed_list()
+            }.ok()?;
             list.mark_title();
             Some(list)
         })
@@ -1014,7 +1023,7 @@ fn cut_with(
     this: This,
     wait: ValueWait,
     forward_pix: bool,
-    make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
+    make_fresh: impl FnOnce(bool) -> Option<crate::host::HostList>,
 ) {
     waited_at(&wait);
     if this.is_null() {
@@ -1031,7 +1040,7 @@ fn cut_with(
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = make_fresh() else {
+    let Some(fresh) = make_fresh(current.compute_list) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1125,7 +1134,7 @@ fn end_at_write_with(
     what: Written,
     bytes: usize,
     forward_pix: bool,
-    make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
+    make_fresh: impl FnOnce(bool) -> Option<crate::host::HostList>,
 ) {
     use crate::queues::{WRITE_ENDED, WRITE_JOINED, WRITE_NO_LIST, write};
     // SAFETY: the title passes one of our lists; a list is recorded by one
@@ -1145,7 +1154,7 @@ fn end_at_write_with(
         return;
     }
     defer_write_on(current, address, what, bytes);
-    let Some(fresh) = make_fresh() else {
+    let Some(fresh) = make_fresh(current.compute_list) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -1206,7 +1215,10 @@ pub(crate) fn cut_list(this: This) -> bool {
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
 // Linear lookup wins for small wait-cut batches; index only large ones.
-const SEEN_INDEX_THRESHOLD: usize = 128;
+// The indexed lookup pays for a hash table allocation and hashing each probe.
+// The synthetic submission benchmark shows linear lookup is faster through
+// 128 lists, while indexed lookup wins from 192 lists onward.
+const SEEN_INDEX_THRESHOLD: usize = 192;
 
 fn seen_index<T>(
     seen: &[(This, T)],
@@ -1256,7 +1268,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        // SAFETY: the submission owns this closed list until detachment.
+        let compute = unsafe { (*this.cast::<List>()).host.as_ref().is_some_and(|h| h.compute_list) };
+        let Some(fresh) = spare_list(compute) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -1342,7 +1356,9 @@ fn taking(list: &List, host: &crate::host::HostList) {
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     take_in_order(lists, |this, taken| {
-        let Some(fresh) = spare_list() else {
+        // SAFETY: the submission owns this closed list until detachment.
+        let compute = unsafe { (*this.cast::<List>()).host.as_ref().is_some_and(|h| h.compute_list) };
+        let Some(fresh) = spare_list(compute) else {
             return;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -1604,7 +1620,7 @@ fn new_list(
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command lists: made");
-    if thin::on() {
+    if thin::on() || thin::native_compute(kind) {
         let mut list = boxed(kind, pipeline, Made::Front);
         list.thin.begin(kind, pipeline);
         return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
@@ -1621,12 +1637,49 @@ enum Made {
     Front,
     /// Ours, that a written-down recording is made on ([`thin`]): a host
     /// list closed, opened by the recording's first call (a reset).
-    Back,
+    Back(bool),
 }
 
 /// A list of ours for [`thin`] to make recordings on.
-fn back_list_boxed(kind: u32) -> Box<List> {
-    boxed(kind, std::ptr::null(), Made::Back)
+fn back_list_boxed(kind: u32, compute: bool) -> Box<List> {
+    boxed(kind, std::ptr::null(), Made::Back(compute))
+}
+
+/// Whether `this` (or any cut part) hit a compute-unsupported own-texture
+/// transition during translation and must replay on DIRECT.
+pub(super) fn compute_fallback(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: `thin` calls this only on a back list owned by this thread.
+    let list = unsafe { &*this.cast::<List>() };
+    list.host.as_ref().is_some_and(|h| h.compute_fallback())
+        || list.earlier.iter().any(|p| p.host.compute_fallback())
+}
+
+/// Cleans up an unsubmitted back list discarded by a compute->DIRECT fallback
+/// so it stays closed and releases dynamic views, cut parts, and allocators
+/// before returning to the back-list pool.
+pub(super) fn discard_back(this: This, closed: bool) {
+    crate::dlssfg::discard_recording(this);
+    if !closed {
+        close(this);
+    }
+    // SAFETY: `thin` owns this unsubmitted back list exclusively on this thread.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.earlier.clear();
+    list.gate.clear();
+    list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
+    list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
+    list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
+    list.open_events.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+    list.cut_units = 0;
+    list.state.get_mut().clear_for_recycle();
+    if let Some(host) = &list.host {
+        let mut evicted = crate::host::RecycledBindBuffers::default();
+        host.release_collecting(&mut evicted);
+        drop(evicted);
+    }
 }
 
 fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
@@ -1660,7 +1713,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
             }),
             Made::Front => None,
             // (Opened by its stream's reset, which tells it its kind.)
-            Made::Back => spare_list(),
+            Made::Back(compute) => spare_list(compute),
         },
         state: {
             let mut state = crate::draw::State::default();
@@ -1960,6 +2013,21 @@ pub(crate) struct Barrier {
     first: This,
     second: u64,
     last: u64,
+}
+
+impl Barrier {
+    // The thin stream retains each object and stores the original C records.
+    fn decode(words: &[u64]) -> Option<&[Self]> {
+        const _: () = assert!(size_of::<Barrier>() == 32 && align_of::<Barrier>() == align_of::<u64>());
+        let (&count, payload) = words.split_first()?;
+        let n = u32::try_from(count).ok()? as usize;
+        if payload.len() != n.checked_mul(4)? {
+            return None;
+        }
+        // SAFETY: equal alignment, exact length, only integers and raw pointers.
+        // The returned slice borrows the stream, including for an empty flush.
+        Some(unsafe { std::slice::from_raw_parts(payload.as_ptr().cast(), n) })
+    }
 }
 
 enum LegacyBarrierHost<T, H> {
@@ -3210,9 +3278,8 @@ fn transient_copy_buffer(
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON,
     };
-    crate::heaps::buffer(
+    crate::heaps::card_buffer_if_available(
         &host.device,
-        crate::heaps::Kind::Card,
         crate::hostmem::Pool::Bind,
         size,
         D3D12_RESOURCE_STATE_COMMON,
@@ -4278,14 +4345,24 @@ fn indirect_record_bytes(args: &[[u32; 4]], stride: u32, max: u32) -> Option<u64
     let [[kind, ..]] = args else {
         return None;
     };
-    let minimum = match *kind {
-        0 => 16,             // draw
-        1 => 20,             // indexed draw
-        2 | 10 | 105 => 12,  // dispatch, mesh, single-pass dispatch
-        _ => return None,
-    };
-    (max != 0 && stride >= minimum && stride.is_multiple_of(4))
-        .then(|| u64::from(stride) * u64::from(max))
+    let minimum = crate::indirect::min_stride(host_argument(*kind))?;
+    if max == 0 || stride < minimum || !stride.is_multiple_of(4) {
+        return None;
+    }
+    u64::from(stride).checked_mul(u64::from(max))
+}
+
+/// Normalize console single-pass dispatch to the D3D12 dispatch argument.
+pub(crate) fn host_argument(kind: u32) -> u32 {
+    if kind == 105 { 2 } else { kind }
+}
+
+fn indirect_address(buffer: This, offset: u64, bytes: u64) -> Option<u64> {
+    if !crate::resource::is_resource(buffer) {
+        return None;
+    }
+    let (p, width) = crate::resource::buffer_bytes(buffer)?;
+    indirect_buffer_address(p as u64, width, offset, bytes)
 }
 
 /// Validates an indirect arguments or count buffer offset and byte extent
@@ -4325,20 +4402,16 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = indirect_record_bytes(args, stride, max).and_then(|bytes| {
-        crate::resource::buffer_bytes(arguments)
-            .and_then(|(p, width)| indirect_buffer_address(p as u64, width, offset, bytes))
-    });
-    let counter = crate::resource::buffer_bytes(count)
-        .and_then(|(p, width)| indirect_buffer_address(p as u64, width, count_offset, 4));
+    let address = indirect_record_bytes(args, stride, max)
+        .and_then(|bytes| indirect_address(arguments, offset, bytes));
+    let counter = indirect_address(count, count_offset, 4);
     let mut outcome = crate::draw::Prepare::Dropped;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
         const DISPATCH: u32 = 2;
-        const DISPATCH_SINGLE: u32 = 105;
         const MESH: u32 = 10;
-        let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        let kind = host_argument(*kind);
         maybe_cut(this, if kind == MESH { list_cut_mesh() } else { 4 });
         with_work(this, |list, s| {
             outcome = s.execute_indirect(list, (kind, stride, max), address, counter);
@@ -4911,6 +4984,8 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
+#[cfg(feature = "diagnostics")]
+pub(crate) use thin::report_routes;
 
 /// Whether list calls are written down and translated by threads of ours
 /// (`LARP_DEFER_LISTS=1`).
@@ -4952,7 +5027,7 @@ pub(crate) fn table_writing(i: u32) {
 /// written down, the list of ours they are translated into; for what is
 /// keyed by the list until its submission, `crate::dlssfg`).
 pub(crate) fn submitted_as(this: This) -> This {
-    if thin::on() { thin::submitted_as(this) } else { this }
+    thin::submitted_as(this)
 }
 
 #[cfg(test)]
@@ -5149,7 +5224,7 @@ mod pix_table_tests {
             reference: 0,
             mask: None,
         };
-        cut_with(this, zero_wait, true, || Some(part1));
+        cut_with(this, zero_wait, true, |_| Some(part1));
 
         // Part 0 closed with 2 balanced EndEvents; Part 1 immediately replayed
         // both open BeginEvent scopes in stack order.
@@ -5179,7 +5254,7 @@ mod pix_table_tests {
         apply_pix_marker_if(this, DecodedMarker::end_event(), true);
         apply_pix_marker_if(this, marker(EventKind::BeginEvent, "Lighting"), true);
         let (part2, log2) = mock_host_list();
-        end_at_write_with(this, scratch_addr, Written::Value(2), 4, true, || {
+        end_at_write_with(this, scratch_addr, Written::Value(2), 4, true, |_| {
             Some(part2)
         });
 

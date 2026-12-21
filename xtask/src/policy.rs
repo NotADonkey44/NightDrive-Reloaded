@@ -209,6 +209,8 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         || path == "vendor/larp/linux/launch.ini"
         // Upstream's CI test sources are Node scripts; binary checks still apply below.
         || (path.starts_with("vendor/larp/.github/tests/") && ext.as_deref() == Some("cjs"))
+        // Upstream's code-graph tooling ignore list; plain text, no title material.
+        || path == "vendor/larp/.graphifyignore"
         // Upstream's HLE keymap tables: its own input-mapping data (context to
         // action), compiled into the runtime and no title material.
         || (path.starts_with("vendor/larp/crates/larp-hle/src/") && ext.as_deref() == Some("tsv"))
@@ -388,6 +390,13 @@ mod tests {
         assert!(check("vendor/larp/linux/launch.ini", b"[larp]\nnetwork = 1\n").is_empty());
         assert!(!check("vendor/larp/linux/other.ini", b"[larp]\nnetwork = 1\n").is_empty());
         assert!(!check("vendor/larp/linux/launch.ini", b"MZ\x90\0").is_empty());
+    }
+
+    #[test]
+    fn upstream_graphify_ignore_is_scoped_to_its_path_and_refuses_binaries() {
+        assert!(check("vendor/larp/.graphifyignore", b"target/\n.worktrees/\n").is_empty());
+        assert!(!check("vendor/larp/.graphifyignore", b"MZ\x90\0").is_empty());
+        assert!(!check("other/.graphifyignore", b"target/\n").is_empty());
     }
 
     #[test]

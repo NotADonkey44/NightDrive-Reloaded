@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 /// captured directly by `translation_settings()` / `Parts`).
 const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("affinity", "runtime CPU placement of background pipeline workers"),
+    ("allocators", "D3D12 command allocator pool and list-type classification, not PSO descriptions"),
     ("askwhy", "stall diagnostics and GPU hang wait reporting"),
     ("async_residency", "runtime texture residency and submission ordering, without changes to pipeline or shader descriptions"),
     ("barriers", "runtime resource state transition emission on command lists"),
@@ -51,6 +52,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("poolheap", "pooled heap sub-allocator"),
     ("query", "timestamp/occlusion query heap management"),
     ("queue", "command queue submission wrapper"),
+    ("queues", "runtime graphics/compute host queue routing and cross-queue fence ordering"),
     ("regions", "memory region alias tracking"),
     ("residency", "MakeResident / Evict paging manager"),
     ("rr", "ray reconstruction's G-buffer bind capture and guide conversion at the upscaler dispatch, not shader/PSO naming"),

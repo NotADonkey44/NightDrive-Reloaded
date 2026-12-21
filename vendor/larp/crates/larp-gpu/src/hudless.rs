@@ -57,7 +57,10 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
+    // Under Streamline's frame generation too, which larp's own
+    // (`generated_each`) is off for.
+    !OFF.load(Ordering::Relaxed)
+        && (crate::dlssfg::generated_each() != 0 || (crate::slfg::live() && crate::dlssfg::asked_count() != 0))
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -353,6 +356,28 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         );
     }
     first
+}
+
+/// Releases the four HUD-less capture textures once frame generation is off and
+/// no pending or submitted copies still reference them.
+pub(crate) fn reclaim_idle_textures() {
+    if wanted() {
+        return;
+    }
+    let Ok(mut slot) = HUD_TEXTURES.try_lock() else { return };
+    if slot.is_none() {
+        return;
+    }
+    let Ok(pending) = HUD_PENDING.try_lock() else { return };
+    let Ok(submitted) = HUD_SUBMITTED.try_lock() else { return };
+    if !pending.is_empty() || !submitted.is_empty() {
+        return;
+    }
+    let old = slot.take();
+    drop((submitted, pending, slot));
+    if let Some(old) = old {
+        crate::host::retire_references(old.textures.into());
+    }
 }
 
 #[cfg(test)]
