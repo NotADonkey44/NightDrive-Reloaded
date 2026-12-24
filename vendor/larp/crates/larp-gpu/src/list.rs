@@ -549,6 +549,13 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
 
 /// The host list behind a title list, if there is a host GPU.
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let host = host_for_state(this)?;
+    crate::barriers::flush_work(host);
+    Some(host)
+}
+
+// Only copy continuations may leave the preceding copy run open.
+fn host_for_state<'a>(this: This) -> Option<&'a crate::host::HostList> {
     let host = host_for_barriers(thin::for_external(this))?;
     // Even a hook can record commands. Forget adjacency before handing
     // out the list, without inferring which stages the caller will run.
@@ -683,7 +690,6 @@ const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 
 /// Keep enough cleared draw states for the observed ~100-list gameplay load,
 /// without inheriting the much larger host-list retention ceiling.
-const SPARE_STATES_MOST: usize = 128;
 
 /// Whether host command lists and their command memory are never released
 /// (`LARP_COMMAND_MEMORY`, default `keep` on an Intel card under Windows,
@@ -801,6 +807,7 @@ fn maybe_cut(this: This, units: u32) {
         });
         return;
     };
+    crate::barriers::flush_work(current);
     let open = crate::query::hand_over(current);
     close_part(current, &list.state);
     let total = LONG_CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -823,23 +830,135 @@ fn maybe_cut(this: This, units: u32) {
     }
 }
 
+/// Maximum estimated payload retained by one recycled draw state.
+const SPARE_STATE_PAYLOAD_BYTES_MOST: usize = 256 << 20;
+/// Maximum estimated payload retained by all recycled draw states.
+const SPARE_STATES_PAYLOAD_BYTES_MOST: usize = 1 << 30;
+
 /// Draw states of lists that have run, cleared (`State::clear`), for the
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
-/// recording. At most [`SPARE_STATES_MOST`] of them.
-static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
-
-fn keep_spare_state(spare: &mut Vec<crate::draw::State>, state: crate::draw::State) -> bool {
-    if spare.len() >= SPARE_STATES_MOST {
-        return false;
-    }
-    spare.push(state);
-    true
+/// recording. At most [`IDLE_MOST`]'s count of them.
+/// Pool of cleared draw states retained for reuse within the byte and count budgets.
+#[derive(Default)]
+struct SpareStates {
+    states: Vec<(crate::draw::State, usize)>,
+    payload_bytes: usize,
 }
+
+impl SpareStates {
+    fn keep(&mut self, state: crate::draw::State, bytes: usize) -> Result<(), crate::draw::State> {
+        if self.states.len() >= IDLE_MOST.0
+            || bytes > SPARE_STATE_PAYLOAD_BYTES_MOST
+            || self.payload_bytes.saturating_add(bytes) > SPARE_STATES_PAYLOAD_BYTES_MOST
+        {
+            return Err(state);
+        }
+        self.payload_bytes = self.payload_bytes.saturating_add(bytes);
+        self.states.push((state, bytes));
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<crate::draw::State> {
+        let (state, bytes) = self.states.pop()?;
+        self.payload_bytes = self.payload_bytes.saturating_sub(bytes);
+        Some(state)
+    }
+}
+
+static SPARE_STATES: std::sync::Mutex<SpareStates> = std::sync::Mutex::new(SpareStates {
+    states: Vec::new(),
+    payload_bytes: 0,
+});
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
 fn spare_state() -> crate::draw::State {
-    SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
+    pop_spare_or_default(&SPARE_STATES, SpareStates::pop)
+}
+
+fn pop_spare_or_default<P, T: Default>(pool: &std::sync::Mutex<P>, pop: impl FnOnce(&mut P) -> Option<T>) -> T {
+    // Drop the pool lock before initializing a state on a cache miss.
+    let spare = pop(&mut *pool.lock().unwrap_or_else(|e| e.into_inner()));
+    spare.unwrap_or_default()
+}
+
+#[test]
+fn spare_state_default_runs_without_the_pool_lock() {
+    struct Probe(u8);
+    static POOL: std::sync::Mutex<Vec<Probe>> = std::sync::Mutex::new(Vec::new());
+
+    impl Default for Probe {
+        fn default() -> Self {
+            assert!(POOL.try_lock().is_ok(), "a miss must release its pool lock first");
+            Self(0)
+        }
+    }
+
+    POOL.lock().unwrap().push(Probe(1));
+    assert_eq!(pop_spare_or_default(&POOL, Vec::pop).0, 1, "reuse the spare if present");
+    assert_eq!(pop_spare_or_default(&POOL, Vec::pop).0, 0, "initialize only when empty");
+}
+
+/// Keep a batch. Estimate and drop states outside
+/// the mutex because dropping a state may release host resources.
+///
+/// A short look at the pool first bounds the work: states beyond the free
+/// slot count are dropped without being sized, and the sizes go into a
+/// `usize` vector, so no state is moved until it is kept or dropped.
+fn keep_spare_states(states: Vec<crate::draw::State>) {
+    let _rejected = keep_spare_states_in(&SPARE_STATES, states, crate::draw::State::estimated_payload_bytes);
+    #[cfg(feature = "diagnostics")]
+    if _rejected != 0 {
+        crate::copystat::add(
+            crate::copystat::C::SpareStatesOver,
+            u64::try_from(_rejected).unwrap_or(u64::MAX),
+        );
+    }
+}
+
+fn keep_spare_states_in(
+    pool: &std::sync::Mutex<SpareStates>,
+    mut states: Vec<crate::draw::State>,
+    estimate: impl FnMut(&crate::draw::State) -> usize,
+) -> usize {
+    if states.is_empty() {
+        return 0;
+    }
+    let room = {
+        let spare = pool.lock().unwrap_or_else(|e| e.into_inner());
+        IDLE_MOST.0.saturating_sub(spare.states.len())
+    };
+    let over = states.len().saturating_sub(room);
+    // Drop the tail in place after releasing the pool, without moving it into
+    // another vector (even when the pool has no room).
+    states.truncate(room);
+    if states.is_empty() {
+        return over;
+    }
+    let sizes: Vec<usize> = states.iter().map(estimate).collect();
+    let mut rejected = Vec::new();
+    let mut to_keep = states.into_iter().zip(sizes);
+    {
+        let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
+        for (state, bytes) in &mut to_keep {
+            if let Err(state) = spare.keep(state, bytes) {
+                rejected.push(state);
+            }
+        }
+    }
+    over + rejected.len()
+}
+
+/// The single-state path avoids allocating a temporary batch vector.
+fn keep_spare_state(state: crate::draw::State) {
+    let bytes = state.estimated_payload_bytes();
+    let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(state) = spare.keep(state, bytes) {
+        drop(spare);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::SpareStatesOver, 1);
+        drop(state);
+    }
 }
 
 fn native_kind(compute: bool) -> usize {
@@ -909,6 +1028,8 @@ pub(crate) fn recycle_into(
     evicted: &mut crate::host::RecycledBindBuffers,
 ) {
     let keep_all = keep_command_memory();
+    // The spare-state byte budget remains active even in keep mode: this pool
+    // retains cleared scratch capacity, not command memory.
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
@@ -936,14 +1057,7 @@ pub(crate) fn recycle_into(
             to_idle.push((host, bytes));
             projected += 1;
         }
-        if !states.is_empty() {
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            for state in states {
-                if !keep_spare_state(&mut spare, state) {
-                    break;
-                }
-            }
-        }
+        keep_spare_states(states);
         if !to_idle.is_empty() {
             let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
             for (host, bytes) in to_idle {
@@ -964,8 +1078,7 @@ pub(crate) fn recycle_into(
         if let Some(mut state) = _state {
             state.flush_scratch(&host);
             state.clear_for_recycle();
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = keep_spare_state(&mut spare, state);
+            keep_spare_state(state);
         }
         drop(_uploads);
         if !keep_all && !ran.contains(&i) {
@@ -1049,6 +1162,7 @@ fn cut_with(
         return;
     };
     // The title's queries open here go on in the next part.
+    crate::barriers::flush_work(current);
     let open = crate::query::hand_over(current);
     close_part(current, &list.state);
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1166,6 +1280,7 @@ fn end_at_write_with(
         return;
     };
     // The title's queries open here go on in the next part.
+    crate::barriers::flush_work(current);
     let open = crate::query::hand_over(current);
     current.end_at_write();
     close_part(current, &list.state);
@@ -2083,8 +2198,12 @@ fn resolve_legacy_barrier<T, H>(
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far), or is a transition of a texture:
 /// recorded here as the texture barrier it stands for
-/// (`crate::barriers::title_transition`).
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+/// (`crate::barriers::title_transitions`).
+fn host_barrier(
+    list: &crate::host::HostList,
+    b: &Barrier,
+    transitions: &mut Vec<crate::barriers::Transition>,
+) -> Option<Barrier> {
     use windows::core::Interface;
     if b.kind == 0 {
         // A split barrier's first half: its second half transitions.
@@ -2092,9 +2211,14 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
         if b.flags & BEGIN_ONLY != 0 {
             return None;
         }
-        if crate::resource::host_backing(b.first).is_some() {
+        if crate::resource::host_side(b.first).is_some() {
             let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-            crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
+            transitions.push(crate::barriers::Transition {
+                resource: b.first as usize,
+                subresource,
+                before,
+                after: b.last as u32,
+            });
         }
         return None;
     }
@@ -2109,9 +2233,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             std::sync::Arc<crate::resource::HostTexture>,
         >,
     > {
-        let made = crate::resource::host_backing(r)?;
-        let twin = made.twin();
-        let (copy, twin) = (made.copy, twin);
+        let (copy, twin) = crate::resource::host_side(r)?;
         if prefer_twin
             && let Some(twin) = twin
         {
@@ -2149,6 +2271,15 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Most legacy batches fit inline. Spill unusually large batches without
+/// reordering the barriers or retaining scratch after the native call.
+fn legacy_barrier_records(
+    barriers: &[Barrier],
+    translate: impl FnMut(&Barrier) -> Option<Barrier>,
+) -> smallvec::SmallVec<[Barrier; 8]> {
+    barriers.iter().filter_map(translate).collect()
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
@@ -2160,10 +2291,18 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         crate::barriers::flush(list);
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+
+        thread_local! {
+            static TRANSITIONS: std::cell::RefCell<Vec<crate::barriers::Transition>> =
+                Default::default();
+        }
+        let mut host = TRANSITIONS.with_borrow_mut(|transitions| {
+            transitions.clear();
+            let host = legacy_barrier_records(barriers, |b| host_barrier(list, b, transitions));
+            crate::barriers::title_transitions(list, transitions);
+            host
+        });
+
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
@@ -2218,6 +2357,34 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
     }
     // SAFETY: inside the buffer, checked above.
     Some(unsafe { data.add(offset as usize) })
+}
+
+// Only independent allocations can use resource identity as a storage
+// key. Different GPU addresses alone do not rule out a shared heap page.
+fn buffer_side(copy: &crate::shadow::Shadow, address: u64, len: u64) -> Option<crate::barriers::CopySide> {
+    use windows::core::Interface;
+    let base = copy.span().0;
+    if copy.pieces_buffer() || crate::regions::pool_range_of(base as usize).is_some()
+        || (copy.owned() && !copy.in_slab() && !copy.exclusive_readback() && crate::poolheap::pooled(&copy.buffer))
+    {
+        return None;
+    }
+    let gpu = copy.gpu(base).checked_add(copy.offset_in(address)?)?;
+    crate::barriers::CopySide::buffer(copy.buffer.as_raw() as usize, address, gpu, len)
+}
+
+fn texture_side(copy: &crate::resource::HostTexture) -> Option<crate::barriers::CopySide> {
+    use windows::core::Interface;
+    // Layer-owned textures can transition in uses(). Pool placements can alias.
+    (copy.rest().is_none() && !copy.pooled())
+        .then(|| crate::barriers::CopySide::whole(copy.texture.as_raw() as usize))
+}
+
+// A previously submitted layout can be superseded before this list runs.
+// Only a statement in this recording proves the layout for both waits.
+fn copy_layout<'a>(list: &crate::host::HostList, copy: &'a std::sync::Arc<crate::resource::HostTexture>,
+    sub: u32) -> Option<(&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32, u32)> {
+    Some((&copy.texture, sub, list.own_layout_of(copy, sub)?))
 }
 
 /// A GPU copy of the title's, `len` bytes from title address `src` to
@@ -2285,7 +2452,18 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    let sides = if list.pending_barriers.batch_copies() && !std::sync::Arc::ptr_eq(&from, &to) {
+        buffer_side(&from, src, len).zip(buffer_side(&to, dst, len))
+            .map(|(a, b)| crate::barriers::owned_pair([a, b], &from, &to))
+    } else {
+        None
+    };
+    let batched = if sides.is_some() {
+        crate::barriers::before_copy(list, sides)
+    } else {
+        crate::barriers::copy_buffers(list, crate::barriers::Wait::CopyBefore, &from, &to);
+        false
+    };
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
     unsafe {
@@ -2302,14 +2480,16 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
+            crate::barriers::copy_buffers(list, crate::barriers::Wait::CopyBetween, &from, &to);
             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
         } else {
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    if !batched {
+        crate::barriers::copy_buffers(list, crate::barriers::Wait::CopyAfter, &from, &to);
+    }
     true
 }
 
@@ -2325,15 +2505,16 @@ extern "system" fn copy_buffer_region(
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
     maybe_cut(this, 1);
-    if let Some(list) = host_list(this)
+    if let Some(list) = host_for_state(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
         list.leave_mesh();
-        crate::barriers::flush(list);
-        if !crate::rt::size_copied(list, to as usize, from as usize, len)
-            && !copy_owned(list, to as u64, from as u64, len)
-        {
+        crate::barriers::before_buffer_copy(list);
+        if crate::rt::size_copied(list, to as usize, from as usize, len) {
+            crate::barriers::flush_work(list);
+        } else if !copy_owned(list, to as u64, from as u64, len) {
+            crate::barriers::flush_work(list);
             list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
         }
     }
@@ -2357,15 +2538,16 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     use windows::core::Interface;
     maybe_cut(this, 1);
-    let Some(list) = host_list(this) else {
+    let Some(list) = host_for_state(this) else {
         return;
     };
     list.leave_mesh();
-    crate::barriers::flush(list);
+    crate::barriers::before_buffer_copy(list);
     if let (Some(to), Some(from)) = (
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
     ) {
+        crate::barriers::flush_work(list);
         if to.as_raw() == from.as_raw() || unlike(dst, src) {
             return;
         }
@@ -2387,6 +2569,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         crate::resource::buffer_bytes(src),
     ) && !copy_owned(list, to as u64, from as u64, a.min(b))
     {
+        crate::barriers::flush_work(list);
         list.defer_copy(to, from, a.min(b) as usize, crate::host::StepFrom::CopyResource);
     }
 }
@@ -2409,6 +2592,68 @@ pub(crate) struct CopyLocation {
 /// (`D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX`).
 fn copy_location_subresource(location: &CopyLocation) -> Option<u32> {
     (location.kind == 0).then_some(location.footprint.offset as u32)
+}
+
+/// Maximum byte size of a `PLACED_FOOTPRINT` texture upload eligible for
+/// record-time snapshotting (covers small 1D/2D color/hair LUTs without
+/// capturing large streaming textures).
+const EAGER_FOOTPRINT_MAX_BYTES: u64 = 64 << 10;
+
+/// Per-command-list byte ceiling for record-time footprint snapshots.
+const EAGER_FOOTPRINT_LIST_CAP: u64 = 512 << 10;
+
+fn is_depth_stencil_format(fmt: u32) -> bool {
+    matches!(fmt, 19..=22 | 39 | 40 | 44..=47 | 53 | 55)
+}
+
+/// Opt-in switch for record-time hair colour LUT snapshots (`LARP_HAIR_LUT_SNAPSHOT=1`).
+/// Off by default until a close-up before/after capture confirms the race and fix.
+fn hair_lut_snapshot_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_HAIR_LUT_SNAPSHOT"))
+}
+
+/// Decides between a record-time snapshot into `staging` and a deferred
+/// submission fill for a placed-footprint texture upload. Returns `true` when
+/// the snapshot succeeded (no `Fill` step recorded).
+#[allow(clippy::too_many_arguments)]
+fn record_footprint_fill(
+    eligible: bool,
+    staging: *mut u8,
+    data: *const u8,
+    len: usize,
+    try_reserve: impl FnOnce() -> bool,
+    snapshot: impl FnOnce(*mut u8, *const u8, usize) -> bool,
+    refund: impl FnOnce(),
+    defer_fill: impl FnOnce(*mut u8, *const u8, usize),
+) -> bool {
+    let snapshotted = if eligible && try_reserve() {
+        if snapshot(staging, data, len) {
+            true
+        } else {
+            refund();
+            false
+        }
+    } else {
+        false
+    };
+    if !snapshotted {
+        defer_fill(staging, data, len);
+    }
+    snapshotted
+}
+
+fn should_eager_fill_footprint(
+    footprint: &crate::resource::PlacedFootprint,
+    dst_fmt: u32,
+    bytes: u64,
+) -> bool {
+    bytes > 0
+        && bytes <= EAGER_FOOTPRINT_MAX_BYTES
+        && footprint.depth() == 1
+        && footprint.is_uncompressed()
+        && !is_depth_stencil_format(dst_fmt)
+        && !is_depth_stencil_format(footprint.format())
 }
 
 /// Whether copying from `src_subresource` (`source_box`) to `dst_subresource`
@@ -3033,13 +3278,13 @@ extern "system" fn copy_texture_region(
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
     // SAFETY: the title passes both locations (null is tolerated).
-    let (Some(list), Some(&dst), Some(&src)) = (host_list(this), unsafe { dst.as_ref() }, unsafe {
+    let (Some(list), Some(&dst), Some(&src)) = (host_for_state(this), unsafe { dst.as_ref() }, unsafe {
         src.as_ref()
     }) else {
         return;
     };
     list.leave_mesh();
-    crate::barriers::flush(list);
+    crate::barriers::before_buffer_copy(list);
     let Some((to, dst_fmt)) = crate::resource::host_resource_and_format(dst.resource) else {
         // Texture to buffer: a read back. The list copies the texels
         // into a host buffer of ours; once it has run they go to the
@@ -3073,11 +3318,16 @@ extern "system" fn copy_texture_region(
         }
         return;
     };
+    // Only aligned, GPU-owned footprints can extend the previous run.
+    if src.kind != FOOTPRINT {
+        crate::barriers::flush_work(list);
+    }
     if unlike(dst.resource, src.resource) {
         return;
     }
     let mut from = src;
     let _upload; // keeps the source alive while this call records it
+    let mut finish_upload = crate::barriers::CopyEnd::Deferred;
     #[cfg(feature = "diagnostics")]
     let mut read = None;
     if src.kind == FOOTPRINT {
@@ -3089,17 +3339,42 @@ extern "system" fn copy_texture_region(
         };
         // Memory the GPU owns: from its host copy, on the card.
         let (buffer, offset) = if crate::regions::owned(data as usize, bytes as usize) {
-            let Some(placed) = owned_footprint_source(list, host, data as u64, bytes) else {
+            let Some((placed, batched)) = owned_footprint_source(list, host, data as u64, bytes, &dst) else {
                 return;
             };
+            finish_upload = batched;
             placed
         } else {
+            crate::barriers::flush_work(list);
             let Some((buffer, staging)) = list.upload(host, bytes) else {
                 return;
             };
-            // The list owns this mapped D3D12 upload buffer. Wine can report
-            // its address as MEM_FREE, so use the host-upload path.
-            list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+            let src_addr = data as usize;
+            let len = bytes as usize;
+            // Opt-in via `LARP_HAIR_LUT_SNAPSHOT=1` (off by default).
+            // Small uploads to the two known hair colour tables can be overwritten by the title before submission
+            // runs `defer_fill`. Snapshot them directly into the already-mapped
+            // upload buffer at record time when no pending write hazards exist.
+            // Note: with `LARP_DEFER_LISTS` on, this runs at list-translation time rather than the title's call site.
+            let eligible = hair_lut_snapshot_enabled()
+                && should_eager_fill_footprint(&src.footprint, dst_fmt, bytes)
+                && crate::resource::hair_table(dst.resource)
+                && !crate::pieces::holds(data as u64, bytes)
+                && !crate::host::flights_write(src_addr, src_addr.saturating_add(len));
+            record_footprint_fill(
+                eligible,
+                staging,
+                data,
+                len,
+                || list.try_reserve_eager_footprint(src_addr, len, EAGER_FOOTPRINT_LIST_CAP),
+                crate::host::snapshot_hair_upload,
+                || list.refund_eager_footprint(len),
+                |dst_ptr, src_ptr, n| {
+                    // The list owns this mapped D3D12 upload buffer. Wine can report
+                    // its address as MEM_FREE, so use the host-upload path.
+                    list.defer_fill(dst_ptr, src_ptr, n, crate::host::StepFrom::FillFootprint);
+                },
+            );
             (buffer, 0)
         };
         from.resource = buffer.as_raw().cast_const().cast();
@@ -3219,6 +3494,7 @@ extern "system" fn copy_texture_region(
             host_box,
         )
     };
+    finish_upload.finish(list);
 }
 
 /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
@@ -3231,7 +3507,8 @@ fn owned_footprint_source(
     host: &crate::host::Host,
     data: u64,
     bytes: u64,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
+    destination: &CopyLocation,
+) -> Option<((windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64), crate::barriers::CopyEnd)> {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
     };
@@ -3243,10 +3520,15 @@ fn owned_footprint_source(
     #[cfg(feature = "diagnostics")]
     crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
-        return Some((shadow.buffer.clone(), at));
+        let dst = crate::resource::host_copy_made(destination.resource);
+        let sides = buffer_side(&shadow, data, bytes).zip(dst.as_deref().and_then(texture_side)).map(|(a, b)| [a, b]);
+        let layout = dst.as_ref().and_then(|copy| copy_layout(list, copy, copy_location_subresource(destination)?));
+        let batched = crate::barriers::mixed_copy(list, crate::barriers::CopySite::FootprintUpload,
+            sides, &shadow.buffer, Some(&shadow), layout);
+        return Some(((shadow.buffer.clone(), at), batched));
     }
+    crate::barriers::footprint_before(list);
     let Some(through) = transient_copy_buffer(host, bytes) else {
         crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
         return None;
@@ -3262,7 +3544,9 @@ fn owned_footprint_source(
         )]);
     }
     list.keep(&through);
-    Some((through, 0))
+    Some(((through, 0), if list.pending_barriers.batch_copies() {
+        crate::barriers::CopyEnd::Global(crate::barriers::CopySite::FootprintUpload)
+    } else { crate::barriers::CopyEnd::Deferred }))
 }
 
 /// A buffer on the card a copy goes through (`copy_owned`,
@@ -3337,11 +3621,18 @@ fn read_back(
         #[cfg(feature = "diagnostics")]
         crate::regions::on_card(data as usize, 0, bytes as usize);
         title.offset = copy.offset(data as u64);
-        Some((copy.buffer.clone(), title))
+        Some((copy, title))
     } else {
         None
     };
-    if let Some((buffer, placed)) = owned {
+    if let Some((copy, placed)) = owned {
+        let buffer = &copy.buffer;
+        let source = crate::resource::host_copy_made(src.resource);
+        let sides = source.as_deref().and_then(texture_side)
+            .zip(buffer_side(&copy, data as u64, bytes)).map(|(a, b)| [a, b]);
+        if sides.is_none() {
+            crate::barriers::flush_work(list);
+        }
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
@@ -3353,7 +3644,9 @@ fn read_back(
         to.resource = buffer.as_raw().cast_const().cast();
         to.footprint = placed;
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
-        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        let layout = source.as_ref().and_then(|t| copy_layout(list, t, copy_location_subresource(&src)?));
+        let finish = crate::barriers::mixed_copy(list, crate::barriers::CopySite::ReadBack,
+            sides, buffer, Some(&copy), layout);
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
         // footprint lies in the copy (checked above); the box is the
@@ -3362,9 +3655,10 @@ fn read_back(
             list.list
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
-        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        finish.finish(list);
         return Ok(());
     }
+    crate::barriers::flush_work(list);
     let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, size).ok_or("no read-back buffer")?;
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
@@ -3433,7 +3727,7 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
-    let (Some(list), Some(copy)) = (host_list(this), crate::resource::host_copy(resource)) else {
+    let (Some(list), Some(copy)) = (host_for_state(this), crate::resource::host_copy(resource)) else {
         return false;
     };
     let texture = &copy.texture;
@@ -3457,18 +3751,26 @@ pub(crate) fn copy_into_block(
         None
     };
     list.leave_mesh();
-    crate::barriers::flush(list);
+    crate::barriers::before_buffer_copy(list);
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
         crate::texture::used(resource);
     }
+    if bracket.is_some() || copy.rest().is_some() {
+        crate::barriers::flush_work(list);
+    }
     uses(list, resource, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
+    let mut finish = crate::barriers::CopyEnd::Deferred;
     if let Some([to_barrier, _]) = bracket {
         crate::barriers::record_textures(&list.list, &[to_barrier]);
     } else if copy.rest().is_none() {
-        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        use windows::core::Interface;
+        // Block::make allocates a dedicated committed readback buffer.
+        let sides = texture_side(&copy).map(|src| [src, crate::barriers::CopySide::whole(buffer.as_raw() as usize)]);
+        finish = crate::barriers::mixed_copy(list, crate::barriers::CopySite::IntoBlock,
+            sides, buffer, None, copy_layout(list, &copy, subresource));
     }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
@@ -3487,8 +3789,8 @@ pub(crate) fn copy_into_block(
     }
     if let Some([_, from_barrier]) = bracket {
         crate::barriers::record_textures(&list.list, &[from_barrier]);
-    } else if copy.rest().is_none() {
-        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    } else {
+        finish.finish(list);
     }
     list.keep(buffer);
     true
@@ -3773,13 +4075,14 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _zone = larp_tracy::zone_fine!("list: copy memory");
-    if let Some(list) = host_list(this)
+    if let Some(list) = host_for_state(this)
         && dst != 0
         && src != 0
     {
         list.leave_mesh();
-        crate::barriers::flush(list);
+        crate::barriers::before_buffer_copy(list);
         if !copy_owned(list, dst, src, len) {
+            crate::barriers::flush_work(list);
             let len = len as usize;
             list.defer(move || {
                 if crate::texture::committed(src as *const u8, len)
@@ -4993,6 +5296,11 @@ pub(crate) fn thin_on() -> bool {
     thin::on()
 }
 
+/// Feed the optional adaptive translation trial from the existing present meter.
+pub(crate) fn thin_frame(now: std::time::Instant) {
+    thin::frame(now);
+}
+
 /// The lists to run for a submission of the title's `lists`: with calls
 /// written down, the lists of ours they were translated into (waited for).
 pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
@@ -5463,51 +5771,24 @@ mod pix_table_tests {
 }
 
 #[cfg(test)]
-mod spare_state_tests {
-    use super::*;
-
-    #[test]
-    fn spare_state_pool_is_bounded() {
-        let mut spare = Vec::with_capacity(SPARE_STATES_MOST + 1);
-        for _ in 0..=SPARE_STATES_MOST {
-            let _ = keep_spare_state(&mut spare, crate::draw::State::default());
-        }
-        assert_eq!(spare.len(), SPARE_STATES_MOST);
-    }
-
-    #[test]
-    #[ignore = "synthetic A/B: inline State storage only; nested capacities are not included"]
-    fn benchmark_spare_state_pool_retention_ab() {
-        let mut baseline = Vec::with_capacity(IDLE_MOST.0);
-        for _ in 0..IDLE_MOST.0 {
-            baseline.push(crate::draw::State::default());
-        }
-
-        let mut bounded = Vec::with_capacity(SPARE_STATES_MOST);
-        for _ in 0..IDLE_MOST.0 {
-            let _ = keep_spare_state(&mut bounded, crate::draw::State::default());
-        }
-
-        let baseline_bytes = baseline.capacity() * std::mem::size_of::<crate::draw::State>();
-        let bounded_bytes = bounded.capacity() * std::mem::size_of::<crate::draw::State>();
-        println!(
-            "legacy pool: {} states / {} inline bytes; bounded pool: {} states / {} inline bytes",
-            baseline.len(),
-            baseline_bytes,
-            bounded.len(),
-            bounded_bytes
-        );
-        assert_eq!(baseline.len(), IDLE_MOST.0);
-        assert_eq!(bounded.len(), SPARE_STATES_MOST);
-        assert_eq!(bounded_bytes * 8, baseline_bytes);
-
-    }
-}
-
-#[cfg(test)]
 mod legacy_barrier_tests {
-    use super::{Barrier, LegacyBarrierHost, This, resolve_legacy_barrier};
+    use super::{Barrier, LegacyBarrierHost, This, UAV_BARRIER, legacy_barrier_records, resolve_legacy_barrier};
     use std::sync::Arc;
+
+    #[test]
+    fn legacy_barrier_storage_preserves_order_when_inline_and_when_spilled() {
+        let title: [Barrier; 18] = std::array::from_fn(|i| Barrier { second: i as u64, ..UAV_BARRIER });
+        for (input, spill) in [(&title[..0], false), (&title[..14], false), (&title[..16], true)] {
+            let mut out = legacy_barrier_records(input, |b| (b.second % 2 == 0).then_some(*b));
+            out.push(UAV_BARRIER);
+            assert_eq!(out.spilled(), spill);
+            assert_eq!(out.len(), input.len().div_ceil(2) + 1);
+            for (i, b) in out[..out.len() - 1].iter().enumerate() {
+                assert_eq!(b.second, (i * 2) as u64);
+            }
+            assert_eq!(out.last().expect("appended UAV").kind, UAV_BARRIER.kind);
+        }
+    }
 
     #[test]
     fn uav_barrier_on_depth_twin_retains_twin_and_rewrites_pointer() {
@@ -5849,6 +6130,165 @@ mod spec_guard_tests {
             0,
             Some([u32::MAX - 8, 0, 0, u32::MAX, 1, 1]),
         ));
+    }
+
+    #[test]
+    fn should_eager_fill_footprint_accepts_small_uncompressed_2d_luts_only() {
+        use super::should_eager_fill_footprint;
+
+        let lut_1d = crate::resource::PlacedFootprint::for_test(10, 256, 1, 1, 2048); // RGBA16F
+        assert!(should_eager_fill_footprint(&lut_1d, 10, lut_1d.bytes().unwrap()));
+
+        let lut_2d = crate::resource::PlacedFootprint::for_test(28, 256, 16, 1, 1024); // RGBA8
+        assert!(should_eager_fill_footprint(&lut_2d, 28, lut_2d.bytes().unwrap()));
+
+        // Exact 64 KiB boundary passes; 64 KiB + 1 and 0 are rejected.
+        let exact_cap = crate::resource::PlacedFootprint::for_test(2, 64, 64, 1, 1024); // RGBA32F
+        assert_eq!(exact_cap.bytes(), Some(64 << 10));
+        assert!(should_eager_fill_footprint(&exact_cap, 2, 64 << 10));
+        assert!(!should_eager_fill_footprint(&exact_cap, 2, (64 << 10) + 1));
+        assert!(!should_eager_fill_footprint(&exact_cap, 2, 0));
+
+        // Block-compressed (BC1=71, BC7=98) and packed 2x1 (68) are excluded.
+        let bc1 = crate::resource::PlacedFootprint::for_test(71, 64, 64, 1, 256);
+        assert!(!should_eager_fill_footprint(&bc1, 71, bc1.bytes().unwrap()));
+        let bc7 = crate::resource::PlacedFootprint::for_test(98, 32, 32, 1, 256);
+        assert!(!should_eager_fill_footprint(&bc7, 98, bc7.bytes().unwrap()));
+        let packed = crate::resource::PlacedFootprint::for_test(68, 64, 1, 1, 256);
+        assert!(!should_eager_fill_footprint(&packed, 68, packed.bytes().unwrap()));
+
+        // Depth/stencil destination or source format is excluded, while plain
+        // R32/R16 colour formats remain eligible.
+        assert!(!should_eager_fill_footprint(&lut_2d, 40, 1024));
+        let d32 = crate::resource::PlacedFootprint::for_test(40, 64, 1, 1, 256);
+        assert!(!should_eager_fill_footprint(&d32, 28, 256));
+        let r32f = crate::resource::PlacedFootprint::for_test(41, 64, 1, 1, 256);
+        assert!(should_eager_fill_footprint(&r32f, 41, 256));
+        let r16f = crate::resource::PlacedFootprint::for_test(54, 64, 1, 1, 256);
+        assert!(should_eager_fill_footprint(&r16f, 54, 256));
+        let r16u = crate::resource::PlacedFootprint::for_test(56, 64, 1, 1, 256);
+        assert!(should_eager_fill_footprint(&r16u, 56, 256));
+
+        // 3D volumes (depth > 1) are excluded.
+        let vol = crate::resource::PlacedFootprint::for_test(28, 16, 16, 4, 256);
+        assert!(!should_eager_fill_footprint(&vol, 28, vol.bytes().unwrap()));
+    }
+
+    #[test]
+    fn hair_lut_snapshot_is_opt_in_by_default() {
+        use std::ffi::OsStr;
+        assert!(!larp_core::switch::value_on("LARP_HAIR_LUT_SNAPSHOT", None));
+        assert!(!larp_core::switch::value_on("LARP_HAIR_LUT_SNAPSHOT", Some(OsStr::new("0"))));
+        assert!(!larp_core::switch::value_on("LARP_HAIR_LUT_SNAPSHOT", Some(OsStr::new("off"))));
+        assert!(larp_core::switch::value_on("LARP_HAIR_LUT_SNAPSHOT", Some(OsStr::new("1"))));
+        assert!(larp_core::switch::value_on("LARP_HAIR_LUT_SNAPSHOT", Some(OsStr::new("on"))));
+    }
+
+    #[test]
+    fn record_footprint_fill_snapshots_eligible_hair_lut_and_defers_on_hazards() {
+        use super::record_footprint_fill;
+        use crate::host::EagerFootprintStepsForTest;
+
+        // 1. Eligible live hair-table upload freezes bytes before source reuse and records no Fill step.
+        let mut source = [0x3Au8; 256];
+        let mut staging = [0u8; 256];
+        let steps = EagerFootprintStepsForTest::new();
+        let src_addr = source.as_ptr() as usize;
+        let used_snapshot = record_footprint_fill(
+            true,
+            staging.as_mut_ptr(),
+            source.as_ptr(),
+            source.len(),
+            || steps.try_reserve(src_addr, source.len(), 512),
+            crate::host::snapshot_hair_upload,
+            || steps.refund(source.len()),
+            |d, s, n| steps.defer_fill(d, s, n),
+        );
+        assert!(used_snapshot, "eligible hair LUT upload must take record-time snapshot");
+        assert_eq!(steps.fill_count(), 0, "snapshotted upload must not enqueue Step::Fill");
+        assert_eq!(steps.reserved_bytes(), 256);
+        source.fill(0xC5);
+        assert_eq!(staging, [0x3A; 256], "staging must retain frozen bytes after title reuse");
+
+        // 2. Overlapping earlier Copy forces deferred fill.
+        let steps_copy = EagerFootprintStepsForTest::new();
+        steps_copy.push_copy(src_addr + 64, 0x1000, 64);
+        assert!(!record_footprint_fill(
+            true,
+            staging.as_mut_ptr(),
+            source.as_ptr(),
+            source.len(),
+            || steps_copy.try_reserve(src_addr, source.len(), 512),
+            crate::host::snapshot_hair_upload,
+            || steps_copy.refund(source.len()),
+            |d, s, n| steps_copy.defer_fill(d, s, n),
+        ));
+        assert_eq!(steps_copy.fill_count(), 1);
+        assert_eq!(steps_copy.reserved_bytes(), 0);
+
+        // 3. Overlapping earlier GpuWrite forces deferred fill.
+        let steps_gpu = EagerFootprintStepsForTest::new();
+        steps_gpu.push_gpu_write(
+            crate::shadow::Shadow::gpu_write_test(src_addr as u64, source.len() as u64),
+            src_addr + 128,
+            32,
+        );
+        assert!(!record_footprint_fill(
+            true,
+            staging.as_mut_ptr(),
+            source.as_ptr(),
+            source.len(),
+            || steps_gpu.try_reserve(src_addr, source.len(), 512),
+            crate::host::snapshot_hair_upload,
+            || steps_gpu.refund(source.len()),
+            |d, s, n| steps_gpu.defer_fill(d, s, n),
+        ));
+        assert_eq!(steps_gpu.fill_count(), 1);
+        assert_eq!(steps_gpu.reserved_bytes(), 0);
+
+        // 4. Earlier Run step forces deferred fill.
+        let steps_run = EagerFootprintStepsForTest::new();
+        steps_run.push_run();
+        assert!(!record_footprint_fill(
+            true,
+            staging.as_mut_ptr(),
+            source.as_ptr(),
+            source.len(),
+            || steps_run.try_reserve(src_addr, source.len(), 512),
+            crate::host::snapshot_hair_upload,
+            || steps_run.refund(source.len()),
+            |d, s, n| steps_run.defer_fill(d, s, n),
+        ));
+        assert_eq!(steps_run.fill_count(), 1);
+
+        // 5. Budget exhausted forces deferred fill.
+        assert!(!record_footprint_fill(
+            true,
+            staging.as_mut_ptr(),
+            source.as_ptr(),
+            source.len(),
+            || steps.try_reserve(src_addr, source.len(), 384),
+            crate::host::snapshot_hair_upload,
+            || steps.refund(source.len()),
+            |d, s, n| steps.defer_fill(d, s, n),
+        ));
+        assert_eq!(steps.fill_count(), 1);
+        assert_eq!(steps.reserved_bytes(), 256);
+
+        // 6. Failed snapshot read refunds reserved budget and enqueues deferred fill.
+        let steps_fail = EagerFootprintStepsForTest::new();
+        assert!(!record_footprint_fill(
+            true,
+            staging.as_mut_ptr(),
+            std::ptr::null(),
+            source.len(),
+            || steps_fail.try_reserve(0, source.len(), 512),
+            crate::host::snapshot_hair_upload,
+            || steps_fail.refund(source.len()),
+            |d, s, n| steps_fail.defer_fill(d, s, n),
+        ));
+        assert_eq!(steps_fail.fill_count(), 1);
+        assert_eq!(steps_fail.reserved_bytes(), 0);
     }
 
     #[test]
@@ -7372,5 +7812,83 @@ mod spec_guard_tests {
                 expected.len(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod spare_states_tests {
+    use super::*;
+
+    #[test]
+    fn spare_state_pool_enforces_per_state_and_global_payload_budgets() {
+        let mut pool = SpareStates::default();
+        assert!(
+            pool.keep(
+                crate::draw::State::default(),
+                SPARE_STATE_PAYLOAD_BYTES_MOST + 1
+            )
+            .is_err()
+        );
+        assert_eq!(pool.payload_bytes, 0);
+
+        for _ in 0..4 {
+            assert!(
+                pool.keep(crate::draw::State::default(), SPARE_STATE_PAYLOAD_BYTES_MOST)
+                    .is_ok()
+            );
+        }
+        assert_eq!(pool.payload_bytes, SPARE_STATES_PAYLOAD_BYTES_MOST);
+        assert!(pool.keep(crate::draw::State::default(), 1).is_err());
+        assert_eq!(pool.payload_bytes, SPARE_STATES_PAYLOAD_BYTES_MOST);
+
+        assert!(pool.pop().is_some());
+        assert_eq!(
+            pool.payload_bytes,
+            SPARE_STATES_PAYLOAD_BYTES_MOST - SPARE_STATE_PAYLOAD_BYTES_MOST
+        );
+    }
+
+    #[test]
+    fn spare_state_batch_limits_sizing_and_rechecks_bytes() {
+        use std::cell::Cell;
+        use std::sync::Mutex;
+
+        for (slots, bytes, kept, rejected) in [
+            (0, 0, 0, 64),
+            (1, 0, 1, 63),
+            (1, SPARE_STATES_PAYLOAD_BYTES_MOST, 0, 64),
+        ] {
+            let mut initial = SpareStates::default();
+            let mut remaining = bytes;
+            for _ in 0..IDLE_MOST.0 - slots {
+                let charge = remaining.min(SPARE_STATE_PAYLOAD_BYTES_MOST);
+                assert!(initial.keep(crate::draw::State::default(), charge).is_ok());
+                remaining -= charge;
+            }
+            assert_eq!(remaining, 0, "test initializes the aggregate budget through keep");
+            let pool = Mutex::new(initial);
+            let estimates = Cell::new(0);
+            let states = (0..64).map(|_| crate::draw::State::default()).collect();
+            let dropped = keep_spare_states_in(&pool, states, |_| {
+                assert!(pool.try_lock().is_ok(), "estimate must run outside the pool lock");
+                estimates.set(estimates.get() + 1);
+                16
+            });
+            assert_eq!(estimates.get(), slots);
+            assert_eq!(dropped, rejected);
+            let pool = pool.into_inner().expect("test pool lock");
+            assert_eq!(pool.states.len(), IDLE_MOST.0 - slots + kept);
+            assert_eq!(pool.payload_bytes, bytes + 16 * kept);
+        }
+    }
+
+    #[test]
+    fn spare_state_pool_enforces_count_limit() {
+        let mut pool = SpareStates::default();
+        for _ in 0..IDLE_MOST.0 {
+            assert!(pool.keep(crate::draw::State::default(), 0).is_ok());
+        }
+        assert_eq!(pool.states.len(), IDLE_MOST.0);
+        assert!(pool.keep(crate::draw::State::default(), 0).is_err());
     }
 }

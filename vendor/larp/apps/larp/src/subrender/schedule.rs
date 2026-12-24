@@ -118,6 +118,7 @@ impl Headroom {
 #[derive(Clone, Copy, Default, Debug)]
 struct Job {
     task: usize,
+    render_rank: Option<u8>,
     us: u32,
     part: Part,
     reserved_left: u8,
@@ -150,13 +151,17 @@ fn promote(jobs: &mut [Job], min_us: u32, lookahead: usize) -> Option<(usize, Jo
         .take_while(|(_, j)| j.task != 0)
         .filter(|(i, j)| {
             j.ready
-                && j.us >= min_us
+                && (j.render_rank.is_some() || j.us >= min_us)
                 && !j.go_flag
                 && (*i == 0 || j.reserved_left > 0)
                 && !split_blocked(&jobs[..*i], j.part)
                 && !jobs[..*i].iter().any(|ahead| ahead.go_flag)
         })
-        .max_by_key(|(i, j)| (j.us, std::cmp::Reverse(*i)))
+        // A ready prefix producer takes precedence even if its estimated
+        // duration is short. Unranked waves keep the original longest-first key.
+        .max_by_key(|(i, j)| {
+            (j.render_rank.map(std::cmp::Reverse), j.us, std::cmp::Reverse(*i))
+        })
     else {
         return None;
     };
@@ -270,6 +275,9 @@ enum Part {
 
 #[derive(Default, Debug)]
 struct Frame {
+    // Phase addresses in submission order, including inserted split parts.
+    // The worker ring can be rotated many times before a task is popped.
+    render_order: Vec<usize>,
     lighting: usize,
     water: usize,
     extra: [usize; 4],
@@ -285,6 +293,12 @@ struct Frame {
 }
 
 impl Frame {
+    fn remember_order(&mut self, ring: &Ring<'_>) {
+        if larp_gpu::queue::early_prefix_submit() {
+            self.render_order = (0..ring.count).map(|i| ring.entries[ring.slot(i)]).collect();
+        }
+    }
+
     fn ready_to_hoist(&self, part: Part) -> bool {
         match part {
             Part::A2 => self.a1_done || (self.rt1_ready && self.dil.is_some()),
@@ -347,7 +361,11 @@ impl Ring<'_> {
         parallel: impl Fn(u32) -> bool,
     ) -> Frame {
         let mut frame = Frame::default();
-        if !self.valid() || !(4..MAX_PHASES).contains(&self.count) {
+        if !self.valid() {
+            return frame;
+        }
+        if !(4..MAX_PHASES).contains(&self.count) {
+            frame.remember_order(self);
             return frame;
         }
         // Lighting takes priority when the ring can fit only one split.
@@ -389,6 +407,7 @@ impl Ring<'_> {
                 break;
             }
         }
+        frame.remember_order(self);
         frame
     }
 }
@@ -462,6 +481,7 @@ struct StatsSnapshot {
     reserved_hoists: u64,
     unreserved_skips: u64,
     headroom_skips: u64,
+    lighting_a2_skips: u64,
     max_in_flight_promoted: usize,
 }
 
@@ -476,6 +496,7 @@ struct Telemetry {
     reserved_hoists: AtomicU64,
     unreserved_skips: AtomicU64,
     headroom_skips: AtomicU64,
+    lighting_a2_skips: AtomicU64,
     max_in_flight_promoted: AtomicUsize,
 }
 
@@ -491,6 +512,7 @@ impl Telemetry {
             reserved_hoists: AtomicU64::new(0),
             unreserved_skips: AtomicU64::new(0),
             headroom_skips: AtomicU64::new(0),
+            lighting_a2_skips: AtomicU64::new(0),
             max_in_flight_promoted: AtomicUsize::new(0),
         }
     }
@@ -534,6 +556,11 @@ impl Telemetry {
         self.headroom_skips.fetch_add(1, Ordering::Relaxed);
     }
 
+    // At most one A2 per frame, so this never runs per draw.
+    fn record_lighting_a2_skip(&self) {
+        self.lighting_a2_skips.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn record_promoted(&self, promoted: usize) {
         if promoted > self.max_in_flight_promoted.load(Ordering::Relaxed) {
             self.max_in_flight_promoted
@@ -550,6 +577,7 @@ impl Telemetry {
             reserved_hoists,
             unreserved_skips,
             headroom_skips,
+            lighting_a2_skips,
             max_in_flight_promoted,
         ) = if reset_window {
             (
@@ -560,6 +588,7 @@ impl Telemetry {
                 self.reserved_hoists.swap(0, Ordering::Relaxed),
                 self.unreserved_skips.swap(0, Ordering::Relaxed),
                 self.headroom_skips.swap(0, Ordering::Relaxed),
+                self.lighting_a2_skips.swap(0, Ordering::Relaxed),
                 self.max_in_flight_promoted.swap(0, Ordering::Relaxed),
             )
         } else {
@@ -571,6 +600,7 @@ impl Telemetry {
                 self.reserved_hoists.load(Ordering::Relaxed),
                 self.unreserved_skips.load(Ordering::Relaxed),
                 self.headroom_skips.load(Ordering::Relaxed),
+                self.lighting_a2_skips.load(Ordering::Relaxed),
                 self.max_in_flight_promoted.load(Ordering::Relaxed),
             )
         };
@@ -599,6 +629,7 @@ impl Telemetry {
             reserved_hoists,
             unreserved_skips,
             headroom_skips,
+            lighting_a2_skips,
             max_in_flight_promoted,
         }
     }
@@ -675,7 +706,7 @@ fn reset_frame(frame: Frame, report: bool) {
     }
     if report && let Some(stats) = TELEMETRY.poll_report() {
         tracing::info!(
-            "subrender schedule stats: frames={} page_count={}..{} unreserved={}..{} reserved_hoists={} unreserved_skips={} headroom_skips={} max_promoted={}",
+            "subrender schedule stats: frames={} page_count={}..{} unreserved={}..{} reserved_hoists={} unreserved_skips={} headroom_skips={} lighting_a2_skips={} max_promoted={}",
             stats.frames,
             stats.min_page_count,
             stats.max_page_count,
@@ -684,6 +715,7 @@ fn reset_frame(frame: Frame, report: bool) {
             stats.reserved_hoists,
             stats.unreserved_skips,
             stats.headroom_skips,
+            stats.lighting_a2_skips,
             stats.max_in_flight_promoted,
         );
     }
@@ -854,6 +886,8 @@ impl State {
         let us = self.timings[est.slot];
         Job {
             task,
+            render_rank: self.frame.render_order.iter().position(|&a| a == addr)
+                .and_then(|i| u8::try_from(i).ok()),
             us: if us == 0 { est.seed } else { us },
             part,
             reserved_left: budget.reserved_left,

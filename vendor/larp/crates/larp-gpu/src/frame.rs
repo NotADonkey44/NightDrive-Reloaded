@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
+#[cfg(windows)]
+mod waitable;
+
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
@@ -78,6 +81,10 @@ impl Pacing {
         limit < self.interval
     }
 
+    fn reaches_blocking_tick(self, wait: Duration, limit: Duration) -> bool {
+        !wait.is_zero() && !self.is_poll(limit) && wait <= limit
+    }
+
     fn split_wait(self, wait: Duration, limit: Duration) -> Wait {
         // Only a blocking wait that reaches its tick has a frame deadline.
         if self.margin.is_zero() || wait.is_zero() || self.is_poll(limit) || wait > limit {
@@ -93,17 +100,26 @@ impl Wait {
         coarse.as_micros() as u64
     }
 
-    fn run(self) {
+    fn run(self, blocking_tick: bool) {
+        let sleep = |duration: Duration| {
+            #[cfg(windows)]
+            if blocking_tick && !duration.is_zero() && waitable::enabled() {
+                return waitable::sleep(duration);
+            }
+            #[cfg(not(windows))]
+            let _ = blocking_tick;
+            std::thread::sleep(duration);
+        };
         match self {
             // Preserve the plain sleep even for a poll or late tick:
             // on Windows sleep(Duration::ZERO) yields via Sleep(0).
-            Self::Sleep(duration) => std::thread::sleep(duration),
+            Self::Sleep(duration) => sleep(duration),
             Self::Spin { coarse, total } => {
                 let Some(deadline) = Instant::now().checked_add(total) else {
                     return;
                 };
                 if !coarse.is_zero() {
-                    std::thread::sleep(coarse);
+                    sleep(coarse);
                 }
                 while Instant::now() < deadline {
                     std::hint::spin_loop();
@@ -239,9 +255,11 @@ pub(crate) extern "system" fn set_interval(
     S_OK
 }
 
-/// The clock's interval now (a sixtieth before the title set one).
-fn clock_interval() -> Duration {
-    clock().as_ref().map_or(SIXTIETH, |c| c.pacing.interval)
+// Compute the even-pacing deadline from the same interval snapshot used to
+// choose the next tick; do not reacquire CLOCK and mix two cap versions.
+fn even_deadline(begun: Option<Instant>, now: Instant, interval: Duration) -> (Duration, Instant) {
+    let target = begun.map_or(now, |b| b + interval);
+    (target.saturating_duration_since(now), target)
 }
 
 /// Device method: events are scheduled at every tick.
@@ -316,7 +334,7 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    let even = origin && even_pacing() && limit >= clock_interval();
+    let even = origin && even_pacing() && limit >= pacing.interval;
     if even {
         // Even pacing (`LARP_EVEN_PACING=1`): a frame begins one interval after the last one
         // began, or at once if it is late, but never sooner. On the grid a late frame is
@@ -324,7 +342,8 @@ pub(crate) extern "system" fn wait(
         // 33 ms cap), which frame generation shows as a judder.
         let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        wait = begun.map_or(Duration::ZERO, |b| (b + clock_interval()).saturating_duration_since(now));
+        let (even_wait, _) = even_deadline(begun, now, pacing.interval);
+        wait = even_wait;
     } else if limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
@@ -334,7 +353,7 @@ pub(crate) extern "system" fn wait(
     let plan = pacing.split_wait(wait, limit);
     let slept = plan.slept_us();
     crate::framewaits::slept(slept);
-    plan.run();
+    plan.run(pacing.reaches_blocking_tick(wait, limit));
     let hr = if wait > limit {
         TIMEOUT
     } else {
@@ -344,7 +363,7 @@ pub(crate) extern "system" fn wait(
             // microseconds over do not add up), moved to now when late.
             let now = Instant::now();
             let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
-            let target = begun.map_or(now, |b| b + clock_interval());
+            let (_, target) = even_deadline(*begun, now, pacing.interval);
             *begun = Some(if now.saturating_duration_since(target) < Duration::from_millis(2) { target } else { now });
         }
         S_OK
@@ -363,6 +382,7 @@ pub(crate) extern "system" fn wait(
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         crate::cardmem::pressure_tick(frame);
+        crate::rr::tick(frame);
         crate::stall::start();
         // The frame begins here for Reflex's count of frames. Its submission
         // is marked at its first work (`crate::reflex::submit_started`).
@@ -403,6 +423,17 @@ pub(crate) extern "system" fn statistics(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reusable_timer_only_for_a_positive_blocking_tick() {
+        let p = super::Pacing { interval: std::time::Duration::from_millis(16), margin: std::time::Duration::ZERO };
+        let ms = std::time::Duration::from_millis;
+        assert!(p.reaches_blocking_tick(ms(4), ms(16)));
+        assert!(p.reaches_blocking_tick(ms(16), ms(16)));
+        assert!(!p.reaches_blocking_tick(ms(4), ms(5))); // poll even if tick would fit
+        assert!(!p.reaches_blocking_tick(ms(17), ms(16))); // timeout
+        assert!(!p.reaches_blocking_tick(ms(0), ms(16))); // preserve Sleep(0)
+    }
+
     use super::*;
 
     #[test]
@@ -509,5 +540,24 @@ mod tests {
         assert_eq!(parse_spin_margin(Some("750")), (Duration::from_micros(750), false));
         assert_eq!(parse_spin_margin(Some("25000")), (Duration::from_micros(10_000), false));
         assert_eq!(parse_spin_margin(Some("bad")), (default, true));
+    }
+
+    #[test]
+    fn even_deadline_uses_the_tick_interval_snapshot() {
+        let began = Instant::now();
+        let now = began + Duration::from_millis(20);
+        let (wait, target) = even_deadline(Some(began), now, Duration::from_millis(25));
+        assert_eq!(wait, Duration::from_millis(5));
+        assert_eq!(target, began + Duration::from_millis(25));
+
+        let (late_wait, late_target) = even_deadline(Some(began), now, Duration::from_millis(16));
+        assert_eq!(late_wait, Duration::ZERO);
+        assert_eq!(late_target, began + Duration::from_millis(16));
+    }
+
+    #[test]
+    fn even_deadline_without_a_previous_frame_starts_now() {
+        let now = Instant::now();
+        assert_eq!(even_deadline(None, now, SIXTIETH), (Duration::ZERO, now));
     }
 }

@@ -30,6 +30,7 @@ mod share;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
@@ -164,6 +165,14 @@ impl Opt {
         let t = format!("{v:.3}");
         t.trim_end_matches('0').trim_end_matches('.').to_owned()
     }
+}
+
+/// Quiet window before handing over `When::Reset` block changes while F10 is
+/// open, so rapid stepping through options coalesces into one frame reset.
+const RESET_DEBOUNCE: Duration = Duration::from_millis(750);
+
+fn reset_hold_due(hold_until: Option<Instant>, now: Instant) -> bool {
+    hold_until.is_none_or(|until| now >= until)
 }
 
 struct State {
@@ -368,13 +377,24 @@ fn env_with(
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
+        // A percentage from 0 to 100 (optional trailing '%'), or off.
+        Target::ShadowSharpness => match text.trim() {
+            t if t.eq_ignore_ascii_case("off") => Some(0.0),
+            t => t
+                .strip_suffix('%')
+                .unwrap_or(t)
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && (0.0..=100.0).contains(v)),
+        },
         Target::Exposure => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         Target::Reflex if text.trim() == "1" => Some(1.0),
         // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::DrawScale => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Stabilise | Target::Fov(_) | Target::DrawScale => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three, 5 four, 6 five.
         Target::FrameGeneration => match text.trim() {
@@ -401,6 +421,7 @@ fn env_with(
         Target::NvapiCvv
         | Target::HdrOutput
         | Target::Vignette
+        | Target::ScreenGradient
         | Target::FilmGrain
         | Target::LensFlares
         | Target::WeatherFix
@@ -469,9 +490,10 @@ fn env_values(s: &Setting) -> String {
         Target::Upscaler => format!("{}, or 0 to 3", names()),
         Target::FrameGenerator => format!("{}, or 1 to 4", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
+        Target::ShadowSharpness => "off, or a percentage from 0 to 100".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
         Target::Reflex => format!("{}, or 1 for on", names()),
-        Target::HudPlacement | Target::HudScale | Target::Fov(_) | Target::DrawScale => names(),
+        Target::HudPlacement | Target::HudScale | Target::Stabilise | Target::Fov(_) | Target::DrawScale => names(),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
@@ -481,6 +503,7 @@ fn env_values(s: &Setting) -> String {
         Target::NvapiCvv
         | Target::HdrOutput
         | Target::Vignette
+        | Target::ScreenGradient
         | Target::FilmGrain
         | Target::LensFlares
         | Target::WeatherFix
@@ -525,6 +548,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(larp_gpu::sharpen::DEFAULT)),
+        Target::ShadowSharpness => crate::sunreach::ask_percent(value),
+        Target::Stabilise => larp_gpu::stabilise::ask(larp_gpu::stabilise::Mode::of_value(value)),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v >= 0.5)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HdrOutput => larp_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
@@ -538,6 +563,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FirstPersonOnFoot => crate::firstperson::set_on_foot(first_person_allowed(value)),
         Target::FirstPersonVehicle => crate::firstperson::set_vehicle(first_person_allowed(value)),
         Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
+        Target::ScreenGradient => crate::screenfx::set(crate::screenfx::Effect::ScreenGradient, value == Some(0.0)),
         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
@@ -595,6 +621,8 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::ShadowSharpness => crate::sunreach::status(),
+        Target::Stabilise => larp_gpu::stabilise::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
@@ -605,6 +633,7 @@ fn ours_status(target: Target) -> String {
         Target::Language
         | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
         | Target::Vignette
+        | Target::ScreenGradient
         | Target::FilmGrain
         | Target::LensFlares
         | Target::HdrOutput
@@ -621,6 +650,96 @@ pub use extra::{
     HeapRead, HeapTarget, NV_PROFILE_EXISTING_PROFILE_EXIT, env_chooses, nv_heap_command,
     set_by_menu, shader_heap_is,
 };
+
+/// The variables Safe Mode set for this run ([`set_by_safe_mode`]).
+static SAFE_MODE: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+
+/// Notes at the start of a run in Safe Mode which variables it set, so that
+/// the menu names it as what fixes their options, and not the player.
+pub fn set_by_safe_mode(vars: Vec<&'static str>) {
+    let _ = SAFE_MODE.set(vars);
+}
+
+/// Whether this run is in Safe Mode.
+fn safe_mode() -> bool {
+    SAFE_MODE.get().is_some()
+}
+
+/// Where to change an option that `first` (a variable, or an option of the
+/// command line) fixes for this run.
+fn fixed_note(first: &str) -> String {
+    fixed_note_in(first, SAFE_MODE.get().map_or(&[], Vec::as_slice))
+}
+
+/// [`fixed_note`], with the variables Safe Mode set given.
+fn fixed_note_in(first: &str, safe: &[&str]) -> String {
+    if safe.contains(&first) {
+        larp_core::i18n::text("menu.note.fixed_by_safe_mode")
+    } else if first.starts_with("--") {
+        larp_core::i18n::text("look.start.fixed")
+    } else {
+        larp_core::i18n::text("menu.note.fixed_by_env")
+    }
+    .to_owned()
+}
+
+#[cfg(test)]
+mod fixed_note_tests {
+    use super::{LAUNCHER_FILE, SETTINGS, file, fixed_note_in, from_launcher};
+
+    /// What fixes an option is named with the place to change it; what Safe
+    /// Mode set is not the player's to look for.
+    #[test]
+    fn a_fixed_option_says_where_to_change_it() {
+        let safe = ["LARP_FRAME_GENERATION"];
+        let mine = fixed_note_in("LARP_FRAME_GENERATION", &[]);
+        assert!(mine.contains("user.env"), "{mine}");
+        let by_safe_mode = fixed_note_in("LARP_FRAME_GENERATION", &safe);
+        assert_eq!(
+            by_safe_mode,
+            larp_core::i18n::text("menu.note.fixed_by_safe_mode")
+        );
+        assert_ne!(by_safe_mode, mine);
+        assert_eq!(fixed_note_in("LARP_REFLEX", &safe), fixed_note_in("LARP_REFLEX", &[]));
+        assert!(fixed_note_in("--stream-budget", &safe).contains("options.ini"));
+        // The classic menu has one line of its panel for it.
+        for note in [&mine, &by_safe_mode, &fixed_note_in("--stream-budget", &[])] {
+            assert!(larp_core::i18n::display_width(note) <= 74, "{note}");
+        }
+    }
+
+    /// A short file from the launcher becomes the whole commented one with its
+    /// choices, and any other file is left as it is.
+    #[test]
+    fn a_file_the_launcher_made_first_becomes_the_whole_one() {
+        let short = format!(
+            "{LAUNCHER_FILE}\n\n[picture]\nframe_generation = 2x\nhdr = on\nfrom_the_future = 7\n"
+        );
+        let full = from_launcher(&short).expect("the launcher's file");
+        assert!(from_launcher(&full).is_none(), "once only");
+        let parsed = file::File::parse(&full);
+        assert_eq!(parsed.strays().count(), 0);
+        for setting in SETTINGS {
+            let values: Vec<&str> = parsed
+                .entries()
+                .filter(|e| e.key == setting.key)
+                .map(|e| e.value)
+                .collect();
+            let want = match setting.key {
+                "frame_generation" => "2x",
+                "hdr" => "on",
+                _ => "default",
+            };
+            assert_eq!(values, [want], "{}", setting.key);
+        }
+        assert!(parsed.entries().any(|e| e.key == "from_the_future"));
+        assert!(from_launcher("[picture]\nframe_generation = 2x\n").is_none());
+        assert!(from_launcher("").is_none());
+        // The words are the launcher's: a change there has to be made here too.
+        let launcher = include_str!("../../../apps/launcher/src/core/gamesettings.rs");
+        assert!(launcher.contains(LAUNCHER_FILE));
+    }
+}
 
 /// The menu's own file beside the settings file (`menu::menu_file`).
 fn menu_path(settings: &Path) -> PathBuf {
@@ -816,7 +935,24 @@ pub fn console_from_command_line(given: bool) {
 
 /// Writes the file's text, through a new file put in its place.
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
+    #[cfg(test)]
+    SAVE_COUNT.with(|count| count.set(count.get() + 1));
     save_ini_with(path, text, |temp, destination| std::fs::rename(temp, destination))
+}
+
+#[cfg(test)]
+thread_local! {
+    static SAVE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_save_count() {
+    SAVE_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn save_count() -> usize {
+    SAVE_COUNT.with(std::cell::Cell::get)
 }
 
 /// Publishes a complete INI file using the caller's replacement or first-save policy.
@@ -890,6 +1026,20 @@ fn legacy_first_person_value(file: &file::File) -> Option<String> {
         .map(|e| e.value.to_owned())
 }
 
+pub(super) fn legacy_screen_gradient_pick(file: &file::File, opts: &[Opt]) -> Option<Pick> {
+    if file
+        .entries()
+        .filter(|e| e.key == "screen_gradient")
+        .last()
+        .is_some_and(|e| !e.value.eq_ignore_ascii_case("default"))
+    {
+        return None;
+    }
+    opts.iter()
+        .find(|o| o.def.key == "vignette")
+        .map(|o| o.wanted)
+}
+
 fn parse_legacy_first_person(value: &str) -> Option<bool> {
     SETTINGS
         .iter()
@@ -907,9 +1057,40 @@ fn apply_legacy_first_person(value: &str, source: &str) {
     }
 }
 
+/// How a settings file begins that the LarpCity Launcher made because the game
+/// had not run yet (`NEW_FILE` in its `gamesettings.rs`): a few lines only.
+const LAUNCHER_FILE: &str = "; Written by the LarpCity Launcher before the first start.";
+
+/// The file to go on with when `text` is such a short one: the usual commented
+/// file with every line of the short one in it. `None` for any other file.
+fn from_launcher(text: &str) -> Option<String> {
+    if text.lines().next()?.trim_end() != LAUNCHER_FILE {
+        return None;
+    }
+    let mut full = file::File::parse(&file::default_text());
+    for e in file::File::parse(text).entries() {
+        let page = SETTINGS
+            .iter()
+            .find(|s| s.key == e.key)
+            .map_or(larp_game::settings::Page::Picture, |s| s.page);
+        full.set(e.key, e.value, page);
+    }
+    Some(full.text())
+}
+
 pub fn load(path: PathBuf) {
     let text = match read_text(&path) {
-        Ok(text) => text,
+        // Still the first start of a new install, with some choices made.
+        Ok(text) => match from_launcher(&text) {
+            Some(full) => {
+                FRESH.store(true, Ordering::Relaxed);
+                if let Err(e) = save(&path, &full) {
+                    tracing::warn!("settings: {} not written ({e})", path.display());
+                }
+                full
+            }
+            None => text,
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
             FRESH.store(true, Ordering::Relaxed);
@@ -999,6 +1180,11 @@ pub fn load(path: PathBuf) {
                 e.key,
                 file::values(o.def)
             ),
+        }
+    }
+    if let Some(pick) = legacy_screen_gradient_pick(&file, &opts) {
+        if let Some(o) = opts.iter_mut().find(|o| o.def.key == "screen_gradient") {
+            o.wanted = pick;
         }
     }
     for o in &mut opts {
@@ -1359,6 +1545,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::ShadowSharpness
+            | Target::Stabilise
             | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
@@ -1370,6 +1558,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NvapiCvv
             | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
             | Target::Vignette
+            | Target::ScreenGradient
             | Target::FilmGrain
             | Target::LensFlares
             | Target::HdrOutput
@@ -1412,6 +1601,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::ShadowSharpness
+            | Target::Stabilise
             | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
@@ -1423,6 +1614,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NvapiCvv
             | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
             | Target::Vignette
+            | Target::ScreenGradient
             | Target::FilmGrain
             | Target::LensFlares
             | Target::HdrOutput
@@ -1621,6 +1813,9 @@ unsafe fn hand_over(manager: usize) {
     count::waiting();
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
+    if !reset_hold_due(s.menu.reset_hold_until, Instant::now()) {
+        return;
+    }
     let Some(m) = s.manager else { return };
     // SAFETY: the manager's flag bytes (the caller; offsets of the table).
     let busy = unsafe {
@@ -1694,6 +1889,7 @@ unsafe fn hand_over(manager: usize) {
         unsafe { apply_draw_scale(block, &s.opts, scale) };
     }
     lod_want(lod_want_value(&s.opts));
+    s.menu.reset_hold_until = None;
     QUEUED.store(false, Ordering::Release);
     drop(guard);
     if given.is_empty() {
@@ -1760,6 +1956,46 @@ mod tests {
         let choice = s.choices.iter().find(|c| c.text == named).expect("the default is one of the choices");
         assert_eq!(choice.value, larp_gpu::sharpen::DEFAULT);
         assert!(s.choices.iter().any(|c| c.text == "off" && c.value == 0.0), "off stays a choice");
+    }
+
+    // The stabiliser left unset is the mode the menu names as the default,
+    // and every choice reaches the mode of its name.
+    #[test]
+    fn the_stabiliser_left_unset_is_the_choice_the_menu_names() {
+        use larp_gpu::stabilise::Mode;
+        let s = SETTINGS.iter().find(|s| s.key == "upscaler_stabilise").expect("stabiliser setting exists");
+        let named = s.target.layer_default().expect("a layer option names its default");
+        assert_eq!(named, Mode::DEFAULT.name());
+        assert_eq!(Mode::of_value(None), Mode::DEFAULT, "unset");
+        let modes = [Mode::Off, Mode::Notch, Mode::Temporal, Mode::On, Mode::Strong];
+        assert_eq!(s.choices.len(), modes.len(), "a choice for each mode, and no other");
+        for mode in modes {
+            let choice = s.choices.iter().find(|c| c.text == mode.name()).expect("each mode is a choice");
+            assert_eq!(Mode::of_value(Some(choice.value)), mode, "{}", choice.text);
+        }
+        assert!(s.choices.iter().any(|c| c.text == named), "the default is one of the choices");
+    }
+
+    // settings.ini and LARP_DLSS_STABILISE take the modes by name; a word or
+    // number no choice has is refused (the file's line is ignored, the
+    // default runs), never read as another mode.
+    #[test]
+    fn the_stabiliser_takes_its_modes_by_name_and_refuses_others() {
+        use larp_gpu::stabilise::Mode;
+        let key = "upscaler_stabilise";
+        let s = SETTINGS.iter().find(|s| s.key == key).expect("stabiliser setting exists");
+        assert_eq!(s.env, Some("LARP_DLSS_STABILISE"));
+        let in_file = |text: &str| parse(s, text).map(|pick| Mode::of_value(pick.map(|i| s.choices[i].value)));
+        let in_env = |text: &str| from_env(key, "LARP_TEST_DLSS_STABILISE_WORDS", text).map(|v| Mode::of_value(Some(v)));
+        for (text, want) in [("off", Mode::Off), ("notch", Mode::Notch), ("Temporal", Mode::Temporal), (" on ", Mode::On), ("STRONG", Mode::Strong)] {
+            assert_eq!(in_env(text), Some(want), "variable {text:?}");
+            assert_eq!(in_file(text.trim()), Some(want), "file {text:?}");
+        }
+        assert_eq!(in_file("default"), Some(Mode::DEFAULT), "the file's `default`");
+        for refused in ["show", "5", "mirrors"] {
+            assert_eq!(in_file(refused), None, "file {refused:?}");
+            assert_eq!(in_env(refused), None, "variable {refused:?}");
+        }
     }
 
     #[test]
@@ -2410,7 +2646,7 @@ mod tests {
 
     #[test]
     fn the_effect_rows_and_motion_blur_have_no_variable() {
-        for key in ["vignette", "film_grain", "lens_flares", "motion_blur"] {
+        for key in ["vignette", "screen_gradient", "film_grain", "lens_flares", "motion_blur"] {
             let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
             assert_eq!(def.env, None, "{key}");
             assert!(env(def, &mut Vec::new()).is_none(), "{key}");
@@ -2555,7 +2791,7 @@ mod tests {
     fn the_effect_and_hdr_rows_are_at_default_in_a_new_settings_file() {
         // Nothing is asked of the title or the layer until a player says so.
         let file = file::File::parse(&file::default_text());
-        for key in ["vignette", "film_grain", "lens_flares", "motion_blur", "hdr", "hdr_paper_white", "hdr_peak_nits"] {
+        for key in ["vignette", "screen_gradient", "film_grain", "lens_flares", "motion_blur", "hdr", "hdr_paper_white", "hdr_peak_nits"] {
             let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
             let entry = file.entries().find(|e| e.key == key).unwrap_or_else(|| panic!("{key} is not in the file"));
             assert_eq!(parse(def, entry.value), Some(None), "{key} = {}", entry.value);
@@ -2618,7 +2854,7 @@ mod tests {
                 );
                 let named = !matches!(
                     def.target,
-                    Target::Field { .. } | Target::Sharpening | Target::Exposure
+                    Target::Field { .. } | Target::Sharpening | Target::ShadowSharpness | Target::Exposure
                 );
                 if named {
                     assert!(
@@ -2915,5 +3151,66 @@ mod first_person_legacy_tests {
                 .and_then(|setting| setting.env),
             None
         );
+    }
+
+    #[test]
+    fn reset_debounce_holds_until_quiet_or_menu_close() {
+        let t0 = Instant::now();
+        let hold = Some(t0 + RESET_DEBOUNCE);
+        assert!(reset_hold_due(None, t0));
+        assert!(!reset_hold_due(hold, t0));
+        assert!(!reset_hold_due(hold, t0 + RESET_DEBOUNCE - Duration::from_millis(1)));
+        assert!(reset_hold_due(hold, t0 + RESET_DEBOUNCE));
+        // Rapid second click shifts the deadline forward; closing clears it to None.
+        let t1 = t0 + Duration::from_millis(200);
+        let shifted = Some(t1 + RESET_DEBOUNCE);
+        assert!(!reset_hold_due(shifted, t0 + RESET_DEBOUNCE));
+        assert!(reset_hold_due(shifted, t1 + RESET_DEBOUNCE));
+        assert!(reset_hold_due(None, t1));
+    }
+}
+
+#[cfg(test)]
+mod screen_gradient_legacy_tests {
+    use super::*;
+
+    fn empty_opts() -> Vec<Opt> {
+        SETTINGS
+            .iter()
+            .map(|def| Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn legacy_screen_gradient_follows_vignette_until_explicitly_set() {
+        let file = file::File::parse("vignette = off\n");
+        let mut opts = empty_opts();
+        let vignette = opts.iter().position(|o| o.def.key == "vignette").unwrap();
+        let gradient = opts.iter().position(|o| o.def.key == "screen_gradient").unwrap();
+        opts[vignette].wanted = parse(opts[vignette].def, "off").unwrap();
+
+        assert_eq!(
+            legacy_screen_gradient_pick(&file, &opts),
+            Some(opts[vignette].wanted)
+        );
+
+        opts[vignette].wanted = parse(opts[vignette].def, "on").unwrap();
+        assert_eq!(
+            legacy_screen_gradient_pick(&file, &opts),
+            Some(opts[vignette].wanted)
+        );
+
+        let mut explicit = file.clone();
+        explicit.set("screen_gradient", "off", larp_game::settings::Page::Picture);
+        opts[gradient].wanted = parse(opts[gradient].def, "off").unwrap();
+        assert_eq!(legacy_screen_gradient_pick(&explicit, &opts), None);
+        assert_eq!(opts[gradient].wanted, parse(opts[gradient].def, "off").unwrap());
     }
 }

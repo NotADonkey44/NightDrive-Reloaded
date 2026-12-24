@@ -44,6 +44,29 @@ impl Drop for TempCacheDir {
     }
 }
 
+#[test]
+fn offline_entry_is_a_gameplay_disk_hit_with_the_same_key() {
+    let _guard = lock_cached();
+    let dir = TempCacheDir::new();
+    let offline = Cache::open_persisted(&dir.0).unwrap();
+    let mut shader = minimal_shader();
+    shader.dxil = vec![1, 2, 3];
+    let expected_dxil = shader.dxil.clone();
+    let _entry = cached_entry(
+        &offline, "shader.dxil", &[1; 32], true, false, &[2; 32],
+        b"synthetic_shader", |_| [2; 32],
+        || Ok((shader, empty_meta(), None, emit::ProgramFacts::from_bits(0).unwrap(), [2; 32])),
+    ).unwrap();
+    drop(offline);
+    let gameplay = Cache::open(&dir.0).unwrap();
+    let (shader, _) = cached_entry(
+        &gameplay, "shader.dxil", &[1; 32], true, false, &[2; 32],
+        b"synthetic_shader", |_| [2; 32],
+        || panic!("gameplay must reuse the persisted offline entry"),
+    ).unwrap();
+    assert_eq!(shader.dxil, expected_dxil);
+}
+
 static EMPTY_SWITCHES: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
 
 pub(crate) fn live_key() -> [u8; 32] {
@@ -91,6 +114,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         host_float_bits: 0,
         host_nvidia: true,
         shader_opt: 0x7f,
+        fast_buf_addr: false,
         shader_d2: false,
         loop_report: false,
         mesh_edge_flags: false,
@@ -424,6 +448,8 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
     );
 
     let typed_switches = [
+        "LARP_HOST_FLOAT",
+        "LARP_FAST_BUF_ADDR",
         "LARP_SHADER_LOOP_LIMIT",
         "LARP_SHADER_OPT",
         "LARP_SHADER_D2",
@@ -503,12 +529,12 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         }
     }
 
-    // The per-program rule must not invalidate unrelated translations.
-    let scoped = "LARP_WIDE_JOINS_ANY_GROUP";
-    assert!(larp_shader::SWITCHES.contains(&scoped));
+    // The per-program rules must not invalidate unrelated translations.
+    let scoped = ["LARP_WIDE_JOINS_ANY_GROUP", "LARP_LAMP_CONTACT_SHADOWS"];
+    assert!(scoped.iter().all(|sw| larp_shader::SWITCHES.contains(sw)));
     let all_set = collect_extra_switches(larp_shader::SWITCHES, |_| Some(OsString::from("1")));
     for &sw in larp_shader::SWITCHES {
-        if typed_switches.contains(&sw) || sw == scoped {
+        if typed_switches.contains(&sw) || scoped.contains(&sw) {
             assert!(
                 !all_set.contains_key(sw),
                 "typed or scoped switch `{sw}` must not be collected into extra_switches"
@@ -1686,6 +1712,7 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { join_edges: true, ..base.settings });
     check(SettingsKeyInputs { defer_pixel_discards: true, ..base.settings });
     check(SettingsKeyInputs { single_return: true, ..base.settings });
+    check(SettingsKeyInputs { fast_buf_addr: true, ..base.settings });
     check(SettingsKeyInputs { shader_d2: true, ..base.settings });
     check(SettingsKeyInputs { no_live_quads: Some("all"), ..base.settings });
     check(SettingsKeyInputs { barycentrics_emulated: true, ..base.settings });

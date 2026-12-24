@@ -86,7 +86,7 @@ fn window_visibility_dispatch_records_its_wait() {
     }
 
     use crate::barriers::stats::{SITE_WINDOW_VISIBILITY, count};
-    use crate::pipeline::host::{Plan, Stage};
+    use crate::pipeline::host::Stage;
     use windows::Win32::Graphics::Direct3D12::*;
     const CS: &str = "RWByteAddressBuffer o : register(u0); [numthreads(64, 1, 1)] void main(uint3 i : SV_DispatchThreadID) {}";
 
@@ -135,34 +135,30 @@ fn window_visibility_dispatch_records_its_wait() {
         depth_first: false,
         diag: None,
         replaced: false,
+        binding_plan: Default::default(),
     };
+    let plan = translated.binding_plan();
     let shader = Shader::for_test("compute", "a1f6cdf8874960a9", translated, None);
+    let stages = vec![Stage {
+        shader: shader.clone(),
+        user_data: None,
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        walks_listed: false,
+        heap_structures: false,
+        quad: false,
+        fallback: false,
+        plan,
+    }];
     let made = HostPipeline {
         compute: true,
+        group_base: None,
         mesh: false,
         pso,
         root,
-        stages: vec![Stage {
-            shader: shader.clone(),
-            user_data: None,
-            root_cbvs: Vec::new(),
-            root_srvs: Vec::new(),
-            root_uavs: Vec::new(),
-            walks_listed: false,
-            heap_structures: false,
-            quad: false,
-            fallback: false,
-            plan: Plan {
-                lists: false,
-                words: false,
-                memory: false,
-                structures: false,
-                biased: [0; 4],
-                structure_user: [None; larp_shader::emit::sites::RTAS_VIEWS as usize],
-                table_used: Vec::new(),
-                tables: Vec::new(),
-            },
-        }],
+        first_stage_facts: stages.first().map(crate::indirect::FirstStageFacts::new),
+        stages,
         slots: 0,
         inputs: Vec::new(),
         rects: false,

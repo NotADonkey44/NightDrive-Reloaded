@@ -7,8 +7,8 @@
 //! guides' defaults instead ([`CLEAR_ONLY`]): the evaluation behind it reads
 //! them whatever became of the targets, and guides just made hold nothing.
 //!
-//! No specular hit distance (the title's G-buffer has none shown to be
-//! one) and no current-frame colour bias mask.
+//! Optionally outputs a specular hit-distance guide (`R16_FLOAT`) from the
+//! title's opaque reflection tile (`rr::hit`); no current-frame colour bias mask.
 //!
 //! The pass's root signature, pipeline and descriptor heap are made once,
 //! at the first pass; a failure is said once and every later frame goes
@@ -19,9 +19,9 @@
 //! The guides rest in the common layout, which holds the upscaler's read,
 //! and are taken to the unordered access layout and back around the pass.
 //!
-//! The guides are made only while the card has room for them and something
-//! besides ([`admit`]), and go even on skipped frames when it runs out
-//! ([`check_pressure`]). They are made with no lock
+//! The first guides of a run are made only while the card has room for them
+//! and something besides ([`admit`]). Once there, they go on a full card only
+//! while no frame uses them ([`check_pressure`]). They are made with no lock
 //! held, so what lets them go meanwhile also refuses the ones being made
 //! ([`GuidesState`]).
 
@@ -38,9 +38,11 @@ use crate::barriers::{
 };
 use crate::host::HostList;
 use crate::resource::HostTexture;
+use crate::ring::RingState;
 
 /// The pass: three reads of the title's targets (albedo, normals with
-/// gloss, specular), three writes of the guides.
+/// gloss, specular) plus optional reflection hit distance and ownership map,
+/// up to four writes.
 const SOURCE: &str = r#"
 cbuffer Constants : register(b0)
 {
@@ -58,13 +60,21 @@ cbuffer Constants : register(b0)
 
 static const uint DECODE_SRGB = 1;
 static const uint CLEAR_ONLY = 2;
+static const uint HAS_HIT = 4;
+static const uint HALF_HIT = 8;
+static const uint CLEAR_HIT = 16;
+static const float FAR_HIT = 65504.0;
+static const uint OWNER_UNTRACED_BIT = 0x20000000u;
 
 Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normals_rough_in : register(t1);
 Texture2D<float4> specular_in : register(t2);
+Texture2D<float2> hit_in : register(t3);
+Texture2D<uint> owner_in : register(t4);
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
+RWTexture2D<float> hit_out : register(u3);
 
 // The inverse of the sRGB transfer function (IEC 61966-2-1), as an sRGB
 // view's read applies it.
@@ -88,6 +98,106 @@ float3 oct24(float3 gba)
     }
     float length_squared = dot(n, n);
     return length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
+}
+
+// Decode one packed hit/owner sample from live GPU readback observations
+// (`vice-city-downtown-1`, `frame=3000`, 45,765 traced px = 8.43%):
+// - bit 29 (`0x20000000`) == 0 marks traced primary reflections; `0xFFFFFFFF`
+//   and `0xA...` words mark empty or non-primary pixels and yield 0.0 (no info).
+// - `.x` is consistent with world-space meters (`0.34..1882.0`, 0 NaN/Inf on
+//   traced pixels), with `-1.0` as the sole negative value (ray miss sentinel ->
+//   `FAR_HIT`).
+// - `.y` is a secondary filter/variance term (`+inf` on most traced pixels) and
+//   is ignored.
+// - Half-resolution mode searches the 3x3 neighborhood around `xy >> 1` (~3 px
+//   max radius) for the closest traced owner (`bits 24..25`) whose full-res
+//   G-buffer normal agrees (`dot > 0.92`).
+// Untraced pixels, invalid samples, and `CLEAR_HIT` frames write 0.0 because
+// NVIDIA's DLSS-RR guide defines no universal no-information sentinel and 0.0
+// avoids fabricating a 65504 m far reflection across unmeasured regions.
+bool decode_hit_sample(float d, uint packed_owner, out float out_dist)
+{
+    out_dist = 0.0;
+    if ((packed_owner & OWNER_UNTRACED_BIT) != 0u)
+    {
+        return false;
+    }
+    if ((asuint(d) & 0x7f800000u) == 0x7f800000u)
+    {
+        return false;
+    }
+    if (d < 0.0 || d >= FAR_HIT)
+    {
+        out_dist = FAR_HIT;
+        return true;
+    }
+    if (d > 0.0)
+    {
+        out_dist = d;
+        return true;
+    }
+    return false;
+}
+
+float read_hit_distance(uint2 xy, float3 n)
+{
+    if ((flags & HALF_HIT) == 0)
+    {
+        int3 src = int3(xy, 0);
+        uint packed_owner = owner_in.Load(src);
+        float d = hit_in.Load(src).x;
+        float decoded;
+        return decode_hit_sample(d, packed_owner, decoded) ? decoded : 0.0;
+    }
+    uint grid_w, grid_h;
+    hit_in.GetDimensions(grid_w, grid_h);
+    int2 grid = int2(grid_w, grid_h);
+    int2 base = int2(xy >> 1);
+    float best_dist_sq = 1e9;
+    float result = 0.0;
+    [unroll]
+    for (int oy = -1; oy <= 1; ++oy)
+    {
+        [unroll]
+        for (int ox = -1; ox <= 1; ++ox)
+        {
+            int2 sp = base + int2(ox, oy);
+            if (sp.x < 0 || sp.y < 0 || sp.x >= grid.x || sp.y >= grid.y)
+            {
+                continue;
+            }
+            uint packed_owner = owner_in.Load(int3(sp, 0));
+            float d = hit_in.Load(int3(sp, 0)).x;
+            float decoded;
+            if (!decode_hit_sample(d, packed_owner, decoded))
+            {
+                continue;
+            }
+            int2 owner_xy = sp * 2 + int2((packed_owner >> 24) & 1u, (packed_owner >> 25) & 1u);
+            if (owner_xy.x < 0 || owner_xy.y < 0 || owner_xy.x >= int(width) || owner_xy.y >= int(height))
+            {
+                continue;
+            }
+            float4 owner_texel = normals_rough_in.Load(int3(owner_xy, 0));
+            if (!any(owner_texel.gba))
+            {
+                continue;
+            }
+            float3 owner_n = oct24(owner_texel.gba);
+            if (dot(n, owner_n) <= 0.92)
+            {
+                continue;
+            }
+            float2 delta = float2(owner_xy) - float2(xy);
+            float dist_sq = dot(delta, delta);
+            if (dist_sq < best_dist_sq)
+            {
+                best_dist_sq = dist_sq;
+                result = decoded;
+            }
+        }
+    }
+    return result;
 }
 
 // NVIDIA's DLSS-RR integration guide, appendix "Specular Albedo
@@ -119,11 +229,50 @@ float3 EnvBRDFApprox2(float3 SpecularColor, float alpha, float NoV)
 }
 
 // The guides' defaults, for a pixel with no surface.
-void write_defaults(uint2 at)
+void write_defaults(uint2 at, float hit_default)
 {
     albedo_out[at] = float4(0.5, 0.5, 0.5, 1.0);
     specular_out[at] = float4(0.0, 0.0, 0.0, 1.0);
     normals_out[at] = float4(0.0, 0.0, 0.0, 0.0);
+    if ((flags & (HAS_HIT | CLEAR_HIT)) != 0)
+    {
+        hit_out[at] = hit_default;
+    }
+}
+
+float view_cosine(uint2 id, float3 n)
+{
+    float n_dot_v = nov;
+    if (has_camera != 0)
+    {
+        float2 ndc = float2(((float)id.x + 0.5) / width * 2.0 - 1.0, 1.0 - ((float)id.y + 0.5) / height * 2.0);
+        float3 ray = normalize(ndc.x / scale_x * right + ndc.y / scale_y * up - back);
+        n_dot_v = dot(n, -ray);
+    }
+    return n_dot_v;
+}
+
+// 049459e0c78e0d50 and 11276d0c8bbe180a unpack table 1 dword 72 as
+// R | G << 8 | B << 16 (oct24 X bits 0..11, Y bits 12..23), A[5:0] / 63 for roughness.
+// This entry uses t0..t2 for packed water, its reversed depth and the NGX scene depth.
+// Never inherit the opaque hit distance through a newly visible water surface.
+[numthreads(8, 8, 1)]
+void water(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= width || id.y >= height) return;
+    float4 surface = albedo_in[id.xy];
+    float depth = normals_rough_in[id.xy].r;
+    float scene = specular_in[id.xy].r;
+    uint rough = (uint)round(surface.a * 255.0) & 63u;
+    if (!any(surface.rgb) || rough == 0 || !isfinite(depth) || !isfinite(scene)
+        || !(depth > 0 && depth <= 1 && scene >= 0 && scene <= depth)) return;
+    float3 n = oct24(surface.rgb);
+    float roughness = (float)rough / 63.0;
+    float n_dot_v = view_cosine(id.xy, n);
+    albedo_out[id.xy] = float4(0, 0, 0, 1);
+    specular_out[id.xy] = float4(EnvBRDFApprox2(float3(0.02, 0.02, 0.02), roughness * roughness, n_dot_v), 1);
+    normals_out[id.xy] = float4(n, roughness);
+    if ((flags & HAS_HIT) != 0) hit_out[id.xy] = 0;
 }
 
 [numthreads(8, 8, 1)]
@@ -136,33 +285,37 @@ void main(uint3 id : SV_DispatchThreadID)
     // Ahead of every read: the views of the targets are null then.
     if ((flags & CLEAR_ONLY) != 0)
     {
-        write_defaults(id.xy);
+        write_defaults(id.xy, 0.0);
         return;
     }
     int3 at = int3(id.xy, 0);
     float4 albedo = albedo_in.Load(at);
     float4 normal_texel = normals_rough_in.Load(at);
     float4 specular = specular_in.Load(at);
-    // Sky, or a pixel the pass never wrote.
-    if (!any(normal_texel) && !any(albedo) && !any(specular))
+    // Sky, or a pixel the pass never wrote. Check only payload channels:
+    // albedo.a holds mat_id/flags, normal_texel.r holds gloss, and
+    // normal_texel.gba holds the 24-bit octahedral normal.
+    if (!any(normal_texel.gba) && !any(albedo.rgb) && !any(specular.rgb))
     {
-        write_defaults(id.xy);
+        write_defaults(id.xy, (flags & HAS_HIT) != 0 ? FAR_HIT : 0.0);
         return;
     }
     float3 n = oct24(normal_texel.gba);
     float roughness = 1.0 - normal_texel.r;
-    float n_dot_v = nov;
-    if (has_camera != 0)
-    {
-        float2 ndc = float2(((float)id.x + 0.5) / width * 2.0 - 1.0, 1.0 - ((float)id.y + 0.5) / height * 2.0);
-        float3 ray = normalize(ndc.x / scale_x * right + ndc.y / scale_y * up - back);
-        n_dot_v = dot(n, -ray);
-    }
+    float n_dot_v = view_cosine(id.xy, n);
     float3 x2 = specular.rgb * specular.rgb;
     float3 f0 = x2 * (2.0 - x2);
     albedo_out[id.xy] = float4((flags & DECODE_SRGB) != 0 ? srgb_to_linear(albedo.rgb) : albedo.rgb, 1.0);
     specular_out[id.xy] = float4(EnvBRDFApprox2(f0, roughness * roughness, n_dot_v), 1.0);
     normals_out[id.xy] = float4(n, roughness);
+    if ((flags & HAS_HIT) != 0)
+    {
+        hit_out[id.xy] = read_hit_distance(id.xy, n);
+    }
+    else if ((flags & CLEAR_HIT) != 0)
+    {
+        hit_out[id.xy] = 0.0;
+    }
 }
 "#;
 
@@ -175,9 +328,15 @@ const GUIDES: [&str; 3] = ["Diffuse Albedo", "Specular Albedo", "Normals Roughne
 /// The guides' format and its bytes a pixel.
 const GUIDE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const GUIDE_BYTES: u64 = 8;
+/// Specular hit-distance guide format (R16F, matching 65504.0 far sentinel).
+const HIT_LABEL: &str = "Specular Hit Distance";
+const HIT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
+const HIT_BYTES: u64 = 2;
 
-/// Views a pass writes: three reads, then three writes.
-const VIEWS: usize = 6;
+/// Views a pass writes: five SRVs (`t0..t4`), then four UAVs (`u0..u3`).
+const TOTAL_SRVS: usize = READS + 2;
+const TOTAL_UAVS: usize = 4;
+const VIEWS: usize = TOTAL_SRVS + TOTAL_UAVS;
 /// Slots of views in the ring: passes whose lists may be in flight at once.
 const RING: usize = 8;
 
@@ -189,6 +348,12 @@ const NOV_WITHOUT_CAMERA: f32 = 1.0;
 const DECODE_SRGB: u32 = 1;
 /// The shader's `flags`. Write the guides' defaults and read nothing.
 const CLEAR_ONLY: u32 = 2;
+/// The shader's `flags`. Valid reflection hit-distance tile bound at `t3`/`t4`.
+const HAS_HIT: u32 = 4;
+/// The shader's `flags`. Reflection hit-distance tile is half render size.
+const HALF_HIT: u32 = 8;
+/// The shader's `flags`. Clear `u3` (`hit_out`) to `0.0` without sampling `t3`/`t4`.
+const CLEAR_HIT: u32 = 16;
 
 /// The shader's constants (`cbuffer Constants`), in its packing: each
 /// `float3` starts a 16-byte register and the scalar after it fills it.
@@ -274,8 +439,20 @@ fn clear_constants(render: [u32; 2]) -> Constants {
 /// The title's targets a pass reads.
 const READS: usize = super::gbuffer::READ;
 
+/// Optional owned reflection hit-distance and ownership-map snapshot textures
+/// read alongside the G-buffer. Both rest in `NON_PIXEL_SHADER_RESOURCE` and
+/// require no title-layout brackets.
+#[derive(Clone)]
+pub(super) struct HitRead {
+    pub(super) distance: ID3D12Resource,
+    pub(super) distance_view: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    pub(super) owners: ID3D12Resource,
+    pub(super) owners_view: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    pub(super) half_res: bool,
+}
+
 /// The title's targets of one pass (albedo, normals with gloss, specular) as
-/// the conversion reads them.
+/// the conversion reads them, plus optional reflection hit-distance input.
 #[derive(Clone)]
 pub(super) struct Reads {
     pub(super) textures: [Arc<HostTexture>; READS],
@@ -284,32 +461,39 @@ pub(super) struct Reads {
     /// The albedo's view gives its sRGB-encoded values as they are: the
     /// conversion decodes them.
     pub(super) decode_srgb: bool,
+    /// Optional hit-distance and ownership textures bound at `t3` / `t4`.
+    pub(super) hit: Option<HitRead>,
 }
 
 /// The barriers ahead of and behind the pass for the host textures it reads
 /// that are in a layout no compute shader reads, each texture once: two of
 /// the title's targets may stand for one.
+const MAX_READS: usize = READS;
+
 #[derive(Default)]
-pub(super) struct Brackets([Option<(usize, [Texture; 2])>; READS]);
+pub(super) struct Brackets([Option<(usize, [Texture; 2])>; MAX_READS]);
 
 impl Brackets {
     /// The barriers that take `texture` from `layout` to the read and back.
     pub(super) fn add(&mut self, texture: &HostTexture, layout: u32) -> Result<(), Fallback> {
         let pair =
             crate::barriers::bracket_compute_read(texture, layout).ok_or(Fallback::Layout)?;
-        self.add_pair(texture.texture.as_raw() as usize, pair);
-        Ok(())
+        self.add_pair(texture.texture.as_raw() as usize, pair)
     }
 
     /// The barriers `pair` for the host texture at `host`, unless it has its
     /// own already: a second transition would name a layout it left.
-    fn add_pair(&mut self, host: usize, pair: [Texture; 2]) {
+    fn add_pair(&mut self, host: usize, pair: [Texture; 2]) -> Result<(), Fallback> {
         if self.0.iter().flatten().any(|&(h, _)| h == host) {
-            return;
+            return Ok(());
         }
-        if let Some(free) = self.0.iter_mut().find(|slot| slot.is_none()) {
-            *free = Some((host, pair));
-        }
+        let free = self
+            .0
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or(Fallback::Layout)?;
+        *free = Some((host, pair));
+        Ok(())
     }
 
     /// Those ahead of the pass (0) or behind it (1).
@@ -320,6 +504,7 @@ impl Brackets {
 
 /// What a pass converts ([`record`], [`ahead`]).
 pub(super) struct Pass<'a> {
+    pub(super) hit_room: Option<u64>,
     pub(super) render: [u32; 2],
     /// The frame it is recorded in, for how long a failed making of the
     /// guides is not tried again.
@@ -337,21 +522,51 @@ fn guide_bytes([width, height]: [u32; 2]) -> Option<u64> {
     if !side.contains(&width) || !side.contains(&height) {
         return None;
     }
-    u64::from(width)
-        .checked_mul(u64::from(height))?
-        .checked_mul(GUIDE_BYTES)?
-        .checked_mul(GUIDES.len() as u64)
+    let pixels = u64::from(width).checked_mul(u64::from(height))?;
+    pixels.checked_mul(GUIDE_BYTES)?.checked_mul(GUIDES.len() as u64)
 }
 
-/// The card's bytes the guides take, where the device says `each` for one
-/// of them: the texels' `bytes` in whole placements for a device that gives
-/// no size (all ones, or 0).
-fn placed_bytes(each: u64, bytes: u64) -> u64 {
-    if each == 0 || each == u64::MAX {
-        let placement = u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) * GUIDES.len() as u64;
-        return bytes.div_ceil(placement).saturating_mul(placement);
+fn placed_bytes(each: u64, texels: u64, count: u64) -> u64 {
+    let size = if each == 0 || each == u64::MAX {
+        let align = u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+        (texels / count).div_ceil(align).saturating_mul(align)
+    } else {
+        each
+    };
+    size.saturating_mul(count)
+}
+
+fn hit_fits(room: Option<u64>, bytes: u64) -> bool {
+    room.is_none_or(|free| free >= ROOM_TO_MAKE.saturating_add(bytes))
+}
+
+/// Water is optional. Only allocate while the mandatory guides are resident,
+/// leaving their creation reserve intact even if the cached sample is old.
+pub(super) fn water_fits(device: &ID3D12Device, size: [u32; 2]) -> bool {
+    let Some(room) = crate::cardmem::room().1 else { return false };
+    if !kept().ready(size) || guide_bytes(size).is_none() {
+        return false;
     }
-    each.saturating_mul(GUIDES.len() as u64)
+    let bytes = [super::water::SURFACE, super::water::DEPTH].map(|format| {
+        let desc = D3D12_RESOURCE_DESC { Format: format, ..guide_desc(size) };
+        // SAFETY: size validated above, live device, one complete texture description.
+        unsafe { device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes
+    });
+    water_budget(room, bytes)
+}
+
+fn water_budget(room: u64, [surface, depth]: [u64; 2]) -> bool {
+    surface != 0 && depth != 0 && surface.checked_add(depth)
+        .and_then(|bytes| bytes.checked_add(ROOM_TO_MAKE))
+        .is_some_and(|need| room >= need)
+}
+
+/// Hit-distance guide description of `render` pixels (`R16_FLOAT`).
+fn hit_desc([width, height]: [u32; 2]) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Format: HIT_FORMAT,
+        ..guide_desc([width, height])
+    }
 }
 
 /// One guide of `render` pixels.
@@ -373,47 +588,21 @@ fn guide_desc([width, height]: [u32; 2]) -> D3D12_RESOURCE_DESC {
     }
 }
 
-/// With less than this free on the card besides the guides, none are made:
-/// what the title streams in the next seconds goes first.
+/// With less than this free on the card besides the guides, the run's first
+/// ones are not made: what the title streams in the next seconds goes first.
+/// Asked of the first ones alone ([`GuidesState::had`]).
 const ROOM_TO_MAKE: u64 = 512 << 20;
-/// With less than this free the guides there are go.
+/// With less than this free the guides go that no frame uses
+/// ([`check_pressure`]).
 const ROOM_TO_KEEP: u64 = 256 << 20;
+/// Frames in a row without ray reconstruction after which the guides count
+/// as not used: a menu or a load, not a lone frame that went without.
+const UNUSED_AFTER: u32 = 120;
 /// Frames until guides that could not be made are tried again.
 const RETRY_AFTER: u64 = 120;
 
-fn under_pressure(headroom: Option<u64>) -> bool {
+pub(super) fn under_pressure(headroom: Option<u64>) -> bool {
     headroom.is_some_and(|room| room < ROOM_TO_KEEP)
-}
-
-/// The ring's slots, each free while no list holds its token: the state
-/// [`RingState::acquire`] takes a slot from, testable without a device.
-struct RingState {
-    tokens: [Arc<()>; RING],
-    cursor: usize,
-}
-
-impl RingState {
-    fn new() -> Self {
-        RingState {
-            tokens: std::array::from_fn(|_| Arc::new(())),
-            cursor: 0,
-        }
-    }
-
-    /// The first free slot from the cursor on, and its token, which keeps
-    /// it taken until dropped; None when every slot is taken.
-    fn acquire(&mut self) -> Option<(usize, Arc<()>)> {
-        // Only this method clones a token, under the ring's lock: a count
-        // of one cannot rise behind the check.
-        let idx = (0..RING)
-            .map(|k| (self.cursor + k) % RING)
-            .find(|&i| Arc::strong_count(&self.tokens[i]) == 1)?;
-        // Acquire: pairs with Arc::drop's Release decrement on the thread that
-        // reset the last list using this slot.
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-        self.cursor = (idx + 1) % RING;
-        Some((idx, Arc::clone(&self.tokens[idx])))
-    }
 }
 
 /// The guides (`T`) of a render size, as far as there are any.
@@ -444,6 +633,13 @@ enum GuideSlot<T> {
 /// What a method gives back holds textures, whose last release is a host
 /// call: the caller drops it once it has left the state's lock.
 struct GuidesState<T> {
+    /// Guides were made in this run. The card's room is asked for the first
+    /// ones only: the layer fills the card up to its target
+    /// (`crate::cardmem`), so on a card the title's world fills the room for
+    /// others never comes back, and ray reconstruction would stay off for the
+    /// rest of the run. Nor would it be a gain: without guides super
+    /// resolution's feature is made beside ray reconstruction's.
+    had: bool,
     generation: u64,
     slot: GuideSlot<T>,
 }
@@ -460,6 +656,7 @@ enum Begun<T> {
 impl<T: Clone> GuidesState<T> {
     const fn new() -> Self {
         GuidesState {
+            had: false,
             generation: 0,
             slot: GuideSlot::Empty,
         }
@@ -478,7 +675,8 @@ impl<T: Clone> GuidesState<T> {
     /// Whether a pass of `frame` at `render` pixels has guides here or may
     /// make them, where they take `bytes` and `headroom` bytes of the card
     /// are free (`None`: not known, which is no sign of a full card). Guides
-    /// the card has no room for any more are let go, made or being made.
+    /// of another size are let go, and so are the run's first ones when the
+    /// card runs out of room while they are made.
     ///
     /// Refused for want of room ([`Fallback::Budget`]), it is asked anew at
     /// the next frame. A making that failed is tried again after
@@ -491,18 +689,15 @@ impl<T: Clone> GuidesState<T> {
         headroom: Option<u64>,
         frame: u64,
     ) -> (Result<(), Fallback>, GuideSlot<T>) {
-        let room = headroom.is_none_or(|room| room >= bytes.saturating_add(ROOM_TO_MAKE));
+        let room = self.had
+            || headroom.is_none_or(|room| room >= bytes.saturating_add(ROOM_TO_MAKE));
         match &mut self.slot {
-            GuideSlot::Ready { size, .. } if *size == render => {
-                if under_pressure(headroom) {
-                    (Err(Fallback::Budget), self.release())
-                } else {
-                    (Ok(()), GuideSlot::Empty)
-                }
-            }
+            GuideSlot::Ready { size, .. } if *size == render => (Ok(()), GuideSlot::Empty),
             // What they take may not be off the card's free bytes yet.
             GuideSlot::Allocating { bytes, .. } => {
-                if headroom.is_some_and(|room| room < bytes.saturating_add(ROOM_TO_KEEP)) {
+                if !self.had
+                    && headroom.is_some_and(|room| room < bytes.saturating_add(ROOM_TO_KEEP))
+                {
                     (Err(Fallback::Budget), self.release())
                 } else {
                     (Err(Fallback::Conversion), GuideSlot::Empty)
@@ -572,6 +767,7 @@ impl<T: Clone> GuidesState<T> {
         }
         match made {
             Some(textures) => {
+                self.had = true;
                 self.slot = GuideSlot::Ready {
                     size: render,
                     textures: textures.clone(),
@@ -590,14 +786,108 @@ impl<T: Clone> GuidesState<T> {
     }
 }
 
-/// The three guides for one render size together with an immutable
-/// 6-descriptor shader-visible heap (three null SRVs + three UAVs of these
-/// guides) populated once at creation. `CLEAR_ONLY` binds this heap directly
-/// without acquiring or mutating any slot of the shared conversion ring.
+/// The three mandatory guides for one render size together with an immutable
+/// 9-descriptor shader-visible heap (five null SRVs + three color UAVs + one
+/// null `u3` UAV) populated once at creation. `CLEAR_ONLY` binds this heap
+/// directly without acquiring any slot of the shared conversion ring. The
+/// optional `R16_FLOAT` hit-distance guide is allocated lazily only when a
+/// frame actually supplies a reflection tile.
 struct GuideSet {
     clear_heap: ID3D12DescriptorHeap,
     clear_gpu: u64,
     textures: [ID3D12Resource; 3],
+    hit_distance: Mutex<Option<ID3D12Resource>>,
+}
+
+impl GuideSet {
+    /// Returns the lazily allocated `R16_FLOAT` hit-distance guide, creating
+    /// it on first use. A creation failure returns `None` without failing the
+    /// mandatory three guides or dropping back to Super Resolution.
+    fn ensure_hit_distance(&self, device: &ID3D12Device, render: [u32; 2], room: Option<u64>) -> Option<ID3D12Resource> {
+        let [width, height] = render;
+        ensure_hit_with(
+            &self.hit_distance,
+            render,
+            room,
+            || {
+                // SAFETY: size query on the live device with one valid description.
+                unsafe { device.GetResourceAllocationInfo(0, &[hit_desc(render)]) }.SizeInBytes
+            },
+            || {
+                let heap = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                };
+                let mut hit_texture: Option<ID3D12Resource> = None;
+                let h_desc = hit_desc(render);
+                // SAFETY: plain creation of an R16_FLOAT UAV texture in COMMON layout.
+                let hit_result = unsafe {
+                    device.CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &h_desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut hit_texture,
+                    )
+                };
+                let created = match (hit_result, hit_texture) {
+                    (Ok(()), Some(t)) => t,
+                    (result, _) => {
+                        static SAID: AtomicBool = AtomicBool::new(false);
+                        if !SAID.swap(true, Relaxed) {
+                            tracing::warn!(
+                                guide = HIT_LABEL,
+                                width,
+                                height,
+                                "ray reconstruction: optional hit guide could not be made, binding null: {result:?} (said once)"
+                            );
+                        }
+                        return None;
+                    }
+                };
+                crate::hostmem::committed(crate::hostmem::Pool::RayReconstruction, &heap, &created);
+                crate::residency::set_resource(device, &created, crate::residency::Priority::Critical);
+                crate::host::name(&created, || {
+                    format!("Ray Reconstruction {HIT_LABEL} {width}x{height}")
+                });
+                Some(created)
+            },
+        )
+    }
+}
+
+/// Shared budget-checked lazy allocation for the optional hit-distance guide.
+fn ensure_hit_with<R: Clone>(
+    slot: &Mutex<Option<R>>,
+    render: [u32; 2],
+    room: Option<u64>,
+    hit_each: impl FnOnce() -> u64,
+    create: impl FnOnce() -> Option<R>,
+) -> Option<R> {
+    {
+        let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            return Some(existing.clone());
+        }
+    }
+    let [width, height] = render;
+    // A cached hit texture costs nothing extra. Only a new allocation
+    // has to fit after reserving the mandatory guides.
+    if room.is_some() {
+        let each = hit_each();
+        let bytes = u64::from(width) * u64::from(height) * HIT_BYTES;
+        if !hit_fits(room, placed_bytes(each, bytes, 1)) {
+            return None;
+        }
+    }
+    let created = create()?;
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.as_ref() {
+        return Some(existing.clone());
+    }
+    *guard = Some(created.clone());
+    Some(created)
 }
 
 static GUIDES_KEPT: Mutex<GuidesState<Arc<GuideSet>>> = Mutex::new(GuidesState::new());
@@ -614,7 +904,7 @@ struct Made {
     cpu: usize,
     gpu: u64,
     step: u32,
-    ring: Mutex<RingState>,
+    ring: Mutex<RingState<RING>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the rest is behind its locks.
@@ -632,7 +922,7 @@ static MADE: OnceLock<Result<Made, String>> = OnceLock::new();
 
 fn made(device: &ID3D12Device) -> Result<&'static Made, Fallback> {
     let made = MADE.get_or_init(|| {
-        let made = Made::new(device);
+        let made = Made::new(device, windows::core::s!("main"));
         if let Err(e) = &made {
             tracing::warn!(
                 "ray reconstruction: its guides' pass could not be made, so frames go without it this run: {e} (said once)"
@@ -644,19 +934,19 @@ fn made(device: &ID3D12Device) -> Result<&'static Made, Fallback> {
 }
 
 impl Made {
-    fn new(device: &ID3D12Device) -> Result<Made, String> {
+    fn new(device: &ID3D12Device, entry: windows::core::PCSTR) -> Result<Made, String> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        let range = |kind, at| D3D12_DESCRIPTOR_RANGE {
+        let range = |kind, count, base, at| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,
-            NumDescriptors: 3,
-            BaseShaderRegister: 0,
+            NumDescriptors: count,
+            BaseShaderRegister: base,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: at,
         };
-        // t0-t2, then u0-u2.
+        // t0-t4 (5 SRVs), then u0-u3 (4 UAVs).
         let ranges = [
-            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0),
-            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, TOTAL_SRVS as u32, 0, 0),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, TOTAL_UAVS as u32, 0, TOTAL_SRVS as u32),
         ];
         let params = [
             crate::host::root_param_constants(0, CONSTANTS),
@@ -680,7 +970,7 @@ impl Made {
         };
         let code = crate::host::compile(
             SOURCE,
-            windows::core::s!("main"),
+            entry,
             windows::core::s!("cs_5_1"),
         )
         .map_err(|e| format!("its shader did not compile ({e})"))?;
@@ -755,43 +1045,65 @@ fn guides(
     guides
 }
 
-/// Releases the cache even when this frame cannot use guides. Below the
-/// keep threshold no new set can fit either, so skip device queries.
-pub(super) fn check_pressure(headroom: Option<u64>) -> Result<(), Fallback> {
-    if under_pressure(headroom) {
+/// Lets the guides go on a full card while no frame uses them, `without`
+/// frames in a row having gone without ray reconstruction before this one:
+/// asked at every frame, also one that cannot use guides. The guides in use
+/// stay: a full card is the usual state of one the title's world fills
+/// ([`GuidesState::had`]).
+pub(super) fn check_pressure(headroom: Option<u64>, without: u32) {
+    if without >= UNUSED_AFTER && under_pressure(headroom) {
         release_targets();
-        return Err(Fallback::Budget);
     }
-    Ok(())
+}
+
+/// Shared admission decision for the three mandatory guides, returning the
+/// remaining headroom available for an optional hit-distance guide.
+///
+/// On a ready hit, the decision runs under a single lock acquisition. On a
+/// miss, the mutex is dropped before invoking `guide_each` (which performs a
+/// host `GetResourceAllocationInfo` call), then reacquired and rechecked so
+/// concurrent residency avoids charging the three guides against headroom.
+fn admit_guides_with<T: Clone>(
+    state: &Mutex<GuidesState<T>>,
+    render: [u32; 2],
+    texels: u64,
+    headroom: Option<u64>,
+    frame: u64,
+    guide_each: impl FnOnce() -> u64,
+) -> (Result<Option<u64>, Fallback>, GuideSlot<T>) {
+    {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.ready(render) {
+            let (verdict, old) = guard.admitted(render, 0, headroom, frame);
+            return (verdict.map(|()| headroom), old);
+        }
+    }
+    let queried = placed_bytes(guide_each(), texels, GUIDES.len() as u64);
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes = if guard.ready(render) { 0 } else { queried };
+    let (verdict, old) = guard.admitted(render, bytes, headroom, frame);
+    (verdict.map(|()| headroom.map(|room| room.saturating_sub(bytes))), old)
 }
 
 /// Whether a pass of `frame` at `render` pixels can have its guides, with
 /// `headroom` bytes of the card free if that is known: the pass itself is
 /// made, and its guides are there or may be made
-/// ([`GuidesState::admitted`]). Guides the card has no room for any more are
-/// let go here. Records nothing.
-pub(super) fn admit(render: [u32; 2], headroom: Option<u64>, frame: u64) -> Result<(), Fallback> {
+/// ([`GuidesState::admitted`]). Guides of another size are let go here.
+/// Records nothing.
+/// Returns the remaining headroom for an optional hit guide.
+pub(super) fn admit(render: [u32; 2], headroom: Option<u64>, frame: u64) -> Result<Option<u64>, Fallback> {
     let texels = guide_bytes(render).ok_or(Fallback::Conversion)?;
     let host = crate::host::host().ok_or(Fallback::Conversion)?;
     made(&host.device)?;
-    let ready = kept().ready(render);
-    // Asked only where guides are to be made, and with no lock held.
-    let each = if ready {
-        0
-    } else {
-        // SAFETY: a plain query on a live device.
-        unsafe {
-            host.device
-                .GetResourceAllocationInfo(0, &[guide_desc(render)])
-        }
-        .SizeInBytes
-    };
-    let (verdict, old) = kept().admitted(render, placed_bytes(each, texels), headroom, frame);
+    let (verdict, old) = admit_guides_with(&GUIDES_KEPT, render, texels, headroom, frame, || {
+        // SAFETY: size query on the live device with one valid description.
+        unsafe { host.device.GetResourceAllocationInfo(0, &[guide_desc(render)]) }.SizeInBytes
+    });
     drop(old);
     verdict
 }
 
-/// The UAV description shared by every guide write descriptor.
+/// The UAV description shared by the three RGBA16F guide write descriptors.
 fn guide_uav_desc() -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: GUIDE_FORMAT,
@@ -802,6 +1114,14 @@ fn guide_uav_desc() -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 PlaneSlice: 0,
             },
         },
+    }
+}
+
+/// The UAV description for the `R16_FLOAT` specular hit-distance guide (`u3`).
+fn hit_uav_desc() -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: HIT_FORMAT,
+        ..guide_uav_desc()
     }
 }
 
@@ -881,24 +1201,29 @@ fn make_guides(device: &ID3D12Device, render: [u32; 2]) -> Option<Arc<GuideSet>>
         format!("Ray Reconstruction clear views {width}x{height}")
     });
     let write = guide_uav_desc();
+    let hit_write = hit_uav_desc();
     let null = null_view();
     // SAFETY: `clear_heap` is newly created and not yet bound on any command
-    // list; `textures` are live 2D RGBA16F UAV-capable resources kept co-owned
-    // inside `GuideSet` for the full lifetime of `clear_heap`; null SRV views
-    // specify an explicit format and 2D dimension.
+    // list; `textures` are live 2D UAV-capable resources kept co-owned inside
+    // `GuideSet` for the full lifetime of `clear_heap`; null SRV/UAV views
+    // specify explicit formats and 2D dimensions.
     let clear_gpu = unsafe {
         let base = clear_heap.GetCPUDescriptorHandleForHeapStart().ptr;
         let step = device.GetDescriptorHandleIncrementSize(kind) as usize;
-        for i in 0..READS {
+        for i in 0..TOTAL_SRVS {
             let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base + i * step };
             device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null), at);
         }
         for (i, guide) in textures.iter().enumerate() {
             let at = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: base + (READS + i) * step,
+                ptr: base + (TOTAL_SRVS + i) * step,
             };
             device.CreateUnorderedAccessView(guide, None::<&ID3D12Resource>, Some(&write), at);
         }
+        let hit_at = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: base + (TOTAL_SRVS + 3) * step,
+        };
+        device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&hit_write), hit_at);
         clear_heap.GetGPUDescriptorHandleForHeapStart().ptr
     };
     tracing::info!(
@@ -910,6 +1235,7 @@ fn make_guides(device: &ID3D12Device, render: [u32; 2]) -> Option<Arc<GuideSet>>
         clear_heap,
         clear_gpu,
         textures,
+        hit_distance: Mutex::new(None),
     }))
 }
 
@@ -991,6 +1317,47 @@ impl Made {
             .ok_or(Fallback::RingFull)
     }
 
+    /// Writes into `slot` five null SRVs plus the three color UAVs and the
+    /// optional `hit_distance` UAV so `CLEAR_ONLY | CLEAR_HIT` clears `u3` to
+    /// `0.0` without mutating the shared immutable `clear_heap`.
+    ///
+    /// # Safety
+    /// No list recorded with the slot's table is still to run or running.
+    unsafe fn write_clear_views(
+        &self,
+        device: &ID3D12Device,
+        slot: &Slot,
+        guides: &[ID3D12Resource; 3],
+        hit_distance: &ID3D12Resource,
+    ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        let first = slot.index * VIEWS;
+        let cpu = |at: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.cpu + (first + at) * self.step as usize,
+        };
+        let write = guide_uav_desc();
+        let hit_write = hit_uav_desc();
+        let null = null_view();
+        // SAFETY: slot descriptors are exclusively owned by this pass; all
+        // textures remain alive on the recording command list.
+        unsafe {
+            for i in 0..TOTAL_SRVS {
+                device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null), cpu(i));
+                crate::shows::wrote(cpu(i), None, "as ray reconstruction's null clear SRV");
+            }
+            for (i, guide) in guides.iter().enumerate() {
+                let at = cpu(TOTAL_SRVS + i);
+                device.CreateUnorderedAccessView(guide, None::<&ID3D12Resource>, Some(&write), at);
+                crate::shows::wrote(at, Some(guide), "as ray reconstruction's clear guide UAV");
+            }
+            let hit_at = cpu(TOTAL_SRVS + 3);
+            device.CreateUnorderedAccessView(hit_distance, None::<&ID3D12Resource>, Some(&hit_write), hit_at);
+            crate::shows::wrote(hit_at, Some(hit_distance), "as ray reconstruction's clear hit-distance UAV");
+        }
+        D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: self.gpu + (first as u64) * u64::from(self.step),
+        }
+    }
+
     /// Writes into `slot` the views of a pass that reads `reads` and writes
     /// `guides`: the slot's table.
     ///
@@ -1000,14 +1367,19 @@ impl Made {
         &self,
         device: &ID3D12Device,
         slot: &Slot,
-        reads: &Reads,
-        guides: &[ID3D12Resource; 3],
+        textures: [&ID3D12Resource; READS],
+        views: &[D3D12_SHADER_RESOURCE_VIEW_DESC; READS],
+        hit: Option<&HitRead>,
+        guides: [&ID3D12Resource; 3],
+        hit_distance: Option<&ID3D12Resource>,
     ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         let first = slot.index * VIEWS;
         let cpu = |at: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + (first + at) * self.step as usize,
         };
         let write = guide_uav_desc();
+        let hit_write = hit_uav_desc();
+        let null = null_view();
         const READ_BY: [&str; READS] = [
             "as ray reconstruction's view of the title's albedo target",
             "as ray reconstruction's view of the title's normal target",
@@ -1023,14 +1395,35 @@ impl Made {
         // live through the call.
         unsafe {
             for (i, by) in READ_BY.into_iter().enumerate() {
-                let texture = &reads.textures[i].texture;
-                device.CreateShaderResourceView(Some(texture), Some(&reads.views[i]), cpu(i));
+                let texture = textures[i];
+                device.CreateShaderResourceView(Some(texture), Some(&views[i]), cpu(i));
                 crate::shows::wrote(cpu(i), Some(texture), by);
             }
-            for ((i, guide), by) in guides.iter().enumerate().zip(WRITE_BY) {
-                let at = cpu(READS + i);
+            if let Some(hit) = hit {
+                let dist_tex = &hit.distance;
+                device.CreateShaderResourceView(Some(dist_tex), Some(&hit.distance_view), cpu(READS));
+                crate::shows::wrote(cpu(READS), Some(dist_tex), "as ray reconstruction's view of reflection hit distance");
+                let owners_tex = &hit.owners;
+                device.CreateShaderResourceView(Some(owners_tex), Some(&hit.owners_view), cpu(READS + 1));
+                crate::shows::wrote(cpu(READS + 1), Some(owners_tex), "as ray reconstruction's view of reflection owners");
+            } else {
+                device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null), cpu(READS));
+                crate::shows::wrote(cpu(READS), None, "as ray reconstruction's null hit-distance view");
+                device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null), cpu(READS + 1));
+                crate::shows::wrote(cpu(READS + 1), None, "as ray reconstruction's null reflection owners view");
+            }
+            for ((i, guide), by) in guides.into_iter().enumerate().zip(WRITE_BY) {
+                let at = cpu(TOTAL_SRVS + i);
                 device.CreateUnorderedAccessView(guide, None::<&ID3D12Resource>, Some(&write), at);
                 crate::shows::wrote(at, Some(guide), by);
+            }
+            let hit_at = cpu(TOTAL_SRVS + 3);
+            if let Some(hit_out) = hit_distance {
+                device.CreateUnorderedAccessView(hit_out, None::<&ID3D12Resource>, Some(&hit_write), hit_at);
+                crate::shows::wrote(hit_at, Some(hit_out), "as ray reconstruction's view of its specular hit distance guide");
+            } else {
+                device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&hit_write), hit_at);
+                crate::shows::wrote(hit_at, None, "as ray reconstruction's null specular hit distance guide");
             }
         }
         D3D12_GPU_DESCRIPTOR_HANDLE {
@@ -1053,6 +1446,7 @@ struct Reserved {
     device: &'static ID3D12Device,
     made: &'static Made,
     guides: Arc<GuideSet>,
+    hit_guide: Option<ID3D12Resource>,
     slot: Slot,
     render: [u32; 2],
     camera: Option<Camera>,
@@ -1061,13 +1455,21 @@ struct Reserved {
 /// Reserves what `pass` needs for `list`, which holds the guides and our
 /// heaps from here on until it is reset, after it has run. Err: the list
 /// holds nothing new.
-fn reserve(list: &HostList, pass: &Pass<'_>) -> Result<Reserved, Fallback> {
+fn reserve(list: &HostList, pass: &Pass<'_>, want_hit: bool) -> Result<Reserved, Fallback> {
     let device = &crate::host::host().ok_or(Fallback::Conversion)?.device;
     let made = made(device)?;
     let guides = guides(device, pass.render, pass.frame)?;
+    let hit_guide = if want_hit || pass.reads.hit.is_some() {
+        guides.ensure_hit_distance(device, pass.render, pass.hit_room)
+    } else {
+        None
+    };
     let slot = made.slot()?;
     for guide in &guides.textures {
         list.keep(guide);
+    }
+    if let Some(hit) = &hit_guide {
+        list.keep(hit);
     }
     list.keep(&guides.clear_heap);
     list.keep(&made.heap);
@@ -1075,6 +1477,7 @@ fn reserve(list: &HostList, pass: &Pass<'_>) -> Result<Reserved, Fallback> {
         device,
         made,
         guides,
+        hit_guide,
         slot,
         render: pass.render,
         camera: pass.camera,
@@ -1087,9 +1490,11 @@ impl Reserved {
     /// (its brackets) to one it does, and the guides to the one it writes, in
     /// one call; behind the pass each back to the layout it came from. The
     /// targets with no barrier of their own are ordered by the global one of
-    /// the call. Without a `source` the pass writes the guides' defaults using
-    /// `self.guides.clear_heap` (immutable, zero descriptor-ring slots needed):
-    /// the guides' barriers are its only ones, and it reads no target.
+    /// the call. Without a `source`, when `self.hit_guide` is `None` the pass
+    /// writes the guides' defaults using `self.guides.clear_heap` (immutable,
+    /// zero descriptor-ring slots needed); when `self.hit_guide` is `Some`, it
+    /// uses `write_clear_views` on `self.made.heap` to clear `u3` to `0.0`.
+    /// The guides' barriers are its only ones, and it reads no target.
     ///
     /// # Safety
     /// `list` is open. For `Some(source)`, no other list recorded with
@@ -1109,19 +1514,40 @@ impl Reserved {
             .textures
             .each_ref()
             .map(|t| crate::barriers::around(t, WHOLE, LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS));
+        let hit_pair = self
+            .hit_guide
+            .as_ref()
+            .map(|t| crate::barriers::around(t, WHOLE, LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS));
         let side = |side: usize| -> Vec<Texture> {
             source
                 .iter()
                 .flat_map(|(_, brackets)| brackets.side(side))
                 .chain(pairs.iter().map(|pair| pair[side]))
+                .chain(hit_pair.iter().map(|pair| pair[side]))
                 .collect()
         };
         let (there, back) = (side(0), side(1));
         let globals = source.map(|_| crate::barriers::global_compute_read());
         let [before, after] = [0, 1].map(|i| globals.as_ref().map(|g| &g[i]));
         let constants = match source {
-            Some((reads, _)) => constants(self.render, self.camera, reads.decode_srgb),
-            None => clear_constants(self.render),
+            Some((reads, _)) => {
+                let mut c = constants(self.render, self.camera, reads.decode_srgb);
+                if self.hit_guide.is_some() {
+                    if let Some(hit) = &reads.hit {
+                        c.flags |= HAS_HIT | if hit.half_res { HALF_HIT } else { 0 };
+                    } else {
+                        c.flags |= CLEAR_HIT;
+                    }
+                }
+                c
+            }
+            None => {
+                let mut c = clear_constants(self.render);
+                if self.hit_guide.is_some() {
+                    c.flags |= CLEAR_HIT;
+                }
+                c
+            }
         };
         let [width, height] = self.render;
         // SAFETY: an open list and live textures/heaps by the caller; our
@@ -1132,8 +1558,24 @@ impl Reserved {
             let (heap, table) = match source {
                 Some((reads, _)) => (
                     self.made.heap.clone(),
-                    self.made
-                        .write_views(self.device, &self.slot, reads, &self.guides.textures),
+                    self.made.write_views(
+                        self.device,
+                        &self.slot,
+                        reads.textures.each_ref().map(|t| &t.texture),
+                        &reads.views,
+                        reads.hit.as_ref(),
+                        self.guides.textures.each_ref(),
+                        self.hit_guide.as_ref(),
+                    ),
+                ),
+                None if self.hit_guide.is_some() => (
+                    self.made.heap.clone(),
+                    self.made.write_clear_views(
+                        self.device,
+                        &self.slot,
+                        &self.guides.textures,
+                        self.hit_guide.as_ref().unwrap(),
+                    ),
                 ),
                 None => (
                     self.guides.clear_heap.clone(),
@@ -1154,6 +1596,80 @@ impl Reserved {
     }
 }
 
+/// Overwrites visible water only. A separate entry keeps the opaque shader and
+/// its descriptor budget unchanged when the prepass is absent or disabled.
+pub(super) fn water(
+    list: &HostList,
+    guides: &super::Guides,
+    camera: Option<Camera>,
+    pair: &super::hit::SnapshotPair,
+    producer: Arc<super::water::Producer>,
+    scene: &ID3D12Resource,
+    depth_format: DXGI_FORMAT,
+) -> Option<()> {
+    static WATER: OnceLock<Result<Made, String>> = OnceLock::new();
+    let device = &crate::host::host()?.device;
+    let made = WATER.get_or_init(|| {
+        Made::new(device, windows::core::s!("water")).inspect_err(|e| {
+            tracing::warn!("ray reconstruction: water guides unavailable: {e} (said once)");
+        })
+    }).as_ref().ok()?;
+    let slot = made.slot().ok()?;
+    let [surface, depth] = &pair.textures;
+    let size = pair.grid;
+    let views = [
+        read_view(surface, super::water::SURFACE.0 as u32, size).ok()?,
+        read_view(depth, super::water::DEPTH.0 as u32, size).ok()?,
+        read_view(scene, depth_format.0 as u32, size).ok()?,
+    ];
+    let outputs = [&guides.diffuse_albedo, &guides.specular_albedo, &guides.normals_roughness];
+    let hit = guides.specular_hit_distance.as_ref();
+    let mut c = constants(size, camera, false);
+    if hit.is_some() {
+        c.flags |= HAS_HIT;
+    }
+    let global = crate::barriers::global_compute_read();
+    let pairs = outputs.into_iter().chain(hit)
+        .map(|t| crate::barriers::around(t, WHOLE, LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS));
+    let mut before = Vec::with_capacity(4);
+    let mut after = Vec::with_capacity(4);
+    for [a, b] in pairs {
+        before.push(a);
+        after.push(b);
+    }
+    // The title list can run repeatedly with different prelude outcomes. Its
+    // volatile t0 starts null and is enabled only by a successful submission.
+    let prelude = list.rr.prelude();
+    if let Some(pass) = &prelude {
+        pass.water.set(WaterView {
+            producer,
+            submitted: OnceLock::new(),
+            surface: surface.clone(),
+            desc: views[0],
+            cpu: D3D12_CPU_DESCRIPTOR_HANDLE { ptr: made.cpu + slot.index * VIEWS * made.step as usize },
+        }).ok()?;
+    }
+    // SAFETY: the evaluation list owns the guides and keeps the inputs through
+    // completion. The exclusive slot is transferred to it below. Both inline
+    // and prelude conversions return every guide to COMMON before this point.
+    unsafe {
+        let table = made.write_views(device, &slot, [surface, depth, scene], &views, None, outputs, hit);
+        if let Some(pass) = prelude {
+            pass.select_water(false);
+        }
+        list.list.SetDescriptorHeaps(&[Some(made.heap.clone())]);
+        list.list.SetComputeRootSignature(&made.root);
+        list.list.SetPipelineState(&made.pipeline);
+        list.list.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const c).cast(), 0);
+        list.list.SetComputeRootDescriptorTable(1, table);
+        crate::barriers::record_global(list, Some(&global[0]), &before);
+        list.list.Dispatch(size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1);
+        crate::barriers::record_global(list, Some(&global[1]), &after);
+    }
+    list.hold(Box::new(slot));
+    Some(())
+}
+
 /// The name of the pass on the card's clock (`crate::cardzones`).
 pub(crate) const ZONE: &str = "layer: Ray Reconstruction guides";
 
@@ -1166,8 +1682,8 @@ pub(super) fn record(
     state: &mut crate::draw::State,
     pass: &Pass<'_>,
     brackets: &Brackets,
-) -> Result<[ID3D12Resource; 3], Fallback> {
-    let reserved = reserve(list, pass)?;
+) -> Result<([ID3D12Resource; 3], Option<ID3D12Resource>), Fallback> {
+    let reserved = reserve(list, pass, pass.reads.hit.is_some())?;
     crate::cardzones::own(list, ZONE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "Ray Reconstruction guides (ours): the title's G-buffer converted".to_owned());
@@ -1183,10 +1699,24 @@ pub(super) fn record(
         );
     }
     state.after_foreign(list);
-    let Reserved { guides, slot, .. } = reserved;
+    let Reserved { guides, hit_guide, slot, .. } = reserved;
     let textures = guides.textures.clone();
+    let hit = if pass.reads.hit.is_some() {
+        hit_guide
+    } else {
+        None
+    };
     list.hold(Box::new((guides, slot)));
-    Ok(textures)
+    Ok((textures, hit))
+}
+
+/// The first SRV of the water slot, owned by the evaluation list.
+struct WaterView {
+    producer: Arc<super::water::Producer>,
+    submitted: OnceLock<()>,
+    surface: ID3D12Resource,
+    desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
 }
 
 /// A pass left to the submission of the list it was prepared for
@@ -1197,6 +1727,9 @@ pub(super) fn record(
 /// then too.
 pub(crate) struct Prelude {
     reserved: Reserved,
+    water: OnceLock<WaterView>,
+    /// Whether a successful evaluation awaits the final water selection.
+    pub(crate) pending_water: super::water::Pending,
     /// The frame the dispatch was recorded in.
     pub(super) frame: u64,
     /// The pass that was the latest submitted at the recording, and its
@@ -1217,6 +1750,8 @@ pub(crate) struct Prelude {
 
 /// What a [`Prelude`] reads, at its submission.
 pub(crate) struct Source {
+    /// Same recording and submission as when the dispatch was prepared.
+    pub(crate) original: bool,
     reads: Reads,
     brackets: Brackets,
     /// By host copy, each once, and whether the pass moves it to another
@@ -1230,7 +1765,7 @@ impl Source {
     /// submitted since the dispatch's recording gave its memory away).
     pub(super) fn of(reads: Reads) -> Result<Source, Fallback> {
         let mut brackets = Brackets::default();
-        let mut textures: Vec<(usize, bool)> = Vec::with_capacity(READS);
+        let mut textures: Vec<(usize, bool)> = Vec::with_capacity(MAX_READS);
         for texture in &reads.textures {
             let key = Arc::as_ptr(texture) as usize;
             if textures.iter().any(|&(k, _)| k == key) {
@@ -1250,7 +1785,11 @@ impl Source {
                 };
             textures.push((key, moved));
         }
+        // `reads.hit` holds owned snapshots resting in `NON_PIXEL_SHADER_RESOURCE`,
+        // so it needs no title-layout bracket in `Source::of` and survives even
+        // when the title discards its source textures to `LAYOUT_UNDEFINED`.
         Ok(Source {
+            original: false,
             reads,
             brackets,
             textures,
@@ -1261,6 +1800,11 @@ impl Source {
     pub(super) fn held(&self) -> &[Arc<HostTexture>; READS] {
         &self.reads.textures
     }
+
+    /// Sets the submission-settled reflection hit-distance snapshot input.
+    pub(super) fn set_hit(&mut self, hit: Option<HitRead>) {
+        self.reads.hit = hit;
+    }
 }
 
 /// Leaves `pass`, which reads the targets of `picked`, to the submission of
@@ -1270,10 +1814,13 @@ pub(super) fn ahead(
     pass: &Pass<'_>,
     picked: super::gbuffer::Bound,
     history: super::HistoryToken,
+    want_hit: bool,
 ) -> Result<Prelude, Fallback> {
-    let reserved = reserve(list, pass)?;
+    let reserved = reserve(list, pass, want_hit)?;
     Ok(Prelude {
         reserved,
+        water: OnceLock::new(),
+        pending_water: Default::default(),
         frame: pass.frame,
         picked,
         reads: pass.reads.clone(),
@@ -1283,6 +1830,24 @@ pub(super) fn ahead(
 }
 
 impl Prelude {
+    /// A snapshot belongs to only the first submission, even when that one clears.
+    pub(crate) fn claim_water(&self) -> bool {
+        self.water.get().is_some_and(|view| view.producer.claim(&view.submitted))
+    }
+
+    /// A null surface returns zero, so a neutral clear stays neutral.
+    ///
+    /// # Safety
+    /// The evaluation list holds its slot and has no execution in flight.
+    pub(crate) unsafe fn select_water(&self, converted: bool) {
+        if let Some(view) = self.water.get() {
+            let resource = converted.then_some(&view.surface);
+            // SAFETY: exclusive descriptor by caller, matching live texture or typed null.
+            unsafe { self.reserved.device.CreateShaderResourceView(resource, Some(&view.desc), view.cpu) };
+            crate::shows::wrote(view.cpu, resource, "as ray reconstruction's water surface");
+        }
+    }
+
     /// Whether the dispatch list had already written or transitioned
     /// subresource 0 of `texture` before recording its RR evaluation.
     pub(super) fn interfered_before_eval(&self, texture: &Arc<HostTexture>) -> bool {
@@ -1292,6 +1857,12 @@ impl Prelude {
     /// The guides, in the common layout once the pass has run.
     pub(super) fn guides(&self) -> [ID3D12Resource; 3] {
         self.reserved.guides.textures.clone()
+    }
+
+    /// The specular hit-distance guide, in the common layout once the pass has
+    /// run, when one was allocated for this prelude.
+    pub(super) fn hit_guide(&self) -> Option<ID3D12Resource> {
+        self.reserved.hit_guide.clone()
     }
 
     /// The size of the dispatch's render, and of its guides.
@@ -1399,6 +1970,23 @@ mod tests {
     }
 
     #[test]
+    fn sky_check_ignores_metadata_alpha_channels_and_keeps_oct24_gba() {
+        assert!(SOURCE.contains("if (!any(normal_texel.gba) && !any(albedo.rgb) && !any(specular.rgb))"));
+        assert!(!SOURCE.contains("if (!any(normal_texel) && !any(albedo) && !any(specular))"));
+        assert!(!SOURCE.contains("!any(normal_texel.rgb)"));
+    }
+
+    #[test]
+    fn water_hlsl_compiles_and_rejects_occluded_surfaces() {
+        let code = crate::host::compile(SOURCE, windows::core::s!("water"), windows::core::s!("cs_5_1")).unwrap();
+        assert!(!code.is_empty());
+        let water = SOURCE.split_once("void water(").unwrap().1.split_once("void main(").unwrap().0;
+        assert!(water.contains("scene >= 0 && scene <= depth"));
+        assert!(water.contains("!isfinite(depth) || !isfinite(scene)"));
+        assert!(water.contains("hit_out[id.xy] = 0"));
+    }
+
+    #[test]
     fn convert_hlsl_compiles_under_fxc() {
         let code = crate::host::compile(
             SOURCE,
@@ -1457,41 +2045,18 @@ mod tests {
     }
 
     #[test]
-    fn ring_slot_is_reused_only_after_its_list_releases_it() {
-        let mut ring = RingState::new();
-        let mut held: Vec<_> = (0..RING)
-            .map(|_| ring.acquire().expect("a free slot"))
-            .collect();
-        assert_eq!(
-            held.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
-            (0..RING).collect::<Vec<_>>()
-        );
-        assert!(ring.acquire().is_none(), "every slot held");
-        let (freed, token) = held.remove(3);
-        drop(token); // its list was reset
-        let (reused, _reused_token) = ring.acquire().expect("the freed slot");
-        assert_eq!(reused, freed);
-        assert!(ring.acquire().is_none(), "the freed slot is held again");
-    }
-
-    #[test]
-    fn ring_exhaustion_is_reported_not_grown() {
-        let mut ring = RingState::new();
-        let held: Vec<_> = (0..RING)
-            .map(|_| ring.acquire().expect("a free slot"))
-            .collect();
-        for _ in 0..3 {
-            assert!(ring.acquire().is_none());
-        }
-        assert_eq!(ring.tokens.len(), RING);
-        drop(held);
-        assert!(ring.acquire().is_some(), "free again once the lists let go");
+    fn water_reserves_both_placements_and_the_guide_margin() {
+        let room = ROOM_TO_MAKE + 8;
+        assert!(water_budget(room, [3, 5]));
+        assert!(!water_budget(room - 1, [3, 5]));
+        assert!(!water_budget(room, [0, 5]));
+        assert!(!water_budget(u64::MAX, [u64::MAX, 1]));
     }
 
     #[test]
     fn guide_sizes_reject_zero_and_overflow() {
-        // RGBA16F: 8 bytes a pixel, three guides.
-        assert_eq!(guide_bytes([1920, 1080]), Some(1920 * 1080 * 8 * 3));
+        // RGBA16F (8 B/px) x 3 guides + R16F (2 B/px) x 1 hit guide = 26 B/px.
+        assert_eq!(guide_bytes([1920, 1080]), Some(1920 * 1080 * 24));
         assert_eq!(guide_bytes([0, 1080]), None);
         assert_eq!(guide_bytes([1920, 0]), None);
         assert_eq!(guide_bytes([u32::MAX, u32::MAX]), None);
@@ -1502,18 +2067,103 @@ mod tests {
 
     #[test]
     fn guides_take_what_the_device_says_or_whole_placements() {
-        assert_eq!(
-            placed_bytes(10 << 20, 1),
-            30 << 20,
-            "three of what the device says"
-        );
-        // No size said: the texels' bytes in 64 KiB placements, one a guide.
+        let bytes = placed_bytes(10 << 20, 1, 3);
+        assert_eq!(bytes, 30 << 20);
         for none in [0, u64::MAX] {
-            assert_eq!(placed_bytes(none, 1), 3 * 65536);
-            assert_eq!(placed_bytes(none, 3 * 65536), 3 * 65536);
-            assert_eq!(placed_bytes(none, 3 * 65536 + 1), 6 * 65536);
+            assert_eq!(placed_bytes(none, 3, 3), 3 * 65536);
+            assert_eq!(placed_bytes(none, 3 * 65536, 3), 3 * 65536);
+            assert_eq!(placed_bytes(none, 3 * 65537, 3), 6 * 65536);
         }
-        assert_eq!(placed_bytes(u64::MAX - 1, 1), u64::MAX, "no overflow");
+        assert_eq!(placed_bytes(u64::MAX - 1, 1, 3), u64::MAX);
+    }
+
+    #[test]
+    fn optional_hit_cannot_veto_three_guides() {
+        let hit_slot = |room: Option<u64>, want_hit: bool, slot: &Mutex<Option<u32>>, allocs: &mut u32| -> Option<u32> {
+            if !want_hit {
+                return None;
+            }
+            ensure_hit_with(
+                slot,
+                SIZE,
+                room,
+                || 3 * MIB,
+                || {
+                    *allocs += 1;
+                    Some(*allocs)
+                },
+            )
+        };
+
+        // Cold 542 MiB: three 10 MiB guides fit the 512 MiB reserve exactly, leaving
+        // 512 MiB for the optional 3 MiB hit guide -> no fourth allocation with or without a route.
+        for want_hit in [false, true] {
+            let state = Mutex::new(holding(GuideSlot::Empty));
+            let (room, _) = admit_guides_with(&state, SIZE, 1, Some(542 * MIB), 10, || 10 * MIB);
+            let room = room.expect("three mandatory guides must be admitted at 542 MiB");
+            let slot = Mutex::new(None);
+            let mut allocs = 0;
+            assert!(hit_slot(room, want_hit, &slot, &mut allocs).is_none());
+            assert_eq!(allocs, 0);
+        }
+
+        // Cold 545 MiB: three 10 MiB guides leave 515 MiB -> optional 3 MiB hit guide
+        // allocates only when requested, and caches on reuse.
+        {
+            let state = Mutex::new(holding(GuideSlot::Empty));
+            let (room, _) = admit_guides_with(&state, SIZE, 1, Some(545 * MIB), 10, || 10 * MIB);
+            let room = room.expect("three mandatory guides must be admitted at 545 MiB");
+            let slot = Mutex::new(None);
+            let mut allocs = 0;
+            assert!(hit_slot(room, false, &slot, &mut allocs).is_none());
+            assert_eq!(allocs, 0);
+            assert_eq!(hit_slot(room, true, &slot, &mut allocs), Some(1));
+            assert_eq!(allocs, 1);
+            assert_eq!(hit_slot(room, true, &slot, &mut allocs), Some(1));
+            assert_eq!(allocs, 1);
+        }
+
+        // Warm 515 MiB: already resident guides cost 0 bytes, so the optional 3 MiB
+        // hit guide fits without charging the three guides a second time.
+        {
+            let state = Mutex::new(ready(SIZE));
+            let (room, _) = admit_guides_with(&state, SIZE, 1, Some(515 * MIB), 10, || {
+                panic!("size query must not run when guides are already resident")
+            });
+            let room = room.expect("resident guides must remain admitted at 515 MiB");
+            let slot = Mutex::new(None);
+            let mut allocs = 0;
+            assert_eq!(hit_slot(room, true, &slot, &mut allocs), Some(1));
+            assert_eq!(allocs, 1);
+        }
+    }
+
+    #[test]
+    fn admit_guides_drops_lock_during_size_query_and_rechecks_residency() {
+        let state = Mutex::new(holding(GuideSlot::Empty));
+        let (room, _) = admit_guides_with(&state, SIZE, 1, Some(515 * MIB), 10, || {
+            let mut locked = state
+                .try_lock()
+                .expect("GUIDES_KEPT must not be held while querying resource allocation info");
+            *locked = ready(SIZE);
+            10 * MIB
+        });
+        let room = room.expect("guides made resident during size query must be admitted at 515 MiB");
+        assert_eq!(room, Some(515 * MIB));
+        let slot = Mutex::new(None);
+        let mut allocs = 0;
+        let hit = ensure_hit_with(
+            &slot,
+            SIZE,
+            room,
+            || 3 * MIB,
+            || {
+                allocs += 1;
+                Some(allocs)
+            },
+        );
+        assert_eq!(hit, Some(1));
+        assert_eq!(allocs, 1);
     }
 
     const SIZE: [u32; 2] = [2560, 1440];
@@ -1525,6 +2175,7 @@ mod tests {
 
     fn holding(slot: GuideSlot<&'static str>) -> State {
         GuidesState {
+            had: false,
             generation: 7,
             slot,
         }
@@ -1560,6 +2211,7 @@ mod tests {
             clear_heap: unsafe { ID3D12DescriptorHeap::from_raw(heap.cast()) },
             clear_gpu: 0,
             textures: std::array::from_fn(|_| resource_interface()),
+            hit_distance: Mutex::new(None),
         });
         let live = Arc::downgrade(&guides);
         let (prior, _prior_log) = mock_host_list();
@@ -1568,14 +2220,22 @@ mod tests {
             size: SIZE,
             textures: guides,
         };
-        for (room, keep) in [
-            (None, true),
-            (Some(256 * MIB), true),
-            (Some(256 * MIB - 1), false),
+        for (room, without, keep) in [
+            (None, UNUSED_AFTER, true),
+            (Some(256 * MIB), UNUSED_AFTER, true),
+            // A lone frame without a G-buffer: the next one uses them.
+            (Some(0), 0, true),
+            (Some(0), UNUSED_AFTER - 1, true),
+            (Some(256 * MIB - 1), UNUSED_AFTER, false),
         ] {
+            crate::rr::FALLBACK_STREAK.store(without, Relaxed);
             let result = crate::rr::preflight(&list, Some(kind), SIZE, 8, room);
             assert_eq!(result.err(), Some(why), "headroom {room:?}");
-            assert_eq!(kept().ready(SIZE), keep, "{why:?}, headroom {room:?}");
+            assert_eq!(
+                kept().ready(SIZE),
+                keep,
+                "{why:?}, headroom {room:?}, {without} frames without"
+            );
         }
         assert_eq!(live.strong_count(), 1, "held by the prior list");
         drop(prior);
@@ -1628,20 +2288,50 @@ mod tests {
     }
 
     #[test]
-    fn guides_go_when_the_card_runs_out() {
-        let ask = |headroom| {
+    fn guides_in_use_stay_on_a_full_card() {
+        for headroom in [None, Some(400 * MIB), Some(256 * MIB), Some(256 * MIB - 1), Some(0)] {
             let mut state = ready(SIZE);
             let (verdict, old) = state.admitted(SIZE, TAKE, headroom, 1);
-            (verdict, !empty(&state.slot), !empty(&old), state.generation)
-        };
-        assert_eq!(ask(Some(256 * MIB)), (Ok(()), true, false, 7));
-        assert_eq!(ask(None), (Ok(()), true, false, 7), "not known");
+            assert_eq!(
+                (verdict, state.ready(SIZE), empty(&old), state.generation),
+                (Ok(()), true, true, 7),
+                "{headroom:?}"
+            );
+        }
+    }
+
+    /// A card the title's world fills: the room falls under what is kept
+    /// free and stays there. Ray reconstruction ran before, so it goes on:
+    /// behind a load that let the guides go, at another size, and while they
+    /// are made.
+    #[test]
+    fn guides_come_back_on_a_card_that_stays_full() {
+        let mut state = State::new();
         assert_eq!(
-            ask(Some(256 * MIB - 1)),
-            (Err(Fallback::Budget), false, true, 8),
-            "given to the caller to drop"
+            state.admitted(SIZE, TAKE, Some(100 * MIB), 1).0,
+            Err(Fallback::Budget),
+            "the first ones of the run wait for room"
         );
-        // Another size's go whether the new ones may be made or not.
+        let generation = told_to_make(&mut state);
+        assert_eq!(state.finish(true, generation, SIZE, 2, Some("first")).0, Ok("first"));
+        for headroom in [Some(0), Some(100 * MIB), Some(255 * MIB)] {
+            state.release();
+            for size in [SIZE, [1920, 1080]] {
+                assert_eq!(state.admitted(size, TAKE, headroom, 3).0, Ok(()), "{headroom:?}");
+                let Ok(Begun::Make { generation, .. }) = state.begin(true, size, TAKE) else {
+                    panic!("not made at {size:?}, {headroom:?}");
+                };
+                // Another dispatch meanwhile waits a frame, and lets none go.
+                let (verdict, _) = state.admitted(size, TAKE, headroom, 3);
+                assert_eq!(verdict, Err(Fallback::Conversion), "{headroom:?}");
+                assert_eq!(state.finish(true, generation, size, 3, Some("again")).0, Ok("again"));
+                assert_eq!(state.admitted(size, TAKE, headroom, 4).0, Ok(()), "{headroom:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn guides_of_another_size_go_whether_the_new_ones_may_be_made_or_not() {
         for (headroom, verdict) in [
             (Some(TAKE + 512 * MIB), Ok(())),
             (Some(256 * MIB), Err(Fallback::Budget)),
@@ -1808,7 +2498,7 @@ mod tests {
         let backs = |b: &Brackets| b.side(1).map(|t| t.layout).collect::<Vec<_>>();
         let mut apart = Brackets::default();
         for (host, layout) in [(1, 2), (2, 3), (3, 6)] {
-            apart.add_pair(host, pair(layout));
+            apart.add_pair(host, pair(layout)).unwrap();
         }
         assert_eq!(froms(&apart), [[2, 6], [3, 6], [6, 6]]);
         assert_eq!(
@@ -1818,13 +2508,13 @@ mod tests {
         );
         let mut shared = Brackets::default();
         for (host, layout) in [(1, 2), (2, 3), (1, 2)] {
-            shared.add_pair(host, pair(layout));
+            shared.add_pair(host, pair(layout)).unwrap();
         }
         assert_eq!(froms(&shared), [[2, 6], [3, 6]]);
         assert_eq!(backs(&shared), [[6, 2], [6, 3]]);
         let mut one = Brackets::default();
         for _ in 0..3 {
-            one.add_pair(7, pair(2));
+            one.add_pair(7, pair(2)).unwrap();
         }
         assert_eq!((froms(&one), backs(&one)), (vec![[2, 6]], vec![[6, 2]]));
     }

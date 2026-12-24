@@ -694,7 +694,7 @@ fn virtual_alloc_with(
             if !physical.reports_placeholders {
                 physical.reports_placeholders = allocation_region(start).as_ref().is_some_and(is_placeholder);
             }
-            physical.reservations.insert(start, size);
+            physical.insert_reservation(start, size);
             physical.placeholders.one(start, size);
         }
     }
@@ -925,7 +925,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            let free = || VirtualFree(address, 0, MEM_RELEASE) != 0;
+            let free = || {
+                physical().release_reservation(address as usize, || VirtualFree(address, 0, MEM_RELEASE) != 0)
+            };
             if tracking() {
                 release_reservation(address as usize, free);
             } else {
@@ -1244,6 +1246,21 @@ impl Placeholders {
 }
 
 impl Physical {
+    fn insert_reservation(&mut self, base: usize, size: usize) {
+        if let Some(end) = base.checked_add(size) {
+            forget_allocations(&mut self.reservations, base, end);
+            self.reservations.insert(base, size);
+        }
+    }
+
+    fn release_reservation(&mut self, base: usize, release: impl FnOnce() -> bool) -> bool {
+        let released = release();
+        if released {
+            self.reservations.remove(&base);
+        }
+        released
+    }
+
     /// A release may cover just one piece of a reservation split by a
     /// mapping or private commit. Keep both surviving pieces usable.
     fn forget_range(&mut self, base: usize, len: usize) {
@@ -1538,6 +1555,28 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     1
 }
 
+/// A disjoint view map can overlap a positive half-open range only if its
+/// final start below the exclusive end reaches past the base. Count every
+/// owned view (including pending rollback); uncertain inputs keep the normal
+/// remapping path. No mapping/publication changes occur for a confirmed empty
+/// clear. The caller holds the physical table lock across this decision.
+/// Adapted from Vodka d494eb0d5ba5cdc3d08b133d662d0ebb1fbc7940 (GPL-3.0).
+fn clear_has_no_view<V>(
+    views: &BTreeMap<usize, V>,
+    base: usize,
+    end: usize,
+    len: impl FnOnce(&V) -> usize,
+) -> bool {
+    if base == 0 || !base.is_multiple_of(PAGE) || !end.is_multiple_of(PAGE) || end <= base {
+        return false;
+    }
+    views.range(..end).next_back().is_none_or(|(&at, view)| {
+        let size = len(view);
+        size != 0 && at.is_multiple_of(PAGE) && size.is_multiple_of(PAGE)
+            && at.checked_add(size).is_some_and(|past| past <= base)
+    })
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -1553,6 +1592,12 @@ pub extern "system" fn XMemMapPhysicalPages(
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
     let mut physical = physical();
+    // The existing lock also serializes insertion and failed-view rollback.
+    // If no owned view intersects, unmap would do no work and notify nothing.
+    // Keep diagnostics count_change above, and all actual remaps below.
+    if pages.is_null() && clear_has_no_view(&physical.views, base, end, |view| view.len) {
+        return address;
+    }
     // Pages already shown where the title maps them are left as they are.
     // Each change of mapping takes whole views away and maps them again,
     // and under Wine each of those holds the lock over the process's memory
@@ -1729,6 +1774,36 @@ fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
     })
 }
 
+// Reuse the per-call `shown` snapshot instead of allocating a Vec for every
+// scatter mapping call. Keep scratch only for requests up to this limit so an
+// unusually large batch does not pin a large buffer for the thread lifetime.
+const SCATTER_SHOWN_RETAIN_LIMIT: usize = 1 << 17;
+thread_local! {
+    static SCATTER_SHOWN: std::cell::RefCell<Vec<bool>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with reusable per-thread storage for the scatter `shown` snapshot.
+/// A nested call falls back to temporary storage rather than panicking or
+/// overwriting the outer call's snapshot.
+fn with_scatter_shown<R>(n: usize, f: impl FnOnce(&mut Vec<bool>) -> R) -> R {
+    if n > SCATTER_SHOWN_RETAIN_LIMIT {
+        let mut shown = vec![false; n];
+        return f(&mut shown);
+    }
+    SCATTER_SHOWN.with(|scratch| match scratch.try_borrow_mut() {
+        Ok(mut shown) => {
+            shown.clear();
+            shown.resize(n, false);
+            f(&mut shown)
+        }
+        Err(_) => {
+            let mut shown = vec![false; n];
+            f(&mut shown)
+        }
+    })
+}
+
 /// One page at each address; null `pages`, or a page number 0, unmaps
 /// (the title passes 0 for addresses to clear).
 pub extern "system" fn XMemMapPhysicalPagesScatter(
@@ -1787,38 +1862,41 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     // Pages shown already where the title maps them stay out of the runs
     // (a run with one of them inside would be taken away and mapped again
     // whole, a gap over a page that does not change).
-    let shown: Vec<bool> = {
-        let physical = physical();
-        (0..n)
-            .map(|i| {
-                // SAFETY: inside the title's `n` pages.
-                !clear(i) && shown_already(&physical, address(i) as usize, unsafe { std::slice::from_raw_parts(pages.add(i), 1) })
-            })
-            .collect()
-    };
-    let mut i = 0;
-    while i < n {
-        if shown[i] {
-            larp_gpu::mapping_note(3, 1);
-            i += 1;
-            continue;
-        }
-        let mut run = 1;
-        while i + run < n
-            && !shown[i + run]
-            && physical_mapping_end(address(i) as usize, run) == Some(address(i + run) as usize)
-            && clear(i + run) == clear(i)
+    with_scatter_shown(n, |shown| {
         {
-            run += 1;
+            let physical = physical();
+            for i in 0..n {
+                // SAFETY: inside the title's `n` pages.
+                shown[i] = !clear(i)
+                    && shown_already(&physical, address(i) as usize, unsafe {
+                        std::slice::from_raw_parts(pages.add(i), 1)
+                    });
+            }
         }
-        // SAFETY: inside the title's `n` pages.
-        let page = if clear(i) { std::ptr::null() } else { unsafe { pages.add(i) } };
-        if XMemMapPhysicalPages(address(i), run, page).is_null() {
-            return 0;
+        let mut i = 0;
+        while i < n {
+            if shown[i] {
+                larp_gpu::mapping_note(3, 1);
+                i += 1;
+                continue;
+            }
+            let mut run = 1;
+            while i + run < n
+                && !shown[i + run]
+                && physical_mapping_end(address(i) as usize, run) == Some(address(i + run) as usize)
+                && clear(i + run) == clear(i)
+            {
+                run += 1;
+            }
+            // SAFETY: inside the title's `n` pages.
+            let page = if clear(i) { std::ptr::null() } else { unsafe { pages.add(i) } };
+            if XMemMapPhysicalPages(address(i), run, page).is_null() {
+                return 0;
+            }
+            i += run;
         }
-        i += run;
-    }
-    1
+        1
+    })
 }
 
 /// Whether the section pages shown by a fresh mapping are already committed.
@@ -3302,6 +3380,70 @@ mod tests {
     }
 
     #[test]
+    fn scatter_shown_scratch_reuses_capacity_after_warmup() {
+        let first_capacity = with_scatter_shown(32, |shown| {
+            assert_eq!(shown.len(), 32);
+            shown[0] = true;
+            shown.capacity()
+        });
+        let second_capacity = with_scatter_shown(16, |shown| {
+            assert_eq!(shown.len(), 16);
+            assert!(!shown[0], "a reused snapshot is cleared");
+            shown.capacity()
+        });
+        assert_eq!(first_capacity, second_capacity, "steady-size calls reuse storage");
+    }
+
+    #[test]
+    fn scatter_shown_scratch_reentrant_call_uses_temporary_storage() {
+        with_scatter_shown(4, |outer| {
+            outer[0] = true;
+            with_scatter_shown(2, |inner| {
+                assert_eq!(inner.len(), 2);
+                assert!(!inner[0]);
+                inner[0] = true;
+            });
+            assert!(outer[0], "a nested call must not overwrite the outer snapshot");
+        });
+    }
+
+    #[test]
+    fn scatter_shown_scratch_does_not_retain_oversized_requests() {
+        let before = SCATTER_SHOWN.with(|scratch| scratch.borrow().capacity());
+        with_scatter_shown(SCATTER_SHOWN_RETAIN_LIMIT + 1, |shown| {
+            assert_eq!(shown.len(), SCATTER_SHOWN_RETAIN_LIMIT + 1);
+        });
+        let after = SCATTER_SHOWN.with(|scratch| scratch.borrow().capacity());
+        assert_eq!(after, before, "large requests use temporary storage");
+    }
+
+    #[test]
+    fn empty_clear_uses_all_owned_views_and_fails_closed() {
+        // Pure table fixture: no OS allocation, mapping or external memory access.
+        let mut views = BTreeMap::from([(3 * PAGE, (3 * PAGE, true)), (9 * PAGE, (PAGE, false))]);
+        let no_view = |views: &BTreeMap<usize, (usize, bool)>, base, end| {
+            clear_has_no_view(views, base, end, |v| v.0)
+        };
+        for page in 1..=12 {
+            for count in 1..=10 {
+                let intersects = (page..page + count).any(|p| (3..6).contains(&p) || p == 9);
+                assert_eq!(no_view(&views, page * PAGE, (page + count) * PAGE), !intersects);
+            }
+        }
+        // Uncertain requests, zero-length ranges, and malformed view metadata
+        // fall through to the pre-existing validated path.
+        assert!(!no_view(&views, 0, PAGE));
+        assert!(!no_view(&views, PAGE + 1, 2 * PAGE));
+        assert!(!no_view(&views, PAGE, 2 * PAGE + 1));
+        assert!(!no_view(&views, PAGE, PAGE));
+        assert!(!no_view(&views, 2 * PAGE, PAGE));
+        for size in [0, PAGE - 1, usize::MAX - (PAGE - 1)] {
+            views.insert(12 * PAGE, (size, false));
+            assert!(!no_view(&views, 14 * PAGE, 15 * PAGE));
+        }
+    }
+
+    #[test]
     fn physical_mapping_size_rejects_overflow() {
         assert_eq!(physical_mapping_size(usize::MAX), None);
         assert_eq!(physical_mapping_end(usize::MAX - PAGE + 1, 2), None);
@@ -3404,6 +3546,38 @@ mod tests {
         });
         assert_eq!(total, Some(0), "nothing of another allocation is counted");
         assert!(reservations.is_empty(), "the stale reservation is forgotten");
+    }
+
+    #[test]
+    fn reused_physical_reservation_prunes_overlaps_and_keeps_neighbors() {
+        let mut physical = Physical::default();
+        for (base, pages) in [(1, 1), (2, 3), (5, 1), (6, 3), (9, 1)] {
+            physical.insert_reservation(base * PAGE, pages * PAGE);
+        }
+        physical.insert_reservation(3 * PAGE, 5 * PAGE);
+        assert_eq!(physical.reservations.len(), 3);
+        assert_eq!(physical.wanted(PAGE), Some(0));
+        assert_eq!(physical.wanted(2 * PAGE), None);
+        assert_eq!(physical.wanted(7 * PAGE), Some(4));
+        assert_eq!(physical.wanted(8 * PAGE), None);
+        assert_eq!(physical.wanted(9 * PAGE), Some(0));
+        physical.insert_reservation(3 * PAGE, PAGE);
+        assert_eq!(physical.wanted(4 * PAGE), None);
+    }
+
+    #[test]
+    fn only_successful_physical_reservation_release_forgets_the_range() {
+        let mut physical = Physical::default();
+        physical.insert_reservation(PAGE, 2 * PAGE);
+        physical.insert_reservation(3 * PAGE, PAGE);
+        physical.release_reservation(PAGE, || false);
+        assert_eq!(physical.wanted(2 * PAGE), Some(1));
+        physical.release_reservation(PAGE, || true);
+        assert_eq!(physical.wanted(PAGE), None);
+        assert_eq!(physical.wanted(3 * PAGE), Some(0));
+        physical.insert_reservation(PAGE, PAGE);
+        assert_eq!(physical.wanted(PAGE), Some(0));
+        assert_eq!(physical.wanted(2 * PAGE), None);
     }
 
     /// A reservation the title releases is counted until then and forgotten

@@ -49,8 +49,16 @@
 //! a submission has the slots that still show a resource in its heaps made
 //! again from their records (`crate::host` `let_replaced_pools_go`), and
 //! until nothing is placed in them. A recorded list can keep a host copy
-//! long after the title released every member. Give back residency then,
-//! after outstanding submissions finish, even if the heap itself lives on.
+//! long after the title released every member, so residency is given back
+//! before the heap goes ([`Evicted`]), once no submission sent from then on
+//! should read it. A layout no title object outlived is evicted at its
+//! replacement: the look due at once makes its slots again before the next
+//! submission is sent. One a title object outlived is evicted only after a
+//! look begun after the release of the last of them, as a look keeps the
+//! slot of an object that lives, and after the submission that look was
+//! made for ([`Eviction`]). Not covered: a list recorded before that
+//! release and sent after the eviction can still name a resource in the
+//! heap; its host copy is alive, but not resident.
 //!
 //! Sharing is for a card that has no room for a host copy each
 //! (`crate::cardmem::share_pool`). Where that hangs on what the members
@@ -129,17 +137,31 @@ struct Replaced {
     /// ([`heap_of`]): no other heap has its address meanwhile.
     heaps: Heaps,
     /// The view slots that let go of a resource in them, the looks made
-    /// for such slots, and when the next is due (`crate::host::now_ms`).
+    /// for such slots, and when the next is due (`crate::host::now_ms`;
+    /// `u64::MAX`: none).
     slots: usize,
     looks: u64,
     due: u64,
+    eviction: Eviction,
 }
 
-/// An old title object can survive both address reuse and the last look
-/// for stale slots. Its release, not the slot scan, permits eviction.
-struct Waiting {
-    heaps: Heaps,
-    owners: HashSet<usize>,
+/// When a replaced layout's heaps are handed to retirement for eviction
+/// ([`Evicted`]). A view slot goes on showing a resource of the layout
+/// until a look makes the slot again (`crate::host`
+/// `let_replaced_pools_go`), and a look keeps the slot of a title object
+/// that lives: so the heaps of a layout a title object outlived go only
+/// after a look begun after the release of the last of them.
+enum Eviction {
+    /// Handed to retirement.
+    Handed,
+    /// These title objects of the layout live ([`State::objects`]' keys).
+    Owners(HashSet<usize>),
+    /// The last of them was released: the next look begun hands the heaps
+    /// to retirement when it ends.
+    Released,
+    /// A look began after the last release: it hands the heaps to
+    /// retirement when it ends.
+    Looking,
 }
 
 /// A replaced layout's end here ([`State::ended`], [`State::looked`]).
@@ -149,9 +171,19 @@ struct Ended {
     left: usize,
 }
 
+/// What a look at the slots of replaced layouts ends with
+/// ([`State::looked`]).
+struct Looked {
+    /// The layouts let go of.
+    ended: Vec<Ended>,
+    /// The heaps to hand to retirement for eviction.
+    evict: Vec<Heaps>,
+}
+
 /// The looks made for the slots of a replaced layout, the second this long
 /// after the first and each later one that much longer after the one before:
-/// the last is 45 seconds after the first.
+/// the last is 45 seconds after the first. While a title object of the
+/// layout lives, none is made after the last; its release brings one more.
 const LOOKS: u64 = 10;
 const LOOK_AGAIN_MS: u64 = 1000;
 
@@ -164,7 +196,6 @@ struct State {
     objects: HashMap<usize, (usize, u64)>,
     layouts: Vec<Layout>,
     replaced: Vec<Replaced>,
-    waiting: Vec<Waiting>,
     /// Reservations (with their placement) whose members each have memory
     /// of their own: no heap could be made, or the card has room. Not tried
     /// again.
@@ -175,7 +206,9 @@ unsafe impl Send for State {}
 
 impl State {
     /// The layouts of placements before `placement`, and of reservations
-    /// not in `live`, are replaced. Return heaps ready for retirement.
+    /// not in `live`, are replaced. Return the heaps of those no title
+    /// object outlived, ready for retirement: the look due at once makes
+    /// their slots again before the next submission is sent.
     fn replace(&mut self, placement: u64, live: &[(usize, usize)]) -> Vec<Heaps> {
         let mut due = Vec::new();
         for l in self.layouts.extract_if(.., |l| l.placement < placement || !live.contains(&l.range)) {
@@ -187,63 +220,100 @@ impl State {
                 })
                 .collect();
             let heaps: Heaps = l.heaps.into();
-            if owners.is_empty() {
+            let eviction = if owners.is_empty() {
                 due.push(heaps.clone());
+                Eviction::Handed
             } else {
-                self.waiting.push(Waiting { heaps: heaps.clone(), owners });
-            }
-            self.replaced.push(Replaced { placement: l.placement, heaps, slots: 0, looks: 0, due: 0 });
+                Eviction::Owners(owners)
+            };
+            self.replaced.push(Replaced { placement: l.placement, heaps, slots: 0, looks: 0, due: 0, eviction });
         }
         due
     }
 
-    fn gone(&mut self, object: usize, address: usize) -> Vec<Heaps> {
+    /// `object` at `address` ended. A layout it was the last live title
+    /// object of is due a look at once; its heaps go after that look
+    /// ([`Eviction::Released`]), not here. Whether a look became due.
+    fn gone(&mut self, object: usize, address: usize) -> bool {
         if self.members.get(&address).is_some_and(|m| m.object == object) {
             self.members.remove(&address);
         }
         if self.objects.remove(&object).is_none() {
-            return Vec::new();
+            return false;
         }
-        self.waiting
-            .extract_if(.., |w| w.owners.remove(&object) && w.owners.is_empty())
-            .map(|w| w.heaps)
-            .collect()
+        let mut due = false;
+        for r in &mut self.replaced {
+            if let Eviction::Owners(owners) = &mut r.eviction
+                && owners.remove(&object)
+                && owners.is_empty()
+            {
+                r.eviction = Eviction::Released;
+                r.due = 0;
+                due = true;
+            }
+        }
+        due
     }
 
     /// Takes the replaced layouts with nothing placed in their heaps
-    /// (`left`: how many resources are).
+    /// (`left`: how many resources are). A member need not have made a host
+    /// copy: one that lives does not keep empty heaps.
     fn ended(&mut self, left: impl Fn(&Replaced) -> usize) -> Vec<Ended> {
-        self.replaced
-            .extract_if(.., |r| left(r) == 0)
-            .map(|layout| {
-                // A member need not have made a host copy. Do not retain
-                // empty heaps on its behalf.
-                self.waiting.retain(|w| !Arc::ptr_eq(&w.heaps, &layout.heaps));
-                Ended { layout, left: 0 }
-            })
-            .collect()
+        self.replaced.extract_if(.., |r| left(r) == 0).map(|layout| Ended { layout, left: 0 }).collect()
+    }
+
+    /// A look at the slots of the replaced layouts due at time `now` begins:
+    /// their heaps, by address. It follows every release already made
+    /// ([`Eviction::Looking`]).
+    fn due(&mut self, now: u64) -> Vec<usize> {
+        let mut heaps = Vec::new();
+        for r in self.replaced.iter_mut().filter(|r| r.due <= now) {
+            if matches!(r.eviction, Eviction::Released) {
+                r.eviction = Eviction::Looking;
+            }
+            heaps.extend(r.heaps.iter().map(raw));
+        }
+        heaps
     }
 
     /// The slots of replaced layouts were looked for at time `now`, and
     /// `slots` of them let go of resources in a layout's heaps (`None`: that
-    /// layout was not looked for). Takes the ones with nothing placed in
-    /// their heaps now, and those looked for [`LOOKS`] times.
+    /// layout was not looked for). Hands the heaps of the layouts whose look
+    /// began after their last title object's release to retirement; takes
+    /// the layouts with nothing placed in their heaps now, and those looked
+    /// for [`LOOKS`] times that no title object of theirs keeps.
     fn looked(
         &mut self,
         now: u64,
         slots: impl Fn(&Replaced) -> Option<usize>,
         left: impl Fn(&Replaced) -> usize,
-    ) -> Vec<Ended> {
+    ) -> Looked {
+        let mut evict = Vec::new();
         for r in &mut self.replaced {
-            if let Some(slots) = slots(r) {
-                r.slots += slots;
-                r.looks += 1;
-                r.due = now + LOOK_AGAIN_MS * r.looks;
+            let Some(slots) = slots(r) else { continue };
+            r.slots += slots;
+            r.looks += 1;
+            r.due = now + LOOK_AGAIN_MS * r.looks;
+            match r.eviction {
+                Eviction::Looking => {
+                    evict.push(r.heaps.clone());
+                    r.eviction = Eviction::Handed;
+                }
+                // Released while this look went on, which began before it
+                // and kept its slots: the next is due at once.
+                Eviction::Released => r.due = 0,
+                // Looked at again only once the last of them is released.
+                Eviction::Owners(_) if r.looks >= LOOKS => r.due = u64::MAX,
+                Eviction::Owners(_) | Eviction::Handed => {}
             }
         }
         let mut ended = self.ended(&left);
-        ended.extend(self.replaced.extract_if(.., |r| r.looks >= LOOKS).map(|layout| Ended { left: left(&layout), layout }));
-        ended
+        ended.extend(
+            self.replaced
+                .extract_if(.., |r| r.looks >= LOOKS && matches!(r.eviction, Eviction::Handed))
+                .map(|layout| Ended { left: left(&layout), layout }),
+        );
+        Looked { ended, evict }
     }
 
     /// Tells [`replaced_due`] what there is to look at.
@@ -300,13 +370,29 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
     s.members.insert(address, Member { object, end, desc, casts });
 }
 
-/// `object` at `address` ended.
+#[cfg(test)]
+thread_local! {
+    /// Run with [`gone`]'s arguments as it is entered, before anything can
+    /// return early: tests of when a release reaches the pool.
+    pub(crate) static ON_GONE: std::cell::RefCell<Option<Box<dyn FnMut(usize, usize)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `object` at `address` ended. The heaps of a layout it outlived go after
+/// the next look at the slots ([`replaced_due`]), not here: a slot may
+/// still show it.
 pub(crate) fn gone(object: usize, address: usize) {
+    #[cfg(test)]
+    ON_GONE.with_borrow_mut(|probe| {
+        if let Some(probe) = probe {
+            probe(object, address);
+        }
+    });
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    let due = s.gone(object, address);
-    drop(g);
-    retire(due);
+    if s.gone(object, address) {
+        s.publish();
+    }
 }
 
 /// Where the host copy of the texture at `address`, of host description
@@ -421,8 +507,9 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
         let s = g.as_mut()?;
         let due = s.replace(placement, &crate::regions::pool_ranges());
         let ended = s.ended(left);
+        let heaps = s.due(now);
         s.publish();
-        (due, ended, s.replaced.iter().filter(|r| r.due <= now).flat_map(|r| r.heaps.iter().map(raw)).collect::<Vec<_>>())
+        (due, ended, heaps)
     };
     retire(due);
     ended.into_iter().for_each(Ended::say);
@@ -431,20 +518,24 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
 
 /// The slots that showed resources in `heaps` ([`replaced_due`]'s at `now`)
 /// were looked for, and as many as `slots` has for each let go of them. A
-/// layout's heaps are let go here with the last resource in them, or after
-/// [`LOOKS`] looks: what is placed in them then holds them, as before.
+/// layout a title object outlived has its heaps handed to retirement here,
+/// by the first look begun after the release of the last of them, so after
+/// the submission this look is made for. A layout's heaps are let go here
+/// with the last resource in them, or after [`LOOKS`] looks: what is placed
+/// in them then holds them, as before.
 pub(crate) fn replaced_looked(now: u64, heaps: &[usize], slots: &[usize]) {
     let of = |r: &Replaced| {
         let theirs = |heap: usize| r.heaps.iter().any(|own| raw(own) == heap);
         heaps.iter().zip(slots).filter(|&(&heap, _)| theirs(heap)).map(|(_, &n)| n).reduce(|a, b| a + b)
     };
-    let ended = {
+    let Looked { ended, evict } = {
         let mut g = state();
         let Some(s) = g.as_mut() else { return };
-        let ended = s.looked(now, of, left);
+        let looked = s.looked(now, of, left);
         s.publish();
-        ended
+        looked
     };
+    retire(evict);
     ended.into_iter().for_each(Ended::say);
 }
 
@@ -454,8 +545,22 @@ fn raw(heap: &ID3D12Heap) -> usize {
 
 fn retire(due: Vec<Heaps>) {
     for heaps in due {
+        #[cfg(test)]
+        HANDED.fetch_add(1, Relaxed);
         crate::host::retire(Evicted(heaps));
     }
+}
+
+/// Layouts' heaps handed to retirement for eviction, counted as they are
+/// handed (the driver call comes later, on the worker).
+#[cfg(test)]
+static HANDED: AtomicU64 = AtomicU64::new(0);
+
+/// Since the start: the layouts whose heaps were handed to retirement for
+/// eviction, and those the driver evicted.
+#[cfg(test)]
+pub(crate) fn evictions() -> (u64, u64) {
+    (HANDED.load(Relaxed), COUNT[EVICTED].load(Relaxed))
 }
 
 /// Dropped after the last submission that could use these heaps. An idle
@@ -474,9 +579,19 @@ impl Drop for Evicted {
                 let Some(host) = crate::host::host_if_initialized() else { return };
                 if evict(&heaps, |heaps| {
                     let pageables: Vec<_> = heaps.iter().cloned().map(|h| Some(ID3D12Pageable::from(h))).collect();
-                    // SAFETY: the host created these heaps, held through the call.
-                    // The layout is retired, its title objects are gone and
-                    // host::retire has waited out all outstanding submissions.
+                    // SAFETY: the host created these heaps, held through the
+                    // call, so the call itself is sound. GPU work that reads
+                    // a resource in them after this is not, and of that only
+                    // part is ruled out (module docs): the layout was
+                    // replaced; no title object of it lives, or none did at
+                    // the replacement; a look begun after that ran over the
+                    // slots that showed a resource in them and made them
+                    // again from their records, before the next submission
+                    // was sent; and host::retire waited out the submissions
+                    // running or being prepared then. A slot that look left
+                    // unchanged, and a list recorded before the last release
+                    // and sent after this call, can still name such a
+                    // resource.
                     unsafe { host.device.Evict(&pageables) }
                 }) {
                     COUNT[EVICTED].fetch_add(1, Relaxed);
@@ -856,6 +971,96 @@ mod replaced_tests {
         s
     }
 
+    /// Whether layout `r` waits for the look that follows its last title
+    /// object's release, due at once.
+    fn released(r: &Replaced) -> bool {
+        matches!(r.eviction, Eviction::Released) && r.due == 0
+    }
+
+    /// A submission's look at the slots begins at `now`: the placements of
+    /// the replaced layouts it looks at.
+    fn begin(s: &mut State, now: u64) -> Vec<u64> {
+        let placements = s.replaced.iter().filter(|r| r.due <= now).map(|r| r.placement).collect();
+        s.due(now);
+        placements
+    }
+
+    /// The look `begun` ends at `now`, no slot having let go and `left`
+    /// resources still placed in each layout: the layouts let go, and the
+    /// heaps handed to retirement for eviction.
+    fn end(s: &mut State, now: u64, begun: &[u64], left: usize) -> (Vec<Ended>, Vec<Heaps>) {
+        let Looked { ended, evict } = s.looked(now, |r| begun.contains(&r.placement).then_some(0), |_| left);
+        (ended, evict)
+    }
+
+    /// While a title object of a replaced layout lives, its slot may show it:
+    /// looks keep the heaps. Its release evicts nothing by itself; the next
+    /// look, due at once, lets go of what slots still showed and only then
+    /// hands the heaps to retirement, once.
+    #[test]
+    fn the_last_release_evicts_only_after_the_next_look() {
+        let mut s = with_owner();
+        assert!(s.replace(2, &[POOL]).is_empty(), "an owner lives: nothing is evicted at the replacement");
+        let heaps = s.replaced[0].heaps.clone();
+        let begun = begin(&mut s, 0);
+        assert_eq!(begun, [1]);
+        assert!(end(&mut s, 0, &begun, 1).1.is_empty(), "the owner lives");
+
+        assert!(s.gone(10, POOL.0), "the last release makes a look due");
+        assert!(released(&s.replaced[0]), "the release hands nothing over: the next look does");
+        // Well before the next look the owner alone would have had.
+        let now = 1;
+        let begun = begin(&mut s, now);
+        assert_eq!(begun, [1], "a look is due at once after the last release");
+        let (ended, evicted) = end(&mut s, now, &begun, 1);
+        assert!(ended.is_empty(), "a resource is still placed in it");
+        assert_eq!(evicted.len(), 1);
+        assert!(Arc::ptr_eq(&evicted[0], &heaps));
+
+        let now = s.replaced[0].due;
+        let begun = begin(&mut s, now);
+        assert_eq!(begun, [1]);
+        assert!(end(&mut s, now, &begun, 1).1.is_empty(), "evicted once");
+    }
+
+    /// A look that began while the owner lived kept its slots: a release
+    /// before it ends waits for the next look.
+    #[test]
+    fn a_release_during_a_look_evicts_after_the_next_one() {
+        let mut s = with_owner();
+        assert!(s.replace(2, &[POOL]).is_empty());
+        let heaps = s.replaced[0].heaps.clone();
+        let begun = begin(&mut s, 0);
+        assert_eq!(begun, [1]);
+        assert!(s.gone(10, POOL.0), "the last release makes a look due");
+        assert!(end(&mut s, 0, &begun, 1).1.is_empty(), "the look began while the owner lived");
+        assert!(released(&s.replaced[0]), "still waiting for a look begun after the release");
+
+        let begun = begin(&mut s, 0);
+        assert_eq!(begun, [1], "a look is still due at once");
+        let evicted = end(&mut s, 0, &begun, 1).1;
+        assert_eq!(evicted.len(), 1);
+        assert!(Arc::ptr_eq(&evicted[0], &heaps));
+    }
+
+    /// A layout no title object outlived is handed to retirement at its
+    /// replacement, and no look hands it again.
+    #[test]
+    fn a_layout_without_owners_is_evicted_once_at_its_replacement() {
+        let mut s = laid_out(&[(POOL, 1)]);
+        let due = s.replace(2, &[POOL]);
+        assert_eq!(due.len(), 1);
+        assert!(Arc::ptr_eq(&due[0], &s.replaced[0].heaps));
+        let mut now = 0;
+        for _ in 0..LOOKS {
+            let begun = begin(&mut s, now);
+            assert_eq!(begun, [1]);
+            assert!(end(&mut s, now, &begun, 1).1.is_empty());
+            now = s.replaced.first().map_or(now, |r| r.due);
+        }
+        assert!(s.replaced.is_empty(), "let go after its last look");
+    }
+
     #[test]
     fn only_freed_and_older_layouts_are_scheduled_once() {
         let mut s = laid_out(&[(POOL, 1), (ELSEWHERE, 2), (POOL, 2), (POOL, 3)]);
@@ -874,11 +1079,16 @@ mod replaced_tests {
         s.objects.insert(11, (POOL.0, 1));
         s.objects.insert(12, (POOL.0, 2));
         assert!(s.replace(2, &[POOL]).is_empty());
-        assert!(s.gone(10, POOL.0).is_empty());
-        let due = s.gone(11, POOL.0);
+        assert!(!s.gone(10, POOL.0), "object 11 of the old placement lives: no look is due");
+        let begun = begin(&mut s, 0);
+        assert!(end(&mut s, 0, &begun, 1).1.is_empty(), "object 11 of the old placement lives");
+        assert!(s.gone(11, POOL.0), "the last of the old placement's objects makes a look due");
+        let begun = begin(&mut s, 0);
+        let due = end(&mut s, 0, &begun, 1).1;
         assert_eq!(due.len(), 1);
         assert!(Arc::ptr_eq(&due[0], &s.replaced[0].heaps));
-        assert!(s.gone(12, POOL.0).is_empty());
+        // Object 12 is of the new placement.
+        assert!(!s.gone(12, POOL.0));
         assert_eq!(placements(&s), (vec![2], vec![1]));
     }
 
@@ -886,22 +1096,38 @@ mod replaced_tests {
     fn a_member_without_a_host_copy_does_not_pin_unused_heaps() {
         let mut s = with_owner();
         assert!(s.replace(2, &[POOL]).is_empty());
-        assert_eq!(s.waiting.len(), 1);
+        assert!(matches!(&s.replaced[0].eviction, Eviction::Owners(owners) if owners.contains(&10)));
         assert_eq!(s.ended(|_| 0).len(), 1);
-        assert!(s.waiting.is_empty());
-        assert!(s.gone(10, POOL.0).is_empty());
+        assert!(s.replaced.is_empty());
+        assert!(!s.gone(10, POOL.0), "no look is due for a layout let go of");
     }
 
+    /// After the last of its looks, a layout whose title object still lives
+    /// is no longer looked at, but kept: the release brings one more look,
+    /// and the heaps are evicted after it.
     #[test]
-    fn eviction_still_follows_the_last_release_after_slot_checks_stop() {
+    fn a_release_after_the_last_look_evicts_after_one_more() {
         let mut s = with_owner();
         assert!(s.replace(2, &[POOL]).is_empty());
+        let heaps = s.replaced[0].heaps.clone();
+        let mut now = 0;
         for _ in 0..LOOKS {
-            let now = s.replaced[0].due;
-            s.looked(now, |_| Some(0), |_| 1);
+            now = s.replaced[0].due;
+            let begun = begin(&mut s, now);
+            assert!(end(&mut s, now, &begun, 1).1.is_empty(), "the owner lives");
         }
+        assert!(begin(&mut s, u64::MAX - 1).is_empty(), "no look after the last, however late");
+
+        assert!(s.gone(10, POOL.0), "the release makes a look due again");
+        assert!(released(&s.replaced[0]));
+        let now = now + 1;
+        let begun = begin(&mut s, now);
+        assert_eq!(begun, [1], "the release brings a look");
+        let (ended, evicted) = end(&mut s, now, &begun, 1);
+        assert_eq!(evicted.len(), 1);
+        assert!(Arc::ptr_eq(&evicted[0], &heaps));
+        assert_eq!(ended.iter().map(|e| (e.layout.placement, e.layout.looks)).collect::<Vec<_>>(), [(1, LOOKS + 1)]);
         assert!(s.replaced.is_empty());
-        assert_eq!(s.gone(10, POOL.0).len(), 1);
     }
 
     #[test]
@@ -948,9 +1174,9 @@ mod replaced_tests {
         assert_eq!(placements(&s).1, [1]);
 
         // Its slots let go of two resources; the third is still there.
-        assert!(s.looked(500, |_| Some(2), |_| 1).is_empty());
+        assert!(s.looked(500, |_| Some(2), |_| 1).ended.is_empty());
         assert_eq!((s.replaced[0].slots, s.replaced[0].looks, s.replaced[0].due), (2, 1, 500 + LOOK_AGAIN_MS));
-        let ended = s.looked(1500, |_| Some(1), |_| 0);
+        let ended = s.looked(1500, |_| Some(1), |_| 0).ended;
         assert_eq!(ended.iter().map(|e| (e.left, e.layout.slots, e.layout.looks)).collect::<Vec<_>>(), [(0, 3, 2)]);
         assert_eq!(placements(&s).1, []);
     }
@@ -965,12 +1191,12 @@ mod replaced_tests {
         let of_first = |r: &Replaced| (r.placement == 1).then_some(0);
         let mut now = 0;
         for look in 1..LOOKS {
-            assert!(s.looked(now, of_first, |_| 1).is_empty(), "look {look}");
+            assert!(s.looked(now, of_first, |_| 1).ended.is_empty(), "look {look}");
             assert_eq!(s.replaced[0].due, now + look * LOOK_AGAIN_MS);
             now = s.replaced[0].due;
         }
         assert_eq!(now, 45_000);
-        let ended = s.looked(now, of_first, |_| 1);
+        let ended = s.looked(now, of_first, |_| 1).ended;
         assert_eq!(ended.iter().map(|e| (e.layout.placement, e.layout.looks, e.left)).collect::<Vec<_>>(), [(1, LOOKS, 1)]);
         assert_eq!(placements(&s).1, [2]);
         assert_eq!((s.replaced[0].looks, s.replaced[0].due), (0, 0));
@@ -1137,6 +1363,99 @@ fn page_share_bits<'a>(members: usize, groups: impl Iterator<Item = &'a [usize]>
     }
     shares
 }
+/// A member already placed in this heap; its range is half-open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PackedRange {
+    from: u64,
+    to: u64,
+    member: usize,
+}
+
+/// Ranges ordered by start, retaining the members' page-sharing identities.
+#[derive(Default)]
+struct PackedHeap {
+    ranges: Vec<PackedRange>,
+}
+
+impl PackedHeap {
+    /// Places a member at the lowest aligned offset where every intersected
+    /// range shares a title page with it. An incompatible intersection
+    /// cannot be avoided at any greater offset below its end: the new range
+    /// would still start before that end and extend past its start. Visit
+    /// each incompatible range once, in start order, advancing to its
+    /// aligned end rather than retrying every candidate against all ranges.
+    /// The chosen offset remains zero or an aligned end of a packed range.
+    /// Refuse a zero alignment or arithmetic overflow without changing the heap.
+    fn place(&mut self, member: usize, size: u64, alignment: u64, share_row: &[u64]) -> Option<u64> {
+        if alignment == 0 {
+            return None;
+        }
+        let mut at = 0u64;
+        let mut end = size;
+        for range in &self.ranges {
+            if range.from >= end {
+                // All remaining starts are at or past the candidate's end.
+                break;
+            }
+            if range.to <= at
+                || share_row[range.member / SHARE_WORD_BITS] & (1u64 << (range.member % SHARE_WORD_BITS)) != 0
+            {
+                continue;
+            }
+            at = range.to.checked_next_multiple_of(alignment)?;
+            end = at.checked_add(size)?;
+        }
+        let packed = PackedRange { from: at, to: end, member };
+        if self.ranges.last().is_none_or(|range| range.from <= at) {
+            // In particular, fully shared members all start at zero.
+            self.ranges.push(packed);
+        } else {
+            let spot = self.ranges.partition_point(|range| range.from <= at);
+            self.ranges.insert(spot, packed);
+        }
+        Some(at)
+    }
+}
+
+/// The backing heap always has at least one page, rounded first to a
+/// page and then to its members' largest alignment. A size that cannot
+/// be represented is not a heap we can create.
+fn packed_heap_size(top: u64, page: u64, alignment: u64) -> Option<u64> {
+    if page == 0 || alignment == 0 {
+        return None;
+    }
+    top.max(page).checked_next_multiple_of(page)?.checked_next_multiple_of(alignment)
+}
+
+/// A member's nonempty span within the immutable, address-ordered page
+/// snapshot. Remember the first index, so a later sharing pass does not
+/// have to search for it again.
+#[derive(Clone, Copy)]
+struct PageSpan {
+    first: usize,
+    end: usize,
+}
+
+fn member_page_span(pages: &[(usize, [usize; 2])], from: usize, to: usize) -> Option<PageSpan> {
+    let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
+    pages.get(first).filter(|p| p.0 < to).map(|_| PageSpan { first, end: to })
+}
+
+/// Build the relation only for members with valid allocation information.
+/// Their final order is the same order used for the bitset and layout.
+fn page_groups(
+    pages: &[(usize, [usize; 2])],
+    spans: impl Iterator<Item = PageSpan>,
+    mut by_page: HashMap<[usize; 2], Vec<usize>>,
+) -> HashMap<[usize; 2], Vec<usize>> {
+    for (member, span) in spans.enumerate() {
+        for &(_, page) in pages[span.first..].iter().take_while(|p| p.0 < span.end) {
+            by_page.entry(page).or_default().push(member);
+        }
+    }
+    by_page
+}
+
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
 fn lay_out(
@@ -1147,37 +1466,24 @@ fn lay_out(
 ) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
-    // (The pages come in address order.)
-    let under = |from: usize, to: usize| {
-        let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
-        pages[first..].iter().take_while(move |p| p.0 < to).map(|p| p.1)
-    };
     struct One {
         address: usize,
+        span: PageSpan,
         desc: D3D12_RESOURCE_DESC,
         size: u64,
         alignment: u64,
         heap: usize,
     }
     let mut ones: Vec<One> = Vec::new();
-    let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
         // One the title gave no pages has no memory of the pool's.
-        let mut any = false;
-        for page in under(address, m.end) {
-            by_page.entry(page).or_default().push(ones.len());
-            any = true;
-        }
-        if !any {
-            continue;
-        }
+        let Some(span) = member_page_span(&pages, address, m.end) else { continue };
         let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
             (m.desc.Width.next_multiple_of(PAGE as u64), PAGE as u64)
         } else {
             // SAFETY: a plain query on a live device.
             let info = unsafe { host.device.GetResourceAllocationInfo(0, &[m.desc]) };
             if info.SizeInBytes == u64::MAX || info.Alignment == 0 {
-                by_page.values_mut().for_each(|v| v.retain(|&i| i != ones.len()));
                 continue;
             }
             // What it takes made castable, where the host says: no less
@@ -1188,7 +1494,7 @@ fn lay_out(
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        ones.push(One { address, span, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
     }
     let own: u64 = ones.iter().map(|o| o.size).sum();
     // The figure [`crate::cardmem::share_pool_of`] goes by, for every run:
@@ -1205,6 +1511,9 @@ fn lay_out(
         tracing::info!("{said}: not shared, neither card budget nor live commit headroom triggered sharing");
         return Err(Why::Room);
     };
+    // Separate allocations need no page relation. In the shared case use
+    // the same snapshot and only the members that passed allocation checks.
+    let by_page = page_groups(&pages, ones.iter().map(|one| one.span), HashMap::new());
     let words_per_row = ones.len().div_ceil(SHARE_WORD_BITS);
     let share_bits = page_share_bits(ones.len(), by_page.values().map(Vec::as_slice));
     // Largest first, each at the lowest offset (0, or the end of one
@@ -1213,31 +1522,12 @@ fn lay_out(
     let mut order: Vec<usize> = (0..ones.len()).collect();
     order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
     let heaps_n = if one_heap { 1 } else { 3 };
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
+    let mut placed: Vec<PackedHeap> = (0..heaps_n).map(|_| PackedHeap::default()).collect();
     let mut offsets = vec![0u64; ones.len()];
     for &i in &order {
         let one = &ones[i];
-        let there = &mut placed[one.heap];
         let share_row = &share_bits[i * words_per_row..(i + 1) * words_per_row];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| {
-                there.iter().all(|&(from, to, j)| {
-                    to <= at
-                        || from >= at + one.size
-                        || (share_row[j / SHARE_WORD_BITS] & (1u64 << (j % SHARE_WORD_BITS))) != 0
-                })
-            })
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
-        }
+        offsets[i] = placed[one.heap].place(i, one.size, one.alignment, share_row).ok_or(Why::NoHeap)?;
     }
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
@@ -1247,10 +1537,10 @@ fn lay_out(
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
     let mut held = 0u64;
     for (n, there) in placed.iter().enumerate() {
-        let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
-        let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
+        let top = there.ranges.iter().map(|p| p.to).max().unwrap_or(0);
+        let alignment = there.ranges.iter().map(|p| ones[p.member].alignment).max().unwrap_or(PAGE as u64);
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: top.next_multiple_of(alignment),
+            SizeInBytes: packed_heap_size(top, PAGE as u64, alignment).ok_or(Why::NoHeap)?,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: alignment,
             Flags: flags[n],
@@ -1443,6 +1733,230 @@ mod page_share_bits_tests {
 }
 
 #[cfg(test)]
+mod packing_tests {
+    use super::{PackedHeap, SHARE_WORD_BITS, packed_heap_size, page_share_bits};
+
+    #[derive(Clone, Copy)]
+    struct Member {
+        size: u64,
+        alignment: u64,
+        heap: usize,
+    }
+
+    fn order(members: &[Member]) -> Vec<usize> {
+        let mut order: Vec<_> = (0..members.len()).collect();
+        order.sort_by_key(|&i| (std::cmp::Reverse(members[i].size), i));
+        order
+    }
+
+    /// The previous algorithm, on fixtures with bounded positive alignment
+    /// and no arithmetic overflow: enumerate every aligned end and test
+    /// every range already placed in its heap, in insertion order.
+    fn previous_offsets(members: &[Member], order: &[usize], bits: &[u64]) -> Vec<u64> {
+        let words = members.len().div_ceil(SHARE_WORD_BITS);
+        let mut placed = [Vec::<(u64, u64, usize)>::new(), Vec::new(), Vec::new()];
+        let mut ends = [vec![0u64], vec![0], vec![0]];
+        let mut offsets = vec![0; members.len()];
+        for &i in order {
+            let one = members[i];
+            let there = &mut placed[one.heap];
+            let share_row = &bits[i * words..(i + 1) * words];
+            let at = ends[one.heap].iter().map(|&end| end.next_multiple_of(one.alignment))
+                .find(|&at| there.iter().all(|&(from, to, j)| {
+                    to <= at || from >= at + one.size
+                        || share_row[j / SHARE_WORD_BITS] & (1 << (j % SHARE_WORD_BITS)) != 0
+                })).expect("the largest end always fits a bounded fixture");
+            offsets[i] = at;
+            there.push((at, at + one.size, i));
+            let end = at + one.size;
+            let ends = &mut ends[one.heap];
+            if let Err(spot) = ends.binary_search(&end) {
+                ends.insert(spot, end);
+            }
+        }
+        offsets
+    }
+
+    fn scan_offsets(members: &[Member], order: &[usize], bits: &[u64]) -> Vec<u64> {
+        let words = members.len().div_ceil(SHARE_WORD_BITS);
+        let mut heaps: [PackedHeap; 3] = std::array::from_fn(|_| PackedHeap::default());
+        let mut offsets = vec![0; members.len()];
+        for &i in order {
+            let one = members[i];
+            offsets[i] = heaps[one.heap].place(i, one.size, one.alignment, &bits[i * words..(i + 1) * words])
+                .expect("bounded layout");
+        }
+        offsets
+    }
+
+    fn compare(members: &[Member], groups: &[Vec<usize>]) {
+        let order = order(members);
+        let bits = page_share_bits(members.len(), groups.iter().map(Vec::as_slice));
+        let actual = scan_offsets(members, &order, &bits);
+        assert_eq!(actual, previous_offsets(members, &order, &bits));
+        // Independent safety oracle: directly inspect page membership for
+        // every intersecting pair (not the same bitset as the packer).
+        for i in 0..members.len() {
+            let a = members[i];
+            assert_eq!(actual[i] % a.alignment, 0, "alignment of {i}");
+            for j in 0..i {
+                let b = members[j];
+                if a.heap != b.heap || a.size == 0 || b.size == 0
+                    || actual[i] + a.size <= actual[j] || actual[j] + b.size <= actual[i] {
+                    continue;
+                }
+                assert!(groups.iter().any(|g| g.contains(&i) && g.contains(&j)),
+                        "unrelated members {i} and {j} overlap");
+            }
+        }
+    }
+
+    #[test]
+    fn first_fit_scan_finds_aligned_gaps_and_keeps_sharing_pairwise() {
+        let mut heap = PackedHeap::default();
+        assert_eq!(heap.place(0, 10, 8, &[0]), Some(0));
+        assert_eq!(heap.place(1, 4, 16, &[0]), Some(16));
+        assert_eq!(heap.place(2, 4, 4, &[0]), Some(12), "gap before the second member");
+        assert_eq!(heap.place(3, 10, 8, &[1]), Some(0), "sharing member 0, not 1 or 2");
+        assert_eq!(heap.place(4, 8, 8, &[0]), Some(24));
+        assert_eq!(heap.place(5, 0, 8, &[0]), Some(0));
+        // Sharing 3 via 0 is not a proof of directly sharing 0 as well.
+        assert_eq!(heap.place(6, 8, 8, &[1 << 3]), Some(32));
+        assert!(heap.ranges.windows(2).all(|p| p[0].from <= p[1].from));
+    }
+
+    #[test]
+    fn first_fit_scan_refuses_unrepresentable_offsets_without_mutation() {
+        let mut heap = PackedHeap::default();
+        assert_eq!(heap.place(0, u64::MAX - 1, 1, &[0]), Some(0));
+        let before = heap.ranges.clone();
+        assert_eq!(heap.place(1, 4, 4, &[0]), None, "aligned end overflow");
+        assert_eq!(heap.ranges, before);
+        assert_eq!(heap.place(1, 4, 1, &[0]), None, "candidate end overflow");
+        assert_eq!(heap.ranges, before);
+        assert_eq!(heap.place(1, 1, 0, &[0]), None);
+        assert_eq!(heap.ranges, before);
+        assert_eq!(heap.place(1, 4, 4, &[1]), Some(0), "valid compatible placement");
+    }
+
+    #[test]
+    fn first_fit_scan_handles_nested_compatible_and_incompatible_ranges() {
+        let mut heap = PackedHeap::default();
+        assert_eq!(heap.place(0, 32, 8, &[0]), Some(0));
+        assert_eq!(heap.place(1, 8, 4, &[1]), Some(0));
+        // Starts tie but ends are in descending order. Sharing the outer
+        // does not imply sharing the inner, which forces the start past 8.
+        assert_eq!(heap.place(2, 12, 4, &[1]), Some(8));
+        // Shares the outer and inner but not member 2; 20 rounds up to 24.
+        assert_eq!(heap.place(3, 14, 8, &[3]), Some(24));
+        // The largest incompatible end is 38, beyond the outer's end 32.
+        // Advancing at both conflicts gives the lowest 16-aligned gap, 48.
+        assert_eq!(heap.place(4, 4, 16, &[0]), Some(48));
+        assert_eq!(heap.ranges.iter().map(|p| p.to).collect::<Vec<_>>(), [32, 8, 20, 38, 52]);
+        assert_eq!(packed_heap_size(52, 16, 16), Some(64));
+    }
+
+    #[test]
+    fn packed_heap_rounding_refuses_overflow_at_either_stage() {
+        assert_eq!(packed_heap_size(0, 64, 256), Some(256));
+        assert_eq!(packed_heap_size(64, 64, 64), Some(64));
+        assert_eq!(packed_heap_size(65, 64, 128), Some(128));
+        assert_eq!(packed_heap_size(129, 64, 128), Some(256));
+        assert_eq!(packed_heap_size(u64::MAX - 127, 64, 128), Some(u64::MAX - 127));
+        assert_eq!(packed_heap_size(u64::MAX - 1, 64, 64), None, "page rounding overflows");
+        assert_eq!(packed_heap_size(u64::MAX - 63, 64, 128), None, "member alignment overflows");
+        assert_eq!(packed_heap_size(1, 0, 64), None);
+        assert_eq!(packed_heap_size(1, 64, 0), None);
+    }
+
+    #[test]
+    fn first_fit_scan_matches_endpoint_oracle_across_heaps_and_word_boundaries() {
+        let mut state = 0x725d_609a_41c8_ae91u64;
+        let random = |s: &mut u64| {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (*s >> 32) as usize
+        };
+        compare(&[], &[]);
+        for case in 0..96 {
+            let n = if case == 0 { 130 } else { random(&mut state) % 131 + 1 };
+            let members: Vec<_> = (0..n).map(|_| Member {
+                size: (random(&mut state) % 65) as u64,
+                alignment: 1 << (random(&mut state) % 6),
+                heap: random(&mut state) % 3,
+            }).collect();
+            let groups: Vec<Vec<usize>> = (0..n * 2).map(|_| {
+                let size = random(&mut state) % 8;
+                (0..size).map(|_| random(&mut state) % n).collect()
+            }).collect();
+            compare(&members, &groups);
+        }
+        // Dense and empty relations force the two opposite placement paths.
+        let members = vec![Member { size: 64, alignment: 64, heap: 0 }; 130];
+        compare(&members, &[]);
+        compare(&members, &[(0..130).collect()]);
+    }
+
+    /// Compare only placement, with identical already-prepared sharing
+    /// bits, largest-first order, same offsets and no D3D12 calls.
+    /// cargo test --locked --release -p larp-gpu --lib first_fit_scan_component_bench -- --ignored --nocapture --test-threads=1
+    #[test]
+    #[ignore = "component benchmark; run release on a quiet machine"]
+    fn first_fit_scan_component_bench() {
+        use std::{hint::black_box, time::Instant};
+        const PAIRS: usize = 7;
+        for n in [530usize, 644] {
+            for case in ["independent", "local-sharing", "all-sharing", "mixed-heaps-alignment"] {
+                let groups: Vec<Vec<usize>> = match case {
+                    "independent" => Vec::new(),
+                    "local-sharing" | "mixed-heaps-alignment" => (0..n).step_by(4).map(|start| (start..(start + 8).min(n)).collect()).collect(),
+                    _ => vec![(0..n).collect()],
+                };
+                let members = if case == "mixed-heaps-alignment" {
+                    (0..n).map(|i| {
+                        let alignment = [64 * 1024u64, 128 * 1024, 4 * 1024 * 1024][i % 3];
+                        Member { size: alignment * (1 + (i % 7) as u64), alignment, heap: (i / 3) % 3 }
+                    }).collect()
+                } else {
+                    vec![Member { size: 64 * 1024, alignment: 64 * 1024, heap: 0 }; n]
+                };
+                let order = order(&members);
+                let bits = page_share_bits(n, groups.iter().map(Vec::as_slice));
+                let expected = previous_offsets(&members, &order, &bits);
+                let old = || {
+                    let start = Instant::now();
+                    let offsets = previous_offsets(black_box(&members), black_box(&order), black_box(&bits));
+                    let ms = start.elapsed().as_secs_f64() * 1000.0;
+                    assert_eq!(offsets, expected);
+                    ms
+                };
+                let new = || {
+                    let start = Instant::now();
+                    let offsets = scan_offsets(black_box(&members), black_box(&order), black_box(&bits));
+                    let ms = start.elapsed().as_secs_f64() * 1000.0;
+                    assert_eq!(offsets, expected);
+                    ms
+                };
+                let mut old_ms = [0.0; PAIRS];
+                let mut new_ms = [0.0; PAIRS];
+                for i in 0..PAIRS {
+                    if i % 2 == 0 {
+                        (old_ms[i], new_ms[i]) = (old(), new());
+                    } else {
+                        new_ms[i] = new();
+                        old_ms[i] = old();
+                    }
+                }
+                old_ms.sort_by(f64::total_cmp);
+                new_ms.sort_by(f64::total_cmp);
+                println!("{n} {case}: layout ms old {:.3} [{:.3}..{:.3}] new {:.3} [{:.3}..{:.3}], exact offsets",
+                    old_ms[PAIRS / 2], old_ms[0], old_ms[PAIRS - 1],
+                    new_ms[PAIRS / 2], new_ms[0], new_ms[PAIRS - 1]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod page_share_bits_bench {
     use super::{SHARE_WORD_BITS, page_share_bits};
 
@@ -1491,6 +2005,149 @@ mod page_share_bits_bench {
                 groups.len(),
                 bool_elapsed.as_secs_f64() / bit_elapsed.as_secs_f64(),
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod lazy_page_tests {
+    use super::{member_page_span, page_groups, page_share_bits, PAGE};
+    use std::{collections::{HashMap, hash_map::RandomState}, hint::black_box, time::Instant};
+
+    type Page = (usize, [usize; 2]);
+    type Groups = HashMap<[usize; 2], Vec<usize>>;
+    type Candidate = (usize, usize, bool);
+
+    // Prior eager behavior, with allocation information validity injected.
+    fn eager(pages: &[Page], candidates: &[Candidate], share: bool, hash: RandomState) -> (Vec<usize>, Groups) {
+        let mut accepted = Vec::new();
+        let mut groups = HashMap::with_hasher(hash);
+        for (i, &(from, to, valid)) in candidates.iter().enumerate() {
+            let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
+            let mut any = false;
+            for &(_, page) in pages[first..].iter().take_while(|p| p.0 < to) {
+                groups.entry(page).or_insert_with(Vec::new).push(accepted.len());
+                any = true;
+            }
+            if !any { continue; }
+            if !valid {
+                groups.values_mut().for_each(|v| v.retain(|&j| j != accepted.len()));
+                continue;
+            }
+            accepted.push(i);
+        }
+        if !share { groups = HashMap::with_hasher(groups.hasher().clone()); }
+        (accepted, groups)
+    }
+
+    fn lazy(pages: &[Page], candidates: &[Candidate], share: bool, hash: RandomState) -> (Vec<usize>, Groups) {
+        let ones: Vec<_> = candidates.iter().enumerate().filter_map(|(i, &(from, to, valid))| {
+            let span = member_page_span(pages, from, to)?;
+            valid.then_some((i, span))
+        }).collect();
+        let groups = if share {
+            page_groups(pages, ones.iter().map(|one| one.1), HashMap::with_hasher(hash))
+        } else {
+            HashMap::with_hasher(hash)
+        };
+        (ones.iter().map(|one| one.0).collect(), groups)
+    }
+
+    fn compare(pages: &[Page], members: &[Candidate]) {
+        let hash = RandomState::new();
+        for share in [false, true] {
+            let (old_members, mut old) = eager(pages, members, share, hash.clone());
+            let (members, new) = lazy(pages, members, share, hash.clone());
+            assert_eq!(old_members, members);
+            assert_eq!(
+                page_share_bits(members.len(), old.values().map(Vec::as_slice)),
+                page_share_bits(members.len(), new.values().map(Vec::as_slice)),
+            );
+            old.retain(|_, group| !group.is_empty());
+            assert_eq!(old, new);
+        }
+    }
+
+    #[test]
+    fn page_groups_keep_accepted_indices_across_holes_and_invalid_allocations() {
+        let pages = [(0,[1,5]),(PAGE,[2,6]),(3*PAGE,[1,5]),(4*PAGE,[7,3]),(5*PAGE,[1,5])];
+        let members = [
+            (3,PAGE,true),
+            (PAGE,4*PAGE,false),
+            (2*PAGE,3*PAGE,true), // absent mapping
+            (3*PAGE+1,6*PAGE,true), // same physical page twice
+            (4*PAGE,5*PAGE,false), // removes provisional index
+            (5*PAGE,6*PAGE,true), // reuses index, not rejected member's pages
+        ];
+        compare(&pages, &members);
+        let (ones, groups) = lazy(&pages, &members, true, RandomState::new());
+        assert_eq!(ones, [0,3,5]);
+        assert_eq!(groups.get(&[1,5]).unwrap(), &[0,1,1,2]);
+        assert_eq!(groups.get(&[7,3]).unwrap(), &[1]);
+        assert!(!groups.contains_key(&[2,6]));
+        compare(&[], &members);
+        compare(&pages, &[]);
+        compare(&pages, &[(0,PAGE,false)]);
+        assert!(lazy(&pages, &members, false, RandomState::new()).1.is_empty());
+    }
+
+    #[test]
+    fn page_groups_match_eager_seeded_fixture() {
+        let mut state = 12345678u32;
+        let mut rand = |n: usize| { state = state.wrapping_mul(1664525).wrapping_add(1013904223); state as usize % n };
+        for _ in 0..1000 {
+            let mut pages = Vec::new();
+            for i in 0..64 {
+                if rand(10) > 2 { pages.push((i*PAGE, [rand(10),rand(16)])); }
+            }
+            let mut members = Vec::new();
+            let mut a = 0;
+            for _ in 0..48 {
+                a += 1 + rand(PAGE*2);
+                members.push((a, a + rand(PAGE*5), rand(7) > 1));
+            }
+            compare(&pages, &members);
+        }
+    }
+
+    #[test]
+    #[ignore = "component benchmark; run optimized on a quiet machine"]
+    fn lazy_page_groups_component_bench() {
+        // Same immutable snapshot and hash seed. No device/allocator or
+        // physical memory measurement. Include short and heavily aliased
+        // shared groups, plus invalid allocations that formerly scanned all keys.
+        for (label, pages_n, pages_per, keys, reject_every, share) in [
+            ("room",5760,12,5760,0,false),
+            ("shared-unique",5760,12,5760,0,true),
+            ("shared-rejected",5760,12,5760,4,true),
+            ("shared-dense",5760,12,24,0,true),
+            ("shared-single-page",480,1,480,0,true),
+        ] {
+            let pages: Vec<_> = (0..pages_n).map(|i|(i*PAGE,[i%keys,0])).collect();
+            let members: Vec<_> = (0..pages_n/pages_per).map(|i|
+                (i*pages_per*PAGE,(i+1)*pages_per*PAGE,reject_every==0 || i%reject_every != reject_every-1)
+            ).collect();
+            compare(&pages,&members);
+            let hash = RandomState::new();
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            for pair in 0..9 {
+                for lazy_path in [pair%2!=0,pair%2==0] {
+                    let start = Instant::now();
+                    let out = if lazy_path {
+                        lazy(black_box(&pages), black_box(&members), share, hash.clone())
+                    } else {
+                        eager(black_box(&pages), black_box(&members), share, hash.clone())
+                    };
+                    black_box(out); // include deallocation in measured work
+                    let ns = start.elapsed().as_nanos();
+                    if lazy_path { new.push(ns); } else { old.push(ns); }
+                }
+            }
+            old.sort_unstable(); new.sort_unstable();
+            println!("{label}: eager {:.3} [{:.3}..{:.3}] ms lazy {:.3} [{:.3}..{:.3}] ms",
+                     old[4] as f64/1e6,old[0] as f64/1e6,old[8] as f64/1e6,
+                     new[4] as f64/1e6,new[0] as f64/1e6,new[8] as f64/1e6);
         }
     }
 }

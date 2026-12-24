@@ -5516,7 +5516,11 @@ public:
 
     // larp: GetTickCount64() (ms) at which the block last became empty. Kept by BlockVector.
     UINT64 m_EmptySinceMs;
+    // Protected by the block vector lock. A pending piece still owns its bytes.
+    UINT64 m_LarpRetiring = 0;
     bool m_LarpDraining = false; // larp: allocate here last until empty or reused.
+    UINT64 m_LarpGen = 0; // larp: monotonic generation per block, prevents heap pointer ABA.
+    bool m_LarpCold = false; // larp: softly demoted to WDDM LOW residency priority.
 
     // 'algorithm' should be one of the *_ALGORITHM_* flags in enums POOL_FLAGS or VIRTUAL_BLOCK_FLAGS
     HRESULT Init(UINT32 algorithm, ID3D12ProtectedResourceSession* pProtectedSession, bool denyMsaaTextures);
@@ -5856,6 +5860,13 @@ public:
     void LarpState(UINT64* revision, UINT64* pending, UINT64* draining, UINT64* blocks, UINT64* taken);
     bool LarpSparse(UINT64 revision, UINT64 most, UINT64* pairs, UINT64 capacity, UINT64* count);
     bool LarpDrain(UINT64 heap, UINT64 taken);
+    void LarpSetPoolIndex(UINT32 pool) { m_LarpPoolIndex = pool; }
+    UINT32 LarpPoolIndex() const { return m_LarpPoolIndex; }
+    bool LarpResidencyBlocks(UINT64* rows, UINT64 capacity, UINT64* count);
+    bool LarpMarkCold(UINT64 heap, UINT64 gen, UINT64 expectedTaken, ID3D12Heap** outHeap);
+    bool LarpMarkWarm(UINT64 heap, UINT64 gen, ID3D12Heap** outHeap);
+    void LarpWarmAll(ID3D12Heap** outHeaps, UINT64* outGens, UINT64 capacity, UINT64* count);
+    INT32 LarpIsCold(UINT64 gen);
     void LarpLeaving(Allocation* piece);
     void LarpReturned(Allocation* piece, NormalBlock* block);
     // larp: when the block that has been empty the longest became empty, false if there is none.
@@ -5894,6 +5905,9 @@ private:
     UINT64 m_LarpPending = 0;
     UINT64 m_LarpTaken = 0;
     UINT64 m_LarpDraining = 0;
+    UINT32 m_LarpPoolIndex = 0;
+    UINT64 m_LarpNextGen = 1;
+    UINT64 m_LarpColdCount = 0;
     D3D12MA_RW_MUTEX m_Mutex;
     // Incrementally sorted by sumFreeSize, ascending.
     Vector<NormalBlock*> m_Blocks;
@@ -8743,6 +8757,35 @@ BOOL Allocation::LarpLeaving()
     return TRUE;
 }
 
+void Allocation::LarpBlockInfo(UINT32* pool, UINT64* gen) const
+{
+    if (m_PackedData.GetType() != TYPE_PLACED || !m_Placed.block)
+    {
+        *pool = 0;
+        *gen = 0;
+        return;
+    }
+    *pool = m_Placed.block->GetBlockVector()->LarpPoolIndex();
+    *gen = m_Placed.block->m_LarpGen;
+}
+
+BOOL Allocation::LarpTakeWarmed(ID3D12Heap** heap, UINT32* pool, UINT64* gen)
+{
+    *heap = NULL;
+    *pool = 0;
+    *gen = 0;
+    if (m_PackedData.GetType() != TYPE_PLACED || !m_Placed.block || !m_Placed.warmed)
+        return FALSE;
+    m_Placed.warmed = false;
+    ID3D12Heap* h = m_Placed.block->GetHeap();
+    if (!h) return FALSE;
+    h->AddRef();
+    *heap = h;
+    *pool = m_Placed.block->GetBlockVector()->LarpPoolIndex();
+    *gen = m_Placed.block->m_LarpGen;
+    return TRUE;
+}
+
 void BlockVector::LarpLeaving(Allocation* piece)
 {
     MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
@@ -8750,6 +8793,7 @@ void BlockVector::LarpLeaving(Allocation* piece)
     {
         piece->m_Placed.leaving = true;
         m_LarpPending += piece->GetSize();
+        piece->m_Placed.block->m_LarpRetiring += piece->GetSize();
     }
 }
 
@@ -8757,7 +8801,12 @@ void BlockVector::LarpReturned(Allocation* piece, NormalBlock* block)
 {
     ++m_LarpRevision;
     m_LarpTaken -= piece->GetSize();
-    if (piece->m_Placed.leaving) m_LarpPending -= piece->GetSize();
+    if (piece->m_Placed.leaving)
+    {
+        D3D12MA_ASSERT(block->m_LarpRetiring >= piece->GetSize());
+        block->m_LarpRetiring -= piece->GetSize();
+        m_LarpPending -= piece->GetSize();
+    }
     if (block->m_LarpDraining && block->m_pMetadata->IsEmpty())
     {
         block->m_LarpDraining = false;
@@ -8795,6 +8844,7 @@ void BlockVector::Free(Allocation* hAllocation)
             {
                 if ((m_EmptyBlockCount > 0 || budgetExceeded) && blockCount > m_MinBlockCount)
                 {
+                    if (pBlock->m_LarpCold) { pBlock->m_LarpCold = false; --m_LarpColdCount; }
                     pBlockToDelete = pBlock;
                     Remove(pBlock);
                 }
@@ -8809,6 +8859,7 @@ void BlockVector::Free(Allocation* hAllocation)
                 NormalBlock* pLastBlock = m_Blocks.back();
                 if (pLastBlock->m_pMetadata->IsEmpty())
                 {
+                    if (pLastBlock->m_LarpCold) { pLastBlock->m_LarpCold = false; --m_LarpColdCount; }
                     pBlockToDelete = pLastBlock;
                     m_Blocks.pop_back();
                     --m_EmptyBlockCount;
@@ -9026,6 +9077,107 @@ bool BlockVector::LarpDrain(UINT64 heap, UINT64 taken)
     return false;
 }
 
+bool BlockVector::LarpResidencyBlocks(UINT64* rows, UINT64 capacity, UINT64* count)
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    *count = 0;
+    if (capacity < m_Blocks.size()) return false;
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        NormalBlock* block = m_Blocks[i];
+        const UINT64 bytes = block->GetSize();
+        const UINT64 taken = bytes - block->m_pMetadata->GetSumFreeSize();
+        UINT64 flags = 0;
+        if (block->m_LarpDraining) flags |= 1;
+        if (block->m_LarpCold) flags |= 2;
+        UINT64* row = rows + 6 * (*count);
+        row[0] = reinterpret_cast<UINT64>(block->GetHeap());
+        row[1] = block->m_LarpGen;
+        row[2] = bytes;
+        row[3] = taken;
+        row[4] = block->m_LarpRetiring;
+        row[5] = flags;
+        ++(*count);
+    }
+    return true;
+}
+
+bool BlockVector::LarpMarkCold(UINT64 heap, UINT64 gen, UINT64 expectedTaken, ID3D12Heap** outHeap)
+{
+    *outHeap = NULL;
+    MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        NormalBlock* block = m_Blocks[i];
+        if (block->m_LarpGen != gen || reinterpret_cast<UINT64>(block->GetHeap()) != heap) continue;
+        const UINT64 taken = block->GetSize() - block->m_pMetadata->GetSumFreeSize();
+        if (block->m_LarpDraining || block->m_LarpCold || block->m_LarpRetiring != 0 || taken != expectedTaken)
+            return false;
+        ID3D12Heap* h = block->GetHeap();
+        if (!h) return false;
+        block->m_LarpCold = true;
+        ++m_LarpColdCount;
+        h->AddRef();
+        *outHeap = h;
+        return true;
+    }
+    return false;
+}
+
+bool BlockVector::LarpMarkWarm(UINT64 heap, UINT64 gen, ID3D12Heap** outHeap)
+{
+    *outHeap = NULL;
+    MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+    if (m_LarpColdCount == 0) return false;
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        NormalBlock* block = m_Blocks[i];
+        if (block->m_LarpGen != gen || reinterpret_cast<UINT64>(block->GetHeap()) != heap) continue;
+        if (!block->m_LarpCold) return false;
+        ID3D12Heap* h = block->GetHeap();
+        if (!h) return false;
+        block->m_LarpCold = false;
+        --m_LarpColdCount;
+        h->AddRef();
+        *outHeap = h;
+        return true;
+    }
+    return false;
+}
+
+void BlockVector::LarpWarmAll(ID3D12Heap** outHeaps, UINT64* outGens, UINT64 capacity, UINT64* count)
+{
+    *count = 0;
+    MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+    if (m_LarpColdCount == 0) return;
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        NormalBlock* block = m_Blocks[i];
+        if (!block->m_LarpCold) continue;
+        if (*count >= capacity) break;
+        ID3D12Heap* h = block->GetHeap();
+        if (!h) continue;
+        block->m_LarpCold = false;
+        --m_LarpColdCount;
+        h->AddRef();
+        outHeaps[*count] = h;
+        outGens[*count] = block->m_LarpGen;
+        ++(*count);
+    }
+}
+
+INT32 BlockVector::LarpIsCold(UINT64 gen)
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        NormalBlock* block = m_Blocks[i];
+        if (block->m_LarpGen == gen)
+            return block->m_LarpCold ? 1 : 0;
+    }
+    return -1;
+}
+
 size_t BlockVector::GetEmptyBlockCount()
 {
     MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
@@ -9068,6 +9220,7 @@ bool BlockVector::ReleaseOldestEmptyBlock(UINT64 minAgeMs)
             return false;
         }
         released = m_Blocks[oldest];
+        if (released->m_LarpCold) { released->m_LarpCold = false; --m_LarpColdCount; }
         m_Blocks.remove(oldest);
         --m_EmptyBlockCount;
     }
@@ -9139,14 +9292,34 @@ HRESULT BlockVector::AllocatePage(
         (m_Blocks.size() < m_MaxBlockCount);
 
     // 1. Search existing allocations. larp: try draining blocks last, before growing.
-    for (unsigned pass = 0; pass <= (m_LarpDraining != 0 ? 1u : 0u); ++pass)
+    // Among ordinary blocks leave a wholly retiring block alone if another
+    // occupied block fits. Reuse it before opening an empty block. Explicit
+    // drains still come last. In the common case a single scan suffices.
+    unsigned remaining = 1;
+    for (unsigned pass = 0; remaining; ++pass)
     {
+        if (!(remaining & (1u << pass))) continue;
+        remaining &= ~(1u << pass);
         // Forward order in m_Blocks - prefer blocks with smallest amount of free space.
         for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
         {
             NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
             D3D12MA_ASSERT(pCurrBlock);
-            if (pCurrBlock->m_LarpDraining != (pass != 0)) continue; // larp
+            unsigned priority = 0;
+            if (pCurrBlock->m_LarpDraining)
+                priority = 4;
+            else if (pCurrBlock->m_LarpCold)
+                priority = 3;
+            else if (m_LarpPending != 0)
+            {
+                const UINT64 retiring = pCurrBlock->m_LarpRetiring;
+                if (retiring && retiring == pCurrBlock->GetSize() - pCurrBlock->m_pMetadata->GetSumFreeSize())
+                    priority = 1;
+                else if (m_EmptyBlockCount && pCurrBlock->m_pMetadata->IsEmpty())
+                    priority = 2;
+            }
+            if (priority > pass) remaining |= 1u << priority;
+            if (pass != priority) continue;
             HRESULT hr = AllocateFromBlock(
                 pCurrBlock,
                 size,
@@ -9282,6 +9455,13 @@ HRESULT BlockVector::CommitAllocationRequest(
         pBlock->m_LarpDraining = false;
         --m_LarpDraining;
     }
+    bool wokeCold = false;
+    if (pBlock->m_LarpCold)
+    {
+        pBlock->m_LarpCold = false;
+        --m_LarpColdCount;
+        wokeCold = true;
+    }
     // We no longer have an empty Allocation.
     if (pBlock->m_pMetadata->IsEmpty())
         --m_EmptyBlockCount;
@@ -9290,6 +9470,7 @@ HRESULT BlockVector::CommitAllocationRequest(
     pBlock->m_pMetadata->Alloc(allocRequest, size, *pAllocation);
 
     (*pAllocation)->InitPlaced(allocRequest.allocHandle, pBlock);
+    (*pAllocation)->m_Placed.warmed = wokeCold;
     (*pAllocation)->SetPrivateData(pPrivateData);
 
     D3D12MA_HEAVY_ASSERT(pBlock->Validate());
@@ -9318,6 +9499,7 @@ HRESULT BlockVector::CreateBlock(
 
     m_hAllocator->SetResidencyPriority(pBlock->GetHeap(), m_ResidencyPriority);
 
+    pBlock->m_LarpGen = m_LarpNextGen++;
     m_Blocks.push_back(pBlock);
     ++m_EmptyBlockCount; // larp: a new block is empty until the allocation that asked for it lands.
     pBlock->m_EmptySinceMs = GetTickCount64();
@@ -10253,6 +10435,7 @@ void Allocation::InitPlaced(AllocHandle allocHandle, NormalBlock* block)
     m_Placed.allocHandle = allocHandle;
     m_Placed.block = block;
     m_Placed.leaving = false; // larp: a fresh piece, even on an object reused by the allocator.
+    m_Placed.warmed = false; // larp: cleared until CommitAllocationRequest wakes a cold block.
 }
 
 void Allocation::InitHeap(CommittedAllocationList* list, ID3D12Heap* heap)
@@ -10407,6 +10590,36 @@ BOOL Pool::LarpSparse(UINT64 revision, UINT64 most, UINT64* pairs, UINT64 capaci
 BOOL Pool::LarpDrain(UINT64 heap, UINT64 taken)
 {
     return m_Pimpl->GetBlockVector()->LarpDrain(heap, taken);
+}
+
+void Pool::LarpSetPoolIndex(UINT32 pool)
+{
+    m_Pimpl->GetBlockVector()->LarpSetPoolIndex(pool);
+}
+
+BOOL Pool::LarpResidencyBlocks(UINT64* rows, UINT64 capacity, UINT64* count)
+{
+    return m_Pimpl->GetBlockVector()->LarpResidencyBlocks(rows, capacity, count);
+}
+
+BOOL Pool::LarpMarkCold(UINT64 heap, UINT64 gen, UINT64 expectedTaken, ID3D12Heap** outHeap)
+{
+    return m_Pimpl->GetBlockVector()->LarpMarkCold(heap, gen, expectedTaken, outHeap);
+}
+
+BOOL Pool::LarpMarkWarm(UINT64 heap, UINT64 gen, ID3D12Heap** outHeap)
+{
+    return m_Pimpl->GetBlockVector()->LarpMarkWarm(heap, gen, outHeap);
+}
+
+void Pool::LarpWarmAll(ID3D12Heap** outHeaps, UINT64* outGens, UINT64 capacity, UINT64* count)
+{
+    m_Pimpl->GetBlockVector()->LarpWarmAll(outHeaps, outGens, capacity, count);
+}
+
+INT32 Pool::LarpIsCold(UINT64 gen)
+{
+    return m_Pimpl->GetBlockVector()->LarpIsCold(gen);
 }
 
 size_t Pool::GetEmptyBlockCount()

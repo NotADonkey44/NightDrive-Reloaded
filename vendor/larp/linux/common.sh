@@ -103,6 +103,7 @@ LARP_LAUNCH_INI_KEYS=(
   LARP_REFLEX
   LARP_REFLEX_SLEEP
   LARP_RESOLUTION
+  LARP_SHADOW_SHARPNESS
   LARP_SHARPENING
   LARP_STACKS_AT_KILL
   LARP_TEXTURE_DETAIL
@@ -141,7 +142,9 @@ larp_load_launch_ini() {
       # space, so on line 1 it would make a comment look like a bad line and a
       # switch look like a name that is not LARP_*.
       if [[ "$n" -eq 1 ]]; then
-        line="${line#$'\xef\xbb\xbf'}"
+        while [[ "$line" == $'\xef\xbb\xbf'* ]]; do
+          line="${line#$'\xef\xbb\xbf'}"
+        done
       fi
       line="${line#"${line%%[![:space:]]*}"}"
       case "$line" in
@@ -603,7 +606,9 @@ larp_options_ini() {
     # first line. It is not a space, so on line 1 it would hide the first key's
     # name and let a leading `[section]` header look like ordinary text.
     if [[ "$n" -eq 1 ]]; then
-      line="${line#$'\xef\xbb\xbf'}"
+      while [[ "$line" == $'\xef\xbb\xbf'* ]]; do
+        line="${line#$'\xef\xbb\xbf'}"
+      done
     fi
     line="${line%%[;#]*}"
     line="${line#"${line%%[![:space:]]*}"}"
@@ -936,6 +941,39 @@ larp_detect_gpu() {
   fi
 }
 
+# The NVIDIA card's memory in MiB (the largest card's), as nvidia-smi says;
+# nothing where it cannot be told.
+larp_nvidia_memory_mb() {
+  local line most=0
+  command -v nvidia-smi >/dev/null 2>&1 || return 0
+  while IFS= read -r line; do
+    line="${line//[^0-9]/}"
+    if [[ -n "$line" ]] && (( line > most )); then
+      most="$line"
+    fi
+  done < <(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null || true)
+  if (( most > 0 )); then
+    printf '%s\n' "$most"
+  fi
+}
+
+# NVIDIA's driver keeps the place of a stored shader in the cache's .bin file as
+# 32 bits in the .toc file beside it. In a .bin of 4 GiB or more it still stores
+# every new shader but can index none, so each start compiles them again, and
+# neither its clean-up nor its size limit makes the file smaller. Removes such
+# pairs below the given folder; the driver then starts new ones.
+larp_drop_full_nvidia_cache() {
+  local dir="$1" bin
+  [[ -d "$dir" ]] || return 0
+  while IFS= read -r -d '' bin; do
+    if rm -f -- "$bin" "${bin%.bin}.toc"; then
+      printf 'Removed a full NVIDIA shader cache (the driver can index 4 GiB of it): %s\nShaders compile again during this session and are kept from then on.\n' "$bin"
+    else
+      printf 'warning: %s has reached the 4 GiB the NVIDIA driver can index and could not be removed: new shaders compile again at every start.\n' "$bin" >&2
+    fi
+  done < <(find "$dir/" -type f -name '*.bin' -size +4294967295c -print0 2>/dev/null)
+}
+
 larp_wine_system32_dir() {
   printf '%s/pfx/drive_c/windows/system32\n' "$WINEPREFIX"
 }
@@ -1136,6 +1174,14 @@ larp_reexec_in_nix() {
         return 1
       fi
     done
+    # The checkout may change between hashing and copying. Never publish
+    # a staged snapshot under a cache key for different bytes.
+    local staged_sums
+    if ! staged_sums="$(cd "$staging" && sha256sum "${files[@]}")" || [[ "$staged_sums" != "$sums" ]]; then
+      printf 'warning: the staged flake files do not match %s; not entering nix develop.\n' "$repo_root" >&2
+      rm -rf "$staging"
+      return 1
+    fi
     # Fails when another script got there first; its copy is the same.
     mv -T "$staging" "$flake_dir" 2>/dev/null || rm -rf "$staging"
     [[ -d "$flake_dir" ]] || return 1

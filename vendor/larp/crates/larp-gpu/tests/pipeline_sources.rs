@@ -10,10 +10,12 @@ use std::path::{Path, PathBuf};
 /// translation/replacement, or pipeline blob naming (either runtime-only or
 /// captured directly by `translation_settings()` / `Parts`).
 const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
+    ("adapter_ids", "which vendor's card the adapter is; what depends on it is captured by `translation_settings()` and `Parts` (driver, AMD, static samplers)"),
     ("affinity", "runtime CPU placement of background pipeline workers"),
     ("allocators", "D3D12 command allocator pool and list-type classification, not PSO descriptions"),
     ("askwhy", "stall diagnostics and GPU hang wait reporting"),
     ("async_residency", "runtime texture residency and submission ordering, without changes to pipeline or shader descriptions"),
+    ("barrier_compiler", "runtime barrier narrowing, RT structure copy barrier scoping, and mapped card-budget selection; does not affect PSO descriptions"),
     ("barriers", "runtime resource state transition emission on command lists"),
     ("bufobj", "buffer allocation and GPU address placement, not PSO descriptions"),
     ("capture", "runtime frame capture triggers and PIX/RenderDoc markers"),

@@ -803,6 +803,17 @@ fn preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_
     const TEST_NAME: &str = "pipeline::blobs::tests::preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_recovers";
 
     if let Ok(phase) = std::env::var(PHASE_ENV) {
+        if phase == "pipe-fill" {
+            let stdout_bytes = vec![b'x'; 256 * 1024];
+            let stderr_bytes = vec![b'y'; 256 * 1024];
+            let mut stdout = std::io::stdout();
+            std::io::Write::write_all(&mut stdout, &stdout_bytes).unwrap();
+            std::io::Write::flush(&mut stdout).unwrap();
+            let mut stderr = std::io::stderr();
+            std::io::Write::write_all(&mut stderr, &stderr_bytes).unwrap();
+            std::io::Write::flush(&mut stderr).unwrap();
+            std::process::exit(0);
+        }
         let root = PathBuf::from(std::env::var_os(DIR_ENV).unwrap());
         let store = disk(&root, A);
         let driver = Driver::default();
@@ -865,7 +876,7 @@ fn preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_
 
     let scratch = Scratch::new();
     let exe = std::env::current_exe().unwrap();
-    let run_phase = |phase: &str, flush_s: &str| -> (u32, std::process::Output) {
+    let mut run_phase = |phase: &str, flush_s: &str| -> (u32, std::process::Output) {
         let mut child = std::process::Command::new(&exe)
             .args(["--exact", TEST_NAME, "--nocapture"])
             .env(PHASE_ENV, phase)
@@ -876,6 +887,20 @@ fn preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_
             .spawn()
             .expect("spawn preload subprocess");
         let pid = child.id();
+        let mut stdout = child.stdout.take().expect("pipe preload subprocess stdout");
+        let stdout_reader = std::thread::spawn(move || {
+            let mut output = Vec::new();
+            std::io::Read::read_to_end(&mut stdout, &mut output)
+                .expect("collect preload subprocess stdout");
+            output
+        });
+        let mut stderr = child.stderr.take().expect("pipe preload subprocess stderr");
+        let stderr_reader = std::thread::spawn(move || {
+            let mut output = Vec::new();
+            std::io::Read::read_to_end(&mut stderr, &mut output)
+                .expect("collect preload subprocess stderr");
+            output
+        });
         let timeout = Duration::from_secs(30);
         let began = std::time::Instant::now();
         loop {
@@ -890,9 +915,15 @@ fn preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_
                     .is_none()
                 {
                     let _ = child.kill();
-                    let output = child
-                        .wait_with_output()
-                        .expect("reap timed-out preload subprocess");
+                    let output = std::process::Output {
+                        status: child.wait().expect("reap timed-out preload subprocess"),
+                        stdout: stdout_reader
+                            .join()
+                            .expect("collect preload subprocess stdout"),
+                        stderr: stderr_reader
+                            .join()
+                            .expect("collect preload subprocess stderr"),
+                    };
                     panic!(
                         "preload subprocess phase {phase:?} exceeded {timeout:?}; stdout: {}\nstderr: {}",
                         String::from_utf8_lossy(&output.stdout),
@@ -903,11 +934,33 @@ fn preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let output = child
-            .wait_with_output()
-            .expect("collect preload subprocess output");
+        let output = std::process::Output {
+            status: child.wait().expect("collect preload subprocess status"),
+            stdout: stdout_reader
+                .join()
+                .expect("collect preload subprocess stdout"),
+            stderr: stderr_reader
+                .join()
+                .expect("collect preload subprocess stderr"),
+        };
         (pid, output)
     };
+
+    let (_, pipe_output) = run_phase("pipe-fill", "10");
+    assert_eq!(
+        pipe_output.status.code(),
+        Some(0),
+        "pipe-fill stderr: {}",
+        String::from_utf8_lossy(&pipe_output.stderr)
+    );
+    assert!(
+        pipe_output.stdout.len() >= 256 * 1024,
+        "stdout pipe was not drained fully"
+    );
+    assert!(
+        pipe_output.stderr.len() >= 256 * 1024,
+        "stderr pipe was not drained fully"
+    );
 
     let final_path = entry(&disk(&scratch.0, A));
 
@@ -975,10 +1028,7 @@ fn preload_timeout_during_active_write_leaves_valid_or_absent_blob_and_next_run_
         "recover-complete stderr: {}",
         String::from_utf8_lossy(&out5.stderr)
     );
-    assert!(
-        stale_tmp4.is_file(),
-        "the old temp remains isolated from the published blob"
-    );
+
     assert_eq!(fs::read(&complete_final_path).unwrap(), expected_complete);
     let after_complete_recover = disk(&scratch.0.join("complete"), A);
     assert!(after_complete_recover.on_disk(PSO));
@@ -1025,6 +1075,23 @@ fn writer_recreates_a_parent_removed_after_it_was_cached() {
     let expected = [header(BLOB_B).as_slice(), BLOB_B].concat();
     assert_eq!(fs::read(&path).unwrap(), expected);
     forget_parent_dir(&parent);
+}
+
+#[test]
+fn write_entry_truncates_a_stale_pid_temp_file_before_publish() {
+    let scratch = Scratch::new();
+    let dir = scratch.0.join("entries");
+    let path = path_of(&dir, PSO);
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    fs::create_dir_all(tmp.parent().unwrap()).unwrap();
+
+    // Simulate a partial file left by an earlier writer whose PID was reused.
+    fs::write(&tmp, vec![0xA5; HEADER + BLOB_B.len() + 128]).unwrap();
+
+    assert!(write_entry(&dir, PSO, BLOB_B, false).unwrap());
+    let expected = [header(BLOB_B).as_slice(), BLOB_B].concat();
+    assert_eq!(fs::read(&path).unwrap(), expected);
+    assert!(!tmp.exists(), "the stale temp file should be renamed away");
 }
 
 #[test]

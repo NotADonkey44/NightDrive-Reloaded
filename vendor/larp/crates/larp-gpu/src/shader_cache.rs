@@ -58,6 +58,27 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// Offline, shader-only preparation. No PSO cache is opened or saved.
+pub struct OfflineShaderCache(Cache);
+
+impl OfflineShaderCache {
+    /// Resolve the same graphics capabilities as gameplay before deriving keys.
+    pub fn open(dir: PathBuf) -> anyhow::Result<Self> {
+        anyhow::ensure!(crate::host::host().is_some(), "no supported D3D12 host");
+        crate::descriptor::host::probe_view_limit();
+        Ok(Self(Cache::open_persisted(dir)?))
+    }
+
+    /// Prepare a normal shader translation and wait until it is visible on disk.
+    pub fn prepare(&self, bytes: &[u8]) -> Result<(), String> {
+        translation_in(Some(&self.0), bytes, None, "shader.dxil", false).map(|_| ())
+    }
+
+    pub fn stats(&self) -> (u64, u64) {
+        counts()
+    }
+}
+
 const BUILD_KEY_DOMAIN: &[u8] = b"larp-shader-cache-build-v2";
 const SETTINGS_KEY_DOMAIN: &[u8] = b"larp-shader-cache-settings-v1";
 
@@ -81,6 +102,7 @@ struct SettingsKeyInputs<'a> {
     host_float_bits: u32,
     host_nvidia: bool,
     shader_opt: u32,
+    fast_buf_addr: bool,
     shader_d2: bool,
     loop_report: bool,
     mesh_edge_flags: bool,
@@ -141,10 +163,11 @@ fn sources_digest_from<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 3
 
 /// Canonicalizes `larp_shader::SWITCHES` from `lookup`:
 /// - `LARP_SHADER_LOOP_LIMIT`, `LARP_SHADER_OPT`, `LARP_SHADER_D2`, `LARP_LOOP_REPORT`,
+///   `LARP_HOST_FLOAT`, `LARP_FAST_BUF_ADDR`,
 ///   `LARP_MESH_EDGE_FLAGS`, `LARP_HOST_NATIVE16`, `LARP_HOST_F32TOF16`,
 ///   `LARP_USER_DATA_DENSE` and `LARP_USER_TABLE_WORDS` are represented by typed
 ///   [`SettingsKeyInputs`] fields rather than raw strings.
-/// - `LARP_WIDE_JOINS_ANY_GROUP` is keyed by [`emit::static_rules_for`] and
+/// - `LARP_WIDE_JOINS_ANY_GROUP` and `LARP_LAMP_CONTACT_SHADOWS` are keyed by [`emit::static_rules_for`] and
 ///   [`emit::rules_for_with_code`] only for the programs it affects.
 /// - Any other switch is omitted when unset (`None`), and otherwise included
 ///   by name and raw bytes (including present-empty `Some("")`, since `!= "0"`
@@ -157,6 +180,8 @@ fn collect_extra_switches<'a>(
     for &name in names {
         match name {
             "LARP_SHADER_LOOP_LIMIT"
+            | "LARP_HOST_FLOAT"
+            | "LARP_FAST_BUF_ADDR"
             | "LARP_SHADER_OPT"
             | "LARP_SHADER_D2"
             | "LARP_LOOP_REPORT"
@@ -165,7 +190,7 @@ fn collect_extra_switches<'a>(
             | "LARP_HOST_F32TOF16"
             | "LARP_USER_DATA_DENSE"
             | "LARP_USER_TABLE_WORDS" => {}
-            "LARP_WIDE_JOINS_ANY_GROUP" => {}
+            "LARP_WIDE_JOINS_ANY_GROUP" | "LARP_LAMP_CONTACT_SHADOWS" => {}
             _ => match lookup(name) {
                 Some(value) => {
                     extra.insert(name, value.as_encoded_bytes().to_vec());
@@ -200,6 +225,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     hash_bytes(hash, &[u8::from(settings.host_nvidia)]);
     hash_bytes(hash, &settings.shader_opt.to_le_bytes());
 
+    if settings.fast_buf_addr {
+        hash_tagged(hash, b"opt", b"fast_buf_addr", &[1]);
+    }
     if settings.shader_d2 {
         hash_tagged(hash, b"opt", b"shader_d2", &[1]);
     }
@@ -292,6 +320,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         // NVIDIA graphics stages read user data at rows the driver cannot know.
         host_nvidia: larp_shader::emit::host_nvidia(),
         shader_opt: larp_shader::emit::shader_opt(),
+        fast_buf_addr: larp_shader::emit::fast_buf_addr(),
         shader_d2: larp_shader::emit::shader_d2(),
         loop_report: larp_shader::emit::loop_report(),
         mesh_edge_flags: larp_shader::emit::mesh_edge_flags(),
@@ -527,6 +556,16 @@ fn translation(
     id: &'static str,
     quad_masked: bool,
 ) -> Result<(HostShader, NativeMeta), String> {
+    translation_in(CACHE.get(), container, full_hash, id, quad_masked)
+}
+
+fn translation_in(
+    cache: Option<&Cache>,
+    container: &[u8],
+    full_hash: Option<&[u8; 32]>,
+    id: &'static str,
+    quad_masked: bool,
+) -> Result<(HostShader, NativeMeta), String> {
     let c = Container::parse(container).map_err(|e| e.to_string())?;
     let hash64 = match full_hash {
         Some(h) if c.raw.len() == container.len() => {
@@ -535,7 +574,7 @@ fn translation(
         _ => emit::container_hash(&c),
     };
     let with_diag = cfg!(feature = "diagnostics") && !quad_masked;
-    match CACHE.get() {
+    match cache {
         Some(cache) => cached_with(
             cache,
             id,

@@ -572,9 +572,8 @@ fn generated_copyback_scopes_on_hardware() {
 }
 
 fn read_twin_texel(host: &Host, depth: &TitleTexture) -> u32 {
-    let twin = resource::host_side(depth.guest(), false)
-        .expect("host depth texture")
-        .twin().expect("the barrier made the D32 colour twin");
+    let (_, twin) = resource::host_side(depth.guest()).expect("host depth texture");
+    let twin = twin.expect("the barrier made the D32 colour twin");
     let texture = &twin.colour.texture;
     let (rest, source) = (
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -599,6 +598,65 @@ fn read_twin_texel(host: &Host, depth: &TitleTexture) -> u32 {
     probe.close();
     host.execute(&[&probe]);
     u32::from_le_bytes(texel)
+}
+
+/// A barrier between unordered accesses of a depth texture is recorded before
+/// the colour twin is made: the list that makes and writes the twin can be
+/// recorded later and run first. A global barrier still orders the twin's
+/// accesses. (With `LARP_LAZY_DEPTH_TWIN=1`; without it the twin is there from
+/// the start, and the barrier is the same.)
+#[test]
+#[ignore = "requires a D3D12 device; run with and without LARP_LAZY_DEPTH_TWIN=1"]
+fn an_unordered_barrier_ahead_of_the_twin_still_orders_it() {
+    let host = host().expect("D3D12 host");
+    eprintln!("D3D12 adapter: {}", wait_test_support::adapter_name(host));
+    let texture = |flags| TitleTexture::new(DXGI_FORMAT_D32_FLOAT, flags, 1, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    let unordered = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let twin = |t: &TitleTexture| resource::host_side(t.guest()).expect("host texture").1;
+    let read = |t: &TitleTexture, from: u32, sync: [u32; 2], access: [u32; 2]| {
+        let entry = TextureRecord {
+            sync,
+            access,
+            layout: [from, LAYOUT_UNORDERED_ACCESS],
+            resource: t.guest() as usize,
+            sub: WHOLE,
+            flags: 0,
+            _pad: 0,
+        };
+        let mut read = super::Read::default();
+        read.texture(&entry);
+        assert_eq!(read.refused, 0);
+        read.kept
+    };
+    let scope = ([SYNC_COMPUTE_SHADING; 2], [ACCESS_UNORDERED_ACCESS; 2]);
+    let expected = super::Global { sync: scope.0, access: scope.1 };
+    for from in [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNDEFINED] {
+        let depth = texture(unordered);
+        assert_eq!(twin(&depth).is_none(), resource::lazy_twins(), "waits for its first need only if asked to");
+        assert!(read(&depth, from, scope.0, scope.1).contains(&expected), "from layout {from}");
+        assert_eq!(twin(&depth).is_none(), resource::lazy_twins(), "this barrier copies nothing, so it makes no twin");
+    }
+    // A depth texture with no unordered access has no twin to order.
+    let plain = texture(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    let depth_write = ([SYNC_DEPTH_STENCIL; 2], [ACCESS_DEPTH_STENCIL_WRITE; 2]);
+    let entry = TextureRecord {
+        sync: depth_write.0,
+        access: depth_write.1,
+        layout: [LAYOUT_DEPTH_STENCIL_WRITE; 2],
+        resource: plain.guest() as usize,
+        sub: WHOLE,
+        flags: 0,
+        _pad: 0,
+    };
+    let mut other = super::Read::default();
+    other.texture(&entry);
+    assert!(other.kept.is_empty());
+
+    // A use that needs the twin gets it, made then.
+    let viewed = texture(unordered);
+    assert!(resource::host_side_with_twin(viewed.guest()).expect("host texture").1.is_some());
+    assert!(twin(&viewed).is_some());
+    assert!(resource::host_side_with_twin(plain.guest()).expect("host texture").1.is_none());
 }
 
 #[test]
@@ -1256,14 +1314,20 @@ fn pooled_zero_clears() {
 /// The title places its pool again while view slots still show members of
 /// the one before: a slot whose view has ended lets go of its resource, one
 /// whose view is live goes on showing it, and the old heap goes with the
-/// last of them. Slots that show anything else are left as they are.
+/// last of them. Its heap is evicted only after a look that follows the
+/// release of the last of them. Slots that show anything else are left as
+/// they are.
 #[test]
-#[ignore = "requires hardware D3D12 enhanced barriers and LARP_D3D12_DEBUG=1; run in isolation"]
+#[ignore = "requires hardware D3D12 enhanced barriers; run in isolation, with LARP_D3D12_DEBUG=1 for the debug layer's checks"]
 fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
     use crate::{descriptor, hostmem};
     // Read once, at the first host copy in a pool. (Run in isolation.)
     unsafe { std::env::set_var("LARP_ALIAS_SHARE", "1") };
-    let host = host().expect("D3D12 host with enhanced barriers");
+    let Some(host) = host() else {
+        eprintln!("skipped: no D3D12 host with enhanced barriers here");
+        return;
+    };
+    eprintln!("D3D12 adapter: {}", wait_test_support::adapter_name(host));
     const HALF: usize = 64 << 20;
     // Never given back: the title's memory outlives its resources.
     let room = std::alloc::Layout::from_size_align(2 * HALF, 64 << 10).unwrap();
@@ -1306,8 +1370,15 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
     // Listened to from here: the layer reports the size of the host's view
     // heap, past what D3D12 promises and taken by the driver.
     static ERROR: AtomicI32 = AtomicI32::new(-1);
-    let callback = Callback::listen(host, &ERROR)
-        .expect("enable LARP_D3D12_DEBUG=1 with Windows Graphics Tools installed");
+    let callback = Callback::listen(host, &ERROR);
+    assert!(
+        !larp_core::switch::on("LARP_D3D12_DEBUG") || callback.is_some(),
+        "install Windows Graphics Tools for debug validation"
+    );
+    if callback.is_none() {
+        eprintln!("D3D12 debug layer off: its checks are skipped (LARP_D3D12_DEBUG=1 turns them on)");
+    }
+    let assert_clean = || callback.iter().for_each(Callback::assert_clean);
     let show = |slot: u32, texture: &TitleTexture| {
         descriptor::create_srv(null(), texture.guest(), null(), views.handle(slot).unwrap());
         assert_eq!(
@@ -1362,7 +1433,7 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
     list.close();
     host.execute(&[&list]);
     drop(list);
-    callback.assert_clean();
+    assert_clean();
 
     drop(ended);
     place_pool(base, 2);
@@ -1387,7 +1458,7 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
     list.close();
     host.execute(&[&list]);
     drop(list);
-    callback.assert_clean();
+    assert_clean();
     let white = 0x3C00;
     assert!(
         texels.iter().all(|&t| t == white),
@@ -1411,14 +1482,35 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
     still(LIVE, &live);
     assert_eq!(shared(), 2 * one);
 
-    // The title releases it: its view ends, and the heap goes.
+    // The title releases it: its view ends, but slot LIVE still shows it
+    // until a look makes the slot again, so its heap stays resident.
+    let (handed, evicted) = crate::poolheap::evictions();
     drop(live);
+    assert_eq!(
+        crate::poolheap::evictions(),
+        (handed, evicted),
+        "(handed to retirement, evicted): the old heap at the release, before a look let go of slot {LIVE}"
+    );
     host.let_replaced_pools_go_at(later + 10_000);
     assert_eq!(slots.kept_by(LIVE), None);
+    assert_eq!(
+        crate::poolheap::evictions().0,
+        handed + 1,
+        "the old heap is handed to retirement by the look after the release"
+    );
+    // The driver call is the worker's: wait for it, bounded.
+    let waiting = std::time::Instant::now();
+    while crate::poolheap::evictions().1 == evicted {
+        assert!(
+            waiting.elapsed() < std::time::Duration::from_secs(10),
+            "the old heap was not evicted within 10 s of its retirement"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     host.let_replaced_pools_go_at(later + 20_000);
     assert_eq!(shared(), one);
     still(ALONE, &alone);
     still(NEXT, &next);
     assert!(next.1.pooled());
-    callback.assert_clean();
+    assert_clean();
 }

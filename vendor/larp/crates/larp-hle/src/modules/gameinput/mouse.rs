@@ -40,7 +40,7 @@ mod vodka_ini;
 #[cfg(windows)]
 pub(crate) use pad_cursor::{on_controller_gesture, on_settings_opened};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlsMode {
     Auto,
     Mnk,
@@ -148,13 +148,12 @@ fn take_raw_motion() -> (i32, i32) {
 fn pending_motion() -> (i32, i32) {
     unpack_motion(RAW_MOTION.load(Ordering::Relaxed))
 }
-static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
+static WHEEL: Mutex<Wheel> = Mutex::new(Wheel::EMPTY);
+static ACTION_WHEEL_SCROLL: AtomicI32 = AtomicI32::new(0);
 /// Per-button packed state (left, right, middle, X1, X2 in `MB_` order):
 /// bit 0 = held, bits 1..16 = monotonic press generation, bits 16..64 = press timestamp (µs).
 static BUTTON_STATE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 const BUTTON_HELD_BIT: u64 = 1;
-/// The poll after a wheel notch's press shows none ([`wheel_press`]).
-static WHEEL_GAP: AtomicBool = AtomicBool::new(false);
 /// The mouse buttons from the window's messages. The bits under
 /// [`PRESSED_SHIFT`] are the buttons held now; the same bits above it are the
 /// buttons that went down since the last poll, so a click whose up message
@@ -1984,15 +1983,22 @@ fn store() -> &'static Mutex<LiveStore> {
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
         set_smooth_steering_ms(smooth_steering_ms);
+        let throttle_env = std::env::var("LARP_SMOOTH_THROTTLE").ok();
+        let smooth_throttle_ms = custom
+            .get("smooth_throttle")
+            .or(throttle_env.as_ref())
+            .and_then(|raw| super::pedals::parse(raw));
+        super::pedals::set(smooth_throttle_ms);
 
         let bindings = Arc::new(build_bindings(&custom));
-        if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() || smooth_steering_ms.is_some() {
+        if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() || smooth_steering_ms.is_some() || smooth_throttle_ms.is_some() {
             tracing::info!(
                 lmb_melee,
                 ads_sensitivity = ads_sens,
                 walk_keys = ?bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>(),
                 walk_scale,
                 smooth_steering_ms,
+                smooth_throttle_ms,
                 "mouse & keyboard extras on"
             );
         }
@@ -2127,23 +2133,7 @@ pub(super) fn validate_actions() -> Result<(), String> {
     let guard = store().lock().unwrap_or_else(|e| e.into_inner());
     build_action_bindings(&guard.entries)?;
     for (name, value) in &guard.entries {
-        if name.starts_with("photo_input_") || name.starts_with("photo_action_")
-            || name.starts_with("photo_dialog_input_") || name.starts_with("photo_dialog_action_")
-            || name.starts_with("frontend_dialog_input_") || name.starts_with("frontend_dialog_action_")
-            || name.starts_with("document_input_") || name.starts_with("document_action_")
-            || name.starts_with("phone_input_") || name.starts_with("phone_action_")
-            || name.starts_with("vehicle_audio_input_") || name.starts_with("vehicle_audio_action_")
-            || name.starts_with("radar_input_") || name.starts_with("radar_action_")
-            || name.starts_with("vehicle_registration_input_") || name.starts_with("vehicle_registration_action_")
-            || name.starts_with("ladder_repair_input_") || name.starts_with("ladder_repair_action_")
-            || name.starts_with("onfoot_shop_input_") || name.starts_with("onfoot_shop_action_")
-            || name.starts_with("gym_menu_input_") || name.starts_with("gym_menu_action_")
-            || name.starts_with("gym_workout_input_") || name.starts_with("gym_workout_action_")
-            || name.starts_with("order_menu_input_") || name.starts_with("order_menu_action_")
-            || name.starts_with("fishing_input_") || name.starts_with("fishing_action_")
-            || name.starts_with("paper_inspect_input_") || name.starts_with("paper_inspect_action_")
-            || name.starts_with("grapple_counter_input_") || name.starts_with("grapple_counter_action_")
-            || name.starts_with("meditation_input_") || name.starts_with("meditation_action_") {
+        if super::actions::is_scene_binding(name) {
             super::actions::parse_sources(value).map_err(|e| format!("{name}: {e}"))?;
         }
     }
@@ -2192,7 +2182,7 @@ pub(super) fn action_buttons() -> u32 {
 pub(super) fn action_motion() -> (u32, f32, f32, i32) {
     let (dx, dy) = take_raw_motion();
     let (dx, dy) = (dx as f32, dy as f32);
-    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    let wheel = ACTION_WHEEL_SCROLL.swap(0, Ordering::Relaxed);
     let pressed = ACTION_PRESSED.swap(0, Ordering::Relaxed);
     if !mouse_captured() { return (0, 0.0, 0.0, 0); }
     let scale = look_sensitivity() * 0.01;
@@ -2395,11 +2385,15 @@ pub(crate) fn action_binding(index: usize) -> String {
         .cloned().unwrap_or_else(|| default.to_owned())
 }
 
-pub(crate) fn set_action_values(values: &[(usize, String)]) -> Result<PathBuf, String> {
+pub(crate) fn validate_action_values(values: &[(usize, String)]) -> Result<(), String> {
     for (index, value) in values {
         if *index > super::actions::VEHICLE_MENU_INDEX { return Err(format!("unknown action: {index}")); }
         super::actions::parse_sources(value)?;
     }
+    Ok(())
+}
+pub(crate) fn set_action_values(values: &[(usize, String)]) -> Result<PathBuf, String> {
+    validate_action_values(values)?;
     mutate_and_save(|s| edit_action_values(&mut s.entries, &mut s.raw_text, values))
 }
 
@@ -3153,6 +3147,8 @@ fn reset_look_filter() {
 
 pub(super) fn discard_motion() {
     RAW_MOTION.store(0, Ordering::Relaxed);
+    *wheel_queue() = Wheel::EMPTY;
+    ACTION_WHEEL_SCROLL.store(0, Ordering::Relaxed);
     reset_puzzle_motion();
     // Pool aiming also drains its store when aiming starts or stops, but that
     // runs on the title's input update, which need not run before the mouse
@@ -3164,8 +3160,6 @@ pub(super) fn discard_motion() {
     WHEEL_PAD_DX.store(0, Ordering::Relaxed);
     WHEEL_PAD_DY.store(0, Ordering::Relaxed);
     WHEEL_PAD_SCROLL.store(0, Ordering::Relaxed);
-    WHEEL_ACCUM.store(0, Ordering::Relaxed);
-    WHEEL_GAP.store(false, Ordering::Relaxed);
     MOUSE_BUTTONS.fetch_and(HELD, Ordering::Relaxed);
     // F10 / other blocked input stops calling `mnk_pad`, which is what
     // otherwise clears this. Leave it set and the F10 Controls row (and
@@ -3175,6 +3169,7 @@ pub(super) fn discard_motion() {
     RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
     *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks::default();
     *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState::default();
+    super::pedals::let_go();
     crate::mousehook::clear_motion();
     clear_radial_wheel();
     reset_look_filter();
@@ -3431,7 +3426,10 @@ fn accumulate_mouse_motion(dx: i32, dy: i32) {
         WHEEL_PAD_DX.fetch_add(dx, Ordering::Relaxed);
         WHEEL_PAD_DY.fetch_add(dy, Ordering::Relaxed);
     }
-    if dx != 0 || dy != 0 { crate::vehicle::note_mouse_motion(); }
+    if dx != 0 || dy != 0 {
+        super::note_camera_motion();
+        crate::vehicle::note_mouse_motion();
+    }
     if deliberate_motion(dx, dy) {
         note_kbm_activity();
         super::note_input(super::LastInput::KeyboardMouse);
@@ -4264,8 +4262,12 @@ pub fn handle_window_message(
                 } else {
                     i32::from(delta)
                 };
-                WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
-                if direct_actions_active() { WHEEL_PAD_SCROLL.fetch_add(signed, Ordering::Relaxed); }
+                if direct_actions_active() {
+                    ACTION_WHEEL_SCROLL.fetch_add(signed, Ordering::Relaxed);
+                    WHEEL_PAD_SCROLL.fetch_add(signed, Ordering::Relaxed);
+                } else {
+                    wheel_queue().push(signed);
+                }
             }
             false
         }
@@ -5387,27 +5389,58 @@ fn polled_mouse_buttons(captured: bool) -> u32 {
     }
 }
 
-/// One wheel notch (`WHEEL_DELTA`, 120) a press, and a poll with none
-/// between two, so quick notches stay presses of their own (`taps` keeps
-/// them for the title) instead of merging into one long press. At most
-/// [`WHEEL_BACKLOG`] notches wait. Up / away from the player is positive.
-fn wheel_press() -> i32 {
-    const NOTCH: i32 = 120;
-    if WHEEL_GAP.swap(false, Ordering::Relaxed) {
-        return 0;
-    }
-    let mut notch = 0;
-    let _ = WHEEL_ACCUM.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |acc| {
-        notch = acc.clamp(-NOTCH, NOTCH);
-        let most = WHEEL_BACKLOG * NOTCH;
-        Some((acc - notch).clamp(-most, most))
-    });
-    WHEEL_GAP.store(notch != 0, Ordering::Relaxed);
-    notch
+/// One immediate press and up to eight waiting. Keep the oldest on overflow.
+const WHEEL_BACKLOG: usize = 8;
+
+#[derive(Clone, Copy)]
+struct Wheel {
+    presses: [i32; 1 + WHEEL_BACKLOG],
+    len: usize,
+    gap: bool,
 }
 
-/// Wheel notches kept for later presses: a quick spin's, not a long scroll's.
-const WHEEL_BACKLOG: i32 = 8;
+impl Wheel {
+    const EMPTY: Self = Self { presses: [0; 1 + WHEEL_BACKLOG], len: 0, gap: false };
+
+    fn push(&mut self, mut delta: i32) {
+        const NOTCH: i32 = 120;
+        // Smooth scrolling can fill a partial notch. A reversal starts a new
+        // press instead of cancelling one the poll has not delivered yet.
+        if let Some(last) = self.presses[..self.len].last_mut()
+            && last.signum() == delta.signum()
+        {
+            let add = delta.saturating_abs().min(NOTCH - last.abs()) * delta.signum();
+            *last += add;
+            delta -= add;
+        }
+        while delta != 0 && self.len < self.presses.len() {
+            let press = delta.clamp(-NOTCH, NOTCH);
+            self.presses[self.len] = press;
+            self.len += 1;
+            delta -= press;
+        }
+    }
+
+    fn poll(&mut self) -> i32 {
+        // Leave a release poll between presses so taps sees separate edges.
+        if std::mem::take(&mut self.gap) || self.len == 0 {
+            return 0;
+        }
+        let press = self.presses[0];
+        self.presses.copy_within(1..self.len, 0);
+        self.len -= 1;
+        self.gap = true;
+        press
+    }
+}
+
+fn wheel_queue() -> std::sync::MutexGuard<'static, Wheel> {
+    WHEEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn wheel_press() -> i32 {
+    wheel_queue().poll()
+}
 
 /// Evaluates a trigger (`LT` or `RT`) from its configured bind and its hard
 /// mouse-button fallback (`MB_RIGHT` / `MB_LEFT`). Rebinding the trigger to a
@@ -5665,6 +5698,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut right_trigger,
         );
     }
+    // (The F11 keys set the levels themselves.)
+    let pedals = driving && !wheel_open && !map_open && !ANALOG_TRIGGERS.load(Ordering::Relaxed);
+    [left_trigger, right_trigger] = super::pedals::poll([left_trigger, right_trigger], pedals, super::now);
 
     // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
     // LB, RB and the triggers.
@@ -7137,20 +7173,106 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         discard_motion();
         // Three notches up between two polls, then one down.
-        WHEEL_ACCUM.store(3 * 120, Ordering::Relaxed);
+        wheel_queue().push(3 * 120);
         let polls: Vec<i32> = (0..7).map(|_| wheel_press()).collect();
         assert_eq!(polls, [120, 0, 120, 0, 120, 0, 0]);
-        WHEEL_ACCUM.fetch_add(-120, Ordering::Relaxed);
+        wheel_queue().push(-120);
         assert_eq!(wheel_press(), -120);
         // A smooth-scrolling wheel's part notch is a press too.
         assert_eq!(wheel_press(), 0);
-        WHEEL_ACCUM.store(30, Ordering::Relaxed);
+        wheel_queue().push(30);
         assert_eq!(wheel_press(), 30);
         // Twenty quick notches: one now and the backlog's.
         discard_motion();
-        WHEEL_ACCUM.store(20 * 120, Ordering::Relaxed);
+        wheel_queue().push(20 * 120);
         let presses = (0..60).filter(|_| wheel_press() != 0).count();
-        assert_eq!(presses, 1 + WHEEL_BACKLOG as usize);
+        assert_eq!(presses, 1 + WHEEL_BACKLOG);
+        discard_motion();
+    }
+
+    #[test]
+    fn action_motion_drains_direct_wheel_scroll() {
+        let _guard = INPUT_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let captured = CAPTURED.swap(true, Ordering::Relaxed);
+        let raw = RAW_MOTION.swap(0, Ordering::Relaxed);
+        let pressed = ACTION_PRESSED.swap(0, Ordering::Relaxed);
+        let pending = ACTION_WHEEL_SCROLL.swap(240, Ordering::Relaxed);
+        let wheel = action_motion().3;
+        let remaining = ACTION_WHEEL_SCROLL.load(Ordering::Relaxed);
+        ACTION_WHEEL_SCROLL.store(pending, Ordering::Relaxed);
+        ACTION_PRESSED.store(pressed, Ordering::Relaxed);
+        RAW_MOTION.store(raw, Ordering::Relaxed);
+        CAPTURED.store(captured, Ordering::Relaxed);
+        assert_eq!(wheel, 240);
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn wheel_reversal_keeps_the_notch_waiting_during_the_release_poll() {
+        let mut wheel = Wheel::EMPTY;
+        wheel.push(240);
+        assert_eq!(wheel.poll(), 120);
+        wheel.push(-120);
+        assert_eq!([(); 6].map(|_| wheel.poll()), [0, 120, 0, -120, 0, 0]);
+
+        // Also cover a partial tail: after +180 has delivered +120, its
+        // remaining +60 must not absorb a later -60 during the release gap.
+        let mut partial = Wheel::EMPTY;
+        partial.push(180);
+        assert_eq!(partial.poll(), 120);
+        partial.push(-60);
+        assert_eq!([(); 5].map(|_| partial.poll()), [0, 60, 0, -60, 0]);
+    }
+
+    #[test]
+    fn smooth_wheel_combines_only_adjacent_deltas_in_the_same_direction() {
+        let mut wheel = Wheel::EMPTY;
+        for delta in [30, 90, -60, 30] {
+            wheel.push(delta);
+        }
+        assert_eq!([(); 6].map(|_| wheel.poll()), [120, 0, -60, 0, 30, 0]);
+    }
+
+    #[test]
+    fn wheel_overflow_keeps_the_oldest_bounded_backlog() {
+        let mut wheel = Wheel::EMPTY;
+        wheel.push(20 * 120);
+        wheel.push(-120);
+
+        assert_eq!(wheel.len, 1 + WHEEL_BACKLOG);
+        let mut delivered = Vec::new();
+        for _ in 0..(2 * wheel.len) {
+            let press = wheel.poll();
+            if press != 0 {
+                delivered.push(press);
+            }
+        }
+        assert_eq!(delivered, vec![120; 1 + WHEEL_BACKLOG]);
+        assert_eq!(wheel.poll(), 0, "overflow must not retain an unbounded tail");
+    }
+
+    #[test]
+    fn discard_motion_clears_queued_wheel_presses_and_release_gap() {
+        let _guard = INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ACTION_WHEEL_SCROLL.store(120, Ordering::Relaxed);
+        discard_motion();
+        assert_eq!(ACTION_WHEEL_SCROLL.load(Ordering::Relaxed), 0);
+        wheel_queue().push(240);
+        assert_eq!(wheel_press(), 120);
+        assert!(wheel_queue().gap);
+        wheel_queue().push(-120);
+        assert_eq!(wheel_queue().len, 2);
+
+        discard_motion();
+        {
+            let wheel = wheel_queue();
+            assert_eq!(wheel.len, 0);
+            assert!(!wheel.gap);
+        }
+        wheel_queue().push(120);
+        assert_eq!(wheel_press(), 120, "discard_motion also clears the release gap");
         discard_motion();
     }
 
@@ -7528,20 +7650,57 @@ mod tests {
     }
 
     #[test]
+    fn direct_binding_slot_edits_round_trip_through_controls_ini() {
+        let dir = std::env::temp_dir().join(format!("larp-controls-slot-roundtrip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("controls.ini");
+        let initial = "input_jump = Space, Mouse4, Mouse5\n";
+        save_atomic(&path, initial, false).unwrap();
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        let mut entries = parse_ini_text(&text);
+        assert_eq!(entries.get("input_jump").map(String::as_str), Some("Space, Mouse4, Mouse5"));
+
+        let mut apply_and_reload = |value: &str| {
+            edit_action_values(&mut entries, &mut text, &[(49, value.to_owned())]);
+            save_atomic(&path, &text, true).unwrap();
+            text = std::fs::read_to_string(&path).unwrap();
+            entries = parse_ini_text(&text);
+            assert_eq!(entries.get("input_jump").map(String::as_str), Some(value));
+            let binding = build_action_bindings(&entries).unwrap().into_iter()
+                .find(|binding| binding.name == "input_jump").unwrap();
+            assert_eq!(binding.sources, super::super::actions::parse_sources(value).unwrap());
+        };
+
+        // Start with three sources, edit and clear Alternate, clear Primary (promoting
+        // the next source), then restore the action's default. Reload after every save.
+        apply_and_reload("Space, Mouse3, Mouse5");
+        apply_and_reload("Space, Mouse5");
+        apply_and_reload("Mouse5");
+        apply_and_reload(super::super::actions::binding_default(49));
+        drop(apply_and_reload);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn first_controls_save_creates_a_missing_file_and_preserves_an_unread_file() {
         let dir = std::env::temp_dir().join(format!("larp-controls-first-save-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("controls.ini");
         let stale = dir.join(format!("controls.ini.{}.0.new", std::process::id()));
         std::fs::write(&stale, "interrupted save").unwrap();
-        save_atomic(&path, "jump = E", false).unwrap();
+        save_atomic(&path, "input_attack = Mouse1", false).unwrap();
         assert_eq!(std::fs::read_to_string(&stale).unwrap(), "interrupted save");
         // Another writer won after our complete first save was staged.
         let other = dir.join("other.new");
         std::fs::write(&other, "invert_y = 1").unwrap();
         assert!(publish_new(&other, &path).is_err());
-        assert!(save_atomic(&path, "invert_y = 1", false).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "jump = E");
+        assert!(save_atomic(&path, "input_attack = Mouse2", false).is_err());
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(saved, "input_attack = Mouse1");
+        let loaded = parse_ini_text(&saved);
+        let attack = build_action_bindings(&loaded).unwrap().into_iter()
+            .find(|binding| binding.name == "input_attack").unwrap();
+        assert_eq!(attack.sources, super::super::actions::parse_sources("Mouse1").unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -8273,7 +8432,8 @@ mod tests {
         button_states: [u64; 5],
         right_stick_mouse_active: bool,
         raw_motion: u64,
-        wheel_accum: i32,
+        wheel: Wheel,
+        action_wheel_scroll: i32,
         radio_wheel_latch: u8,
         analog_triggers: bool,
         trigger_levels: (f32, f32, Option<Instant>),
@@ -8319,7 +8479,8 @@ mod tests {
                 button_states: std::array::from_fn(|i| BUTTON_STATE[i].load(Ordering::Relaxed)),
                 right_stick_mouse_active: RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed),
                 raw_motion: RAW_MOTION.load(Ordering::Relaxed),
-                wheel_accum: WHEEL_ACCUM.load(Ordering::Relaxed),
+                wheel: *wheel_queue(),
+                action_wheel_scroll: ACTION_WHEEL_SCROLL.load(Ordering::Relaxed),
                 radio_wheel_latch: RADIO_WHEEL_LATCH.load(Ordering::Relaxed),
                 analog_triggers,
                 trigger_levels,
@@ -8346,9 +8507,9 @@ mod tests {
             }
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
             RAW_MOTION.store(0, Ordering::Relaxed);
-            WHEEL_ACCUM.store(0, Ordering::Relaxed);
+            *wheel_queue() = Wheel::EMPTY;
+            ACTION_WHEEL_SCROLL.store(0, Ordering::Relaxed);
             RADIO_WHEEL_LATCH.store(RadioLatchState::Idle as u8, Ordering::Relaxed);
-            WHEEL_GAP.store(false, Ordering::Relaxed);
             saved
         }
     }
@@ -8382,7 +8543,8 @@ mod tests {
             }
             RIGHT_STICK_MOUSE_ACTIVE.store(self.right_stick_mouse_active, Ordering::Relaxed);
             RAW_MOTION.store(self.raw_motion, Ordering::Relaxed);
-            WHEEL_ACCUM.store(self.wheel_accum, Ordering::Relaxed);
+            *wheel_queue() = self.wheel;
+            ACTION_WHEEL_SCROLL.store(self.action_wheel_scroll, Ordering::Relaxed);
             RADIO_WHEEL_LATCH.store(self.radio_wheel_latch, Ordering::Relaxed);
             {
                 let mut levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
@@ -8849,6 +9011,72 @@ mod tests {
         assert!(pad_last_active());
     }
 
+    /// A pad, then a mouse movement too small to change the prompts, then the pad again: the
+    /// vehicle camera's hold follows the device that moves it. In a process of its own for each
+    /// controls mode, which is read once and shares its state with every other input test.
+    #[cfg(windows)]
+    #[test]
+    fn the_vehicle_camera_hold_follows_a_slow_mouse_after_a_pad() {
+        use super::super::{LastInput, Packets, camera_input, last_input, note_input};
+
+        const CHILD: &str = "LARP_TEST_CAMERA_INPUT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let ini = std::env::temp_dir().join(format!("larp-camera-input-{}.ini", std::process::id()));
+            std::fs::write(&ini, "vehicle_auto_center = auto\n").unwrap();
+            for controls in ["auto", "mnk", "pad"] {
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("modules::gameinput::mouse::tests::the_vehicle_camera_hold_follows_a_slow_mouse_after_a_pad")
+                    .arg("--exact")
+                    .arg("--nocapture")
+                    .env(CHILD, "1")
+                    .env("LARP_CONTROLS", controls)
+                    .env("LARP_CONTROLS_INI", &ini)
+                    .output()
+                    .unwrap();
+                let out = String::from_utf8_lossy(&result.stdout);
+                assert!(
+                    result.status.success() && out.contains("1 passed"),
+                    "{controls}: {out}\n{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
+            std::fs::remove_file(ini).unwrap();
+            return;
+        }
+
+        let holds = crate::vehicle::should_bypass_auto_center;
+        let mouse_mode = controls_mode() != ControlsMode::Pad;
+        crate::vehicle::set_hooked_for_test();
+        // Read now, as reading it sets the mode.
+        let _ = store();
+        let pressed = PadState { buttons: A, ..PadState::default() };
+        let mut packets = Packets::default();
+        let mut packet = 0;
+        for mode in [AutoCenterMode::Auto, AutoCenterMode::Off] {
+            crate::vehicle::set_auto_center_mode(mode);
+            let mut pad = || {
+                packet += 1;
+                packets.read(0, packet, u32::from(A), &pressed);
+                // The real poll publishes the selected pad after takeover.
+                note_input(LastInput::Pad);
+            };
+            pad();
+            assert_eq!(camera_input(), Some(LastInput::Pad));
+            assert!(!holds(), "{mode:?}: the pad has the camera");
+
+            accumulate_mouse_motion(0, 0);
+            assert!(!holds(), "{mode:?}: a packet without motion takes nothing");
+            accumulate_mouse_motion(1, 0);
+            assert_eq!(last_input(), Some(LastInput::Pad), "too small for the prompts");
+            assert_eq!(camera_input(), Some(LastInput::KeyboardMouse));
+            assert_eq!(holds(), mouse_mode, "{mode:?}: the mouse has the camera");
+
+            pad();
+            assert_eq!(camera_input(), Some(LastInput::Pad));
+            assert!(!holds(), "{mode:?}: the pad has it again");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_retake_nudge_in_flight_loses_to_focus_loss_f10_and_mouse_keyboard_off() {
@@ -9119,6 +9347,14 @@ mod tests {
             vec![MockOsOp::ClipCenter(PRESENTER_RAW), MockOsOp::HideCursor]
         );
 
+        // A reversal can leave another press queued during the release gap.
+        // Losing focus must discard that stale backlog before a later menu reads it.
+        discard_motion();
+        wheel_queue().push(240);
+        assert_eq!(wheel_press(), 120);
+        wheel_queue().push(-120);
+        assert_eq!(wheel_queue().len, 2);
+
         // (e) WM_KILLFOCUS on PRESENTER_HWND releases capture.
         assert!(!larp_gpu::dispatch_presenter_message(
             presenter_hwnd,
@@ -9128,6 +9364,11 @@ mod tests {
         ));
         assert!(!mouse_captured());
         assert_eq!(CAPTURE_HWND.load(Ordering::Acquire), 0);
+        {
+            let wheel = wheel_queue();
+            assert_eq!(wheel.len, 0, "capture loss must discard queued wheel presses");
+            assert!(!wheel.gap, "capture loss must clear the release gap");
+        }
         assert_eq!(
             MockOsGuard::take_ops(),
             vec![MockOsOp::Unclip, MockOsOp::ShowCursor]

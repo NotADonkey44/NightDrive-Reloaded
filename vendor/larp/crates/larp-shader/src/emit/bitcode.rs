@@ -11,6 +11,10 @@ use std::hash::{BuildHasherDefault, Hasher};
 pub mod opt;
 mod pairs;
 
+#[cfg(test)]
+const IBFE: u32 = 51;
+const UBFE: u32 = 52;
+
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
 #[derive(Default)]
@@ -119,6 +123,18 @@ struct Global {
     space: u32,
     /// An internal constant with this initialiser (a constant table).
     init: Option<u32>,
+    /// With `init`: an internal variable the program writes (each thread's own, as HLSL's
+    /// `static`), not a constant.
+    mutable: bool,
+}
+
+impl Global {
+    /// Whether this is a constant table: an internal constant with an initialiser, which
+    /// reads the same wherever and whenever it is read. A thread's own variable
+    /// (`Module::private_global`) has an initialiser too, but is not one.
+    fn is_constant_table(&self) -> bool {
+        self.init.is_some() && !self.mutable
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -145,6 +161,26 @@ pub(crate) enum Bin {
     And = 10,
     Or = 11,
     Xor = 12,
+    // Keep distinct through common subexpression elimination when fast math is on.
+    ExactAdd,
+    ExactMul,
+    ExactDiv,
+}
+
+impl Bin {
+    fn opcode(self) -> Self {
+        match self {
+            Self::ExactAdd => Self::Add,
+            Self::ExactMul => Self::Mul,
+            Self::ExactDiv => Self::SDiv,
+            op => op,
+        }
+    }
+
+    fn allows_fast_math(self, ty: &TypeDef) -> bool {
+        matches!(self, Self::Add | Self::Sub | Self::Mul | Self::SDiv)
+            && matches!(ty, TypeDef::Half | TypeDef::Float | TypeDef::Double)
+    }
 }
 
 /// `atomicrmw` operations.
@@ -287,6 +323,11 @@ enum MdDef {
 
 #[derive(Default)]
 pub(crate) struct Module {
+    /// Dense or original b0 dwords carrying host table offsets for D2.
+    pub(super) table_offsets: Vec<u32>,
+    /// Only explicitly opted-in translations may relax arithmetic and comparisons.
+    /// Device probes and other generated shaders always start strict.
+    pub(super) allow_fast_math: bool,
     types: Vec<TypeDef>,
     type_ids: FxHashMap<TypeDef, u32>,
     /// Cached primitive type ids, populated on first insertion so `types` order
@@ -436,6 +477,24 @@ impl Module {
             })
             .collect();
         self.constant(ty, Const::Aggregate(ids))
+    }
+
+    /// After DCE only instructions in block bodies reach the writer. Compare
+    /// bindings, since optimization can replace the original SSA handle.
+    pub(super) fn has_srv_binding(&self, slot: u8, space: u32) -> bool {
+        self.blocks.iter().flat_map(|b| &b.body).any(|&i| {
+            let Op::Call(f, args) = &self.insts[i as usize].op else { return false };
+            if self.funcs[*f as usize].name != "dx.op.createHandleFromBinding" {
+                return false;
+            }
+            let Some(&V::Const(k)) = args.get(1) else { return true };
+            let Const::Aggregate(fields) = &self.consts[k as usize].1 else { return true };
+            let &[lo, hi, s, class] = fields.as_slice() else { return true };
+            let value = |x| self.int_value(V::Const(x));
+            let slot = i64::from(slot);
+            value(class).is_none_or(|x| x == 0) && value(s).is_none_or(|x| x == i64::from(space))
+                && value(lo).is_none_or(|x| x <= slot) && value(hi).is_none_or(|x| x >= slot)
+        })
     }
 
     /// The value of an integer constant; `None` for anything else.
@@ -1032,9 +1091,9 @@ impl Module {
                     }
                 } else if name == "dx.op.tertiary.i32"
                     && args.len() == 4
-                    && self.int_value(args[0]) == Some(51)
+                    && self.int_value(args[0]) == Some(i64::from(UBFE))
                 {
-                    // Ubfe (51): unsigned bitfield extract of `width` bits.
+                    // Only Ubfe zero-extends the field. Ibfe can sign-extend to all ones.
                     match self.int_k(args[1]) {
                         Some((_, 0)) => 0,
                         Some((_, w)) if w < 32 => (1u32 << (w as u32)) - 1,
@@ -2009,6 +2068,7 @@ impl Module {
             ptr,
             space,
             init: None,
+            mutable: false,
         });
         V::Global(self.globals.len() as u32 - 1)
     }
@@ -2024,6 +2084,32 @@ impl Module {
             self.globals[n as usize].init = Some(i);
         }
         g
+    }
+
+    /// An internal variable initialised with the constant `init`, each thread's own (HLSL's
+    /// `static`): the program loads and stores it; the driver keeps it in a register.
+    pub fn private_global(&mut self, name: &str, init: V) -> V {
+        let g = self.constant_global(name, init);
+        if let V::Global(n) = g {
+            self.globals[n as usize].mutable = true;
+        }
+        g
+    }
+
+    /// For tests: each thread's own variable ([`Self::private_global`]), as the loads and the
+    /// stores that name it.
+    #[cfg(test)]
+    pub(crate) fn private_global_uses(&self) -> Vec<(usize, usize)> {
+        let insts = || self.blocks.iter().flat_map(|b| b.body.iter()).map(|&i| &self.insts[i as usize].op);
+        (0..self.globals.len())
+            .filter(|&n| self.globals[n].mutable)
+            .map(|n| {
+                let g = V::Global(n as u32);
+                let loads = insts().filter(|op| matches!(op, Op::Load(p) if *p == g)).count();
+                let stores = insts().filter(|op| matches!(op, Op::Store(p, _) if *p == g)).count();
+                (loads, stores)
+            })
+            .collect()
     }
 
     /// Split the completed entry prologue only after all entry values have
@@ -2165,6 +2251,7 @@ impl Module {
 
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
+        let op = if op != op.opcode() && !self.allow_fast_math { op.opcode() } else { op };
         self.push(block, ty, Op::Bin(op, a, b))
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
@@ -2772,14 +2859,37 @@ impl Module {
     ///   others leave this one).
     ///
     /// Returns `true` iff the module was transformed; otherwise leaves `self` untouched.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn fold_mesh_wave32(&mut self, passes: u32, i32t: Ty) -> bool {
+        self.fold_mesh_wave32_with(passes, i32t, false)
+    }
+
+    /// [`Self::fold_mesh_wave32`]; with `dynamic_counts` (`LARP_MESH_FOLD`), also:
+    /// - output counts the program computes in its entry block, from values that do not
+    ///   depend on the thread (constants, the group, loads, `waveReadLaneFirst` of such
+    ///   values): those values are computed once, before the passes, with the counts;
+    /// - output counts set after the entry block, or group-shared memory and barriers before
+    ///   them, in the once-run form ([`Self::fold_mesh_region`]);
+    /// - an early return beside `waveReadLaneFirst`, where no lane read takes a value that
+    ///   depends on the thread (every pass reads the same value, so a lane of another pass
+    ///   reads it alike), or no branch on the thread lets the lanes of a pass return apart.
+    ///
+    /// What depends on the thread follows data and control ([`Self::mesh_thread_dependence`]).
+    /// Counts that do, or that only the passes could set, are refused: `setMeshOutputCounts`
+    /// is called once, before the passes, where it dominates every output write.
+    pub(crate) fn fold_mesh_wave32_with(&mut self, passes: u32, i32t: Ty, dynamic_counts: bool) -> bool {
         use std::collections::HashSet;
 
         if !(2..=4).contains(&passes) || self.blocks.is_empty() {
             return false;
         }
-        // Zero LDS / uninitialized globals.
-        if self.globals.iter().any(|g| g.init.is_none()) {
+        // Zero LDS / uninitialized globals (under `dynamic_counts`, group-shared memory is
+        // taken where only code that runs once, before the passes, writes it: checked below).
+        if self
+            .globals
+            .iter()
+            .any(|g| g.init.is_none() && !(dynamic_counts && g.space == 3))
+        {
             return false;
         }
         if !self.blocks[0].phis.is_empty() {
@@ -2796,9 +2906,14 @@ impl Module {
 
         let effects = self.effects();
         let mut counts_inst: Option<u32> = None;
+        let mut counts_block = 0usize;
         let mut tid_insts: HashSet<u32> = HashSet::new();
         let mut ret_count = 0usize;
         let mut reads_first_lane = false;
+        // Under `dynamic_counts`: stores to group-shared memory and group barriers, allowed
+        // only where they run once, before the passes (`fold_mesh_region`).
+        let mut once_only: HashSet<u32> = HashSet::new();
+        let lds_ptr = |m: &Self, v: V| matches!(m.types[m.type_of(v).0 as usize], TypeDef::Ptr(_, 3));
 
         for b in (0..old_n).filter(|&b| reached[b]) {
             if matches!(self.blocks[b].term, Some(Term::Ret)) {
@@ -2806,7 +2921,15 @@ impl Module {
             }
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                 match &self.insts[i as usize].op {
+                    Op::Store(p, _) if dynamic_counts && lds_ptr(self, *p) => {
+                        once_only.insert(i);
+                    }
                     Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => return false,
+                    Op::Call(_, args)
+                        if dynamic_counts && args.first().and_then(|&a| self.int_value(a)) == Some(80) =>
+                    {
+                        once_only.insert(i);
+                    }
                     Op::Call(f, args) => {
                         let name = self.funcs[*f as usize].name.as_str();
                         let short = name.strip_prefix("dx.op.").unwrap_or(name);
@@ -2856,12 +2979,17 @@ impl Module {
                             tid_insts.insert(i);
                         } else if code == Some(168) {
                             // setMeshOutputCounts must appear once in entry block 0 with constant counts.
-                            if b != 0 || counts_inst.is_some() {
+                            // Elsewhere than the entry block: under the switch, where every
+                            // block before it computes only values every pass shares (below).
+                            if (b != 0 && !dynamic_counts) || counts_inst.is_some() {
                                 return false;
                             }
+                            counts_block = b;
                             let v_const = args.get(1).is_some_and(|a| matches!(a, V::Const(_)));
                             let p_const = args.get(2).is_some_and(|a| matches!(a, V::Const(_)));
-                            if !v_const || !p_const {
+                            // Counts the program computes: taken where they follow from
+                            // values every pass shares (checked below), under the switch.
+                            if (!v_const || !p_const) && !dynamic_counts {
                                 return false;
                             }
                             counts_inst = Some(i);
@@ -2882,8 +3010,106 @@ impl Module {
         // while the others are still in this one; D3D12 does not promise they reconverge
         // first, so a later `waveReadLaneFirst` could take a lane of the next pass. None of
         // the folded programs seen in-game return early, so refusing the pair costs nothing.
-        if reads_first_lane && ret_count > 1 {
-            return false;
+        // (Under `dynamic_counts`, refused only where the lane read could see it: below.)
+        let mut slice: HashSet<u32> = HashSet::new();
+        if !dynamic_counts {
+            if reads_first_lane && ret_count > 1 {
+                return false;
+            }
+        } else {
+            // Values that depend on the thread: its id, all computed from it, and all that a
+            // branch on such a value decides ([`Self::mesh_thread_dependence`]).
+            let (tid_dep, split) = self.mesh_thread_dependence(&tid_insts, &reached);
+            let first_lane_reads_thread = || {
+                (0..old_n).filter(|&b| reached[b]).any(|b| {
+                    self.blocks[b].body.iter().any(|&i| {
+                        tid_dep.contains(&i)
+                            && matches!(&self.insts[i as usize].op, Op::Call(_, args)
+                                if args.first().and_then(|&a| self.int_value(a)) == Some(118))
+                    })
+                })
+            };
+            // Under `dynamic_counts`, lanes of one pass also stay together where no branch on the
+            // thread's values lets some of them return while others go on: every pass then
+            // reaches the latch whole, and a lane read sees only lanes of its own pass.
+            let returns_apart = || {
+                let rets: Vec<usize> = (0..old_n)
+                    .filter(|&b| reached[b] && matches!(self.blocks[b].term, Some(Term::Ret)))
+                    .collect();
+                let reach = |s: usize| {
+                    let mut seen = vec![false; old_n];
+                    let mut st = vec![s];
+                    while let Some(x) = st.pop() {
+                        if std::mem::replace(&mut seen[x], true) {
+                            continue;
+                        }
+                        st.extend(successors(self.blocks[x].term).iter().copied());
+                    }
+                    seen
+                };
+                (0..old_n).filter(|&b| reached[b]).any(|b| match self.blocks[b].term {
+                    Some(Term::CondBr(V::Inst(cond), t, f)) if tid_dep.contains(&cond) => {
+                        let (rt, rf) = (reach(t), reach(f));
+                        rets.iter().any(|&r| rt[r] != rf[r])
+                    }
+                    _ => false,
+                })
+            };
+            if reads_first_lane && ret_count > 1 && first_lane_reads_thread() && returns_apart() {
+                return false;
+            }
+            // Counts set after the entry block, or group-shared memory or barriers: the once-run
+            // form, or no fold. Counts left in the passes would be set in each pass, or, set in
+            // the first alone, would not come before the other passes' writes (DXIL's
+            // validator refuses a `setMeshOutputCounts` that does not dominate them).
+            if counts_block != 0 || !once_only.is_empty() {
+                return self.fold_mesh_region(
+                    passes,
+                    i32t,
+                    counts_inst,
+                    counts_block,
+                    &tid_insts,
+                    &tid_dep,
+                    &split,
+                    &effects,
+                    &once_only,
+                );
+            }
+            // The entry block's values the counts follow from, computed before the passes: none
+            // depends on the thread, none writes, and a lane read takes a value of the group.
+            // Counts that depend on the thread (`tid + 1`) are no group's: no fold.
+            let Op::Call(_, cargs) = &self.insts[counts_inst as usize].op else {
+                return false;
+            };
+            let mut stack: Vec<u32> = cargs
+                .iter()
+                .filter_map(|v| if let V::Inst(i) = v { Some(*i) } else { None })
+                .collect();
+            let in_entry: HashSet<u32> = self.blocks[0].body.iter().copied().collect();
+            while let Some(i) = stack.pop() {
+                if !slice.insert(i) {
+                    continue;
+                }
+                if !in_entry.contains(&i) || tid_dep.contains(&i) {
+                    return false;
+                }
+                let ok = match self.class(&effects, i) {
+                    opt::Effect::Pure | opt::Effect::Reads => true,
+                    opt::Effect::Lanes => {
+                        matches!(&self.insts[i as usize].op, Op::Call(_, args)
+                            if args.first().and_then(|&a| self.int_value(a)) == Some(118))
+                    }
+                    opt::Effect::Writes => false,
+                };
+                if !ok {
+                    return false;
+                }
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(d) = v {
+                        stack.push(d);
+                    }
+                });
+            }
         }
 
         // --- All preconditions verified. Perform exact SSA/CFG transform. ---
@@ -2907,8 +3133,13 @@ impl Module {
         }
 
         // 3. Populate block 0 (`outer_entry`): `setMeshOutputCounts`, single `lane` read,
-        //    and hoisted loop-invariant pure instructions from original block 0.
-        self.blocks[0].body.push(counts_inst);
+        //    and hoisted loop-invariant pure instructions from original block 0. Counts the
+        //    program computes (`slice`, under `dynamic_counts`) come after the hoisted values
+        //    they follow from; constant counts come first, as without the switch.
+        let counts_first = slice.is_empty();
+        if counts_first {
+            self.blocks[0].body.push(counts_inst);
+        }
         let fty = self.func_ty(i32t, vec![i32t]);
         self.ptr(fty);
         let flat_fn = self.function(
@@ -2926,7 +3157,8 @@ impl Module {
             if inst_id == counts_inst || tid_insts.contains(&inst_id) {
                 continue;
             }
-            let pure = self.class(&effects, inst_id) == opt::Effect::Pure;
+            let pure =
+                self.class(&effects, inst_id) == opt::Effect::Pure || slice.contains(&inst_id);
             let mut deps_ok = pure;
             if deps_ok {
                 for_each_operand(&self.insts[inst_id as usize].op, |v| {
@@ -2943,6 +3175,9 @@ impl Module {
             } else {
                 old_entry_body.push(inst_id);
             }
+        }
+        if !counts_first {
+            self.blocks[0].body.push(counts_inst);
         }
         self.blocks[old_entry].body = old_entry_body;
         self.blocks[old_entry].term = old_term;
@@ -3015,12 +3250,506 @@ impl Module {
         true
     }
 
+    /// [`Self::fold_mesh_wave32_with`] for output counts set after the entry block, or with
+    /// group-shared stores or barriers: the blocks before the counts' block (`c`) and its
+    /// instructions up to the counts run once, before the passes, as the first pass's threads
+    /// (0 to 31). There they branch on and lane-read only values every pass shares, reach a
+    /// barrier only where every thread does, and write only group-shared memory, in stores
+    /// thread 0 alone makes (the counts' broadcast). Their values that depend on the thread
+    /// (`tid_dep`, with the blocks only some threads run, `split`) are computed again at the
+    /// top of each pass, from that pass's thread, for the passes' code.
+    #[allow(clippy::too_many_arguments)]
+    fn fold_mesh_region(
+        &mut self,
+        passes: u32,
+        i32t: Ty,
+        counts_inst: u32,
+        c: usize,
+        tid_insts: &std::collections::HashSet<u32>,
+        tid_dep: &std::collections::HashSet<u32>,
+        split: &[bool],
+        effects: &[opt::Effect],
+        once_only: &std::collections::HashSet<u32>,
+    ) -> bool {
+        use std::collections::HashSet;
+        let old_n = self.blocks.len();
+        let reached = self.reached();
+        // Counts in the entry block: group-shared stores and barriers before them run in every
+        // thread, those after them in every pass; none runs once.
+        if c == 0 {
+            return false;
+        }
+        // The region before: blocks reached from the entry without passing through `c`.
+        let mut region: Vec<usize> = Vec::new();
+        let mut in_region = vec![false; old_n];
+        let mut stack = vec![0usize];
+        in_region[0] = true;
+        while let Some(b) = stack.pop() {
+            region.push(b);
+            if matches!(self.blocks[b].term, Some(Term::Ret) | None) {
+                return false;
+            }
+            for &t in successors(self.blocks[b].term).iter() {
+                if t == c || in_region[t] {
+                    continue;
+                }
+                in_region[t] = true;
+                stack.push(t);
+            }
+        }
+        // No way back into the region or `c` from after it (`c` included), and none inside the
+        // region.
+        for b in (0..old_n).filter(|&b| reached[b]) {
+            for &t in successors(self.blocks[b].term).iter() {
+                if t == 0 {
+                    return false;
+                }
+                if in_region[b] && in_region[t] {
+                    // An edge inside the region must go forward: checked by the order below.
+                    continue;
+                }
+                if !in_region[b] && (in_region[t] || t == c) {
+                    return false;
+                }
+            }
+        }
+        // Region blocks in an order where every block follows its predecessors (acyclic).
+        let mut order: Vec<usize> = Vec::new();
+        {
+            let mut preds = vec![0usize; old_n];
+            for &b in &region {
+                for &t in successors(self.blocks[b].term).iter() {
+                    if in_region[t] {
+                        preds[t] += 1;
+                    }
+                }
+            }
+            let mut ready = vec![0usize];
+            while let Some(b) = ready.pop() {
+                order.push(b);
+                for &t in successors(self.blocks[b].term).iter() {
+                    if in_region[t] {
+                        preds[t] -= 1;
+                        if preds[t] == 0 {
+                            ready.push(t);
+                        }
+                    }
+                }
+            }
+            if order.len() != region.len() {
+                return false;
+            }
+        }
+        let head_end = match self.blocks[c].body.iter().position(|&i| i == counts_inst) {
+            Some(k) => k,
+            None => return false,
+        };
+        let is_118 = |m: &Self, i: u32| {
+            matches!(&m.insts[i as usize].op, Op::Call(_, args) if args.first().and_then(|&a| m.int_value(a)) == Some(118))
+        };
+        // What runs once: no write, branches and lane reads of shared values, phis of shared
+        // values; a value of the thread is recomputed per pass, so it must be one that can be
+        // (no phi, no lane read).
+        let mut redo: Vec<u32> = Vec::new();
+        let mut once: Vec<u32> = Vec::new();
+        // A branch on the thread's values runs once too (thread 0 is in the first pass), for
+        // thread 0's stores: what only some threads run holds no barrier (below).
+        for &b in &order {
+            if let Some(Term::CondBr(V::Inst(cond), _, _)) = self.blocks[b].term
+                && tid_dep.contains(&cond)
+                && once_only.is_empty()
+            {
+                return false;
+            }
+            once.extend(self.blocks[b].phis.iter().copied());
+            once.extend(self.blocks[b].body.iter().copied());
+        }
+        once.extend(self.blocks[c].phis.iter().copied());
+        once.extend(self.blocks[c].body[..head_end].iter().copied());
+        // Group-shared stores and barriers only in what runs once.
+        let once_set: HashSet<u32> = once.iter().copied().collect();
+        if once_only.iter().any(|i| !once_set.contains(i)) {
+            return false;
+        }
+        // What runs once runs as the first pass's threads alone. A barrier there must be one
+        // every thread reaches (in no block only some run), and a group-shared store one that
+        // only thread 0 makes: in a block that a block entered only where the thread's index
+        // is 0 dominates. A store of another thread (thread 127's), or of each thread (a slot
+        // per thread), would be missing from the memory the later passes read.
+        let (_, preds, idom) = self.analyze();
+        let thread_0_enters = |x: usize| {
+            let [p] = preds[x][..] else {
+                return false;
+            };
+            let Some(Term::CondBr(V::Inst(cond), t, f)) = self.blocks[p].term else {
+                return false;
+            };
+            let tid = |v: V| matches!(v, V::Inst(d) if tid_insts.contains(&d));
+            let zero = |v: V| self.int_value(v) == Some(0);
+            match self.insts[cond as usize].op {
+                Op::Cmp(pr, a, b) if t != f && ((tid(a) && zero(b)) || (zero(a) && tid(b))) => {
+                    (pr == pred::EQ && t == x) || (pr == pred::NE && f == x)
+                }
+                _ => false,
+            }
+        };
+        for b in order.iter().copied().chain([c]) {
+            for &i in self.blocks[b].body.iter().filter(|i| once_only.contains(i)) {
+                if !matches!(self.insts[i as usize].op, Op::Store(..)) {
+                    if split[b] {
+                        return false;
+                    }
+                    continue;
+                }
+                let mut x = b;
+                while !thread_0_enters(x) {
+                    if x == 0 || idom[x] == usize::MAX {
+                        return false;
+                    }
+                    x = idom[x];
+                }
+            }
+        }
+        // The thread's values the passes use, computed again per pass (with what they follow
+        // from): those must be ones that can be (no phi, no lane read). A value of the thread
+        // that only the once-run code uses (thread 0's broadcast) stays where it is.
+        let mut needed: HashSet<u32> = HashSet::new();
+        {
+            let mut stack: Vec<u32> = Vec::new();
+            let seed = |v: V, stack: &mut Vec<u32>| {
+                if let V::Inst(d) = v
+                    && once_set.contains(&d)
+                    && tid_dep.contains(&d)
+                {
+                    stack.push(d);
+                }
+            };
+            for b in (0..old_n).filter(|&b| reached[b] && !in_region[b] && b != c) {
+                for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                    for_each_operand(&self.insts[i as usize].op, |v| seed(v, &mut stack));
+                }
+                if let Some(Term::CondBr(v, _, _)) = self.blocks[b].term {
+                    seed(v, &mut stack);
+                }
+            }
+            for &i in self.blocks[c].body[head_end + 1..].iter() {
+                for_each_operand(&self.insts[i as usize].op, |v| seed(v, &mut stack));
+            }
+            if let Some(Term::CondBr(v, _, _)) = self.blocks[c].term {
+                seed(v, &mut stack);
+            }
+            while let Some(i) = stack.pop() {
+                if tid_insts.contains(&i) || !needed.insert(i) {
+                    continue;
+                }
+                for_each_operand(&self.insts[i as usize].op, |v| seed(v, &mut stack));
+            }
+        }
+        for &i in &once {
+            let phi = self.blocks.iter().any(|blk| blk.phis.contains(&i));
+            if phi && needed.contains(&i) {
+                return false;
+            }
+            match self.class(effects, i) {
+                opt::Effect::Writes if once_only.contains(&i) => {}
+                opt::Effect::Writes => return false,
+                opt::Effect::Lanes if !phi => {
+                    if !is_118(self, i) || needed.contains(&i) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+            if needed.contains(&i) {
+                // (Again at the top of each pass, a group-shared load would read the memory as
+                // what runs once left it, not as the thread found it where it read.)
+                if let Op::Load(p) = self.insts[i as usize].op
+                    && matches!(self.types[self.type_of(p).0 as usize], TypeDef::Ptr(_, 3))
+                {
+                    return false;
+                }
+                redo.push(i);
+            }
+        }
+        // The counts follow only from shared values.
+        let mut shared = true;
+        for_each_operand(&self.insts[counts_inst as usize].op, |v| {
+            if let V::Inst(d) = v
+                && tid_dep.contains(&d)
+            {
+                shared = false;
+            }
+        });
+        if !shared {
+            return false;
+        }
+
+        // --- Transform. `c` splits after the counts: its head runs once, its tail starts a pass.
+        let tail_block = self.new_block();
+        let tail: Vec<u32> = self.blocks[c].body.split_off(head_end + 1);
+        self.blocks[tail_block].body = tail;
+        self.blocks[tail_block].term = self.blocks[c].term.take();
+        for b in (0..old_n).filter(|&b| reached[b]) {
+            for &pid in &self.blocks[b].phis {
+                if let Op::Phi(inc) = &mut self.insts[pid as usize].op {
+                    for (_, from) in inc.iter_mut() {
+                        if *from == c && !in_region[b] {
+                            *from = tail_block;
+                        }
+                    }
+                }
+            }
+        }
+        let fty = self.func_ty(i32t, vec![i32t]);
+        self.ptr(fty);
+        let flat_fn = self.function("dx.op.flattenedThreadIdInGroup.i32", fty, Some(Attr::ReadNone), false);
+        let op96 = self.i32(96);
+        let lane = self.call(c, flat_fn, vec![op96]);
+
+        let loop_header = self.new_block();
+        let loop_latch = self.new_block();
+        let exit_block = self.new_block();
+        self.terminate(c, Term::Br(loop_header));
+        let iter = self.phi(loop_header, i32t);
+        let five = self.i32(5);
+        let base = self.bin(loop_header, Bin::Shl, iter, five);
+        let flat = self.bin(loop_header, Bin::Add, lane, base);
+        // The thread's values, again for this pass.
+        let mut again: HashMap<u32, V> = HashMap::default();
+        for &t in tid_insts.iter() {
+            again.insert(t, flat);
+        }
+        for &i in &redo {
+            let mut op = self.insts[i as usize].op.clone();
+            map_operands(&mut op, |v| {
+                if let V::Inst(d) = *v
+                    && let Some(&n) = again.get(&d)
+                {
+                    *v = n;
+                }
+            });
+            let ty = self.insts[i as usize].ty;
+            let n = self.push(loop_header, ty, op);
+            again.insert(i, n);
+        }
+        self.terminate(loop_header, Term::Br(tail_block));
+
+        let one = self.i32(1);
+        let next_iter = self.bin(loop_latch, Bin::Add, iter, one);
+        let limit = self.i32(passes);
+        let cont = self.cmp(loop_latch, pred::IULT, next_iter, limit);
+        self.terminate(loop_latch, Term::CondBr(cont, loop_header, exit_block));
+        self.terminate(exit_block, Term::Ret);
+        let zero = self.i32(0);
+        self.set_phi(iter, vec![(zero, c), (next_iter, loop_latch)]);
+
+        // The passes' blocks: the thread's values from this pass, returns to the latch.
+        let pass_blocks: Vec<usize> = (0..old_n)
+            .filter(|&b| reached[b] && !in_region[b] && b != c)
+            .chain(std::iter::once(tail_block))
+            .collect();
+        for b in 1..old_n {
+            if !reached[b] {
+                self.blocks[b].phis.clear();
+                self.blocks[b].body.clear();
+                self.blocks[b].term = Some(Term::Ret);
+            }
+        }
+        for &b in &pass_blocks {
+            self.blocks[b].body.retain(|id| !tid_insts.contains(id));
+            if matches!(self.blocks[b].term, Some(Term::Ret)) {
+                self.blocks[b].term = Some(Term::Br(loop_latch));
+            }
+            if let Some(Term::CondBr(ref mut cond, _, _)) = self.blocks[b].term
+                && let V::Inst(id) = *cond
+                && let Some(&n) = again.get(&id)
+            {
+                *cond = n;
+            }
+            let ids: Vec<u32> = self.blocks[b].phis.iter().chain(&self.blocks[b].body).copied().collect();
+            for id in ids {
+                map_operands(&mut self.insts[id as usize].op, |v| {
+                    if let V::Inst(orig) = *v
+                        && let Some(&n) = again.get(&orig)
+                    {
+                        *v = n;
+                    }
+                });
+            }
+        }
+        true
+    }
+
+    /// [`Self::fold_mesh_wave32_with`]: the values that may differ between the threads of a
+    /// group, and the blocks only some of its threads may run. A value depends on the thread
+    /// when it is the thread's index (`tid_insts`), is computed from such a value, or is decided
+    /// by a branch on one: every value in a block such a branch decides whether a thread runs
+    /// (one it reaches before its two sides meet again, at the branch's immediate
+    /// post-dominator; everything it reaches where they never meet), and every phi where the
+    /// sides meet that has a way in from the branch or from such a block. To a fixpoint: a
+    /// value found to depend on the thread that way can turn another branch into one on the
+    /// thread.
+    fn mesh_thread_dependence(
+        &self,
+        tid_insts: &std::collections::HashSet<u32>,
+        reached: &[bool],
+    ) -> (std::collections::HashSet<u32>, Vec<bool>) {
+        let n = self.blocks.len();
+        let meet = self.post_dominators(reached);
+        let mut dep = tid_insts.clone();
+        let mut split = vec![false; n];
+        let mut taken = vec![false; n];
+        loop {
+            let mut changed = false;
+            for b in (0..n).filter(|&b| reached[b]) {
+                for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                    if dep.contains(&i) {
+                        continue;
+                    }
+                    let mut d = split[b];
+                    for_each_operand(&self.insts[i as usize].op, |v| {
+                        d |= matches!(v, V::Inst(x) if dep.contains(&x));
+                    });
+                    if d {
+                        dep.insert(i);
+                        changed = true;
+                    }
+                }
+            }
+            for b in (0..n).filter(|&b| reached[b]) {
+                let Some(Term::CondBr(V::Inst(cond), t, f)) = self.blocks[b].term else {
+                    continue;
+                };
+                if taken[b] || t == f || !dep.contains(&cond) {
+                    continue;
+                }
+                taken[b] = true;
+                changed = true;
+                let join = meet[b];
+                let mut inside = vec![false; n];
+                let mut stack = vec![t, f];
+                while let Some(x) = stack.pop() {
+                    if x == join || std::mem::replace(&mut inside[x], true) {
+                        continue;
+                    }
+                    split[x] = true;
+                    stack.extend(successors(self.blocks[x].term).iter().copied());
+                }
+                if join != usize::MAX {
+                    for &p in &self.blocks[join].phis {
+                        if let Op::Phi(inc) = &self.insts[p as usize].op
+                            && inc.iter().any(|&(_, from)| from == b || inside[from])
+                        {
+                            dep.insert(p);
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        (dep, split)
+    }
+
+    /// Immediate post-dominators of the blocks `reached`: dominators of the reversed graph,
+    /// from an exit behind every block that ends the program (Cooper, Harvey and Kennedy).
+    /// `usize::MAX` where there is none: the block's ways meet only at that exit, or it never
+    /// gets there.
+    fn post_dominators(&self, reached: &[bool]) -> Vec<usize> {
+        let n = self.blocks.len();
+        let exit = n;
+        // The reversed graph: each block's predecessors; the exit's, the blocks that end it.
+        let mut back: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for b in (0..n).filter(|&b| reached[b]) {
+            let succs = successors(self.blocks[b].term);
+            if succs.is_empty() {
+                back[exit].push(b);
+            }
+            for &s in succs.iter() {
+                back[s].push(b);
+            }
+        }
+        let mut seen = vec![false; n + 1];
+        let mut post = Vec::new();
+        let mut stack = vec![(exit, 0usize)];
+        seen[exit] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match back[b].get(k) {
+                Some(&s) if !seen[s] => {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+                Some(_) => {}
+                None => {
+                    post.push(b);
+                    stack.pop();
+                }
+            }
+        }
+        post.reverse();
+        let mut order = vec![usize::MAX; n + 1];
+        for (k, &b) in post.iter().enumerate() {
+            order[b] = k;
+        }
+        let mut idom = vec![usize::MAX; n + 1];
+        idom[exit] = exit;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in post.iter().skip(1) {
+                // Its predecessors in the reversed graph: its successors, or the exit.
+                let succs = successors(self.blocks[b].term);
+                let ends = succs.is_empty().then_some(exit);
+                let mut new = usize::MAX;
+                for p in succs.iter().copied().chain(ends) {
+                    if idom[p] == usize::MAX {
+                        continue;
+                    }
+                    new = if new == usize::MAX {
+                        p
+                    } else {
+                        let (mut x, mut y) = (p, new);
+                        while x != y {
+                            while order[x] > order[y] {
+                                x = idom[x];
+                            }
+                            while order[y] > order[x] {
+                                y = idom[y];
+                            }
+                        }
+                        x
+                    };
+                }
+                if new != idom[b] {
+                    idom[b] = new;
+                    changed = true;
+                }
+            }
+        }
+        (0..n).map(|b| if idom[b] == exit { usize::MAX } else { idom[b] }).collect()
+    }
+
     /// Test-only: runs the module as one lane whose `flattenedThreadIdInGroup` (and
     /// `threadIdInGroup`) is `lane`, over its integer ops and branches, and gives the index
     /// operand of every `emitIndices` (169) and `storeVertexOutput` (171) call it reaches,
     /// in order, as `(opcode, index)`. Other calls give 0; floats are not modelled.
+    /// [`Self::mesh_rows_in`] for group 0 and group-shared memory of its own.
     #[cfg(test)]
     pub(crate) fn mesh_rows_of_lane(&self, lane: i64) -> Vec<(i64, i64)> {
+        self.mesh_rows_in(lane, 0, &mut HashMap::new())
+    }
+
+    /// Test-only: [`Self::mesh_rows_of_lane`] in group `group` (what `groupId`, 94, gives),
+    /// with `lds` as the group-shared memory, keyed by the last index of the element a load or
+    /// store goes through (the test programs have one array). Run the lanes of one group in
+    /// order over the same `lds` and a store of lane 0 before the barrier reaches the loads of
+    /// the lanes after it, as thread 0's broadcast does. `waveReadLaneFirst` (118) gives its
+    /// operand: the programs read it of values the same in every lane.
+    #[cfg(test)]
+    pub(crate) fn mesh_rows_in(&self, lane: i64, group: i64, lds: &mut HashMap<i64, i64>) -> Vec<(i64, i64)> {
         let mut vals: HashMap<u32, i64> = HashMap::new();
         let get = |vals: &HashMap<u32, i64>, v: V| match v {
             V::Inst(i) => vals.get(&i).copied().unwrap_or(0),
@@ -3073,8 +3802,16 @@ impl Module {
                     }
                     Op::Select(c, t, f) => get(&vals, if get(&vals, *c) != 0 { *t } else { *f }),
                     Op::Cast(_, v) => get(&vals, *v),
+                    Op::Gep(_, _, idx) => idx.last().map_or(0, |&v| get(&vals, v)),
+                    Op::Load(ptr) => lds.get(&get(&vals, *ptr)).copied().unwrap_or(0),
+                    Op::Store(ptr, v) => {
+                        lds.insert(get(&vals, *ptr), get(&vals, *v));
+                        0
+                    }
                     Op::Call(_, args) => match args.first().and_then(|&a| self.int_value(a)) {
+                        Some(94) => group,
                         Some(95 | 96) => lane,
+                        Some(118) => args.get(1).map_or(0, |&v| get(&vals, v)),
                         Some(code @ 169) => {
                             out.push((code, get(&vals, args[1])));
                             0
@@ -3137,6 +3874,86 @@ impl Module {
             }
         }
         (counts_b0, counts_all, flat_calls, n_reached)
+    }
+
+    /// Test-only: whether the module sets its output counts as DXIL asks, once and before any
+    /// output: a single `setMeshOutputCounts` (168) call, in a block on no cycle (it runs
+    /// once), that every way from the entry to a return passes (every thread runs it, in
+    /// uniform control flow) and that dominates every `emitIndices`, `storeVertexOutput*` and
+    /// `storePrimitiveOutput*` call, coming before them in its own block.
+    #[cfg(test)]
+    pub(crate) fn mesh_counts_set_once_before_outputs(&self) -> bool {
+        let n = self.blocks.len();
+        let reached = self.reached();
+        let call = |i: u32| match &self.insts[i as usize].op {
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                Some((short, args.first().and_then(|&a| self.int_value(a))))
+            }
+            _ => None,
+        };
+        let output = |i: u32| {
+            call(i).is_some_and(|(short, code)| {
+                code == Some(169)
+                    || short.starts_with("storeVertexOutput")
+                    || short.starts_with("storePrimitiveOutput")
+            })
+        };
+        let mut sets = Vec::new();
+        for b in (0..n).filter(|&b| reached[b]) {
+            for (k, &i) in self.blocks[b].body.iter().enumerate() {
+                if call(i).is_some_and(|(_, code)| code == Some(168)) {
+                    sets.push((b, k));
+                }
+            }
+        }
+        let [(cb, at)] = sets[..] else {
+            return false;
+        };
+        // On no cycle: `cb` does not reach itself.
+        let mut seen = vec![false; n];
+        let mut stack: Vec<usize> = successors(self.blocks[cb].term).to_vec();
+        while let Some(x) = stack.pop() {
+            if x == cb {
+                return false;
+            }
+            if !std::mem::replace(&mut seen[x], true) {
+                stack.extend(successors(self.blocks[x].term).iter().copied());
+            }
+        }
+        // No way from the entry to a return around it.
+        if cb != 0 {
+            let mut seen = vec![false; n];
+            let mut stack = vec![0usize];
+            while let Some(x) = stack.pop() {
+                if x == cb || std::mem::replace(&mut seen[x], true) {
+                    continue;
+                }
+                if successors(self.blocks[x].term).is_empty() {
+                    return false;
+                }
+                stack.extend(successors(self.blocks[x].term).iter().copied());
+            }
+        }
+        // Before every output: `cb` dominates its block, and comes first in its own.
+        let (_, _, idom) = self.analyze();
+        let dominated = |mut b: usize| loop {
+            if b == cb {
+                return true;
+            }
+            if b == 0 || idom[b] == usize::MAX {
+                return false;
+            }
+            b = idom[b];
+        };
+        (0..n).filter(|&b| reached[b]).all(|b| {
+            self.blocks[b]
+                .body
+                .iter()
+                .enumerate()
+                .all(|(k, &i)| !output(i) || (dominated(b) && (b != cb || k > at)))
+        })
     }
 
     pub fn write(&self) -> Vec<u8> {
@@ -3221,7 +4038,7 @@ impl Module {
             // + 1, linkage (external 0, internal 3), log2 alignment + 1,
             // section]
             let (constant, init, linkage) = match g.init {
-                Some(i) => (1, first_const + u64::from(i) + 1, 3),
+                Some(i) => (u64::from(!g.mutable), first_const + u64::from(i) + 1, 3),
                 None => (0, 0, 0),
             };
             w.record(
@@ -3427,6 +4244,7 @@ impl Module {
         }
         w.exit();
 
+        let fast = self.allow_fast_math;
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
@@ -3439,9 +4257,14 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        let flags = fast && op.allows_fast_math(&self.types[inst.ty.0 as usize]);
+                        w.math_record(2, rel(*a), rel(*b), op.opcode() as u64, flags);
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
-                    Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
+                    Op::Cmp(p, a, b) => {
+                        w.math_record(28, rel(*a), rel(*b), u64::from(*p), fast && *p < 16);
+                    }
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
                     Op::Extract(a, idx) => w.record(26, &[rel(*a), u64::from(*idx)]),
                     Op::Call(f, args) => {
@@ -3605,6 +4428,15 @@ impl Writer {
     }
 
     #[inline]
+    fn math_record(&mut self, code: u64, a: u64, b: u64, op: u64, fast: bool) {
+        // DXIL LLVM 3.7 appends UnsafeAlgebra, NoNaNs, NoInfs, NoSignedZeros
+        // and AllowReciprocal to BINOP and CMP2 only. CALL has no such field.
+        const FAST: u64 = 0x1f;
+        let fields = [a, b, op, FAST];
+        self.record(code, &fields[..if fast { 4 } else { 3 }]);
+    }
+
+    #[inline]
     fn emit(&mut self, v: u64, width: u32) {
         debug_assert!(width <= 32 && (width == 64 || v >> width == 0));
         self.cur |= v << self.bits;
@@ -3694,6 +4526,20 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_math_only_relaxes_ordinary_float_arithmetic() {
+        for ty in [TypeDef::Half, TypeDef::Float, TypeDef::Double] {
+            for op in [Bin::Add, Bin::Sub, Bin::Mul, Bin::SDiv] {
+                assert!(op.allows_fast_math(&ty));
+                assert!(!op.allows_fast_math(&TypeDef::Int(32)));
+            }
+            for (exact, code) in [(Bin::ExactAdd, 0), (Bin::ExactMul, 2), (Bin::ExactDiv, 4)] {
+                assert!(!exact.allows_fast_math(&ty));
+                assert_eq!(exact.opcode() as u64, code);
+            }
+        }
+    }
 
     #[test]
     fn writer_record_bytes_matches_record() {
@@ -3885,6 +4731,146 @@ mod edge_block_tests {
         assert!(matches!(m.blocks[j].term, Some(Term::CondBr(_, t, f)) if t == e3 && f == k));
         assert!(matches!(m.blocks[e3].term, Some(Term::Br(t)) if t == k));
         let _ = m.write();
+    }
+}
+
+#[cfg(test)]
+mod mesh_thread_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    /// A module with `main` and one function `f(code)`: a call of `f(96)` stands for the
+    /// thread's index, `f(94)` for the group's.
+    fn module() -> (Module, V) {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let fty = m.func_ty(i32t, vec![i32t]);
+        let f = m.function("dx.op.synthetic", fty, Some(Attr::ReadNone), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        (m, f)
+    }
+
+    fn id(v: V) -> u32 {
+        let V::Inst(i) = v else { panic!("not an instruction") };
+        i
+    }
+
+    fn dependence(m: &Module, tid: V) -> (HashSet<u32>, Vec<bool>) {
+        let tids: HashSet<u32> = [id(tid)].into_iter().collect();
+        m.mesh_thread_dependence(&tids, &m.reached())
+    }
+
+    /// `x = tid < 64 ? 0 : 1000` as a phi where the branch's sides meet: of the thread, as are
+    /// the values of the sides; the same on the group is not.
+    #[test]
+    fn a_phi_where_a_branch_on_the_thread_meets_depends_on_the_thread() {
+        for on_thread in [true, false] {
+            let (mut m, f) = module();
+            let (b0, a, b, j) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+            let (k94, k96) = (m.i32(94), m.i32(96));
+            let tid = m.call(b0, f, vec![k96]);
+            let group = m.call(b0, f, vec![k94]);
+            let k64 = m.i32(64);
+            let c = m.cmp(b0, pred::IULT, if on_thread { tid } else { group }, k64);
+            m.terminate(b0, Term::CondBr(c, a, b));
+            let one = m.i32(1);
+            let in_a = m.bin(a, Bin::Add, group, one);
+            m.terminate(a, Term::Br(j));
+            m.terminate(b, Term::Br(j));
+            let i32t = m.int(32);
+            let x = m.phi(j, i32t);
+            let (zero, k1000) = (m.i32(0), m.i32(1000));
+            m.set_phi(x, vec![(zero, a), (k1000, b)]);
+            let y = m.bin(j, Bin::Add, x, one);
+            m.terminate(j, Term::Ret);
+            let (dep, split) = dependence(&m, tid);
+            for v in [x, y, in_a] {
+                assert_eq!(dep.contains(&id(v)), on_thread, "on the thread: {on_thread}");
+            }
+            assert_eq!((split[a], split[b]), (on_thread, on_thread));
+            assert!(!split[b0] && !split[j]);
+            assert!(!dep.contains(&id(group)));
+        }
+    }
+
+    /// A phi a branch on the thread decides, and a branch on it: that branch is on the thread
+    /// too, and the phi where its sides meet depends on the thread (found on a later round).
+    #[test]
+    fn a_branch_on_a_value_so_decided_is_one_on_the_thread_too() {
+        let (mut m, f) = module();
+        let (b0, a, j1, d, j2) =
+            (m.new_block(), m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let k96 = m.i32(96);
+        let tid = m.call(b0, f, vec![k96]);
+        let k64 = m.i32(64);
+        let c = m.cmp(b0, pred::IULT, tid, k64);
+        m.terminate(b0, Term::CondBr(c, a, j1));
+        m.terminate(a, Term::Br(j1));
+        let i32t = m.int(32);
+        let s = m.phi(j1, i32t);
+        let (zero, one) = (m.i32(0), m.i32(1));
+        m.set_phi(s, vec![(one, a), (zero, b0)]);
+        let c2 = m.cmp(j1, pred::EQ, s, one);
+        m.terminate(j1, Term::CondBr(c2, d, j2));
+        m.terminate(d, Term::Br(j2));
+        let z = m.phi(j2, i32t);
+        let (k5, k7) = (m.i32(5), m.i32(7));
+        m.set_phi(z, vec![(k5, d), (k7, j1)]);
+        m.terminate(j2, Term::Ret);
+        let (dep, split) = dependence(&m, tid);
+        assert!(dep.contains(&id(s)) && dep.contains(&id(c2)) && dep.contains(&id(z)));
+        assert!(split[a] && split[d] && !split[j1] && !split[j2]);
+    }
+
+    /// A loop the thread ends (`i < tid`): its blocks run apart, and the count it ends on
+    /// depends on the thread.
+    #[test]
+    fn a_loop_the_thread_ends_runs_apart() {
+        let (mut m, f) = module();
+        let (b0, h, body, exit) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let k96 = m.i32(96);
+        let tid = m.call(b0, f, vec![k96]);
+        m.terminate(b0, Term::Br(h));
+        let i32t = m.int(32);
+        let i = m.phi(h, i32t);
+        let c = m.cmp(h, pred::IULT, i, tid);
+        m.terminate(h, Term::CondBr(c, body, exit));
+        let one = m.i32(1);
+        let next = m.bin(body, Bin::Add, i, one);
+        m.terminate(body, Term::Br(h));
+        let zero = m.i32(0);
+        m.set_phi(i, vec![(zero, b0), (next, body)]);
+        let two = m.i32(2);
+        let w = m.bin(exit, Bin::Add, i, two);
+        m.terminate(exit, Term::Ret);
+        let meet = m.post_dominators(&m.reached());
+        assert_eq!((meet[b0], meet[h], meet[body], meet[exit]), (h, exit, h, usize::MAX));
+        let (dep, split) = dependence(&m, tid);
+        assert!(dep.contains(&id(i)) && dep.contains(&id(next)) && dep.contains(&id(w)));
+        assert!(split[h] && split[body] && !split[b0] && !split[exit]);
+    }
+
+    /// Where some threads return early, everything after runs apart: the sides never meet.
+    #[test]
+    fn after_an_early_return_on_the_thread_all_runs_apart() {
+        let (mut m, f) = module();
+        let (b0, out, rest, last) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let (k94, k96) = (m.i32(94), m.i32(96));
+        let tid = m.call(b0, f, vec![k96]);
+        let k100 = m.i32(100);
+        let c = m.cmp(b0, pred::IUGE, tid, k100);
+        m.terminate(b0, Term::CondBr(c, out, rest));
+        m.terminate(out, Term::Ret);
+        let group = m.call(rest, f, vec![k94]);
+        m.terminate(rest, Term::Br(last));
+        m.terminate(last, Term::Ret);
+        let meet = m.post_dominators(&m.reached());
+        assert_eq!((meet[b0], meet[rest]), (usize::MAX, last));
+        let (dep, split) = dependence(&m, tid);
+        assert!(split[out] && split[rest] && split[last] && !split[b0]);
+        assert!(dep.contains(&id(group)));
     }
 }
 

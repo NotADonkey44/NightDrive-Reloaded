@@ -1891,7 +1891,7 @@ unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
 extern "system" fn chunks_placed(map: *const u8) {
     // SAFETY: the map the title passed, alive for this call.
     let chunks = unsafe { physical_chunks(map) };
-    larp_hle::streamed::placed(pager_windows(), &chunks);
+    larp_hle::streamed::placed_owned(pager_windows(), chunks);
 }
 
 /// In place of `xmem_stream_free_single_chunk_q(address, size,
@@ -3279,6 +3279,7 @@ pub fn own_upscaler_sizes(base: usize, mode: &larp_game::hooks::UpscalerMode) ->
         }
     }
     OWN_BOTH.store(true, Ordering::Release);
+    larp_hle::dlss::own_sizes_placed();
     true
 }
 
@@ -3771,25 +3772,48 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
-/// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03):
-/// takes out the title's limit on the camera's turn between two frames,
-/// which made the motion vectors of fast turns far too short
-/// (`larp_game::hooks::Hooks::turn_limit`; `LARP_TURN_LIMIT=1` leaves it).
-/// Call before the title runs.
+/// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03): takes
+/// out the title's limit on the camera's turn between two frames, which made
+/// the motion vectors of fast turns far too short
+/// (`larp_game::hooks::Hooks::turn_limit`).
+///
+/// Upstream #800 took the same fix with the limit kept unless
+/// `LARP_TURN_LIMIT=0` asks; Night Drive has applied it by default since the
+/// port, so here an on word leaves the limit in place and anything else lifts
+/// it. Call before the title runs.
 pub fn turn_limit(blake3_hex: &str, base: usize) {
+    if turn_limit_left(std::env::var("LARP_TURN_LIMIT").ok().as_deref()) {
+        tracing::info!("hook: the title's limit on the camera's turn between frames is left (LARP_TURN_LIMIT)");
+        return;
+    }
     let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
         tracing::warn!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
         return;
     };
-    if larp_core::switch::on("LARP_TURN_LIMIT") {
-        tracing::info!("hook: the title's limit on the camera's turn between frames is left (LARP_TURN_LIMIT)");
-        return;
-    }
-    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
-    // code runs yet; the bytes are checked before they are changed.
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`,
+    // and no title code runs yet; the bytes are checked before they change.
     match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
         Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
-        Err(e) => tracing::warn!("hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short", l.rva),
+        Err(e) => tracing::warn!(
+            "hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short",
+            l.rva
+        ),
+    }
+}
+
+/// Whether `LARP_TURN_LIMIT`'s value leaves the title's turn limit in place: an on word only.
+fn turn_limit_left(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+#[cfg(test)]
+#[test]
+fn the_turn_limit_is_lifted_unless_an_on_word_asks() {
+    for lifted in [None, Some(""), Some(" "), Some("0"), Some("off"), Some("maybe")] {
+        assert!(!turn_limit_left(lifted), "{lifted:?}");
+    }
+    for left in ["1", " on ", "True", "yes"] {
+        assert!(turn_limit_left(Some(left)), "{left}");
     }
 }
 
@@ -4263,7 +4287,8 @@ mod own_upscaler_size_tests {
     /// With the upscaler off and the render scale at 1/1, the title read address 0xc at
     /// title+0xbfb84c on every start (build 1.0.2.1). The title's own sizes are kept: the
     /// detours are not placed (at base 0, placing would read the image's code there) and no size
-    /// of ours replaces the title's, whatever scale is asked.
+    /// of ours replaces the title's, whatever scale is asked. Nor is a frame reset asked for the
+    /// scale: that reset alone, at the first frame, still ended every start of a player's.
     #[test]
     fn the_titles_own_sizes_are_kept_whatever_the_render_scale() {
         let mode = larp_game::hooks::hooks(RETAIL_BUILD)
@@ -4272,7 +4297,9 @@ mod own_upscaler_size_tests {
         assert!(!own_upscaler_sizes(0, &mode));
         larp_hle::dlss::ask_own_scale(Some((1, 1)));
         let kept = own_sizes_if_both(2560, 1440);
+        let reset = larp_hle::dlss::own_scale_pending(larp_hle::dlss::OWN);
         larp_hle::dlss::ask_own_scale(None);
         assert_eq!(kept, None);
+        assert!(!reset, "a frame reset asked for a scale nothing reads");
     }
 }

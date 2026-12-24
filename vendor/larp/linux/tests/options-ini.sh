@@ -115,6 +115,10 @@ assert_eq "BOM: the second key is read" "2000" "$(larp_options_ini "$WORK" strea
 printf '\xef\xbb\xbf[menu]\nstream_budget = 4000\n' > "$WORK/options.ini"
 assert_eq "BOM: a leading section header still suppresses its keys" "" \
   "$(larp_options_ini "$WORK" stream_budget)"
+printf '\xef\xbb\xbf\xef\xbb\xbfframe_rate = 41\n\xef\xbb\xbfframe_rate = 99\n' > "$WORK/options.ini"
+assert_eq "repeated leading BOM: do not strip a marker of a later key" "41" "$(larp_options_ini "$WORK" frame_rate)"
+printf '\xef\xbb\xbf\xef\xbb\xbf[menu]\nstream_budget = 4000\n' > "$WORK/options.ini"
+assert_eq "repeated BOM: the first section still suppresses its keys" "" "$(larp_options_ini "$WORK" stream_budget)"
 
 # Spaces around the `=` are not part of the value; spaces inside one are, as in
 # launch.ps1. `frame_rate = 3 0` is not 30: the caller who reads the value has
@@ -159,7 +163,8 @@ PKG="$WORK/package"
 mkdir -p "$PKG/linux" "$PKG/bin" "$PKG/proton"
 cp "$TESTS_DIR/../run.sh" "$PKG/linux/run.sh"
 cp "$COMMON_SH" "$PKG/linux/common.sh"
-touch "$PKG/bin/larp.exe" "$PKG/proton/proton" "$PKG/game.exe"
+printf 'binary fixture\n' > "$PKG/bin/larp.exe"
+touch "$PKG/proton/proton" "$PKG/game.exe"
 
 # The diagnostic on a throwaway package: run.sh prints LARP_PRELOAD_THREADS as
 # `${LARP_PRELOAD_THREADS:-}`, so an unset switch prints empty instead of

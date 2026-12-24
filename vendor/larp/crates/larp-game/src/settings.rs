@@ -41,6 +41,13 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// Live Cascade 0 sun shadow sharpness (`larp_hle::sunreach`): 0% stock
+    /// to 100% (100x narrower sun angular reach).
+    ShadowSharpness,
+    /// The stabiliser of DLSS super resolution's picture
+    /// (`larp_gpu::stabilise`): 0 off, 1 the notch, 2 the temporal part,
+    /// 3 both, 4 both with looser thresholds.
+    Stabilise,
     /// DLSS Ray Reconstruction in place of DLSS's upscaling
     /// (`larp_gpu::rr`): 0 off, 1 on.
     RayReconstruction,
@@ -74,6 +81,9 @@ pub enum Target {
     /// The title's vignette (`larp_hle::screenfx`): 0 left out, 1 as the
     /// title draws it.
     Vignette,
+    /// The title's screen gradient (`larp_hle::screenfx`, `postfx_grad_*`):
+    /// 0 left out, 1 as the title draws it.
+    ScreenGradient,
     /// The title's film grain (`larp_hle::screenfx`): 0 left out, 1 as the
     /// title draws it.
     FilmGrain,
@@ -107,6 +117,8 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
+            Target::ShadowSharpness => Some("off"),
+            Target::Stabilise => Some("on"),
             Target::RayReconstruction => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::HdrOutput => Some("off"),
@@ -122,7 +134,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPersonOnFoot | Target::FirstPersonVehicle => Some("on"),
-            Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
+            Target::Vignette | Target::ScreenGradient | Target::FilmGrain | Target::LensFlares => Some("on"),
             Target::Fov(_) => Some("the title's own"),
             Target::WeatherFix => Some("off"),
         }
@@ -138,6 +150,8 @@ impl Target {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::ShadowSharpness
+            | Target::Stabilise
             | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
@@ -152,6 +166,7 @@ impl Target {
             | Target::NvapiCvv
             | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
             | Target::Vignette
+            | Target::ScreenGradient
             | Target::FilmGrain
             | Target::LensFlares
             | Target::Fov(_)
@@ -482,6 +497,38 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_SHARPENING"),
     },
     Setting {
+        key: "shadow_sharpness",
+        page: Page::Picture,
+        label: "Shadow sharpness",
+        about: "Narrows the sun's angular reach for Cascade 0 shadows on an exponential 1x-100x curve (off = stock 1x, 50% = 10x, 100% = 100x) to remove the close-up soft-edge shadow aura. Zero GPU cost; off leaves shadows unchanged.",
+        target: Target::ShadowSharpness,
+        choices: &[
+            c("off", 0.0),
+            c("10%", 10.0),
+            c("20%", 20.0),
+            c("30%", 30.0),
+            c("40%", 40.0),
+            c("50%", 50.0),
+            c("60%", 60.0),
+            c("70%", 70.0),
+            c("80%", 80.0),
+            c("90%", 90.0),
+            c("100%", 100.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_SHADOW_SHARPNESS"),
+    },
+    Setting {
+        key: "upscaler_stabilise",
+        page: Page::Picture,
+        label: "DLSS stabiliser",
+        about: "Takes the fine stipple left by the title's half-size ray-traced reflections and shadows out of DLSS's picture (the title's own TAA2 averages it away; DLSS keeps it as detail): notch takes out patterns that alternate every pixel at native render size, temporal blends a reprojected history in where pixels flicker, on (the default) does both, strong does both with looser thresholds and on moving pixels too. Not for Ray Reconstruction's frames, FSR or DittoSR.",
+        target: Target::Stabilise,
+        choices: &[c("off", 0.0), c("notch", 1.0), c("temporal", 2.0), c("on", 3.0), c("strong", 4.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_STABILISE"),
+    },
+    Setting {
         key: "ray_reconstruction",
         page: Page::Picture,
         label: "Ray Reconstruction",
@@ -681,8 +728,18 @@ pub const SETTINGS: &[Setting] = &[
         key: "vignette",
         page: Page::Picture,
         label: "Vignette",
-        about: "The darkened corners and edges of the picture, also when aiming or moving fast. Off removes them. Game build 1.0.2.1 only.",
+        about: "The darkened corners of the picture, also when aiming or moving fast. Off removes them. The edge gradient is controlled separately by Screen gradient (screen_gradient). Game build 1.0.2.1 only.",
         target: Target::Vignette,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "screen_gradient",
+        page: Page::Picture,
+        label: "Screen gradient",
+        about: "The tinted top, bottom and side gradients the title lays over the picture. Off removes them. Game build 1.0.2.1 only.",
+        target: Target::ScreenGradient,
         choices: SWITCH,
         when: When::Now,
         env: None,
@@ -913,7 +970,12 @@ mod picture_effect_tests {
     #[test]
     fn the_screen_effects_are_switches_of_the_menu_and_the_file_with_no_variable() {
         for (key, target) in
-            [("vignette", Target::Vignette), ("film_grain", Target::FilmGrain), ("lens_flares", Target::LensFlares)]
+            [
+                ("vignette", Target::Vignette),
+                ("screen_gradient", Target::ScreenGradient),
+                ("film_grain", Target::FilmGrain),
+                ("lens_flares", Target::LensFlares),
+            ]
         {
             let s = option(key);
             assert_eq!(s.target, target);

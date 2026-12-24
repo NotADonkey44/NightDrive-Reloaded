@@ -18,6 +18,13 @@
 //! ahead of the dispatch's. Between the two there is no right barrier to
 //! record, and the frame goes without guides.
 //!
+//! A title may give a target's memory to another texture of the alias pool
+//! at the start of a frame and draw the target again later in it, in a list
+//! submitted ahead of the dispatch's. A target the lists submitted so far
+//! left in no layout says nothing of those lists, so another list's pass
+//! with such a target is left to the submission too
+//! ([`Place::PreludeGivenAway`]).
+//!
 //! The evaluation is in the dispatch's list by then and reads the guides
 //! whatever becomes of the pass, so the submission looks again at what it
 //! converts ([`settle`]): the pass submitted last, be it another than the
@@ -31,20 +38,25 @@
 //! after failures ([`evaluation_failed`]): then [`active`], the one flag the
 //! bind path reads. A frame that cannot be given guides goes without them
 //! and super resolution answers it, for one of the reasons of [`Fallback`]:
-//! each is counted on the report line (`report_into`) and, but for the
-//! loading screens' and menus' lack of a G-buffer, said once.
+//! each is counted on the session watch's line a minute ([`minute_line`])
+//! and the report line (`report_into`) and, but for the loading screens' and
+//! menus' lack of a G-buffer, said once. The settings menu tells what runs
+//! and why ([`status`]), and the log each start and stop ([`say_running`]).
 
 mod convert;
 pub(crate) mod gbuffer;
+pub(crate) mod hit;
+pub(crate) mod water;
 
-#[cfg(any(feature = "diagnostics", test))]
+/// Scene-table word offset of the full-resolution depth SRV used by reflection passes.
+pub(crate) const SCENE_DEPTH: u64 = 752;
+
 use std::fmt::Write as _;
-#[cfg(any(feature = "diagnostics", test))]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R16G16_FLOAT,
 };
@@ -95,6 +107,23 @@ static FALLBACK_STREAK: AtomicU32 = AtomicU32::new(0);
 /// More than a camera cut or a late G-buffer costs, so the status does not
 /// flicker between two texts.
 const WAITING_AFTER: u32 = 8;
+/// The last 64 frames, the latest in the lowest bit: set for one that went
+/// without ray reconstruction. Clear before the first.
+static LATELY: AtomicU64 = AtomicU64::new(0);
+/// Of those, as many without it as [`status`] speaks of: the picture then
+/// changes between the two upscalers. A camera cut costs fewer.
+const PARTLY_FROM: u32 = 4;
+/// Why the last frame without it went without, as [`Fallback::index`] + 1; 0
+/// for none yet.
+static LAST_WHY: AtomicU32 = AtomicU32::new(0);
+
+/// What the log said last: ray reconstruction runs ([`say_running`]), and
+/// when, by `crate::host::now_ms`.
+static SAID_RUNNING: AtomicBool = AtomicBool::new(false);
+static SAID_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// The least between two lines of [`say_running`]: a scene that changes
+/// between the two upscalers all the time does not fill the log.
+const SAY_EVERY_MS: u64 = 10_000;
 
 /// Per-RR-feature history invalidation token shared between a DLSS RR
 /// feature and every [`Prelude`] recorded for it. When a prelude cannot read
@@ -151,7 +180,7 @@ fn nvidia_host() -> bool {
 fn refresh() {
     // Prime the cached adapter flag outside the lock so no host call runs under it.
     let _ = nvidia_host();
-    let _held = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+    let held = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
     // The lock orders these reads after the stores of any refresh before it.
     let on = ready_from(
         asked(),
@@ -164,6 +193,45 @@ fn refresh() {
     if !on {
         ACTIVE_RUNNING.store(false, Relaxed);
     }
+    drop(held);
+    if !on && SAID_RUNNING.swap(false, Relaxed) {
+        // No frame says it any more ([`say_running`]).
+        tracing::info!("ray reconstruction: stops: {}", status_text(standing()).1);
+    }
+}
+
+/// Forgets what the frames so far told of themselves, for [`status`].
+fn tell_anew() {
+    ACTIVE_RUNNING.store(false, Relaxed);
+    FALLBACK_STREAK.store(0, Relaxed);
+    LATELY.store(0, Relaxed);
+    LAST_WHY.store(0, Relaxed);
+}
+
+/// A frame was upscaled with ray reconstruction (`running`) or is one of
+/// [`WAITING_AFTER`] or more in a row without it, `why`: said in the log
+/// where the last line said otherwise, [`SAY_EVERY_MS`] after that line at
+/// the earliest. Told at every such frame, so a change held back is said as
+/// soon as it may be, if it still holds.
+fn say_running(running: bool, why: &str, now_ms: u64) -> bool {
+    if SAID_RUNNING.load(Relaxed) == running {
+        return false;
+    }
+    let last = SAID_AT_MS.load(Relaxed);
+    if last != 0 && now_ms.saturating_sub(last) < SAY_EVERY_MS {
+        return false;
+    }
+    if SAID_RUNNING.swap(running, Relaxed) == running {
+        // Another thread's frame said it.
+        return false;
+    }
+    SAID_AT_MS.store(now_ms.max(1), Relaxed);
+    if running {
+        tracing::info!("ray reconstruction: starts: it upscales the frames from here on");
+    } else {
+        tracing::info!("ray reconstruction: stops: super resolution upscales the frames from here on: {why}");
+    }
+    true
 }
 
 /// Forgets the failures: ray reconstruction may be tried again from here on,
@@ -178,6 +246,7 @@ fn start_again() {
 /// Lets go of what frames left behind: the G-buffer passes found and the
 /// guides. Lists that used the guides keep them until they have run.
 pub(crate) fn forget() {
+    hit::forget();
     reset_guides(None);
     release_targets();
 }
@@ -199,6 +268,9 @@ pub(crate) fn on_upscaler_changed() {
 /// The render or output size of the upscaler's dispatches changed: what
 /// failed at the one before may work at this one.
 pub(crate) fn on_size_changed() {
+    // Output-only changes invalidate water history but keep render-sized
+    // guides. GuidesState::admitted retires incompatible render sizes.
+    water::release();
     start_again();
 }
 
@@ -215,8 +287,10 @@ pub(crate) fn on_swap_chain_recreated() {
 pub(crate) fn on_last_context_destroyed() {
     forget();
     start_again();
-    ACTIVE_RUNNING.store(false, Relaxed);
-    FALLBACK_STREAK.store(0, Relaxed);
+    tell_anew();
+    // The next context starts a new diagnostic lifetime as well.
+    SAID_RUNNING.store(false, Relaxed);
+    SAID_AT_MS.store(0, Relaxed);
 }
 
 /// Asks for ray reconstruction (`Some(true)`), against it (`Some(false)`),
@@ -233,6 +307,8 @@ pub fn ask(on: Option<bool>) {
     let was = ASKED.swap(now, Relaxed);
     if (was == ON) != (now == ON) {
         start_again();
+        // No frame of what is asked now was upscaled yet.
+        tell_anew();
     }
     refresh();
     if now != ON {
@@ -252,6 +328,15 @@ pub(crate) fn active() -> bool {
     ACTIVE.load(Relaxed)
 }
 
+/// Frames are upscaled with ray reconstruction now: it is [`active`], the
+/// last frame that could be was, and fewer than [`WAITING_AFTER`] in a row
+/// went without it since. A dispatch that began before it was turned off
+/// may still tell a frame with it afterwards ([`note_used`]): not running
+/// all the same.
+pub(crate) fn running() -> bool {
+    active() && ACTIVE_RUNNING.load(Relaxed)
+}
+
 /// Ray reconstruction is asked for.
 pub(crate) fn asked() -> bool {
     ASKED.load(Relaxed) == ON
@@ -266,11 +351,32 @@ struct Standing {
     available: bool,
     stopped: bool,
     running: bool,
+    /// Of the last 64 frames, those without it.
+    without: u32,
+    /// Why the last of them went without; none without one yet.
+    why: Option<Fallback>,
+}
+
+fn standing() -> Standing {
+    Standing {
+        asked: asked(),
+        nvidia: nvidia_host(),
+        dlss: crate::dlss::upscaler() == crate::dlss::DLSS,
+        available: AVAILABLE.load(Relaxed),
+        stopped: STOPPED_AFTER_FAILURES.load(Relaxed),
+        running: running(),
+        without: LATELY.load(Relaxed).count_ones(),
+        why: LAST_WHY
+            .load(Relaxed)
+            .checked_sub(1)
+            .and_then(|i| Fallback::ALL.get(i as usize).copied()),
+    }
 }
 
 /// The settings menu's text key and its English text, for a locale that
 /// does not have it: the first of its needs that is missing, else whether
-/// frames get it.
+/// frames get it. (`{0}`: why not, [`Fallback::told`]; `{1}`: how many of
+/// the last 64 frames.)
 fn status_text(s: Standing) -> (&'static str, &'static str) {
     if !s.asked {
         ("status.rr_off", "Ray Reconstruction off.")
@@ -294,8 +400,18 @@ fn status_text(s: Standing) -> (&'static str, &'static str) {
             "status.rr_stopped",
             "Ray Reconstruction stopped after repeated failures; turn it off and on to try again.",
         )
+    } else if s.running && s.without >= PARTLY_FROM && s.why.is_some() {
+        (
+            "status.rr_partly",
+            "Ray Reconstruction on, but {1} of the last 64 frames went without it: {0}.",
+        )
     } else if s.running {
         ("status.rr_on", "Ray Reconstruction on.")
+    } else if s.why.is_some() {
+        (
+            "status.rr_fell_back",
+            "Ray Reconstruction is on, but DLSS Super Resolution runs in its place: {0}.",
+        )
     } else {
         (
             "status.rr_waiting",
@@ -307,15 +423,12 @@ fn status_text(s: Standing) -> (&'static str, &'static str) {
 /// For the settings menu: whether frames are upscaled with ray
 /// reconstruction now, or what it lacks or waits for.
 pub fn status() -> String {
-    let (key, english) = status_text(Standing {
-        asked: asked(),
-        nvidia: nvidia_host(),
-        dlss: crate::dlss::upscaler() == crate::dlss::DLSS,
-        available: AVAILABLE.load(Relaxed),
-        stopped: STOPPED_AFTER_FAILURES.load(Relaxed),
-        running: ACTIVE_RUNNING.load(Relaxed),
-    });
-    larp_core::i18n::lookup(key).unwrap_or(english).to_owned()
+    let s = standing();
+    let (key, english) = status_text(s);
+    match s.why.map(|why| larp_core::i18n::text(why.told())) {
+        Some(why) if english.contains("{0}") => larp_core::i18n::format(key, &[&why, &s.without]),
+        _ => larp_core::i18n::lookup(key).unwrap_or(english).to_owned(),
+    }
 }
 
 /// The render targets of the title's G-buffer pass, by their view formats
@@ -377,7 +490,9 @@ pub(crate) enum Fallback {
     Size,
     /// A target's title texture is gone or stands for another host texture.
     Reused,
-    /// A target's memory was given to another texture.
+    /// A target's memory was given to another texture, as the list that
+    /// drew the pass and dispatches has it. (For another list's pass that is
+    /// known only at the submission: [`Place::PreludeGivenAway`].)
     Aliased,
     /// A target is in no known layout, in one a compute shader cannot read
     /// it from, or used by the list in a way that leaves neither the list nor
@@ -439,6 +554,24 @@ impl Fallback {
         }
     }
 
+    /// The text key of its words for the player ([`status`]); the log has
+    /// the exact ones ([`Self::label`]).
+    fn told(self) -> &'static str {
+        match self {
+            Fallback::NoGbuffer => "status.rr_why_no_scene",
+            Fallback::Stale
+            | Fallback::Size
+            | Fallback::Reused
+            | Fallback::Aliased
+            | Fallback::Layout
+            | Fallback::Queue
+            | Fallback::RingFull => "status.rr_why_unreadable",
+            Fallback::Budget => "status.rr_why_memory",
+            Fallback::Refused => "status.rr_why_refused",
+            Fallback::Conversion | Fallback::Evaluate | Fallback::Stopped => "status.rr_why_failed",
+        }
+    }
+
     /// Its place in [`Fallback::ALL`] and the counters.
     fn index(self) -> usize {
         self as usize
@@ -453,14 +586,20 @@ impl std::fmt::Display for Fallback {
 
 const _: () = assert!(Fallback::COUNT <= u32::BITS as usize);
 
-#[cfg(any(feature = "diagnostics", test))]
+/// Totals since the start, in every build: each line that says them keeps
+/// what it said last ([`Since`]).
 static FELL_BACK: [AtomicU64; Fallback::COUNT] = [const { AtomicU64::new(0) }; Fallback::COUNT];
-#[cfg(any(feature = "diagnostics", test))]
+// Statistics only. Relaxed loads and increments publish no guide state.
+static WATER_APPLIED: AtomicU64 = AtomicU64::new(0);
+static WATER_REFUSED: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
-#[cfg(any(feature = "diagnostics", test))]
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
-#[cfg(any(feature = "diagnostics", test))]
 static PRELUDES_SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// Frames whose conversion was left to their list's submission for a target
+/// given away ([`Place::PreludeGivenAway`]), counted at the recording as the
+/// frames with it are; one whose submission then reads nothing is among the
+/// preludes skipped too.
+static LEFT_GIVEN_AWAY: AtomicU64 = AtomicU64::new(0);
 /// The reasons said, a bit each by [`Fallback::index`].
 static WARNED: AtomicU32 = AtomicU32::new(0);
 
@@ -468,10 +607,12 @@ static WARNED: AtomicU32 = AtomicU32::new(0);
 /// once a reason but for [`Fallback::NoGbuffer`].
 pub(crate) fn fell_back(why: Fallback) {
     let idx = why.index();
-    #[cfg(any(feature = "diagnostics", test))]
     FELL_BACK[idx].fetch_add(1, Relaxed);
+    frame_told(true);
+    LAST_WHY.store(idx as u32 + 1, Relaxed);
     if FALLBACK_STREAK.fetch_add(1, Relaxed).saturating_add(1) >= WAITING_AFTER {
         ACTIVE_RUNNING.store(false, Relaxed);
+        say_running(false, why.label(), crate::host::now_ms());
     }
     if why != Fallback::NoGbuffer && WARNED.fetch_or(1 << idx, Relaxed) & (1 << idx) == 0 {
         tracing::warn!(
@@ -481,13 +622,23 @@ pub(crate) fn fell_back(why: Fallback) {
     }
 }
 
+/// A frame's place in [`LATELY`].
+fn frame_told(without: bool) {
+    let _ = LATELY.fetch_update(Relaxed, Relaxed, |bits| Some(bits << 1 | u64::from(without)));
+}
+
 /// A frame was upscaled with ray reconstruction.
 pub(crate) fn note_used() {
-    #[cfg(any(feature = "diagnostics", test))]
     USED.fetch_add(1, Relaxed);
+    frame_told(false);
     EVAL_FAIL_STREAK.store(0, Relaxed);
     FALLBACK_STREAK.store(0, Relaxed);
     ACTIVE_RUNNING.store(true, Relaxed);
+    // Not for the frame of a dispatch that began before it was turned off:
+    // no later one would take the line back.
+    if active() {
+        say_running(true, "", crate::host::now_ms());
+    }
 }
 
 /// A conversion left to its list's submission ([`Place::Prelude`]) could not
@@ -496,7 +647,6 @@ pub(crate) fn note_used() {
 /// Marks only `history` (the owning RR feature's token) so its next recorded
 /// evaluation restarts history without affecting any other RR context.
 pub(crate) fn prelude_skipped(history: &HistoryToken, why: std::fmt::Arguments<'_>) {
-    #[cfg(any(feature = "diagnostics", test))]
     PRELUDES_SKIPPED.fetch_add(1, Relaxed);
     history.mark_dirty();
     static SAID: AtomicBool = AtomicBool::new(false);
@@ -534,21 +684,109 @@ pub(crate) fn evaluation_failed() -> bool {
 /// Forgets the G-buffer passes found: all of them for `None`, else those
 /// drawn before frame `keep`.
 pub(crate) fn reset_guides(keep: Option<u64>) {
+    water::release();
     gbuffer::reset(keep);
+}
+
+/// Expire idle water textures even if the title no longer dispatches DLSS.
+pub(crate) fn tick(frame: u64) {
+    if active() && water::enabled() {
+        water::tick(frame);
+    }
 }
 
 /// Lets the guides go; lists that used them keep them until they have run.
 pub(crate) fn release_targets() {
+    water::release();
     convert::release_targets();
 }
 
-/// The report's counts since its last line.
-#[cfg(any(feature = "diagnostics", test))]
+/// The counts' totals since the start, or the change between two of them.
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Counts {
     used: u64,
     fell_back: [u64; Fallback::COUNT],
     no_camera: u64,
     preludes_skipped: u64,
+    water_applied: u64,
+    water_refused: u64,
+    left_given_away: u64,
+}
+
+impl Counts {
+    const ZERO: Counts = Counts {
+        used: 0,
+        fell_back: [0; Fallback::COUNT],
+        no_camera: 0,
+        preludes_skipped: 0,
+        water_applied: 0,
+        water_refused: 0,
+        left_given_away: 0,
+    };
+
+    /// The totals since the start.
+    fn now() -> Counts {
+        Counts {
+            used: USED.load(Relaxed),
+            fell_back: std::array::from_fn(|i| FELL_BACK[i].load(Relaxed)),
+            no_camera: NO_CAMERA.load(Relaxed),
+            preludes_skipped: PRELUDES_SKIPPED.load(Relaxed),
+            water_applied: WATER_APPLIED.load(Relaxed),
+            water_refused: WATER_REFUSED.load(Relaxed),
+            left_given_away: LEFT_GIVEN_AWAY.load(Relaxed),
+        }
+    }
+
+    /// The change from the `earlier` totals to these.
+    fn since(&self, earlier: &Counts) -> Counts {
+        Counts {
+            used: self.used.wrapping_sub(earlier.used),
+            fell_back: std::array::from_fn(|i| {
+                self.fell_back[i].wrapping_sub(earlier.fell_back[i])
+            }),
+            no_camera: self.no_camera.wrapping_sub(earlier.no_camera),
+            preludes_skipped: self.preludes_skipped.wrapping_sub(earlier.preludes_skipped),
+            water_applied: self.water_applied.wrapping_sub(earlier.water_applied),
+            water_refused: self.water_refused.wrapping_sub(earlier.water_refused),
+            left_given_away: self.left_given_away.wrapping_sub(earlier.left_given_away),
+        }
+    }
+}
+
+/// The totals one line said last, so that it says the change since: each
+/// line has its own, and all read the same totals.
+struct Since(Mutex<Counts>);
+
+impl Since {
+    const fn new() -> Since {
+        Since(Mutex::new(Counts::ZERO))
+    }
+
+    /// The change since the last call, whose totals this call's become.
+    fn take(&self) -> Counts {
+        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Counts::now();
+        let change = now.since(&last);
+        *last = now;
+        change
+    }
+}
+
+/// Ray reconstruction's line for the session watch's minute
+/// (`crate::sessionwatch`), with the counts since its last line: none while
+/// it is not asked for, or when nothing was counted.
+pub(crate) fn minute_line() -> Option<String> {
+    static SAID: Since = Since::new();
+    minute_text(asked(), &SAID.take())
+}
+
+fn minute_text(asked: bool, c: &Counts) -> Option<String> {
+    if !asked || *c == Counts::ZERO {
+        return None;
+    }
+    let mut line = String::from("ray reconstruction: since the last line ");
+    write_counts(&mut line, c);
+    Some(line)
 }
 
 /// Appends ray reconstruction's part of the report line to `line`, with the
@@ -556,30 +794,26 @@ struct Counts {
 /// nothing to count.
 #[cfg(any(feature = "diagnostics", test))]
 pub(crate) fn report_into(line: &mut String) {
-    let counts = Counts {
-        used: USED.swap(0, Relaxed),
-        fell_back: std::array::from_fn(|i| FELL_BACK[i].swap(0, Relaxed)),
-        no_camera: NO_CAMERA.swap(0, Relaxed),
-        preludes_skipped: PRELUDES_SKIPPED.swap(0, Relaxed),
-    };
-    write_report(line, asked(), &counts);
+    static REPORTED: Since = Since::new();
+    write_report(line, asked(), &REPORTED.take());
 }
 
 #[cfg(any(feature = "diagnostics", test))]
 fn write_report(line: &mut String, asked: bool, c: &Counts) {
-    if !asked
-        && c.used == 0
-        && c.no_camera == 0
-        && c.preludes_skipped == 0
-        && c.fell_back.iter().all(|&n| n == 0)
-    {
+    if !asked && *c == Counts::ZERO {
         return;
     }
     if !line.is_empty() {
         line.push_str("; ");
     }
+    line.push_str("ray reconstruction: ");
+    write_counts(line, c);
+}
+
+/// The counts `c`, the frames with it first and then only those counted.
+fn write_counts(line: &mut String, c: &Counts) {
     // Writing to a String cannot fail.
-    let _ = write!(line, "ray reconstruction: {} frames with it", c.used);
+    let _ = write!(line, "{} frames with it", c.used);
     let mut first = true;
     for (why, &n) in Fallback::ALL.iter().zip(&c.fell_back) {
         if n == 0 {
@@ -599,6 +833,19 @@ fn write_report(line: &mut String, asked: bool, c: &Counts) {
             c.preludes_skipped
         );
     }
+    if c.water_applied != 0 {
+        let _ = write!(line, ", water applied {} frames", c.water_applied);
+    }
+    if c.water_refused != 0 {
+        let _ = write!(line, ", water refused {} frames", c.water_refused);
+    }
+    if c.left_given_away != 0 {
+        let _ = write!(
+            line,
+            ", {} frames left to their submission for a target given away",
+            c.left_given_away
+        );
+    }
 }
 
 /// The guides of a frame, at the render size, in the common layout once
@@ -607,6 +854,7 @@ pub(crate) struct Guides {
     pub(crate) diffuse_albedo: ID3D12Resource,
     pub(crate) specular_albedo: ID3D12Resource,
     pub(crate) normals_roughness: ID3D12Resource,
+    pub(crate) specular_hit_distance: Option<ID3D12Resource>,
 }
 
 /// What ray reconstruction keeps of one recording of a host list
@@ -626,6 +874,13 @@ pub(crate) struct OnList {
     /// alone.
     noted: AtomicBool,
     gbuffer: Mutex<gbuffer::OnList>,
+    water_noted: AtomicBool,
+    water_producer: Mutex<Option<Arc<water::Producer>>>,
+    water_written: AtomicBool,
+    /// `hits` holds reflection tile snapshots recorded on this list, published
+    /// into `hit::submitted` only when this list is submitted.
+    hit_noted: AtomicBool,
+    hits: Mutex<Vec<hit::Route>>,
     /// Whether the list holds a conversion, and where it runs
     /// (`CONVERSION_*`): recorded in the list (`CONVERSION_INLINE`) or left to
     /// its submission (`CONVERSION_PRELUDE`).
@@ -655,6 +910,10 @@ impl OnList {
         }
     }
 
+    pub(crate) fn is_graphics(&self) -> bool {
+        self.graphics.load(Relaxed)
+    }
+
     /// The list bound the pass without a target it needs: no pass drawn
     /// before this point is the latest for `what`.
     pub(crate) fn forget_gbuffer(&self, what: &gbuffer::Forgotten) {
@@ -664,6 +923,15 @@ impl OnList {
     }
 
     fn noting(&self) -> std::sync::MutexGuard<'_, gbuffer::OnList> {
+        // A later draw or incomplete bind can reuse both the targets and
+        // depth of a different view. Retire the capture once, before the
+        // new event replaces the recording's previous G-buffer.
+        if self.water_noted.load(Relaxed) {
+            self.water_noted.store(false, Relaxed);
+            if let Some(producer) = self.water_producer.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                producer.supersede();
+            }
+        }
         self.noted.store(true, Relaxed);
         self.events()
     }
@@ -710,7 +978,7 @@ impl OnList {
     /// Whether the list itself records the conversion inline (and therefore
     /// issues enhanced barriers on the shared guides).
     pub(crate) fn has_inline_conversion(&self) -> bool {
-        self.conversion.load(Relaxed) == CONVERSION_INLINE
+        self.conversion.load(Relaxed) == CONVERSION_INLINE || self.water_written.load(Relaxed)
     }
 
     fn note_inline_conversion(&self) {
@@ -736,14 +1004,56 @@ impl OnList {
 
     /// Whether the list must run for what it holds of ray reconstruction's.
     pub(crate) fn has_work(&self) -> bool {
-        self.noted.load(Relaxed) || self.has_conversion()
+        self.noted.load(Relaxed) || self.hit_noted.load(Relaxed) || self.water_noted.load(Relaxed) || self.has_conversion()
+    }
+
+    /// Publishes water only when its recording reaches the graphics queue.
+    pub(crate) fn submit_water(&self, recording: u64) {
+        if self.water_noted.load(Relaxed) {
+            if let Some(producer) = self.water_producer.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                producer.submit();
+            }
+            water::submitted(recording);
+        }
     }
 
     /// The recording goes, and what it did to the pass and left to its
     /// submission with it: not submitted, it is no other list's.
+    pub(crate) fn note_hit(&self, route: hit::Route) {
+        if self.graphics.load(Relaxed) {
+            self.hits.lock().unwrap_or_else(|e| e.into_inner()).push(route);
+            self.hit_noted.store(true, Release);
+        }
+    }
+
+    pub(crate) fn hit_events(&self) -> Option<Vec<hit::Route>> {
+        self.hit_noted
+            .load(Acquire)
+            .then(|| self.hits.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    pub(crate) fn take_hits(&self) {
+        if self.hit_noted.swap(false, Relaxed) {
+            self.hits.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
+    fn own_hit_tile(&self, frame: u64, render: [u32; 2]) -> Option<hit::HitTile> {
+        if !self.hit_noted.load(Relaxed) {
+            return None;
+        }
+        let guard = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        hit::take_from_slice(&guard, frame, render, None)
+    }
+
     pub(crate) fn clear(&self) {
         self.graphics.store(false, Relaxed);
         self.take_gbuffer();
+        if self.water_noted.swap(false, Relaxed) {
+            self.water_producer.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+        self.water_written.store(false, Relaxed);
+        self.take_hits();
         // Its last release is host calls: none under the lock.
         let left = self.left().take();
         drop(left);
@@ -754,6 +1064,7 @@ impl OnList {
 /// What [`preflight`] found for a frame, for [`gather`] in the same list:
 /// the pass, its three targets, held, and how each is read.
 pub(crate) struct Sources {
+    hit_room: Option<u64>,
     bound: gbuffer::Bound,
     held: [HeldTexture; gbuffer::READ],
     reads: convert::Reads,
@@ -769,7 +1080,7 @@ pub(crate) struct Sources {
 /// queue's. (The host's lists are of one type for both its queues, so the
 /// title's list says it, not the host's.)
 fn on_graphics_queue(kind: Option<u32>) -> bool {
-    kind == Some(D3D12_COMMAND_LIST_TYPE_DIRECT.0 as u32)
+    crate::queues::direct_recording(kind)
 }
 
 /// Whether a pass drawn in frame `drawn` may feed a dispatch of frame `now`.
@@ -853,6 +1164,7 @@ fn readable(
         textures: held.each_ref().map(|h| h.host.clone()),
         views: [albedo, view(NORMALS)?.0, view(SPECULAR)?.0],
         decode_srgb,
+        hit: None,
     };
     Ok((held, reads))
 }
@@ -903,6 +1215,12 @@ enum Place {
     /// Into a list that runs just ahead of the dispatch's, recorded at its
     /// submission.
     Prelude,
+    /// As [`Place::Prelude`], for a pass with a target the lists submitted so
+    /// far left in no layout, its memory the alias pool's: whether a list
+    /// still to be submitted ahead of the dispatch's draws it again is known
+    /// at the submission alone, where [`settle`] reads the layout it is in
+    /// then and refuses it in none.
+    PreludeGivenAway,
 }
 
 /// Where the conversion of the targets `seen` goes, for a dispatch whose list
@@ -929,7 +1247,9 @@ enum Place {
 /// For an externally sourced pass (`!drawn_here`), the submission knows every
 /// layout ahead of the list but none inside it, so [`Place::Prelude`] is used
 /// only when the list neither moved nor wrote any of the targets; otherwise
-/// we conservatively fall back to DLSS SR (`Err(Fallback::Layout)`).
+/// we conservatively fall back to DLSS SR (`Err(Fallback::Layout)`). A
+/// target given away is no refusal there ([`Place::PreludeGivenAway`]); every
+/// other target must still be one a compute shader's read can be had from.
 fn place(
     drawn_here: bool,
     converted: bool,
@@ -956,10 +1276,23 @@ fn place(
     if seen.iter().any(|s| s.own.is_some() || s.written) {
         return Err(Fallback::Layout);
     }
+    // Every target is looked at: one given away may be left to the
+    // submission, one the lists ahead left unreadable may not.
+    let mut given_away = false;
     for s in seen {
-        read(s.known(s.submitted)?)?;
+        match s.known(s.submitted) {
+            Ok(layout) => {
+                read(layout)?;
+            }
+            Err(Fallback::Aliased) => given_away = true,
+            Err(why) => return Err(why),
+        }
     }
-    Ok(Place::Prelude)
+    Ok(if given_away {
+        Place::PreludeGivenAway
+    } else {
+        Place::Prelude
+    })
 }
 
 /// [`place`] for the targets `held` as `list` has them now.
@@ -994,9 +1327,12 @@ pub(crate) fn preflight(
     if !active() {
         return Err(Fallback::Stopped);
     }
-    // Menus and loading screens may never reach admission. Let the guides
-    // go now, but keep the frame's own fallback reason if it has one.
-    let budget = convert::check_pressure(headroom);
+    // Menus and loading screens may never reach admission.
+    convert::check_pressure(headroom, FALLBACK_STREAK.load(Relaxed));
+    // The water's guides are optional: they go first, also while the others stay.
+    if convert::under_pressure(headroom) {
+        water::release();
+    }
     if !on_graphics_queue(kind) {
         return Err(Fallback::Queue);
     }
@@ -1012,9 +1348,9 @@ pub(crate) fn preflight(
     }
     let (held, reads) = readable(&bound.targets, render)?;
     place_in(list, &held, drawn_here)?;
-    budget?;
-    convert::admit(render, headroom, frame)?;
+    let hit_room = convert::admit(render, headroom, frame)?;
     Ok(Sources {
+        hit_room,
         bound,
         held,
         reads,
@@ -1044,19 +1380,40 @@ pub(crate) fn gather(
         list.keep(&h.resource);
     }
     let camera = view.as_ref().map(convert::Camera::of);
-    #[cfg(any(feature = "diagnostics", test))]
     if camera.is_none() {
         // (The specular albedo is then made at one view angle for every pixel.)
         NO_CAMERA.fetch_add(1, Relaxed);
     }
-    let pass = convert::Pass {
-        render: sources.render,
-        frame: sources.frame,
-        reads: &sources.reads,
-        camera,
+    let mut reads = sources.reads.clone();
+    // `gbuffer::Bound` does not carry the depth texture identity, so pass `None`
+    // and rely on `hit` selection to fail closed if multiple depth surfaces or
+    // routes exist for the same frame (e.g. a second view of the same size).
+    let attach_hit = |list: &HostList, tile: hit::HitTile, target: &mut convert::Reads| {
+        let [dist_tex, owners_tex] = &tile.pair.textures;
+        if let Ok(distance_view) = convert::read_view(
+            dist_tex,
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16_FLOAT.0 as u32,
+            tile.grid,
+        ) && let Ok(owners_view) = convert::read_view(
+            owners_tex,
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT.0 as u32,
+            tile.grid,
+        ) {
+            list.hold(Box::new(Arc::clone(&tile.pair)));
+            target.hit = Some(convert::HitRead {
+                distance: dist_tex.clone(),
+                distance_view,
+                owners: owners_tex.clone(),
+                owners_view,
+                half_res: tile.half_res,
+            });
+        }
     };
-    let guides = match place {
+    let (guides, specular_hit_distance) = match place {
         Place::Inline(from) => {
+            if let Some(tile) = list.rr.own_hit_tile(sources.frame, sources.render) {
+                attach_hit(list, tile, &mut reads);
+            }
             let mut brackets = convert::Brackets::default();
             for ((target, h), from) in sources.bound.targets.iter().zip(&sources.held).zip(from) {
                 if let Some(layout) = from {
@@ -1068,7 +1425,14 @@ pub(crate) fn gather(
                     NON_PIXEL_SHADER_RESOURCE,
                 );
             }
-            let guides = convert::record(list, state, &pass, &brackets)?;
+            let pass = convert::Pass {
+                hit_room: sources.hit_room,
+                render: sources.render,
+                frame: sources.frame,
+                reads: &reads,
+                camera,
+            };
+            let (guides, hit_out) = convert::record(list, state, &pass, &brackets)?;
             // Taken to another layout and back: no read of another queue's may
             // run beside it, though the list writes none of them.
             for (h, from) in sources.held.iter().zip(from) {
@@ -1077,19 +1441,34 @@ pub(crate) fn gather(
                 }
             }
             list.rr.note_inline_conversion();
-            guides
+            (guides, hit_out)
         }
-        Place::Prelude => {
+        Place::Prelude | Place::PreludeGivenAway => {
             // Asked for here, where the frame can still go without.
             if !list.has_rr_side() {
                 return Err(Fallback::Conversion);
             }
-            let prelude = convert::ahead(list, &pass, sources.bound, history.clone())?;
+            // Do NOT bake a potentially unsubmitted snapshot into `prelude.reads.hit`
+            // at record time; `rr::settle` selects a submitted exact-frame snapshot
+            // right before the prelude side-list executes.
+            let want_hit = hit::has_route_for(sources.render, sources.frame);
+            let pass = convert::Pass {
+                hit_room: sources.hit_room,
+                render: sources.render,
+                frame: sources.frame,
+                reads: &reads,
+                camera,
+            };
+            let prelude = convert::ahead(list, &pass, sources.bound, history.clone(), want_hit)?;
             let guides = prelude.guides();
+            let hit_out = if want_hit { prelude.hit_guide() } else { None };
             // (The targets are not named as a use of the list's: it is none,
             // and the layouts inside the list stay the title's.)
             list.rr.set_prelude(prelude);
-            guides
+            if place == Place::PreludeGivenAway {
+                LEFT_GIVEN_AWAY.fetch_add(1, Relaxed);
+            }
+            (guides, hit_out)
         }
     };
     let [diffuse_albedo, specular_albedo, normals_roughness] = guides;
@@ -1097,6 +1476,7 @@ pub(crate) fn gather(
         diffuse_albedo,
         specular_albedo,
         normals_roughness,
+        specular_hit_distance,
     })
 }
 
@@ -1140,9 +1520,9 @@ fn reconcile(
 pub(crate) fn settle(list: &HostList, prelude: &Prelude) -> Result<Source, Fallback> {
     let render = prelude.render();
     let found = gbuffer::latest_submitted_for(render);
-    match reconcile(found, &prelude.picked, prelude.frame)? {
+    let mut source = match reconcile(found, &prelude.picked, prelude.frame)? {
         // Held since the recording.
-        Latest::Picked => Source::of(prelude.reads.clone()),
+        Latest::Picked => Source::of(prelude.reads.clone())?,
         Latest::Another(pass) => {
             let (_, reads) = readable(&pass.targets, render)?;
             // Reject any replacement target that the dispatch list had already
@@ -1161,9 +1541,37 @@ pub(crate) fn settle(list: &HostList, prelude: &Prelude) -> Result<Source, Fallb
                 list.keep(&texture.texture);
             }
             list.hold(Box::new(source.held().clone()));
-            Ok(source)
+            source
+        }
+    };
+    source.original = matches!(found, gbuffer::Found::Matched(bound) if bound == prelude.picked);
+    // Select only an already-submitted exact-frame reflection snapshot at
+    // submission time so the prelude never reads before the copy runs.
+    source.set_hit(None);
+    if prelude.hit_guide().is_some()
+        && let Some(tile) = hit::take_submitted(prelude.frame, render, None)
+    {
+        let [dist_tex, owners_tex] = &tile.pair.textures;
+        if let Ok(distance_view) = convert::read_view(
+            dist_tex,
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16_FLOAT.0 as u32,
+            tile.grid,
+        ) && let Ok(owners_view) = convert::read_view(
+            owners_tex,
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT.0 as u32,
+            tile.grid,
+        ) {
+            list.hold(Box::new(Arc::clone(&tile.pair)));
+            source.set_hit(Some(convert::HitRead {
+                distance: dist_tex.clone(),
+                distance_view,
+                owners: owners_tex.clone(),
+                owners_view,
+                half_res: tile.half_res,
+            }));
         }
     }
+    Ok(source)
 }
 
 /// The tests that read or set this module's state take turns, and leave ray
@@ -1180,6 +1588,10 @@ impl Alone {
         let held = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         ask(None);
         start_again();
+        // A test before may have told frames while it was not asked for.
+        tell_anew();
+        SAID_RUNNING.store(false, Relaxed);
+        SAID_AT_MS.store(0, Relaxed);
         Alone { _held: held }
     }
 
@@ -1189,7 +1601,7 @@ impl Alone {
         ACTIVE.store(true, Relaxed);
     }
 
-    /// The frames counted as without it, for `why`, since the last report.
+    /// The frames counted as without it, for `why`, since the start.
     pub(crate) fn fell_back(&self, why: Fallback) -> u64 {
         FELL_BACK[why.index()].load(Relaxed)
     }
@@ -1241,6 +1653,8 @@ mod tests {
             available: true,
             stopped: false,
             running: true,
+            without: 0,
+            why: None,
         };
         let key = |s| status_text(s).0;
         assert_eq!(key(on), "status.rr_on");
@@ -1293,11 +1707,97 @@ mod tests {
         );
     }
 
+    /// The player's report: it went off while the game ran, and the menu did
+    /// not say so.
+    #[test]
+    fn the_status_tells_that_it_fell_back_and_why() {
+        let alone = Alone::new();
+        alone.active();
+        let key = || {
+            // No test has a card or NGX.
+            status_text(Standing { nvidia: true, dlss: true, available: true, ..standing() }).0
+        };
+        let why = || standing().why.map(Fallback::told);
+        assert_eq!((key(), why()), ("status.rr_waiting", None), "no frame yet");
+        note_used();
+        // A camera cut's few frames are not spoken of.
+        (1..PARTLY_FROM).for_each(|_| fell_back(Fallback::Stale));
+        note_used();
+        assert_eq!(key(), "status.rr_on");
+        // One more, though never enough in a row to count as stopped.
+        fell_back(Fallback::Layout);
+        note_used();
+        assert!(running());
+        assert_eq!((key(), why()), ("status.rr_partly", Some("status.rr_why_unreadable")));
+        assert_eq!(standing().without, PARTLY_FROM);
+        // They pass out of the last 64.
+        (0..64).for_each(|_| note_used());
+        assert_eq!(key(), "status.rr_on");
+        (0..WAITING_AFTER).for_each(|_| fell_back(Fallback::Budget));
+        assert_eq!((key(), why()), ("status.rr_fell_back", Some("status.rr_why_memory")));
+        note_used();
+        assert!(running(), "it is back with the first frame");
+        // Turned off and on: what the frames before told is gone.
+        ask(Some(false));
+        ask(Some(true));
+        alone.active();
+        assert_eq!((key(), why()), ("status.rr_waiting", None));
+    }
+
+    #[test]
+    fn every_reason_and_status_has_a_text_with_a_place_for_what_it_is_given() {
+        for why in Fallback::ALL {
+            assert_ne!(larp_core::i18n::text(why.told()), why.told(), "{why:?}");
+        }
+        for (key, places) in [("status.rr_partly", &["{0}", "{1}"][..]), ("status.rr_fell_back", &["{0}"][..])] {
+            let text = larp_core::i18n::text(key);
+            assert!(places.iter().all(|p| text.contains(p)), "{key}: {text}");
+        }
+    }
+
+    #[test]
+    fn each_start_and_stop_is_said_once_and_not_more_often_than_every_ten_seconds() {
+        let _alone = Alone::new();
+        let say = |running, at| say_running(running, "why", at);
+        assert!(!say(false, 5), "it never ran");
+        assert!(say(true, 1_000), "the first start, at once");
+        assert!(!say(true, 60_000), "said already");
+        assert!(say(false, 60_000));
+        assert!(!say(true, 69_999), "held back");
+        assert!(!say(false, 69_999), "and gone before it might be said");
+        assert!(say(true, 70_000), "said once it may be");
+    }
+
+    #[test]
+    fn the_log_follows_the_frames_and_the_switch() {
+        let alone = Alone::new();
+        let said = || SAID_RUNNING.load(Relaxed);
+        alone.active();
+        fell_back(Fallback::NoGbuffer);
+        assert!(!said());
+        note_used();
+        assert!(said());
+        // Of long ago, so that nothing is held back.
+        SAID_AT_MS.store(0, Relaxed);
+        (1..WAITING_AFTER).for_each(|_| fell_back(Fallback::Budget));
+        assert!(said(), "a few frames without it");
+        fell_back(Fallback::Budget);
+        assert!(!said());
+        SAID_AT_MS.store(0, Relaxed);
+        note_used();
+        assert!(said());
+        // Turned off: at once, and a frame still on its way does not take it back.
+        ask(Some(false));
+        assert!(!said());
+        SAID_AT_MS.store(0, Relaxed);
+        note_used();
+        assert!(!said());
+    }
+
     #[test]
     fn frames_are_said_to_run_only_while_they_do() {
         let alone = Alone::new();
         alone.active();
-        let running = || ACTIVE_RUNNING.load(Relaxed);
         assert!(!running(), "asked for, no frame yet");
         note_used();
         assert!(running());
@@ -1313,6 +1813,23 @@ mod tests {
         assert!(running());
         ask(Some(false));
         assert!(!running(), "turned off");
+    }
+
+    #[test]
+    fn a_frame_told_after_it_was_turned_off_does_not_make_it_run() {
+        let alone = Alone::new();
+        alone.active();
+        note_used();
+        assert!(running());
+        // The player turns it off while a dispatch that read `active` before
+        // is still recording; that dispatch then tells its frame.
+        ask(Some(false));
+        note_used();
+        assert!(!running(), "off: the late frame does not count");
+        // Turned on again, no frame of it was upscaled yet.
+        ask(Some(true));
+        alone.active();
+        assert!(!running(), "on again: it waits for its first frame");
     }
 
     #[test]
@@ -1407,6 +1924,8 @@ mod tests {
         note_used();
         fell_back(Fallback::Stale);
         EVAL_FAIL_STREAK.store(3, Relaxed);
+        SAID_RUNNING.store(true, Relaxed);
+        SAID_AT_MS.store(12_345, Relaxed);
         let generation = convert::generation();
         on_last_context_destroyed();
         assert!(matches!(
@@ -1415,6 +1934,16 @@ mod tests {
         ));
         assert_ne!(convert::generation(), generation);
         assert!(!ACTIVE_RUNNING.load(Relaxed));
+        assert!(!SAID_RUNNING.load(Relaxed), "the next context must report a fresh start");
+        assert_eq!(
+            SAID_AT_MS.load(Relaxed),
+            0,
+            "the previous context must not throttle it"
+        );
+        assert!(
+            say_running(true, "", 12_346),
+            "the next context can report its first RR frame immediately"
+        );
         let streaks = || {
             (
                 FALLBACK_STREAK.load(Relaxed),
@@ -1634,6 +2163,8 @@ mod tests {
         assert_eq!(place(false, true, [still; 3]), Err(Fallback::Layout));
     }
 
+    /// For another list's pass with a target given away see
+    /// `another_lists_pass_with_a_target_given_away_is_left_to_the_submission`.
     #[test]
     fn a_target_in_no_layout_is_refused() {
         for (alias, why) in [(true, Fallback::Aliased), (false, Fallback::Layout)] {
@@ -1643,9 +2174,11 @@ mod tests {
                     submitted,
                     ..submitted_in(6)
                 };
-                for drawn_here in [false, true] {
-                    let seen = [submitted_in(6), gone, submitted_in(6)];
-                    assert_eq!(place(drawn_here, false, seen), Err(why));
+                let seen = [submitted_in(6), gone, submitted_in(6)];
+                assert_eq!(place(true, false, seen), Err(why), "{submitted:?}");
+                if !alias {
+                    // Nothing ever wrote it: no list can have drawn it.
+                    assert_eq!(place(false, false, seen), Err(why), "{submitted:?}");
                 }
             }
             // By the list's own barrier on a locally drawn pass, though it was
@@ -1657,6 +2190,67 @@ mod tests {
             };
             assert_eq!(place(true, false, [discarded; 3]), Err(why));
             assert_eq!(place(false, false, [discarded; 3]), Err(Fallback::Layout));
+        }
+    }
+
+    #[test]
+    fn another_lists_pass_with_a_target_given_away_is_left_to_the_submission() {
+        let at = |seen| place(false, false, seen);
+        let readable = submitted_in(6);
+        // Positive control: nothing given away is a plain prelude.
+        assert_eq!(at([readable; 3]), Ok(Place::Prelude));
+        for submitted in [None, Some(LAYOUT_UNDEFINED)] {
+            let gone = Seen {
+                alias: true,
+                submitted,
+                ..readable
+            };
+            // The normals and specular given away, the albedo readable; or
+            // all three.
+            let seen = [readable, gone, gone];
+            assert_eq!(at(seen), Ok(Place::PreludeGivenAway), "{submitted:?}");
+            assert_eq!(at([gone; 3]), Ok(Place::PreludeGivenAway), "{submitted:?}");
+            // Still refused: the list holds a conversion already, or moved or
+            // wrote a target, the one given away or another.
+            assert_eq!(
+                place(false, true, seen),
+                Err(Fallback::Layout),
+                "{submitted:?}"
+            );
+            let moved = Seen {
+                own: Some(6),
+                ..gone
+            };
+            let written = Seen {
+                written: true,
+                ..readable
+            };
+            for seen in [[readable, moved, gone], [written, gone, gone]] {
+                assert_eq!(at(seen), Err(Fallback::Layout), "{seen:?}");
+            }
+            // In no layout and not the alias pool's: nothing ever wrote it.
+            // And one left in a layout no compute read is had from (depth
+            // write). Either refuses, after a target given away or before.
+            let unwritten = Seen {
+                alias: false,
+                ..gone
+            };
+            let depth = submitted_in(4);
+            for seen in [
+                [readable, gone, unwritten],
+                [unwritten, gone, readable],
+                [readable, gone, depth],
+                [depth, gone, readable],
+            ] {
+                assert_eq!(at(seen), Err(Fallback::Layout), "{seen:?}");
+            }
+            // The dispatch's list drew the pass: its own lists say all there
+            // is, and it is refused as before.
+            assert_eq!(
+                place(true, false, seen),
+                Err(Fallback::Aliased),
+                "{submitted:?}"
+            );
         }
     }
 
@@ -1833,6 +2427,7 @@ mod tests {
             fell_back: [0; Fallback::COUNT],
             no_camera: 0,
             preludes_skipped: 0,
+            ..Counts::ZERO
         };
         let mut line = String::new();
         write_report(&mut line, false, &none);
@@ -1848,6 +2443,7 @@ mod tests {
             fell_back,
             no_camera: 3,
             preludes_skipped: 4,
+            ..Counts::ZERO
         };
         let mut line = String::from("frames: 120");
         write_report(&mut line, true, &counts);
@@ -1857,6 +2453,95 @@ mod tests {
              2 frames, NGX refused the feature 1 frames, 3 frames without the camera, 4 frames without guides \
              of their own"
         );
+    }
+
+    #[test]
+    fn frames_left_for_a_target_given_away_are_said_when_any_were() {
+        let counts = |used, preludes_skipped, left_given_away| Counts {
+            used,
+            fell_back: [0; Fallback::COUNT],
+            no_camera: 0,
+            preludes_skipped,
+            left_given_away,
+            ..Counts::ZERO
+        };
+        let plain = "ray reconstruction: 100 frames with it, 1 frames without guides of their own";
+        let mut line = String::new();
+        write_report(&mut line, true, &counts(100, 1, 0));
+        assert_eq!(line, plain, "none left");
+        line.clear();
+        write_report(&mut line, true, &counts(100, 1, 3));
+        assert_eq!(
+            line,
+            format!("{plain}, 3 frames left to their submission for a target given away")
+        );
+        // Said when nothing else was counted and it is no longer asked for.
+        line.clear();
+        write_report(&mut line, false, &counts(0, 0, 2));
+        assert_eq!(
+            line,
+            "ray reconstruction: 0 frames with it, 2 frames left to their submission for a target given away"
+        );
+    }
+
+    #[test]
+    fn the_minute_line_says_nothing_unless_asked_and_something_was_counted() {
+        let healthy = Counts {
+            used: 3600,
+            ..Counts::ZERO
+        };
+        assert_eq!(minute_text(false, &healthy), None, "not asked");
+        assert_eq!(minute_text(true, &Counts::ZERO), None, "nothing counted");
+        // A run where it upscaled every frame still says so.
+        assert_eq!(
+            minute_text(true, &healthy).as_deref(),
+            Some("ray reconstruction: since the last line 3600 frames with it")
+        );
+        let mut fell_back = [0; Fallback::COUNT];
+        fell_back[Fallback::Stale.index()] = 52;
+        let counts = Counts {
+            used: 3540,
+            fell_back,
+            preludes_skipped: 1,
+            left_given_away: 3,
+            ..Counts::ZERO
+        };
+        assert_eq!(
+            minute_text(true, &counts).as_deref(),
+            Some(
+                "ray reconstruction: since the last line 3540 frames with it, without it: G-buffer pass of \
+                 another frame 52 frames, 1 frames without guides of their own, 3 frames left to their \
+                 submission for a target given away"
+            )
+        );
+    }
+
+    #[test]
+    fn the_minute_line_and_the_report_each_say_a_count_once() {
+        let alone = Alone::new();
+        alone.active();
+        // Each line starts from here.
+        let _ = minute_line();
+        let mut line = String::new();
+        report_into(&mut line);
+        line.clear();
+        note_used();
+        fell_back(Fallback::RingFull);
+        let counted = "1 frames with it, without it: guide views all in flight 1 frames";
+        assert_eq!(
+            minute_line(),
+            Some(format!("ray reconstruction: since the last line {counted}"))
+        );
+        report_into(&mut line);
+        assert_eq!(
+            line,
+            format!("ray reconstruction: {counted}"),
+            "the report reads the same counts as the minute's line"
+        );
+        assert_eq!(minute_line(), None, "said once");
+        line.clear();
+        report_into(&mut line);
+        assert_eq!(line, "ray reconstruction: 0 frames with it", "counted once");
     }
 
     #[test]

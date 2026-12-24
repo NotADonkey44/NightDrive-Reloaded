@@ -123,7 +123,7 @@ These are Night Drive's own interface, captured from the launcher itself. No gam
 - [Community compatibility and rights notice](COMMUNITY-POLICY.md)
 - [Launcher guide](tools/launcher/README.md)
 - [Build and package Night Drive](docs/release-packaging.md)
-- [larp runtime settings](https://git.larpcity.xyz/larpcity/larp/src/commit/ba7841bca47d82c9a2a99d0aab3a1f8021299645/docs/environment-variables.md)
+- [larp runtime settings](https://git.larpcity.xyz/larpcity/larp/src/commit/de284c54f1d9c73efc40250a410a84bd5ff0bb35/docs/environment-variables.md)
 - [Asset policy](docs/asset-policy.md)
 
 ## Credits
@@ -154,14 +154,10 @@ Night Drive carries the following `larp` patches separately from its upstream pi
 | [#1209](https://github.com/larpcity/larp/pull/1209) | [vanya890](https://github.com/vanya890) | Avoids duplicate View keys in the descriptor index |
 | [#1555](https://github.com/larpcity/larp/pull/1555) | [eyyun](https://github.com/eyyun) | TLS cache for large-buffer shadows, a lock-free by_object counting filter and an O(1) full-buffer skip |
 | [#2165](https://github.com/larpcity/larp/pull/2165) | [vanya890](https://github.com/vanya890) | Removes a per-draw heap allocation on the rectangle path |
-| [#2420](https://github.com/larpcity/larp/pull/2420) | [BrandonCasa](https://github.com/BrandonCasa) | Backs the depth UAV allocation on first use, reclaiming 193 MiB |
 | [#2774](https://github.com/larpcity/larp/pull/2774) | [Luislariosss](https://github.com/Luislariosss) | Makes upload heaps ahead of the scene, so a 128 MiB CreateHeap never lands mid-frame |
 | [#3043](https://github.com/larpcity/larp/pull/3043) | [lixonik](https://github.com/lixonik) | Removes about 6,000 COM AddRef/Release pairs and four GetGPUVirtualAddress calls per frame |
-| [#3100](https://github.com/larpcity/larp/pull/3100) | [vanya890](https://github.com/vanya890) | Caps idle draw-state retention at 128 instead of 1024 |
-| [#3362](https://github.com/larpcity/larp/pull/3362) | [moistman7](https://github.com/moistman7) | Removes the title’s camera turn limit, which starved motion vectors during fast turns |
 | [#3527](https://github.com/larpcity/larp/pull/3527) | [BeegSchmooze](https://github.com/BeegSchmooze) | Releases fire and aim when the button-up went to another window |
 | [#3582](https://github.com/larpcity/larp/pull/3582) | [BeegSchmooze](https://github.com/BeegSchmooze) | Keeps the object-detail hold following the object_detail_distance setting |
-| [#3629](https://github.com/larpcity/larp/pull/3629) | [byburak3525](https://github.com/byburak3525) | Keeps zlib-only DirectStorage results in the decoded-result store instead of inflating again |
 | [#4212](https://github.com/larpcity/larp/pull/4212) | [sagita88123](https://github.com/sagita88123) | Inlines the 4-byte `TableSlab` allocator in `draw::State`, removing a per-draw allocation |
 | [#4234](https://github.com/larpcity/larp/pull/4234) | [sagita88123](https://github.com/sagita88123) | Pre-casts pipeline `IUnknown` holds and batches `HostList::keep`: 147.8 to 31.4 us per list |
 | [#4241](https://github.com/larpcity/larp/pull/4241) | [sagita88123](https://github.com/sagita88123) | Deduplicates and batches read-only texture `SHADER_READ` transitions: 19.1 to 5.8 ns per read |
@@ -172,6 +168,8 @@ Night Drive carries the following `larp` patches separately from its upstream pi
 | [#5631](https://git.larpcity.xyz/larpcity/larp/pulls/5631) | [vezlin1](https://github.com/vezlin1) | Prioritizes ray traversal speed when building static bottom-level acceleration structures |
 
 Upstream's mip worker pool replaces #3092's original worker; #3092's separate queue budget is still carried and is recorded in the [upstream ledger](vendor/larp-upstream.md).
+
+Upstream now supplies #2420 (as #721, `LARP_LAZY_DEPTH_TWIN`), #3362 (as #800, the same SAS port), #3629 (as #1025, `LARP_DSTORAGE_CACHE_ZLIB`) and replaces #3100 with its own retained draw-state memory bound (#418); those rows have moved off this table. #4241 is partly supplied by upstream #726 (staged-SRV deduplication) while Night Drive's `SHADER_READ` batching is still carried. See the [upstream ledger](vendor/larp-upstream.md).
 
 This table lists patches carried separately, including closed PRs whose changes are still
 included here. Work supplied by the pinned larp revision is recorded in the upstream ledger.

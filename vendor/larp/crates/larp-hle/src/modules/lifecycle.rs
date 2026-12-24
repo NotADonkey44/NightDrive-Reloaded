@@ -7,6 +7,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -159,6 +160,47 @@ fn title_window_styles(ex_style: u32, style: u32) -> (u32, u32) {
     }
 }
 
+thread_local! {
+    /// Last original WndProc used on this window thread. Win32 dispatches a
+    /// window's procedure on its owning thread; `hook` runs on the creator
+    /// thread and WM_NCDESTROY clears the entry there too. Most messages target
+    /// the same HWND, so this avoids the process-wide map lock on the hot path.
+    static LAST_TITLE_PROC: Cell<Option<(usize, isize)>> = const { Cell::new(None) };
+}
+
+fn remember_title_proc(hwnd: HWND, proc: isize) {
+    let key = hwnd as usize;
+    TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner()).insert(key, proc);
+    LAST_TITLE_PROC.with(|last| last.set(Some((key, proc))));
+}
+
+fn forget_title_proc(hwnd: HWND) -> Option<isize> {
+    let key = hwnd as usize;
+    let removed = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    LAST_TITLE_PROC.with(|last| {
+        if last.get().is_some_and(|(cached_hwnd, _)| cached_hwnd == key) {
+            last.set(None);
+        }
+    });
+    removed
+}
+
+fn title_proc(hwnd: HWND) -> Option<isize> {
+    let key = hwnd as usize;
+    LAST_TITLE_PROC.with(|last| {
+        if let Some((cached_hwnd, proc)) = last.get() {
+            if cached_hwnd == key {
+                return Some(proc);
+            }
+        }
+        let proc = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied();
+        if let Some(proc) = proc {
+            last.set(Some((key, proc)));
+        }
+        proc
+    })
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -268,17 +310,11 @@ fn hook(hwnd: HWND) {
         if previous == 0 || previous == ours {
             return;
         }
-        TITLE_PROCS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(hwnd as usize, previous);
+        remember_title_proc(hwnd, previous);
         SetLastError(0);
         let replaced = wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, ours);
         if replaced == 0 && GetLastError() != 0 {
-            TITLE_PROCS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(hwnd as usize));
+            forget_title_proc(hwnd);
             tracing::warn!(
                 hwnd = hwnd as usize,
                 error = %std::io::Error::last_os_error(),
@@ -287,10 +323,7 @@ fn hook(hwnd: HWND) {
             return;
         }
         if replaced != 0 && replaced != previous && replaced != ours {
-            TITLE_PROCS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(hwnd as usize, replaced);
+            remember_title_proc(hwnd, replaced);
         }
         let brush = wm::GetClassLongPtrW(hwnd, wm::GCLP_HBRBACKGROUND);
         tracing::debug!(
@@ -374,13 +407,10 @@ extern "system" fn window_proc(
         // DefWindowProc asks the parent first and honors its cursor only on TRUE.
         return isize::from(message == wm::WM_SETCURSOR);
     }
-    let title = {
-        let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
-        if message == wm::WM_NCDESTROY {
-            procs.remove(&(hwnd as usize))
-        } else {
-            procs.get(&(hwnd as usize)).copied()
-        }
+    let title = if message == wm::WM_NCDESTROY {
+        forget_title_proc(hwnd)
+    } else {
+        title_proc(hwnd)
     };
     if message == wm::WM_NCDESTROY {
         // Retire the presentation window if this is it (a compare-exchange
@@ -608,8 +638,97 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    let switch = larp_core::switch::word("LARP_CLEAN_EXIT", &["0", "1"]).map(|w| w == "1");
+    if clean_exit(switch) && exit_watchdog() {
+        tracing::info!("title: leaving through ExitProcess, so that the driver keeps its shader cache (LARP_CLEAN_EXIT)");
+        hide_windows();
+        // SAFETY: ends this process, as the player asked for it to end.
+        unsafe { windows_sys::Win32::System::Threading::ExitProcess(0) };
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+}
+
+/// Whether [`end`] leaves through `ExitProcess` instead of
+/// `TerminateProcess`: only where `LARP_CLEAN_EXIT` asks for it. NVIDIA's
+/// Linux driver writes the index of its shader cache in the exit handlers of
+/// the Linux process, which Wine skips for `TerminateProcess`: the cache's
+/// data then grows with every session while nothing in it is found again, and
+/// each start compiles everything anew. Off unless asked: `ExitProcess` ends
+/// the other threads before the DLLs' clean-up, so nothing in this process
+/// can end it if that clean-up waits for a lock one of them held.
+fn clean_exit(asked: Option<bool>) -> bool {
+    asked == Some(true)
+}
+
+/// How long [`end`] gives `ExitProcess` before the process is ended anyway.
+const CLEAN_EXIT_DEADLINE: Duration = Duration::from_secs(20);
+
+/// Ends the process after [`CLEAN_EXIT_DEADLINE`], should `ExitProcess` hang
+/// before it has ended the other threads. This thread is one of them: it is
+/// no help against a hang in the DLLs' clean-up, which comes after. False if
+/// it cannot be made.
+fn exit_watchdog() -> bool {
+    std::thread::Builder::new()
+        .name("larp: exit watchdog".into())
+        .spawn(|| {
+            std::thread::sleep(CLEAN_EXIT_DEADLINE);
+            // SAFETY: ends this process, which is exiting anyway.
+            unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+        })
+        .is_ok()
+}
+
+/// Hides this process's windows, so that a slow exit does not leave a frozen
+/// picture on the screen. Windows of other threads hide when their thread
+/// gets to it: waits for them for a quarter of a second at most.
+fn hide_windows() {
+    unsafe extern "system" fn collect(hwnd: HWND, found: LPARAM) -> i32 {
+        let mut process = 0;
+        // SAFETY: a window `EnumWindows` names, and a local.
+        unsafe { wm::GetWindowThreadProcessId(hwnd, &mut process) };
+        // SAFETY: plain queries.
+        if process == std::process::id() && unsafe { wm::IsWindowVisible(hwnd) } != 0 {
+            // SAFETY: the `Vec` below, borrowed for the call of `EnumWindows` alone.
+            unsafe { (*(found as *mut Vec<HWND>)).push(hwnd) };
+        }
+        1
+    }
+    let mut windows: Vec<HWND> = Vec::new();
+    // SAFETY: `collect` pushes into `windows`, which outlives the call.
+    unsafe { wm::EnumWindows(Some(collect), &raw mut windows as LPARAM) };
+    for &hwnd in &windows {
+        // SAFETY: plain call on a window handle.
+        unsafe { wm::ShowWindowAsync(hwnd, wm::SW_HIDE) };
+    }
+    let asked = std::time::Instant::now();
+    // SAFETY: plain query.
+    while windows.iter().any(|&hwnd| unsafe { wm::IsWindowVisible(hwnd) } != 0)
+        && asked.elapsed() < Duration::from_millis(250)
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+mod clean_exit_tests {
+    use super::clean_exit;
+
+    #[test]
+    fn only_the_switch_leaves_through_exit_process() {
+        assert!(!clean_exit(None) && !clean_exit(Some(false)));
+        assert!(clean_exit(Some(true)));
+    }
+
+    /// `end` cannot run in a test: its source asks before it terminates.
+    #[test]
+    fn end_asks_before_it_terminates() {
+        let source = include_str!("lifecycle.rs");
+        let end = source.split_once("\nfn end() {").unwrap().1.split_once("\n}").unwrap().0;
+        let asked = end.find("clean_exit(switch)").expect("asks");
+        assert!(asked < end.find("TerminateProcess(").unwrap());
+        assert!(end.find("save_pipeline_cache()").unwrap() < asked, "our own caches first");
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -738,7 +857,7 @@ mod wndproc_tests {
         // SAFETY: valid HWND we own.
         assert_ne!(unsafe { wm::DestroyWindow(hwnd) }, 0);
         assert!(
-            !TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&(hwnd as usize)),
+            title_proc(hwnd).is_none(),
             "WM_NCDESTROY must remove the TITLE_PROCS entry"
         );
 
@@ -1027,11 +1146,7 @@ mod erase_tests {
                 window_proc as *const () as isize,
                 "the layer's CreateWindowExW hooked the window"
             );
-            let title = TITLE_PROCS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&(hwnd as usize))
-                .copied()
+            let title = title_proc(hwnd)
                 .expect("the title's own procedure is kept for forwarding");
             assert_eq!(title, default_proc as *const () as isize);
             let screen = GetDC(hwnd);
@@ -1237,17 +1352,36 @@ mod title_window_hook_tests {
             assert_eq!(wm::IsWindow(helper), 0);
             assert!(!title_ending());
             assert!(!larp_gpu::is_noted_title_window(helper));
-            assert!(
-                !TITLE_PROCS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(&(helper as usize))
-            );
+            assert!(title_proc(helper).is_none());
             assert!(larp_gpu::is_noted_title_window(presentation));
             assert!(larp_gpu::is_title_window(presentation));
 
             assert_ne!(wm::DestroyWindow(presentation), 0);
             assert!(!larp_gpu::is_noted_title_window(presentation));
         }
+    }
+}
+
+#[cfg(test)]
+mod title_proc_cache_tests {
+    use super::*;
+
+    #[test]
+    fn last_window_cache_switches_and_invalidates() {
+        // Synthetic HWND values cannot collide with real windows in this test process.
+        let first = (usize::MAX - 0x101) as HWND;
+        let second = (usize::MAX - 0x102) as HWND;
+
+        remember_title_proc(first, 0x1111);
+        remember_title_proc(second, 0x2222);
+
+        assert_eq!(title_proc(second), Some(0x2222));
+        assert_eq!(title_proc(first), Some(0x1111));
+        assert_eq!(title_proc(first), Some(0x1111));
+
+        assert_eq!(forget_title_proc(first), Some(0x1111));
+        assert_eq!(title_proc(first), None);
+        assert_eq!(title_proc(second), Some(0x2222));
+        assert_eq!(forget_title_proc(second), Some(0x2222));
     }
 }

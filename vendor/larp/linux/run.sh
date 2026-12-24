@@ -143,12 +143,16 @@ if [[ "$PRINT_ENV" -eq 0 ]] && ! command -v umu-run >/dev/null 2>&1; then
 fi
 
 LARP_EXE="$REPO_ROOT/target/x86_64-pc-windows-msvc/$PROFILE/larp.exe"
-if [[ ! -f "$LARP_EXE" && -f "$REPO_ROOT/bin/larp.exe" ]]; then
+if [[ ( ! -f "$LARP_EXE" || ! -s "$LARP_EXE" ) && -f "$REPO_ROOT/bin/larp.exe" ]]; then
   # Release package layout: prebuilt binary beside the linux/ folder.
   LARP_EXE="$REPO_ROOT/bin/larp.exe"
 fi
-if [[ ! -f "$LARP_EXE" ]]; then
-  printf 'error: larp.exe not found at %s\n' "$LARP_EXE" >&2
+if [[ ! -f "$LARP_EXE" || ! -s "$LARP_EXE" ]]; then
+  if [[ -f "$LARP_EXE" ]]; then
+    printf 'error: larp.exe is empty at %s\n' "$LARP_EXE" >&2
+  else
+    printf 'error: larp.exe not found at %s\n' "$LARP_EXE" >&2
+  fi
   printf 'Build it first with: %s/build.sh%s, or use a release package (bin/larp.exe).\n' "$SCRIPT_DIR" "$([[ "$PROFILE" == "release" ]] || printf ' --%s' "$PROFILE")" >&2
   exit 1
 fi
@@ -314,7 +318,13 @@ case "$GPU_VENDOR" in
       export LARP_REFLEX="${LARP_REFLEX:-boost}"
       dlss_symlinks+=("$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll")
       if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlssg.dll" ]]; then
-        export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-2x}"
+        # Not on a card with less than 10 GB: the generator's buffers take card
+        # memory the game is already short of there. Nor where nvidia-smi does not
+        # say how much it has. settings.ini and F10 decide then.
+        NVIDIA_MEMORY_MB="$(larp_nvidia_memory_mb)"
+        if (( ${NVIDIA_MEMORY_MB:-0} >= 9728 )); then
+          export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-2x}"
+        fi
         # The generator is left unnamed on purpose: one named here is never
         # replaced when it fails, and DLSS's cannot generate on RTX 20/30 (it
         # needs an RTX 40 or newer card; NGX answers 0xBAD00001
@@ -431,6 +441,10 @@ EOF
 fi
 
 mkdir -p "$(dirname "$LARP_LINUX_LOG")" "$LARP_LINUX_DATA/data" "$LARP_LINUX_CACHE/gl-shader-cache"
+# Only in larp's own folder: one named by the player may serve other programs.
+if [[ "$GPU_VENDOR" == "nvidia" ]]; then
+  larp_drop_full_nvidia_cache "$LARP_LINUX_CACHE/gl-shader-cache"
+fi
 : > "$LARP_LINUX_LOG"
 
 BATCH_ARGS=()
@@ -444,16 +458,6 @@ for arg in "${RUN_ARGS[@]}"; do
 done
 
 BATCH_FILE="$(mktemp -p "$LARP_LINUX_CACHE" larp-launch.XXXXXX.cmd)"
-BATCH_WIN="$(larp_to_wine_path "$BATCH_FILE")"
-
-cat > "$BATCH_FILE" <<EOF
-@echo off
-"$LARP_EXE_WIN" ${BATCH_ARGS[*]} > "$LOG_WIN" 2>&1
-set LARP_RC=%ERRORLEVEL%
-echo [larp exited with code %LARP_RC%] >> "$LOG_WIN"
-exit /b %LARP_RC%
-EOF
-
 TAIL_PID=""
 cleanup() {
   larp_inhibit_idle_stop
@@ -464,6 +468,17 @@ cleanup() {
   rm -f "$BATCH_FILE"
 }
 trap cleanup EXIT
+
+# From here on, failure building the batch must remove it too.
+BATCH_WIN="$(larp_to_wine_path "$BATCH_FILE")"
+
+cat > "$BATCH_FILE" <<EOF
+@echo off
+"$LARP_EXE_WIN" ${BATCH_ARGS[*]} > "$LOG_WIN" 2>&1
+set LARP_RC=%ERRORLEVEL%
+echo [larp exited with code %LARP_RC%] >> "$LOG_WIN"
+exit /b %LARP_RC%
+EOF
 
 if [[ "$NO_TAIL" -eq 0 ]]; then
   tail -n +1 -f "$LARP_LINUX_LOG" &

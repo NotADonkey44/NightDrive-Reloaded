@@ -3,16 +3,21 @@
 //! text entries.
 
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+
+/// Classic ZIP reserves the all-ones count as the ZIP64 sentinel.
+const MAX_CLASSIC_ZIP_ENTRIES: usize = u16::MAX as usize - 1;
+/// Classic ZIP reserves the all-ones 32-bit size/offset as the ZIP64 sentinel.
+const MAX_CLASSIC_ZIP32_FIELD: u64 = u32::MAX as u64 - 1;
 
 // Wine's Windows user can differ from the host account. Match the profile
 // directory itself, including mixed separators and escaped log paths.
-fn sanitize_text(input: &str) -> String {
+pub(crate) fn sanitize_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut copied = 0;
     let sep = ['/', '\\'];
@@ -298,16 +303,35 @@ mod profile_redaction_tests {
     }
 }
 
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+/// CRC-32 state for data read in chunks.
+pub(crate) struct Crc32(u32);
+
+impl Crc32 {
+    pub(crate) fn new() -> Self {
+        Self(0xFFFF_FFFF)
     }
-    !crc
+
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        let mut crc = self.0;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        self.0 = crc;
+    }
+
+    pub(crate) fn finish(self) -> u32 {
+        !self.0
+    }
+}
+
+pub(crate) fn crc32(data: &[u8]) -> u32 {
+    let mut crc = Crc32::new();
+    crc.update(data);
+    crc.finish()
 }
 
 /// Writes a standard uncompressed (Store) ZIP file containing `(name, bytes)` entries.
@@ -365,17 +389,12 @@ fn next_zip_path(out_dir: &Path, stamp: u64) -> PathBuf {
 }
 
 /// Rejects entries whose size, or the running archive offset they push past
-/// `u32::MAX`, cannot be represented in a 32-bit zip, instead of silently
-/// truncating them in the headers. Pure: takes `(name, len)` pairs, no data.
+/// [`MAX_CLASSIC_ZIP32_FIELD`], cannot be represented in a classic zip, instead
+/// of silently truncating them in the headers or writing a ZIP64 sentinel.
+/// Pure: takes `(name, len)` pairs, no data. [`write_zip`] calls it first.
 fn validate_zip_sizes(entries: &[(&str, usize)]) -> Result<()> {
     // The EOCD entry counts are 16-bit fields.
-    if entries.len() > usize::from(u16::MAX) {
-        anyhow::bail!(
-            "zip has {} entries, more than the u16::MAX ({}) a classic zip can hold",
-            entries.len(),
-            u16::MAX
-        );
-    }
+    ensure_zip_entry_count(entries.len())?;
     let mut offset: u64 = 0;
     // Central directory bytes: 46-byte header + name, per entry. The EOCD
     // central-directory size is a 32-bit field.
@@ -395,41 +414,127 @@ fn validate_zip_sizes(entries: &[(&str, usize)]) -> Result<()> {
         let entry = 30u64.saturating_add(name_len).saturating_add(len);
         offset = offset.saturating_add(entry);
         central = central.saturating_add(46u64.saturating_add(name_len));
-        if len > u32::MAX as u64 || offset > u32::MAX as u64 {
+        if len > MAX_CLASSIC_ZIP32_FIELD || offset > MAX_CLASSIC_ZIP32_FIELD {
             anyhow::bail!(
                 "zip entry {name:?} does not fit in a 32-bit zip (size {len} bytes, running offset {offset})"
             );
         }
     }
     // The EOCD central-directory size is a 32-bit field.
-    if central > u32::MAX as u64 {
+    if central > MAX_CLASSIC_ZIP32_FIELD {
         anyhow::bail!(
-            "zip central directory would be {central} bytes, larger than u32::MAX ({})",
-            u32::MAX
+            "zip central directory would be {central} bytes, exceeding the classic ZIP32 limit ({})",
+            MAX_CLASSIC_ZIP32_FIELD
         );
     }
     Ok(())
 }
 
-fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
-    let sizes: Vec<(&str, usize)> = entries.iter().map(|(n, d)| (n.as_str(), d.len())).collect();
-    validate_zip_sizes(&sizes)?;
-    // create_new closes the race between choosing a free name and creating it.
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dest)
-        .with_context(|| format!("creating {}", dest.display()))?;
-    let mut central = Vec::new();
-    let mut offset = 0u32;
+fn ensure_zip_entry_count(count: usize) -> Result<()> {
+    if count > MAX_CLASSIC_ZIP_ENTRIES {
+        anyhow::bail!(
+            "zip has {count} entries; classic ZIP supports at most {MAX_CLASSIC_ZIP_ENTRIES}"
+        );
+    }
+    Ok(())
+}
 
-    for (name, data) in entries {
-        let name_bytes = name.as_bytes();
+/// One uncompressed entry's measured payload.
+pub(crate) struct EntryDigest {
+    pub size: u64,
+    pub crc: u32,
+}
+
+/// The MS-DOS directory attribute bit; set on directory entries so
+/// extractors recreate folders that hold no files.
+const MS_DOS_DIRECTORY: u32 = 0x10;
+
+/// Writes a Store zip entry by entry; file entries are streamed once through
+/// the local-header placeholder, then the header is patched with the measured
+/// CRC and size.
+pub(crate) struct ZipWriter {
+    file: File,
+    central: Vec<u8>,
+    offset: u32,
+    count: usize,
+}
+
+impl ZipWriter {
+    pub(crate) fn create(dest: &Path) -> Result<Self> {
+        // create_new closes the race between choosing a free name and creating it.
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dest)
+            .with_context(|| format!("creating {}", dest.display()))?;
+        Ok(Self {
+            file,
+            central: Vec::new(),
+            offset: 0,
+            count: 0,
+        })
+    }
+
+    pub(crate) fn add_bytes(&mut self, name: &str, data: &[u8]) -> Result<EntryDigest> {
         let crc = crc32(data);
-        // Checked above by validate_zip_sizes: both fit in u32.
-        let size = u32::try_from(data.len()).expect("entry size validated before writing");
+        let size = data.len() as u64;
+        let start = self.write_local(name, crc, size)?;
+        self.file.write_all(data)?;
+        self.finish_entry(name, crc, size, start, 0)
+    }
 
-        // Local file header
+    /// Writes a directory entry so extractors recreate the folder even when
+    /// it holds no files. The name must end with '/', the zip convention for
+    /// directories.
+    pub(crate) fn add_directory(&mut self, name: &str) -> Result<()> {
+        debug_assert!(name.ends_with('/'), "directory entries end with '/'");
+        let start = self.write_local(name, 0, 0)?;
+        self.finish_entry(name, 0, 0, start, MS_DOS_DIRECTORY)?;
+        Ok(())
+    }
+
+    /// Streams `reader` into a new entry, measuring CRC and size from the same
+    /// bytes written, then patches the local header.
+    pub(crate) fn add_reader(&mut self, name: &str, reader: &mut impl Read) -> Result<EntryDigest> {
+        let start = self.write_local(name, 0, 0)?;
+        let mut crc = Crc32::new();
+        let size = copy_until_eof(reader, &mut self.file, &mut crc)?;
+        let crc = crc.finish();
+        let end = self.file.stream_position()?;
+        self.patch_local(start, crc, size)?;
+        self.file.seek(SeekFrom::Start(end))?;
+        self.finish_entry(name, crc, size, start, 0)
+    }
+
+    pub(crate) fn finish(mut self) -> Result<()> {
+        let cd_offset = self.offset;
+        let cd_size = u32::try_from(self.central.len())
+            .context("zip central directory is larger than 4 GiB (zip64 is not supported)")?;
+        let count = u16::try_from(self.count)
+            .context("zip has more entries than a classic zip can hold")?;
+        self.file.write_all(&self.central)?;
+
+        // End of central directory record
+        self.file.write_all(&0x0605_4B50u32.to_le_bytes())?;
+        self.file.write_all(&0u16.to_le_bytes())?;
+        self.file.write_all(&0u16.to_le_bytes())?;
+        self.file.write_all(&count.to_le_bytes())?;
+        self.file.write_all(&count.to_le_bytes())?;
+        self.file.write_all(&cd_size.to_le_bytes())?;
+        self.file.write_all(&cd_offset.to_le_bytes())?;
+        self.file.write_all(&0u16.to_le_bytes())?;
+        // On disk before anyone is told the archive exists.
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    fn write_local(&mut self, name: &str, crc: u32, size: u64) -> Result<u64> {
+        let start = self.file.stream_position()?;
+        let size = u32::try_from(size)
+            .context("archive entry is larger than 4 GiB (zip64 is not supported)")?;
+        let name_bytes = name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len())
+            .with_context(|| format!("zip entry {name:?} has a name longer than u16::MAX"))?;
         let mut local = Vec::with_capacity(30 + name_bytes.len());
         local.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
         local.extend_from_slice(&20u16.to_le_bytes()); // version needed
@@ -441,17 +546,54 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
         local.extend_from_slice(&crc.to_le_bytes());
         local.extend_from_slice(&size.to_le_bytes());
         local.extend_from_slice(&size.to_le_bytes());
-        local.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        local.extend_from_slice(&name_len.to_le_bytes());
         local.extend_from_slice(&0u16.to_le_bytes()); // extra len
         local.extend_from_slice(name_bytes);
+        self.file.write_all(&local)?;
+        Ok(start)
+    }
 
-        f.write_all(&local)?;
-        f.write_all(data)?;
+    fn patch_local(&mut self, start: u64, crc: u32, size: u64) -> Result<()> {
+        let size = u32::try_from(size)
+            .context("archive entry is larger than 4 GiB (zip64 is not supported)")?;
+        let mut patch = [0u8; 12];
+        patch[..4].copy_from_slice(&crc.to_le_bytes());
+        patch[4..8].copy_from_slice(&size.to_le_bytes());
+        patch[8..12].copy_from_slice(&size.to_le_bytes());
+        self.file.seek(SeekFrom::Start(start + 14))?;
+        self.file.write_all(&patch)?;
+        Ok(())
+    }
 
-        // Central directory header
+    fn finish_entry(
+        &mut self,
+        name: &str,
+        crc: u32,
+        size: u64,
+        start: u64,
+        external: u32,
+    ) -> Result<EntryDigest> {
+        // 0xFFFF and 0xFFFFFFFF mean "see the ZIP64 record" to a reader, so a
+        // classic zip stops one short of each.
+        if self.count >= usize::from(u16::MAX - 1) {
+            bail!(
+                "zip has more entries than the {} a classic zip can hold",
+                u16::MAX - 1
+            );
+        }
+        let end = self.file.stream_position()?;
+        let size = classic_u32(size)
+            .context("archive entry is larger than 4 GiB (zip64 is not supported)")?;
+        let start = classic_u32(start)
+            .context("archive is larger than 4 GiB (zip64 is not supported)")?;
+        let name_bytes = name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len())
+            .with_context(|| format!("zip entry {name:?} has a name longer than u16::MAX"))?;
+        let mut central = Vec::with_capacity(46 + name_bytes.len());
         central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes()); // version made by
         central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        const UTF8_NAMES: u16 = 1 << 11;
         central.extend_from_slice(&UTF8_NAMES.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes()); // method = Store
         central.extend_from_slice(&0u16.to_le_bytes()); // mod time
@@ -459,36 +601,60 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
         central.extend_from_slice(&crc.to_le_bytes());
         central.extend_from_slice(&size.to_le_bytes());
         central.extend_from_slice(&size.to_le_bytes());
-        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes()); // extra len
         central.extend_from_slice(&0u16.to_le_bytes()); // comment len
         central.extend_from_slice(&0u16.to_le_bytes()); // disk start
         central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
-        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(&external.to_le_bytes()); // external attrs
+        central.extend_from_slice(&start.to_le_bytes());
         central.extend_from_slice(name_bytes);
-
-        // Checked above: the running offset cannot exceed u32::MAX.
-        offset += u32::try_from(local.len() + data.len()).expect("entry size validated before writing");
+        classic_u32(self.central.len().saturating_add(central.len()) as u64)
+            .context("zip central directory is larger than 4 GiB (zip64 is not supported)")?;
+        self.central.extend_from_slice(&central);
+        self.offset =
+            classic_u32(end).context("archive is larger than 4 GiB (zip64 is not supported)")?;
+        self.count += 1;
+        Ok(EntryDigest {
+            size: u64::from(size),
+            crc,
+        })
     }
+}
 
-    let cd_offset = offset;
-    // Checked above by validate_zip_sizes: fits in u32.
-    let cd_size = u32::try_from(central.len()).expect("central directory size validated before writing");
-    f.write_all(&central)?;
+/// A classic zip's 32-bit size or offset: 0xFFFFFFFF is the ZIP64 sentinel.
+fn classic_u32(value: u64) -> Option<u32> {
+    u32::try_from(value).ok().filter(|&v| v != u32::MAX)
+}
 
-    // End of central directory record
-    // Checked above by validate_zip_sizes: fits in u16.
-    let count = u16::try_from(entries.len()).expect("entry count validated before writing");
-    f.write_all(&0x0605_4B50u32.to_le_bytes())?;
-    f.write_all(&0u16.to_le_bytes())?;
-    f.write_all(&0u16.to_le_bytes())?;
-    f.write_all(&count.to_le_bytes())?;
-    f.write_all(&count.to_le_bytes())?;
-    f.write_all(&cd_size.to_le_bytes())?;
-    f.write_all(&cd_offset.to_le_bytes())?;
-    f.write_all(&0u16.to_le_bytes())?;
-    Ok(())
+pub(crate) fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
+    let sizes: Vec<(&str, usize)> = entries.iter().map(|(n, d)| (n.as_str(), d.len())).collect();
+    validate_zip_sizes(&sizes)?;
+    let mut zip = ZipWriter::create(dest)?;
+    for (name, data) in entries {
+        zip.add_bytes(name, data)?;
+    }
+    zip.finish()
+}
+
+/// Copies from `reader` to `writer` until EOF through one bounded buffer,
+/// updating the entry's CRC-32 as it goes.
+fn copy_until_eof(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    crc: &mut Crc32,
+) -> io::Result<u64> {
+    let mut buffer = [0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let n = reader.read(&mut buffer)?;
+        if n == 0 {
+            return Ok(size);
+        }
+        crc.update(&buffer[..n]);
+        writer.write_all(&buffer[..n])?;
+        size += n as u64;
+    }
 }
 
 /// Writes an archive without losing a name if another collector wins the race.
@@ -828,7 +994,8 @@ mod launcher_stderr_tests {
 #[cfg(test)]
 mod zip_path_tests {
     use super::{
-        next_zip_path, validate_zip_sizes, write_zip, write_zip_unique, write_zip_unique_with,
+        MAX_CLASSIC_ZIP_ENTRIES, MAX_CLASSIC_ZIP32_FIELD, ensure_zip_entry_count, next_zip_path,
+        validate_zip_sizes, write_zip, write_zip_unique, write_zip_unique_with,
     };
 
     /// The checked-arithmetic guard must not change a byte for valid inputs:
@@ -912,10 +1079,12 @@ mod zip_path_tests {
         let huge: usize = (1usize << 32) + 16;
         let error = validate_zip_sizes(&[("big.log", huge)]).unwrap_err();
         assert!(error.to_string().contains("big.log"), "{error}");
-        // The largest size that still fits exactly, with its header bytes: ok.
-        let fits = u32::MAX as usize - 30 - "max.log".len();
+        // The largest classic offset is one below the ZIP64 sentinel.
+        let fits = MAX_CLASSIC_ZIP32_FIELD as usize - 30 - "max.log".len();
         assert!(validate_zip_sizes(&[("max.log", fits)]).is_ok());
-        // u32::MAX alone pushes the running offset past u32::MAX: rejected.
+        // An exact 0xFFFF_FFFF running offset is the ZIP64 sentinel.
+        let sentinel = u32::MAX as usize - 30 - "max.log".len();
+        assert!(validate_zip_sizes(&[("max.log", sentinel)]).is_err());
         assert!(validate_zip_sizes(&[("max.log", u32::MAX as usize)]).is_err());
     }
 
@@ -925,45 +1094,88 @@ mod zip_path_tests {
     fn oversized_names_are_rejected_instead_of_truncated() {
         // u16::MAX bytes of 'a': the largest name that fits, ok.
         let max_name = "a".repeat(u16::MAX as usize);
-        let max_data = u32::MAX as usize - 30 - max_name.len();
+        let max_data = MAX_CLASSIC_ZIP32_FIELD as usize - 30 - max_name.len();
         assert!(validate_zip_sizes(&[(&max_name, max_data)]).is_ok());
+        let sentinel_data = u32::MAX as usize - 30 - max_name.len();
+        assert!(validate_zip_sizes(&[(&max_name, sentinel_data)]).is_err());
         // One byte longer: the header's u16 name length would wrap to 0.
         let over_name = "a".repeat(u16::MAX as usize + 1);
         let error = validate_zip_sizes(&[(&over_name, 1)]).unwrap_err();
         assert!(error.to_string().contains("u16::MAX"), "{error}");
     }
 
-    /// The EOCD entry counts are 16-bit: more than u16::MAX entries are
-    /// rejected instead of wrapping the count.
+    /// The EOCD value 0xFFFF is the ZIP64 sentinel; classic archives stop at
+    /// 0xFFFE entries and larger counts are rejected instead of wrapped.
     #[test]
     fn too_many_entries_are_rejected_instead_of_truncated() {
-        // u16::MAX tiny entries: the count still fits, ok.
+        // 0xFFFE entries is the largest count that does not signal ZIP64.
         let max_entries: Vec<(&str, usize)> =
-            (0..u16::MAX).map(|_| ("e", 0)).collect();
-        assert_eq!(max_entries.len(), usize::from(u16::MAX));
+            (0..MAX_CLASSIC_ZIP_ENTRIES).map(|_| ("e", 0)).collect();
+        assert_eq!(max_entries.len(), MAX_CLASSIC_ZIP_ENTRIES);
         assert!(validate_zip_sizes(&max_entries).is_ok());
-        // One entry more: `entries.len() as u16` would wrap to 0.
+        // One entry more is exactly 0xFFFF, the sentinel.
         let over_entries: Vec<(&str, usize)> =
-            (0..=u16::MAX).map(|_| ("e", 0)).collect();
+            (0..=MAX_CLASSIC_ZIP_ENTRIES).map(|_| ("e", 0)).collect();
         let error = validate_zip_sizes(&over_entries).unwrap_err();
-        assert!(error.to_string().contains("u16::MAX"), "{error}");
+        assert!(error.to_string().contains("at most"), "{error}");
     }
 
-    /// The EOCD central-directory size is 32-bit: a directory past u32::MAX
-    /// bytes is rejected instead of truncating `central.len() as u32`.
+    /// The all-ones 32-bit central-directory size is the ZIP64 sentinel, so
+    /// classic archives must stay below it instead of truncating the size.
     #[test]
     fn oversized_central_directory_is_rejected_instead_of_truncated() {
-        // u16::MAX entries whose running local offset (65535 * 65530 ≈
-        // 4.2945 GB) stays within u32::MAX, but whose central directory
-        // (65535 * 65546 bytes) does not: only the central check can catch
-        // this, so the message must name the central directory.
+        // The local-data offset stays below the ZIP32 limit, but the
+        // central directory exceeds it; only the central check catches this.
         let big_name = "b".repeat(65_500);
-        let entries: Vec<(&str, usize)> = vec![(&big_name, 0); u16::MAX as usize];
+        let entries: Vec<(&str, usize)> = vec![(&big_name, 0); MAX_CLASSIC_ZIP_ENTRIES];
         let error = validate_zip_sizes(&entries).unwrap_err();
-        assert!(
-            error.to_string().contains("central directory"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("central directory"), "{error}");
+    }
+
+    #[test]
+    fn exact_zip64_central_directory_size_sentinel_is_rejected() {
+        // With 65,534 entries, these names make the central directory exactly
+        // 0xFFFF_FFFF bytes while the local-data offset remains below the limit.
+        let base_name = "b".repeat(65_492);
+        let first_name = "b".repeat(65_495);
+        let mut entries: Vec<(&str, usize)> = vec![(&base_name, 0); MAX_CLASSIC_ZIP_ENTRIES];
+        entries[0] = (&first_name, 0);
+        let error = validate_zip_sizes(&entries).unwrap_err();
+        assert!(error.to_string().contains("central directory"), "{error}");
+    }
+
+    #[test]
+    fn the_entry_limit_is_the_classic_zip_limit() {
+        assert!(ensure_zip_entry_count(MAX_CLASSIC_ZIP_ENTRIES).is_ok());
+        let error = ensure_zip_entry_count(MAX_CLASSIC_ZIP_ENTRIES + 1).unwrap_err();
+        assert!(error.to_string().contains("at most"), "{error}");
+    }
+
+    /// The writer that builds real bundles stops at the same limit: the last
+    /// count that fits is written and reads back, one more is refused before
+    /// anything is created.
+    #[test]
+    fn write_zip_writes_the_last_classic_count_and_refuses_the_sentinel() {
+        let dir = std::env::temp_dir().join(format!("larp-zip-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut entries: Vec<(String, Vec<u8>)> = (0..MAX_CLASSIC_ZIP_ENTRIES)
+            .map(|i| (format!("{i}"), Vec::new()))
+            .collect();
+        let fits = dir.join("fits.zip");
+        write_zip(&fits, &entries).unwrap();
+        let bytes = std::fs::read(&fits).unwrap();
+        let eocd = &bytes[bytes.len() - 22..];
+        assert_eq!(&eocd[..4], &0x0605_4B50u32.to_le_bytes());
+        let count = u16::from_le_bytes([eocd[10], eocd[11]]);
+        assert_eq!(usize::from(count), MAX_CLASSIC_ZIP_ENTRIES);
+
+        entries.push(("one-more".to_owned(), Vec::new()));
+        let over = dir.join("over.zip");
+        let error = write_zip(&over, &entries).unwrap_err();
+        assert!(error.to_string().contains("at most"), "{error}");
+        assert!(!over.exists(), "nothing is created for a refused archive");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1040,6 +1252,65 @@ mod zip_path_tests {
         assert!(write_zip(&dest, &[]).is_err());
         assert_eq!(std::fs::read(&dest).unwrap(), b"keep this archive");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::{Crc32, copy_until_eof};
+    use std::io::{self, Read, Write};
+
+    struct Generated {
+        left: usize,
+        max_request: usize,
+    }
+
+    impl Read for Generated {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.max_request = self.max_request.max(buf.len());
+            let n = self.left.min(buf.len());
+            buf[..n].fill(b'x');
+            self.left -= n;
+            Ok(n)
+        }
+    }
+
+    struct Discard {
+        written: usize,
+        max_write: usize,
+    }
+
+    impl Write for Discard {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.max_write = self.max_write.max(buf.len());
+            self.written += buf.len();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A large entry goes through a fixed 64 KiB buffer: the writer never
+    /// asks for, or writes, a whole file in one call.
+    #[test]
+    fn a_large_entry_streams_without_a_full_size_buffer() {
+        let size = 8 * 1024 * 1024;
+        let mut reader = Generated {
+            left: size,
+            max_request: 0,
+        };
+        let mut sink = Discard {
+            written: 0,
+            max_write: 0,
+        };
+        let mut crc = Crc32::new();
+        let copied = copy_until_eof(&mut reader, &mut sink, &mut crc).unwrap();
+        assert_eq!(copied, size as u64);
+        assert_eq!(sink.written, size);
+        assert!(reader.max_request <= 64 * 1024);
+        assert!(sink.max_write <= 64 * 1024);
     }
 }
 

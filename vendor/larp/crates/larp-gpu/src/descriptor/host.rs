@@ -24,6 +24,68 @@ use crate::host::host;
 mod stripes;
 use stripes::{Stripes, mode_from};
 
+#[cfg(feature = "diagnostics")]
+fn sibling_slots<T>(
+    kept: &[Mutex<Option<T>>],
+    index: u32,
+    mut same: impl FnMut(&T) -> bool,
+) -> crate::host::SiblingSlots {
+    let mut first = [0u32; 8];
+    let mut count = 0;
+    for (i, slot) in kept.iter().enumerate() {
+        if i != index as usize
+            && slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|kept| same(kept))
+        {
+            if count < first.len() {
+                first[count] = i as u32;
+            }
+            count += 1;
+        }
+    }
+    crate::host::SiblingSlots {
+        count,
+        first,
+        first_len: count.min(first.len()),
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod sibling_slots_tests {
+    use super::sibling_slots;
+    use std::sync::Mutex;
+
+    #[test]
+    fn zero_siblings_reports_zero_matches() {
+        let kept = (0..5).map(|i| Mutex::new(Some(i))).collect::<Vec<_>>();
+        let slots = sibling_slots(&kept, 2, |value| *value == usize::MAX);
+        assert_eq!(slots.count, 0);
+        assert_eq!(slots.first_len, 0);
+        assert_eq!(slots.first, [0; 8]);
+    }
+
+    #[test]
+    fn eight_siblings_are_reported_in_slot_order() {
+        let kept = (0..9).map(|_| Mutex::new(Some(42))).collect::<Vec<_>>();
+        let slots = sibling_slots(&kept, 4, |value| *value == 42);
+        assert_eq!(slots.count, 8);
+        assert_eq!(slots.first_len, 8);
+        assert_eq!(slots.first, [0, 1, 2, 3, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn nine_siblings_count_all_but_report_only_the_first_eight() {
+        let kept = (0..10).map(|_| Mutex::new(Some(42))).collect::<Vec<_>>();
+        let slots = sibling_slots(&kept, 4, |value| *value == 42);
+        assert_eq!(slots.count, 9);
+        assert_eq!(slots.first_len, 8);
+        assert_eq!(slots.first, [0, 1, 2, 3, 5, 6, 7, 8]);
+    }
+}
+
 /// Only live buffer slots need a shadow. Store it under the same stripe
 /// as the slot's record key, including slots first mirrored outside a pass.
 #[repr(align(64))]
@@ -320,7 +382,7 @@ impl Pending {
     }
 }
 
-/// Only issued on a list's first use of this heap, before its first indexed draw.
+/// Pins the shared slot generation for either a sweep or an exact pick.
 pub(crate) struct BufferPass<'a>(&'a HostHeap);
 
 impl BufferPass<'_> {
@@ -1510,7 +1572,29 @@ pub(crate) mod drawstat {
     pub(super) const REBIND_DRAINED: usize = 79;
     pub(super) const REBIND_REFUSED: usize = 80;
     pub(super) const SWAP_REPLAYED: usize = 81;
-    const N: usize = SWAP_REPLAYED + 1;
+    pub(crate) const DIRECT_HITS: usize = 82;
+    pub(crate) const DIRECT_MISSES: usize = 83;
+    pub(crate) const SAMPLER_SKIPS: usize = 84;
+    pub(crate) const PLACED_READY: usize = 85;
+    /// Eligible owned SRV hits, followed by misses.
+    pub(crate) const OWNED_SRV: usize = PLACED_READY + 1;
+    /// Eligible texture SRV hits, followed by misses.
+    pub(crate) const TEXTURE_SRV: usize = OWNED_SRV + 2;
+    /// Direct misses whose completed use could be retained.
+    pub(crate) const DIRECT_STORED: usize = TEXTURE_SRV + 2;
+    /// Title writes entering the host-heap making path.
+    pub(crate) const WRITE_CALLS: usize = DIRECT_STORED + 1;
+    /// Writes whose record is unchanged and do not force a remake.
+    pub(crate) const WRITE_SAME: usize = WRITE_CALLS + 1;
+    /// Writes whose record changed or which force a remake.
+    pub(crate) const WRITE_CHANGED: usize = WRITE_SAME + 1;
+    /// Contended stripe and ahead-slot waits for title writes.
+    pub(crate) const WRITE_LOCK_WAITS: usize = WRITE_CHANGED + 1;
+    pub(crate) const WRITE_LOCK_WAIT_T: usize = WRITE_LOCK_WAITS + 1;
+    /// Acquired stripe holds for title writes.
+    pub(crate) const WRITE_LOCK_HOLDS: usize = WRITE_LOCK_WAIT_T + 1;
+    pub(crate) const WRITE_LOCK_HOLD_T: usize = WRITE_LOCK_HOLDS + 1;
+    const N: usize = WRITE_LOCK_HOLD_T + 1;
 
     /// The bucket for a call to `readable`: empty views return before any
     /// other classification; otherwise keep the classification found.
@@ -1546,6 +1630,71 @@ pub(crate) mod drawstat {
         FEWEST_FREE.fetch_min(u64::from(free), Relaxed);
     }
 
+    /// Struct fields drop in declaration order. Release the stripe before the observer can
+    /// flush thread counters into shared atomics, including on an early return from make_from.
+    pub(super) struct ObservedGuard<G, S> {
+        guard: G,
+        _after_unlock: S,
+    }
+
+    impl<G, S> ObservedGuard<G, S> {
+        pub(super) fn new(guard: G, after_unlock: S) -> Self {
+            Self { guard, _after_unlock: after_unlock }
+        }
+    }
+
+    impl<G: std::ops::Deref, S> std::ops::Deref for ObservedGuard<G, S> {
+        type Target = G::Target;
+
+        fn deref(&self) -> &Self::Target {
+            &self.guard
+        }
+    }
+
+    impl<G: std::ops::DerefMut, S> std::ops::DerefMut for ObservedGuard<G, S> {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.guard
+        }
+    }
+
+    #[cfg(test)]
+    mod observed_guard_tests {
+        use super::ObservedGuard;
+        use std::{cell::Cell, sync::Mutex};
+
+        struct OnDrop<F: FnOnce()>(Option<F>);
+
+        impl<F: FnOnce()> Drop for OnDrop<F> {
+            fn drop(&mut self) {
+                (self.0.take().unwrap())();
+            }
+        }
+
+        #[test]
+        fn the_write_observer_runs_once_after_the_stripe_is_available_on_every_exit() {
+            let stripe = Mutex::new(0);
+            let observations = Cell::new(0);
+            let write = |early: bool| {
+                let guard = stripe.lock().unwrap();
+                let after = OnDrop(Some(|| {
+                    assert!(stripe.try_lock().is_ok(), "shared diagnostics work held the stripe");
+                    observations.set(observations.get() + 1);
+                }));
+                let mut held = ObservedGuard::new(guard, after);
+                *held += 1;
+                if early {
+                    return;
+                }
+                *held += 1;
+            };
+            write(true);
+            assert_eq!(observations.get(), 1);
+            write(false);
+            assert_eq!(observations.get(), 2);
+            assert_eq!(*stripe.lock().unwrap(), 3);
+        }
+    }
+
     /// A span of the thread's time: counted once and its ticks added when
     /// dropped.
     pub(crate) struct Span(usize, usize, u64);
@@ -1559,7 +1708,13 @@ pub(crate) mod drawstat {
             let t = ticks().wrapping_sub(self.2);
             add(self.0, 1);
             add(self.1, t);
-            if self.0 == TABLES && LOCAL.with(|l| l[TABLES].get()) >= 256 {
+            // Write-only threads also flush periodically so their counters reach the shared line.
+            let flush_at = match self.0 {
+                TABLES => 256,
+                WRITE_LOCK_HOLDS => 64,
+                _ => 0,
+            };
+            if flush_at != 0 && LOCAL.with(|l| l[self.0].get()) >= flush_at {
                 flush();
             }
         }
@@ -1606,6 +1761,21 @@ pub(crate) mod drawstat {
             v[TEXTURE_UNORDERED],
             v[READABLE_EMPTY],
             v[OTHER],
+        );
+        tracing::debug!(
+            "  readable per frame: direct hits {:.0}, misses {:.0}, sampler skips {:.0}, staged placed reads marked ready {:.0}, staged owned SRV hits {:.0}, misses {:.0}, staged texture SRV hits {:.0}, misses {:.0}, direct stored {:.0}",
+            v[DIRECT_HITS], v[DIRECT_MISSES], v[SAMPLER_SKIPS], v[PLACED_READY],
+            v[OWNED_SRV], v[OWNED_SRV + 1], v[TEXTURE_SRV], v[TEXTURE_SRV + 1], v[DIRECT_STORED],
+        );
+        tracing::debug!(
+            "  host descriptor writes per frame: {:.0} calls, {:.0} unchanged/no-force candidates, {:.0} changed/forced; stripe/slot waits {:.0} ({:.2} ms), holds {:.0} ({:.2} ms)",
+            v[WRITE_CALLS],
+            v[WRITE_SAME],
+            v[WRITE_CHANGED],
+            v[WRITE_LOCK_WAITS],
+            ms(WRITE_LOCK_WAIT_T),
+            v[WRITE_LOCK_HOLDS],
+            ms(WRITE_LOCK_HOLD_T),
         );
         tracing::debug!(
             "  texture reads on the bind path per frame: {:.0} with their host side found; {:.0} asks answered by a \
@@ -1987,36 +2157,54 @@ impl HostHeap {
     /// descriptor write ([`AheadSlot`]). Other slots sharing the same stripe
     /// never wait.
     fn lock_stripe(&self, index: u32) -> std::sync::MutexGuard<'_, Installed<Shadow>> {
-        self.lock_stripe_for(index, false)
+        self.lock_stripe_for(index, false, false)
     }
 
-    fn lock_stripe_for(&self, index: u32, for_draw: bool) -> std::sync::MutexGuard<'_, Installed<Shadow>> {
+    fn lock_stripe_for(
+        &self,
+        index: u32,
+        for_draw: bool,
+        for_write: bool,
+    ) -> std::sync::MutexGuard<'_, Installed<Shadow>> {
         let stripe = &self.made_locks[self.stripes.at(index)].0;
         loop {
             #[cfg(not(feature = "diagnostics"))]
             let guard = {
-                let _ = for_draw;
+                let _ = (for_draw, for_write);
                 stripe.lock().unwrap_or_else(|e| e.into_inner())
             };
-            // For a draw, the wait is timed only when another thread holds
-            // the lock.
+            // For a draw or title write, time only a contended lock.
             #[cfg(feature = "diagnostics")]
             let guard = {
-                let free = if for_draw {
-                    drawstat::add(drawstat::LOOKED, 1);
+                let free = if for_draw || for_write {
+                    if for_draw {
+                        drawstat::add(drawstat::LOOKED, 1);
+                    }
                     stripe.try_lock().ok()
                 } else {
                     None
                 };
                 free.unwrap_or_else(|| {
-                    let _blocked = for_draw.then(|| drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T));
+                    let _blocked = if for_draw {
+                        Some(drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T))
+                    } else if for_write {
+                        Some(drawstat::span(drawstat::WRITE_LOCK_WAITS, drawstat::WRITE_LOCK_WAIT_T))
+                    } else {
+                        None
+                    };
                     stripe.lock().unwrap_or_else(|e| e.into_inner())
                 })
             };
             if self.ahead_slot.is_reserved(index) {
                 drop(guard);
                 #[cfg(feature = "diagnostics")]
-                let _blocked = for_draw.then(|| drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T));
+                let _blocked = if for_draw {
+                    Some(drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T))
+                } else if for_write {
+                    Some(drawstat::span(drawstat::WRITE_LOCK_WAITS, drawstat::WRITE_LOCK_WAIT_T))
+                } else {
+                    None
+                };
                 self.ahead_slot.wait_not(index);
                 continue;
             }
@@ -2649,12 +2837,19 @@ impl HostHeap {
     /// Keep the shared slots and their resources through this list's last
     /// execution, including lists that skip the once-per-frame pass.
     pub(crate) fn hold_buffers<'a>(&'a self, list: &'a crate::host::HostList) -> Option<BufferPass<'a>> {
-        if !list.first(Arc::as_ptr(&self.buffer_users) as usize) {
-            return None;
+        let pass = self.buffer_pass(list);
+        // Use the pinned slot array as the sweep marker. A single pick
+        // earlier in the list must not suppress a later full pass.
+        list.first(Arc::as_ptr(&self.kept) as usize).then_some(pass)
+    }
+
+    /// Keep a generation once per list, but resolve every root change.
+    pub(crate) fn buffer_pass<'a>(&'a self, list: &'a crate::host::HostList) -> BufferPass<'a> {
+        if list.first(Arc::as_ptr(&self.buffer_users) as usize) {
+            list.hold_buffers(self.buffer_users.read());
+            list.hold(Box::new(self.kept.clone()));
         }
-        list.hold_buffers(self.buffer_users.read());
-        list.hold(Box::new(self.kept.clone()));
-        Some(BufferPass(self))
+        BufferPass(self)
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -2727,11 +2922,32 @@ impl HostHeap {
         if by == By::Ahead {
             return self.make_ahead(index, handle);
         }
-        let mut installed = self.lock_stripe_for(index, for_draw);
+        #[cfg(feature = "diagnostics")]
+        if by == By::Write {
+            drawstat::add(drawstat::WRITE_CALLS, 1);
+        }
+        let guard = self.lock_stripe_for(index, for_draw, by == By::Write);
+        #[cfg(not(feature = "diagnostics"))]
+        let mut installed = guard;
+        #[cfg(feature = "diagnostics")]
+        let mut installed = drawstat::ObservedGuard::new(guard, (by == By::Write).then(|| {
+            drawstat::span(drawstat::WRITE_LOCK_HOLDS, drawstat::WRITE_LOCK_HOLD_T)
+        }));
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         let [tag, i, generation] = super::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
+        #[cfg(feature = "diagnostics")]
+        if by == By::Write {
+            drawstat::add(
+                if matches!(again, Again::No) && prev_made == key {
+                    drawstat::WRITE_SAME
+                } else {
+                    drawstat::WRITE_CHANGED
+                },
+                1,
+            );
+        }
         let mut view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let placed_pass = matches!(again, Again::Placed(..));
         if let Again::Placed(heaps, _) = again {
@@ -2828,6 +3044,21 @@ impl HostHeap {
             }
             out.entry = super::entry_of([tag, i, generation]);
             out.watch = view.as_ref().and_then(buffer_watch);
+            // Check the same record under the making stripe before find_slot
+            // can open a loose window. A deferred buffer write clears made,
+            // while the sweep's change notification outlives direct picks.
+            if matches!(&view, Some(View::Placed(_, resource, _)) if resource[0] == 1)
+                && let Some(BufferWatch { watch: (from, to), .. }) = out.watch
+                && crate::draw::should_skip_stale_taken_slot(
+                    prev_made != key,
+                    (from, to),
+                    || crate::regions::touches_taken(from as usize, (to - from) as usize),
+                    || crate::shadow::keep_mirror(from, to - from),
+                )
+            {
+                // Preserve the sweep's watch without giving it a copy to refresh.
+                return view;
+            }
             if prev_made == key && let Some(watch @ BufferWatch { extent: Some((base, width)), .. }) = out.watch {
                 // A table bind may have made this slot before the very first
                 // pass. Compare against what was installed, never a prior pass.
@@ -2938,19 +3169,7 @@ impl HostHeap {
                     if let (Some(showed), Some(texture)) = (showed, kept) {
                         crate::host::let_go_at_null(&texture, index, handle, &showed, || {
                             use windows::core::Interface;
-                            let mut first = Vec::new();
-                            let mut n = 0;
-                            for (i, k) in self.kept.iter().enumerate() {
-                                if i != index as usize
-                                    && k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|k| k.as_raw() == texture.as_raw())
-                                {
-                                    n += 1;
-                                    if first.len() < 8 {
-                                        first.push(i as u32);
-                                    }
-                                }
-                            }
-                            (n, first)
+                            sibling_slots(self.kept.as_slice(), index, |kept| kept.as_raw() == texture.as_raw())
                         });
                     }
                 }
@@ -3481,19 +3700,7 @@ impl HostHeap {
             if let (Some(showed), Some(texture)) = (showed, kept) {
                 crate::host::let_go_at_null(&texture, index, handle, &showed, || {
                     use windows::core::Interface;
-                    let mut first = Vec::new();
-                    let mut n = 0;
-                    for (i, k) in self.kept.iter().enumerate() {
-                        if i != index as usize
-                            && k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|k| k.as_raw() == texture.as_raw())
-                        {
-                            n += 1;
-                            if first.len() < 8 {
-                                first.push(i as u32);
-                            }
-                        }
-                    }
-                    (n, first)
+                    sibling_slots(self.kept.as_slice(), index, |kept| kept.as_raw() == texture.as_raw())
                 });
             }
         }
@@ -4187,6 +4394,47 @@ fn with_slack(count: u32, element: u64) -> u32 {
     count.saturating_add(u32::try_from(VIEW_SLACK / element).unwrap_or(0))
 }
 
+/// Advances a buffer view by a byte offset without allowing its element index to wrap.
+fn first_after_offset(first: u64, offset: u64, element: u64) -> Option<u64> {
+    if element == 0 || !offset.is_multiple_of(element) {
+        return None;
+    }
+    first.checked_add(offset / element)
+}
+
+#[cfg(test)]
+mod first_after_offset_tests {
+    use super::{DXGI_FORMAT_R32_TYPELESS, buffer_view_ok, first_after_offset};
+
+    #[test]
+    fn an_offset_cannot_wrap_a_buffer_view_into_a_valid_range() {
+        let first = u64::MAX - 1;
+        let offset = 8;
+        let element = 4;
+        let wrapped = first.wrapping_add(offset / element);
+
+        assert_eq!(wrapped, 0);
+        assert!(buffer_view_ok(
+            DXGI_FORMAT_R32_TYPELESS,
+            wrapped,
+            1,
+            0,
+            true,
+            4096,
+            false,
+        ));
+        assert_eq!(first_after_offset(first, offset, element), None);
+        assert_eq!(first_after_offset(u64::MAX - 1, 2, 1), None);
+    }
+
+    #[test]
+    fn an_offset_advances_only_by_aligned_elements() {
+        assert_eq!(first_after_offset(3, 16, 4), Some(7));
+        assert_eq!(first_after_offset(3, 3, 4), None);
+        assert_eq!(first_after_offset(3, 0, 0), None);
+    }
+}
+
 fn elements_inside(first: u64, count: u32, element: u64, width: u64) -> u32 {
     let room = (width / element.max(1)).saturating_sub(first);
     match u32::try_from(room) {
@@ -4706,7 +4954,25 @@ fn buffer_srv_on(
             start = at;
             on_grid = Some((grid, bytes));
         }
-        buffer.FirstElement += start / element;
+        let Some(first) = first_after_offset(buffer.FirstElement, start, element) else {
+            once!(
+                first = buffer.FirstElement,
+                offset = start,
+                element,
+                "buffer view: element offset overflows, left null"
+            );
+            left_null(
+                w::REFUSED,
+                false,
+                address,
+                len,
+                element,
+                buffer.FirstElement,
+            );
+            null_buffer(w::REFUSED);
+            return Err(BufferFailure::Refused);
+        };
+        buffer.FirstElement = first;
     }
     let width = on_grid.as_ref().map_or_else(|| shadow.host_shape().0, |g| g.1);
     let unit = if window.is_some() { 4 } else { element };
@@ -4834,7 +5100,18 @@ fn buffer_uav(
             null_buffer(w::OFF_ELEMENT);
             return Err(BufferFailure::Refused);
         }
-        buffer.FirstElement += offset / element;
+        let Some(first) = first_after_offset(buffer.FirstElement, offset, element) else {
+            once!(
+                first = buffer.FirstElement,
+                offset,
+                element,
+                "unordered buffer view: element offset overflows, left null"
+            );
+            left_null(w::REFUSED, true, address, len, element, buffer.FirstElement);
+            null_buffer(w::REFUSED);
+            return Err(BufferFailure::Refused);
+        };
+        buffer.FirstElement = first;
     }
     buffer.CounterOffsetInBytes = 0;
     let width = shadow.host_shape().0;
@@ -5762,8 +6039,8 @@ impl TextureSide {
                     alias: crate::resource::alias_of(this).map(|source| source as usize),
                 }
             }
-            View::Unordered(resource, ..) => match crate::resource::host_side(*resource as crate::object::This, true) {
-                Some(made) => TextureSide { copy: Some(made.copy.clone()), twin: made.twin(), ..TextureSide::default() },
+            View::Unordered(resource, ..) => match crate::resource::host_side_with_twin(*resource as crate::object::This) {
+                Some((copy, twin)) => TextureSide { copy: Some(copy), twin, ..TextureSide::default() },
                 None => TextureSide::default(),
             },
             _ => TextureSide::default(),

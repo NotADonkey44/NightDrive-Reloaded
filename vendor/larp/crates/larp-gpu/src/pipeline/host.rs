@@ -7,7 +7,9 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::{Arc, LazyLock, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Once, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -22,12 +24,262 @@ use crate::host::host;
 #[path = "host/tests.rs"]
 mod tests;
 
+/// How long one host pipeline may take before the watchdog names it. The
+/// first compile of a large shader takes seconds; a call that has not
+/// returned after this many is the one a run stops at.
+const COMPILE_TOO_LONG: Duration = Duration::from_secs(20);
+
+/// One pipeline the driver is compiling right now, since when, and whether
+/// the watchdog has named it already.
+struct InFlight {
+    /// Unique per compile, so the same shader set compiled twice is two
+    /// entries rather than one that has already been named.
+    id: u64,
+    /// What the log line names: the shader set, which is what a reader puts
+    /// in `LARP_LEAVE_OUT` to skip it.
+    what: String,
+    since: Instant,
+    /// `true` once this compile has been named, so the next scan names the
+    /// one behind it instead of this one again.
+    reported: bool,
+}
+
+/// The pipelines the driver is compiling right now.
+///
+/// A pipeline is made by a call into the driver's compiler that does not
+/// return until the driver is done with it. A call that never returns
+/// therefore leaves nothing in the log: the title sits at its menu, the
+/// pipeline counts stay where they are, and the only sign is memory that
+/// keeps growing. A watchdog thread names the pipeline instead, so a run
+/// that stops at one can be told which one it is (its shader hashes go in
+/// `LARP_LEAVE_OUT` to skip it and get past).
+///
+/// Reporting is per compile, not per shader set: the entry is removed when
+/// the compile returns ([`Compiling`]), so a set that stalls again later is
+/// a new entry and is named again. With two compiles stuck at once the
+/// watchdog names the oldest unreported one each scan, so the second one is
+/// named on the next scan rather than never.
+static COMPILING: Mutex<Vec<InFlight>> = Mutex::new(Vec::new());
+static COMPILING_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Marks the compile `what` names as being in flight until the returned
+/// guard is dropped, and starts (once) the watchdog that reports one that
+/// takes too long.
+///
+/// `what` is asked only when a compile actually starts, so a pipeline that
+/// `blobs::pipeline` passes over (an on-disk blob during warm-up) neither
+/// formats nor allocates a label.
+fn compiling(what: impl Fn() -> String) -> Compiling {
+    let id = COMPILING_ID.fetch_add(1, Ordering::Relaxed);
+    let what = what();
+    let since = Instant::now();
+    COMPILING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(InFlight {
+            id,
+            what,
+            since,
+            reported: false,
+        });
+    watch_compiling();
+    Compiling(id)
+}
+
+struct Compiling(u64);
+
+impl Drop for Compiling {
+    fn drop(&mut self) {
+        let mut held = COMPILING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = held.iter().position(|e| e.id == self.0) {
+            held.swap_remove(i);
+        }
+    }
+}
+
+fn watch_compiling() {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("larp-pipeline-watch".into())
+            .spawn(|| {
+                loop {
+                    std::thread::sleep(Duration::from_secs(5));
+                    // Named under the lock it is marked in: two scans cannot
+                    // both pick the same compile.
+                    let named = {
+                        let mut held = COMPILING.lock().unwrap_or_else(|e| e.into_inner());
+                        overdue(&mut held, COMPILE_TOO_LONG, Instant::now())
+                    };
+                    if let Some((waited, what)) = named {
+                        tracing::warn!(
+                            shaders = what,
+                            seconds = waited.as_secs(),
+                            "host pipeline: the driver has been compiling this one for too long (a run that \
+                             stops at one pipeline names it here; its shader hashes go in LARP_LEAVE_OUT)"
+                        );
+                    }
+                }
+            });
+        if spawned.is_err() {
+            tracing::warn!("host pipeline: the compile watchdog did not start");
+        }
+    });
+}
+
+/// The oldest compile that has been running past `threshold` and has not been
+/// named yet, marked as named.
+///
+/// Split out from [`watch_compiling`] so what counts as "too long" and which
+/// compile is picked can be tested without a driver: the caller decides the
+/// threshold and when to look, and the answer is picked from entries it
+/// passes in.
+///
+/// Unreported first, *then* oldest: picking the longest wait outright would
+/// pin the answer to one compile for as long as it hangs, and a second stuck
+/// compile behind it would never be named. Marking the entry it returns is
+/// what lets the next scan move on to that second one.
+fn overdue(held: &mut [InFlight], threshold: Duration, now: Instant) -> Option<(Duration, String)> {
+    let mut worst: Option<(usize, Duration)> = None;
+    for (i, compile) in held.iter().enumerate() {
+        if compile.reported {
+            continue;
+        }
+        let waited = now.duration_since(compile.since);
+        if waited < threshold {
+            continue;
+        }
+        if worst.is_none_or(|(_, w)| waited > w) {
+            worst = Some((i, waited));
+        }
+    }
+    let (i, waited) = worst?;
+    held[i].reported = true;
+    Some((waited, held[i].what.clone()))
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::{InFlight, overdue};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn dropping_a_guard_removes_only_its_own_compile() {
+        let first = super::compiling(|| "same".to_owned());
+        let second = super::compiling(|| "same".to_owned());
+        let tracked = |id| {
+            super::COMPILING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|e| e.id == id)
+        };
+        let id = first.0;
+        assert!(tracked(id));
+        drop(first);
+        assert!(!tracked(id));
+        assert!(tracked(second.0));
+    }
+
+    fn compiling(now: Instant, what: &str, since: Duration) -> InFlight {
+        InFlight {
+            id: 0,
+            what: what.to_owned(),
+            since: now - since,
+            reported: false,
+        }
+    }
+
+    #[test]
+    fn nothing_is_overdue_when_every_compile_is_young() {
+        let now = Instant::now() + Duration::from_secs(40);
+        let mut held = [compiling(now, "[compute abc]", Duration::from_secs(1))];
+        assert_eq!(overdue(&mut held, Duration::from_secs(20), now), None);
+    }
+
+    #[test]
+    fn a_compile_past_the_threshold_is_named() {
+        let now = Instant::now() + Duration::from_secs(40);
+        let mut held = [compiling(now, "[compute abc]", Duration::from_secs(25))];
+        assert_eq!(
+            overdue(&mut held, Duration::from_secs(20), now).map(|(_, what)| what),
+            Some("[compute abc]".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_longest_waiting_compile_is_the_one_named() {
+        let now = Instant::now() + Duration::from_secs(40);
+        let mut held = [
+            compiling(now, "young", Duration::from_secs(21)),
+            compiling(now, "oldest", Duration::from_secs(40)),
+            compiling(now, "middle", Duration::from_secs(30)),
+        ];
+        assert_eq!(
+            overdue(&mut held, Duration::from_secs(20), now).map(|(_, w)| w),
+            Some("oldest".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_empty_set_has_nothing_overdue() {
+        let now = Instant::now() + Duration::from_secs(40);
+        assert_eq!(overdue(&mut [], Duration::from_secs(20), now), None);
+    }
+
+    #[test]
+    fn a_second_stall_behind_the_first_is_named_on_the_next_scan() {
+        let now = Instant::now() + Duration::from_secs(40);
+        // A at 40 s and B at 30 s, both past the 20 s threshold. Naming the
+        // longest wait outright would return A on every scan and B never.
+        let mut held = [
+            compiling(now, "A", Duration::from_secs(40)),
+            compiling(now, "B", Duration::from_secs(30)),
+        ];
+        assert_eq!(
+            overdue(&mut held, Duration::from_secs(20), now).map(|(_, w)| w),
+            Some("A".to_owned())
+        );
+        assert_eq!(
+            overdue(&mut held, Duration::from_secs(20), now).map(|(_, w)| w),
+            Some("B".to_owned())
+        );
+        assert_eq!(
+            overdue(&mut held, Duration::from_secs(20), now),
+            None,
+            "each compile is named once"
+        );
+    }
+
+    #[test]
+    fn the_same_shader_set_stalling_twice_is_named_twice() {
+        let now = Instant::now() + Duration::from_secs(40);
+        // The first compile of the set stalls and is named...
+        let mut held = vec![compiling(now, "[compute abc]", Duration::from_secs(30))];
+        assert_eq!(
+            overdue(&mut held, Duration::from_secs(20), now).map(|(_, what)| what),
+            Some("[compute abc]".to_owned())
+        );
+        // ...it returns, so its guard removes the entry...
+        held.clear();
+        // ...and a later compile of the same set stalls, which is a compile of
+        // its own and is named again rather than suppressed for the run.
+        held.push(compiling(now, "[compute abc]", Duration::from_secs(25)));
+        assert_eq!(
+            overdue(&mut held, Duration::from_secs(20), now).map(|(_, what)| what),
+            Some("[compute abc]".to_owned())
+        );
+    }
+}
+
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
 pub(crate) struct GraphicsState {
     blend: D3D12_BLEND_DESC,
     sample_mask: u32,
     rasterizer: D3D12_RASTERIZER_DESC,
+    /// Unscaled `DepthBias` as passed by the title in subobject 10.
+    title_depth_bias: i32,
     depth: D3D12_DEPTH_STENCIL_DESC,
     depth_bounds: bool,
     /// Input elements, their names pointing into `names`.
@@ -37,6 +289,9 @@ pub(crate) struct GraphicsState {
     pub(crate) topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
+    /// Whether subobject 16 asked for console format 118 (`D16_UNORM_S8_UINT`),
+    /// which `pc_format` promotes to `D24_UNORM_S8_UINT` (45).
+    promoted_d16_s8: bool,
     samples: DXGI_SAMPLE_DESC,
 }
 
@@ -83,6 +338,7 @@ impl Default for GraphicsState {
                 DepthClipEnable: true.into(),
                 ..Default::default()
             },
+            title_depth_bias: 0,
             depth: D3D12_DEPTH_STENCIL_DESC {
                 DepthEnable: true.into(),
                 DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
@@ -100,6 +356,7 @@ impl Default for GraphicsState {
             topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED,
             targets: D3D12_RT_FORMAT_ARRAY::default(),
             depth_format: DXGI_FORMAT_UNKNOWN,
+            promoted_d16_s8: false,
             samples: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -216,6 +473,44 @@ fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, int
     host
 }
 
+/// The cable mesh program (`MSNC_VS_Cable`). The title asks for conservative rasterization in
+/// one of its pipelines, that with pixel program `d42a2d8a9d2c954a`, whose cross-fade between
+/// levels of detail discards pixels by a dither.
+const CABLE_MESH: &str = "38ad582f523fd7cf";
+
+/// Whether a mesh pipeline of mesh program `mesh` is made without the conservative
+/// rasterization the title asks for.
+///
+/// AMD's Windows driver hangs RDNA 3 cards in the cable pipeline's draws: device removal
+/// reports of several players end in them, and with this one flag off, and nothing else
+/// changed, the hangs there stopped. Distant power lines get slightly thinner. Unset, that is
+/// done for the cables on such a card (`rdna3`) alone; `LARP_MESH_CONSERVATIVE` (`asked`) keeps
+/// what the title asks for everywhere (`1`) or leaves it out of every mesh pipeline on any
+/// card (`0`).
+///
+/// DominickDuh found the flag (VIctory Bogdy #303); the switch follows hombagay's there (#334)
+/// and the default for RDNA 3 alone CJWLai-poem's (Theseus Studio #1). All GPL-3.0.
+fn conservative_left_out(asked: Option<bool>, rdna3: bool, mesh: &str) -> bool {
+    asked.map_or_else(|| rdna3 && mesh.eq_ignore_ascii_case(CABLE_MESH), |keep| !keep)
+}
+
+/// The rasterizer state of a mesh pipeline and the state text its blob is named by: with
+/// `leave_out`, conservative rasterization off where `raster` has it on, and the text saying
+/// so, so that the two pipelines never share a blob. Everything else, and a pipeline that does
+/// not ask for it, keeps both as they are.
+fn mesh_raster(
+    mut raster: D3D12_RASTERIZER_DESC,
+    mut state: String,
+    leave_out: bool,
+) -> (D3D12_RASTERIZER_DESC, String, bool) {
+    let changed = leave_out && raster.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+    if changed {
+        raster.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+        state.push_str(" conservative off");
+    }
+    (raster, state, changed)
+}
+
 impl GraphicsState {
     /// Whether a draw can set the quad sample mask with this pipeline (the
     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
@@ -224,6 +519,20 @@ impl GraphicsState {
     /// never get one asked for.
     pub(crate) fn takes_quad_mask(&self) -> bool {
         self.depth.DepthEnable.as_bool() && self.depth_format.0 == 20 && self.topology.0 == 3 && self.samples.Count == 1
+    }
+
+    /// Console format 118 (`D16_UNORM_S8_UINT`) has no PC equivalent and is
+    /// promoted to `D24_UNORM_S8_UINT` (45). In D3D12, `DepthBias` for UNORM
+    /// depth formats is scaled by one step. The nearest integer scale
+    /// to (2^24 - 1) / (2^16 - 1) is 256. Rescale the
+    /// title's bias by 256 (saturating) regardless of subobject stream order.
+    fn apply_d16_s8_depth_bias(&mut self) {
+        const D16_TO_D24_BIAS_SCALE: i32 = 256;
+        self.rasterizer.DepthBias = if self.promoted_d16_s8 {
+            self.title_depth_bias.saturating_mul(D16_TO_D24_BIAS_SCALE)
+        } else {
+            self.title_depth_bias
+        };
     }
 
     /// Takes in one subobject of a stream: its type, then its data at +4
@@ -238,7 +547,11 @@ impl GraphicsState {
             match kind {
                 8 => self.blend = data.cast::<D3D12_BLEND_DESC>().read_unaligned(),
                 9 => self.sample_mask = data.cast::<u32>().read_unaligned(),
-                10 => self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned(),
+                10 => {
+                    self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
+                    self.title_depth_bias = self.rasterizer.DepthBias;
+                    self.apply_d16_s8_depth_bias();
+                }
                 11 => {
                     self.depth = data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
                     self.depth_bounds = false;
@@ -299,8 +612,11 @@ impl GraphicsState {
                     }
                 }
                 16 => {
+                    const XBOX_D16_UNORM_S8_UINT: u32 = 118;
                     let f = data.cast::<u32>().read_unaligned();
+                    self.promoted_d16_s8 = f == XBOX_D16_UNORM_S8_UINT;
                     self.depth_format = DXGI_FORMAT(crate::resource::depth_format(crate::resource::pc_format(f)) as i32);
+                    self.apply_d16_s8_depth_bias();
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => return false,
@@ -474,12 +790,18 @@ pub(crate) struct Stage {
     /// its replacement was refused by host PSO creation.
     pub(super) fallback: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
-    pub(crate) plan: Plan,
+    pub(crate) plan: Arc<Plan>,
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
 pub(crate) struct Plan {
+    /// A surviving stride-table root, including explicit replacement bindings.
+    pub(crate) needs_strides: bool,
+    /// Buffer preparation is independent of the stride load surviving DCE.
+    pub(crate) uses_heap_buffers: bool,
+    /// A single CPU-evaluable buffer. Mixed or unknown indices use the sweep.
+    pub(crate) heap_buffer: Option<larp_shader::resource::HeapUse>,
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
     /// It reads list words from its user data (`USER_TABLE_WORD`), which a
@@ -533,7 +855,7 @@ pub(crate) struct TablePlan {
 }
 
 impl Plan {
-    fn of(t: &Translated) -> Plan {
+    pub(super) fn of(t: &Translated) -> Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
@@ -584,7 +906,7 @@ impl Plan {
                     used,
                     named,
                     named_bits,
-                    indexed: host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect(),
+                    indexed: host.root_indexed_views.iter().filter(|v| v.heap_use().is_none() && v.table_slot == slot).copied().collect(),
                     halves,
                     half_dwords,
                     slot_bits: {
@@ -610,7 +932,16 @@ impl Plan {
             })
             .collect();
         let words = host.user_data.iter().any(|u| u.root == RootType::Other(larp_shader::emit::USER_TABLE_WORD));
+        use larp_shader::resource::HeapUse;
+        let needs_strides = host.root_srvs.contains(&larp_shader::emit::SLOT_STRIDES);
+        let mut buffers = host.root_indexed_views.iter().filter_map(|v| v.heap_use())
+            .filter(|u| *u != HeapUse::DynamicTexture);
+        let first = buffers.next();
+        let heap_buffer = first.filter(|u| !t.replaced && matches!(u, HeapUse::RootIndexedHeap { .. }) && buffers.next().is_none());
         Plan {
+            needs_strides,
+            uses_heap_buffers: needs_strides || first.is_some(),
+            heap_buffer,
             // Lists also for a program that reads some of their words only
             // from its user data (`USER_TABLE_WORD`): building them is what
             // makes the views they name readable and what the words come from.
@@ -663,6 +994,8 @@ fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
+    /// Root parameter and dword for the translated compute stage's first group index.
+    pub(crate) group_base: Option<(u32, u32)>,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
@@ -672,6 +1005,8 @@ pub(crate) struct HostPipeline {
     pub(crate) root_unk: Option<windows::core::IUnknown>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
+    /// Immutable record-time classification of the first final bound stage.
+    pub(crate) first_stage_facts: Option<crate::indirect::FirstStageFacts>,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Arc<[Input]>,
@@ -697,6 +1032,17 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+}
+
+/// Group-base binding of a compute stage whose user data are the root constants at
+/// `user_data` (`(parameter, dwords)`) and whose translation is `host`: the
+/// parameter, and the dword the translation reads the group base from (its
+/// place: the console layout's, or the dense one's).
+pub(crate) fn group_base_in(user_data: Option<(u32, u32)>, host: &larp_shader::emit::HostShader) -> Option<(u32, u32)> {
+    let (param, _) = user_data?;
+    let base = larp_shader::RootType::Other(larp_shader::emit::USER_GROUP_BASE);
+    let word = host.user_data.iter().find(|u| u.root == base)?;
+    Some((param, word.index))
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -975,7 +1321,7 @@ impl HostPipeline {
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: !fallback && crate::shader_replace::heap_structures(&shader.hash),
                 quad,
-                plan: Plan::of(translated),
+                plan: translated.binding_plan(),
                 fallback,
             };
             let dwords = t.user_data_dwords();
@@ -1029,8 +1375,15 @@ impl HostPipeline {
                             NumDescriptors: 1,
                             BaseShaderRegister: u32::from(slot),
                             RegisterSpace: ROOT_CBV_SPACE,
+                            // State::place binds a whole list-owned scratch chunk.
+                            // Uploads finish before execution (or in the prelude)
+                            // and the chunk stays read-only until list retirement.
                             Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
-                                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                                | if !uav && slot == larp_shader::emit::SLOT_TABLES {
+                                    D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                                } else {
+                                    D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                                },
                             OffsetInDescriptorsFromTableStart: 0,
                         });
                         params.push(D3D12_ROOT_PARAMETER1 {
@@ -1138,10 +1491,12 @@ impl HostPipeline {
                 device,
                 &name,
                 "compute",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |cached| unsafe {
-                    device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                |cached| {
+                    let _compiling = compiling(|| format!("{shaders:?}"));
+                    // SAFETY: the description and cached blob outlive the driver call.
+                    unsafe {
+                        device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                    }
                 },
             );
             let pso = match made {
@@ -1157,13 +1512,16 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
+            let group_base = bound.first().and_then(|stage| group_base_in(stage.user_data, &stage.translated().host));
             return Ok(HostPipeline {
                 compute: true,
+                group_base,
                 mesh: false,
                 pso,
                 root,
                 pso_unk,
                 root_unk,
+                first_stage_facts: bound.first().map(crate::indirect::FirstStageFacts::new),
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -1201,6 +1559,18 @@ impl HostPipeline {
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
         if is_mesh {
+            static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+            let asked = *ASKED.get_or_init(|| larp_core::switch::asked("LARP_MESH_CONSERVATIVE"));
+            let leave_out = stages.first().is_some_and(|&(ms, _, _)| {
+                conservative_left_out(asked, crate::host::is_windows_rdna3(), &ms.hash)
+            });
+            let (raster, state, changed) = mesh_raster(g.rasterizer, state, leave_out);
+            if changed {
+                tracing::info!(
+                    ?shaders,
+                    "host mesh pipeline: made without conservative rasterization (LARP_MESH_CONSERVATIVE=1 keeps it)"
+                );
+            }
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
                 "mesh triangles",
@@ -1212,7 +1582,7 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(device, &root, code(0), code(1), g, raster, sample_mask, depth_bounds, &name, || format!("{shaders:?}")) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return Err(BuildOutcome::PassedOver),
@@ -1228,11 +1598,13 @@ impl HostPipeline {
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Ok(HostPipeline {
                 compute: false,
+                group_base: None,
                 mesh: true,
                 pso,
                 root,
                 pso_unk,
                 root_unk,
+                first_stage_facts: bound.first().map(crate::indirect::FirstStageFacts::new),
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -1322,16 +1694,25 @@ impl HostPipeline {
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
-                return graphics_depth_bounds_pipeline(device, &root, desc, g.depth1(), name);
+                return graphics_depth_bounds_pipeline(
+                    device,
+                    &root,
+                    desc,
+                    g.depth1(),
+                    name,
+                    || format!("{shaders:?}"),
+                );
             }
             super::blobs::pipeline(
                 device,
                 name,
                 "graphics",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |cached| unsafe {
-                    device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                |cached| {
+                    let _compiling = compiling(|| format!("{shaders:?}"));
+                    // SAFETY: the description and cached blob outlive the driver call.
+                    unsafe {
+                        device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                    }
                 },
             )
         };
@@ -1387,11 +1768,13 @@ impl HostPipeline {
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Ok(HostPipeline {
             compute: false,
+            group_base: None,
             mesh: false,
             pso,
             root,
             pso_unk,
             root_unk,
+            first_stage_facts: bound.first().map(crate::indirect::FirstStageFacts::new),
             stages: bound,
             name: format!("{shaders:?}"),
             slots: g.slots(),
@@ -1466,6 +1849,7 @@ fn stream_pipeline<S>(
     stream: &mut S,
     name: &str,
     kind: &str,
+    what: impl Fn() -> String,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     /// The stream with a cached pipeline after its subobjects
@@ -1491,7 +1875,9 @@ fn stream_pipeline<S>(
         device,
         name,
         kind,
-        |cached| match cached {
+        |cached| {
+            let _compiling = compiling(&what);
+            match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
             None => unsafe { device2.CreatePipelineState(&desc) },
             Some(_) => {
@@ -1507,6 +1893,7 @@ fn stream_pipeline<S>(
                 };
                 // SAFETY: as above; the cached blob outlives the call.
                 unsafe { device2.CreatePipelineState(&desc) }
+            }
             }
         },
     )
@@ -1539,6 +1926,7 @@ fn graphics_depth_bounds_pipeline(
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     depth: D3D12_DEPTH_STENCIL_DESC1,
     name: &str,
+    what: impl Fn() -> String,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
@@ -1583,13 +1971,13 @@ fn graphics_depth_bounds_pipeline(
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline(device, &mut stream, name, "graphics", &what)
     } else {
         let mut stream = StreamGs {
             base,
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline(device, &mut stream, name, "graphics", &what)
     }
 }
 
@@ -1599,16 +1987,19 @@ fn graphics_depth_bounds_pipeline(
 /// The stream names a triangle topology, which D3D12 does not need for a
 /// mesh shader but the debug layer wants to agree with the shader (1323).
 /// The translation makes triangle mesh shaders only (`mesh_prologue`
-/// refuses others).
+/// refuses others). `raster` stands for the state's own ([`mesh_raster`]).
+#[allow(clippy::too_many_arguments)]
 fn mesh_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     ms: D3D12_SHADER_BYTECODE,
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
+    raster: D3D12_RASTERIZER_DESC,
     sample_mask: u32,
     depth_bounds: bool,
     name: &str,
+    what: impl Fn() -> String,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
@@ -1632,7 +2023,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster),
             depth,
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1642,7 +2033,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        stream_pipeline(device, &mut stream, name, "mesh", &what)
     };
     if depth_bounds {
         let mut stream = Stream {
@@ -1651,7 +2042,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1661,7 +2052,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        stream_pipeline(device, &mut stream, name, "mesh", &what)
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
@@ -2274,7 +2665,37 @@ mod replacement_fallback_tests {
             diag: None,
             threads: None,
             replaced,
+            binding_plan: Default::default(),
         }
+    }
+
+    #[test]
+    fn dynamic_heap_bvh_requires_a_sweep_alongside_an_exact_buffer() {
+        use larp_shader::{RootParam, RootType, ir, resource, structure};
+
+        let param = |root, slot, user_data, sgprs| RootParam {
+            root, slot, user_data, sgprs, table_offset_dwords: 0, base_register: 0,
+        };
+        let layout = [param(RootType::Constants, 0, 0, 4), param(RootType::ResourceHeap, 1, 6, 1)];
+        let plan = |image| {
+            let words = [
+                0xbe87_0380u32, 0x8f08_8501, // s7 = 0, s8 = s1 << 5
+                0xf40c_0403, 8 << 25, 0xe0c8_4000, 0x8004_0000, // atomic through s[16:19]
+                0x8708_ff02, 0x3e0, // s8 = s2 & 0x3e0, outside the CPU's low-mask form
+                0xf40c_0403, 8 << 25, image, 0x0004_0000, 0xbf81_0000,
+            ];
+            let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let p = ir::build(&code, false, 16).expect("valid heap program");
+            let lanes = structure::structure(&p).expect("single block");
+            let resources = resource::track(&p, &layout, HwStage::Cs, Some(&lanes)).expect("heap views");
+            let mut t = translated(HwStage::Cs, vec![], 0, false);
+            t.host.root_indexed_views = resources.root_indexed_views;
+            Plan::of(&t)
+        };
+        assert!(plan(0xf000_0108).heap_buffer.is_some()); // image_load
+        let bvh = plan(0xf000_0001 | (0x67 << 18)); // image_bvh64_intersect_ray
+        assert!(bvh.uses_heap_buffers);
+        assert_eq!(bvh.heap_buffer, None);
     }
 
     #[test]
@@ -2724,5 +3145,136 @@ mod host_blend_tests {
         let host = host_blend_for(&both, &t, false);
         assert_eq!(target(&host.RenderTarget[0]), target(&both.RenderTarget[0]));
         assert!(!host.RenderTarget[1].BlendEnable.as_bool());
+    }
+
+    #[test]
+    fn the_cables_lose_conservative_raster_on_rdna3_alone() {
+        use super::conservative_left_out;
+        const CABLE: &str = "38ad582f523fd7cf";
+        const OTHER: &str = "8f690b0f5dbbce02";
+        assert!(conservative_left_out(None, true, CABLE));
+        assert!(!conservative_left_out(None, false, CABLE));
+        assert!(!conservative_left_out(None, true, OTHER));
+        for rdna3 in [false, true] {
+            for mesh in [CABLE, OTHER] {
+                assert!(!conservative_left_out(Some(true), rdna3, mesh));
+                assert!(conservative_left_out(Some(false), rdna3, mesh));
+            }
+        }
+    }
+
+    #[test]
+    fn a_mesh_pipeline_without_conservative_raster_has_a_blob_of_its_own() {
+        use super::mesh_raster;
+        let mut g = super::GraphicsState::default();
+        g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+        g.rasterizer.DepthBias = 7;
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        let asked = g.describe();
+        let name = |state: &str| {
+            super::super::blobs::name(
+                "mesh triangles",
+                b"root",
+                &super::super::samplers::Places::none(),
+                &[b"ms", b"ps"],
+                state,
+            )
+        };
+
+        let (kept, state, changed) = mesh_raster(g.rasterizer, asked.clone(), false);
+        assert_eq!(kept.ConservativeRaster, D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON);
+        assert_eq!((state, changed), (asked.clone(), false));
+
+        let (off, state, changed) = mesh_raster(g.rasterizer, asked.clone(), true);
+        assert!(changed);
+        assert_eq!(off.ConservativeRaster, D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF);
+        assert_ne!(name(&state), name(&asked));
+        // Nothing else of the rasterizer state moves.
+        let back = D3D12_RASTERIZER_DESC {
+            ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON,
+            ..off
+        };
+        assert_eq!(back, g.rasterizer);
+
+        // A pipeline that never asked for it keeps its state and its blob.
+        g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+        let plain = g.describe();
+        let (same, state, changed) = mesh_raster(g.rasterizer, plain.clone(), true);
+        assert_eq!((same, state, changed), (g.rasterizer, plain, false));
+    }
+
+    #[test]
+    fn d16_s8_depth_bias_scales_by_256_in_either_subobject_order() {
+        #[repr(C)]
+        struct RasterSub {
+            kind: u32,
+            desc: D3D12_RASTERIZER_DESC,
+        }
+        #[repr(C)]
+        struct DsvSub {
+            kind: u32,
+            format: u32,
+        }
+        let read_raster = |g: &mut super::GraphicsState, bias: i32| {
+            let sub = RasterSub {
+                kind: 10,
+                desc: D3D12_RASTERIZER_DESC {
+                    DepthBias: bias,
+                    DepthBiasClamp: 0.25,
+                    SlopeScaledDepthBias: -1.5,
+                    ..Default::default()
+                },
+            };
+            // SAFETY: valid subobject 10 layout.
+            assert!(unsafe { g.read(10, (&sub as *const RasterSub).cast()) });
+        };
+        let read_dsv = |g: &mut super::GraphicsState, format: u32| {
+            let sub = DsvSub { kind: 16, format };
+            // SAFETY: valid subobject 16 layout.
+            assert!(unsafe { g.read(16, (&sub as *const DsvSub).cast()) });
+        };
+
+        // Order A: rasterizer (10) before DSV format (16) with console D16_S8 (118).
+        let mut g = super::GraphicsState::default();
+        read_raster(&mut g, -12);
+        assert_eq!(g.rasterizer.DepthBias, -12);
+        read_dsv(&mut g, 118);
+        assert_eq!(g.depth_format, DXGI_FORMAT_D24_UNORM_S8_UINT);
+        assert_eq!(g.rasterizer.DepthBias, -12 * 256);
+        assert_eq!(g.rasterizer.DepthBiasClamp, 0.25);
+        assert_eq!(g.rasterizer.SlopeScaledDepthBias, -1.5);
+        let scaled_key = g.describe();
+        read_dsv(&mut g, 118);
+        assert_eq!(scaled_key, g.describe());
+
+        // Switching away from 118 restores the unscaled title bias.
+        read_dsv(&mut g, 45);
+        assert_eq!(g.rasterizer.DepthBias, -12);
+
+        assert_ne!(scaled_key, g.describe());
+        read_raster(&mut g, -12 * 256);
+        assert_eq!(scaled_key, g.describe());
+
+        // Order B: DSV format (16) before rasterizer (10).
+        let mut g2 = super::GraphicsState::default();
+        read_dsv(&mut g2, 118);
+        read_raster(&mut g2, 7);
+        assert_eq!(g2.rasterizer.DepthBias, 7 * 256);
+
+        // Zero and saturation bounds.
+        read_raster(&mut g2, 0);
+        assert_eq!(g2.rasterizer.DepthBias, 0);
+        read_raster(&mut g2, i32::MAX / 256 + 10);
+        assert_eq!(g2.rasterizer.DepthBias, i32::MAX);
+        read_raster(&mut g2, i32::MIN / 256 - 10);
+        assert_eq!(g2.rasterizer.DepthBias, i32::MIN);
+
+        // Native PC depth formats (D32_FLOAT=40, D16_UNORM=55, D24_S8=45) are untouched.
+        for fmt in [40u32, 45, 55] {
+            let mut g3 = super::GraphicsState::default();
+            read_dsv(&mut g3, fmt);
+            read_raster(&mut g3, 15);
+            assert_eq!(g3.rasterizer.DepthBias, 15, "format {fmt} must not scale");
+        }
     }
 }

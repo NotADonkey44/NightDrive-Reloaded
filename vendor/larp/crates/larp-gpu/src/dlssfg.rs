@@ -550,7 +550,7 @@ fn count_note(
 /// `VS_FIXEDFILEINFO`, found by its signature with the structure version
 /// 1.0 behind it (`verrsrc.h`); the signature alone is also in the code of
 /// a file that reads version resources itself.
-fn file_version(file: &[u8]) -> Option<[u16; 4]> {
+pub(crate) fn file_version(file: &[u8]) -> Option<[u16; 4]> {
     // The signature, then the structure's version where the whole is sought.
     let start = [0xFEEF_04BD_u32.to_le_bytes(), 0x0001_0000_u32.to_le_bytes()].concat();
     let at = file.windows(start.len()).position(|w| w == start)?;
@@ -1441,6 +1441,10 @@ static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
 static RESETS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static FSR_INTERFACE_SKIPPED: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static MVFG_INTERFACE_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static LATE: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static COPIED: AtomicU64 = AtomicU64::new(0);
@@ -2555,6 +2559,8 @@ struct Presenting {
     refused: Option<Made>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
+    /// MVFG's descriptor tables still named by lists of ours not yet run.
+    mvfg_tables: crate::mvfg::Ledger,
     /// The pictures still to show of the title's last frame, with their times.
     waiting: VecDeque<(Instant, Shown)>,
     /// The title's last present, and the time between its presents.
@@ -3424,6 +3430,7 @@ impl Presenting {
             feature: None,
             refused: None,
             retiring: Vec::new(),
+            mvfg_tables: Default::default(),
             waiting: VecDeque::new(),
             last: None,
             #[cfg(feature = "diagnostics")]
@@ -4631,6 +4638,139 @@ fn switch(
     Some(presenting)
 }
 
+/// The picture without the interface (`crate::hudless`) that a generator
+/// which moves all it is given gets in place of the title's `kept`, so the
+/// interface can be put back over its frames, unmoved
+/// ([`crate::mvfg::interface`]). [`takes_hudless`] decides.
+fn bare_picture<'a>(
+    hudless: Option<&'a ID3D12Resource>,
+    kept: &ID3D12Resource,
+    ready: impl FnOnce() -> bool,
+) -> Option<&'a ID3D12Resource> {
+    // SAFETY: live resources.
+    hudless.filter(|h| unsafe { takes_hudless(&h.GetDesc(), &kept.GetDesc(), ready) })
+}
+
+/// Whether the picture without the interface (`hudless`) goes to the
+/// generator in place of the title's (`kept`). The two must have the same
+/// size and format, because the pass that puts the interface back reads
+/// them at the same pixels. `ready` says whether that pass can run. It is
+/// asked last, because its first call compiles the pass's shader.
+fn takes_hudless(
+    hudless: &D3D12_RESOURCE_DESC,
+    kept: &D3D12_RESOURCE_DESC,
+    ready: impl FnOnce() -> bool,
+) -> bool {
+    (hudless.Width, hudless.Height, hudless.Format) == (kept.Width, kept.Height, kept.Format)
+        && ready()
+}
+
+/// Whether MVFG is given the picture without the interface and the interface
+/// is put back over its frames (`LARP_MVFG_INTERFACE`). Off by default: the
+/// pass adds one full-resolution dispatch per generated frame, and until its
+/// cost is measured against current `main`, MVFG is given the title's picture
+/// as before. Read once.
+fn mvfg_interface_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_MVFG_INTERFACE"))
+}
+
+/// DittoSR may use the HUD-less image only when the matching interface can be restored.
+#[inline]
+fn fsr_hudless_input<'a, T>(
+    ditto: bool,
+    hudless: Option<&'a T>,
+    bare: Option<&'a T>,
+) -> Option<&'a T> {
+    if ditto { bare } else { hudless }
+}
+
+/// What keeps the frames of a generation given the picture without the
+/// interface (`bare`) off the screen: the generation's own failure, or else
+/// the failure of the pass that puts the interface back over them
+/// (`restore`). Without that pass they would show the picture with no
+/// interface and no subtitles, so its failure takes the same way as the
+/// generation's, and the title's picture is shown as it is.
+fn bare_failure<B>(
+    generated: Result<(), String>,
+    bare: Option<B>,
+    restore: impl FnOnce(B) -> Result<(), String>,
+) -> Option<String> {
+    generated
+        .and_then(|()| bare.map_or(Ok(()), restore).map_err(|why| format!("the interface not put back ({why})")))
+        .err()
+}
+
+#[cfg(test)]
+#[test]
+fn generated_frames_the_interface_was_not_put_back_over_are_a_failure() {
+    use std::cell::Cell;
+
+    let restored = Cell::new(false);
+    let restore = |ok: bool| {
+        restored.set(true);
+        if ok { Ok(()) } else { Err("no host device".to_owned()) }
+    };
+    assert_eq!(bare_failure(Ok(()), Some(true), restore), None);
+    assert!(restored.take());
+
+    assert_eq!(
+        bare_failure(Ok(()), Some(false), restore),
+        Some("the interface not put back (no host device)".to_owned())
+    );
+    assert!(restored.take());
+
+    assert_eq!(bare_failure(Ok(()), None, restore), None);
+    assert!(!restored.take(), "with the title's own picture there is no interface to put back");
+
+    assert_eq!(
+        bare_failure(Err("generation refused".to_owned()), Some(true), restore),
+        Some("generation refused".to_owned())
+    );
+    assert!(!restored.get(), "frames a generation did not make are not given the interface");
+}
+
+#[cfg(test)]
+#[test]
+fn takes_hudless_only_when_it_matches_the_picture_and_the_interface_pass_can_run() {
+    use std::cell::Cell;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM;
+
+    let kept = D3D12_RESOURCE_DESC {
+        Width: 3840,
+        Height: 2160,
+        Format: DXGI_FORMAT_R10G10B10A2_UNORM,
+        ..Default::default()
+    };
+    assert!(takes_hudless(&kept, &kept, || true));
+    assert!(!takes_hudless(&kept, &kept, || false));
+
+    let asked = Cell::new(false);
+    let ask = || {
+        asked.set(true);
+        true
+    };
+    for other in [
+        D3D12_RESOURCE_DESC { Width: 1920, ..kept },
+        D3D12_RESOURCE_DESC { Height: 1080, ..kept },
+        D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16G16B16A16_FLOAT, ..kept },
+    ] {
+        assert!(!takes_hudless(&other, &kept, ask));
+    }
+    assert!(!asked.get(), "a picture that does not match must not compile the interface pass");
+}
+
+#[cfg(test)]
+#[test]
+fn ditto_fsr_only_receives_hudless_when_the_interface_pass_can_restore_it() {
+    let hudless = 1u8;
+    let bare = 2u8;
+
+    assert_eq!(fsr_hudless_input(true, Some(&hudless), None), None);
+    assert_eq!(fsr_hudless_input(true, Some(&hudless), Some(&bare)), Some(&bare));
+    assert_eq!(fsr_hudless_input(false, Some(&hudless), None), Some(&hudless));
+}
+
 /// The title presents `shown` (a title texture's host copy of `size`)
 /// with the planes `over` it, in a window of `window`; `format` is the
 /// swap chain's, which fits `shown`. True: its picture is shown by us,
@@ -4694,8 +4834,7 @@ pub(crate) fn present(
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         disable_midframe();
         counter.fetch_add(1, Relaxed);
-        p.anew = true;
-        p.earlier = None;
+        crate::mvfg::skipped(&mut p.anew, &mut p.earlier);
         false
     };
     if plain {
@@ -4782,7 +4921,7 @@ pub(crate) fn present(
         );
         return aside(p, failed);
     };
-    let anew = p.anew || inputs.reset || p.earlier.is_none();
+    let anew = crate::mvfg::starts_anew(p.anew, inputs.reset, p.earlier.is_some());
     let mut dlss_history = p.dlss_history;
     let decision = frame_reset(generator, &mut dlss_history, now, anew);
     let reset = decision.0;
@@ -4868,6 +5007,12 @@ pub(crate) fn present(
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() && !use_proxy { hudless } else { None };
     let mut replaced_history = None;
+    // MVFG's descriptor tables free beside those lists of ours not yet run
+    // still name ([`crate::mvfg::Ledger`]), and those this list takes.
+    // SAFETY: our fence.
+    let tables_in_use = p.mvfg_tables.in_use(unsafe { p.fence.GetCompletedValue() });
+    let mut tables_taken = 0u32;
+    let mut tables_full = false;
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if !use_proxy && feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -4955,12 +5100,18 @@ pub(crate) fn present(
                         // interface its configuration names, and moves all it is
                         // given: it is given that picture, and the interface is
                         // put back over its frame, unmoved ([`crate::mvfg::interface`]).
-                        let bare = hudless.as_ref().filter(|h| {
-                            context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
-                                let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
-                                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
-                            }
-                        });
+                        let ditto = context.library() == crate::ffx::Library::Ditto;
+                        let ready = || ditto && crate::mvfg::interface_ready();
+                        // The pass that puts the interface back takes a table:
+                        // without a free one, the title's picture is given.
+                        let candidate = bare_picture(hudless.as_ref(), &pictures.kept, ready);
+                        let bare =
+                            candidate.filter(|_| crate::mvfg::Ledger::fits(tables_in_use, 1));
+                        #[cfg(feature = "diagnostics")]
+                        if candidate.is_some() && bare.is_none() {
+                            FSR_INTERFACE_SKIPPED.fetch_add(1, Relaxed);
+                        }
+                        tables_taken = u32::from(bare.is_some());
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
@@ -4981,37 +5132,54 @@ pub(crate) fn present(
                             up,
                             right,
                             forward,
-                            hudless: hudless.as_ref(),
+                            hudless: fsr_hudless_input(ditto, hudless.as_ref(), bare),
                         };
-                        failure = context.generate(list, &frame).err();
-                        if let (None, Some(bare)) = (&failure, bare) {
-                            let generated = &pictures.generated[..1];
-                            if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
-                                static SAID: AtomicBool = AtomicBool::new(false);
-                                if !SAID.swap(true, Relaxed) {
-                                    tracing::warn!("DittoSR frame generation: the interface not put back ({why})");
-                                }
-                            }
-                        }
+                        failure = bare_failure(context.generate(list, &frame), bare, |bare| {
+                            crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated[..1], size, format)
+                        });
                     }
                     Of::Mvfg(context) => {
-                        let frame = crate::mvfg::Frame {
-                            depth: &inputs.copies.depth,
-                            vectors: &inputs.copies.vectors,
-                            picture: &pictures.kept,
-                            outputs: &pictures.generated,
-                            size,
-                            format,
-                            render: feature.made_for.render,
-                            depth_size: inputs.render,
-                            vectors_scale: inputs.vectors_scale,
-                            planes: inputs.planes,
-                            depth_inverted: inputs.depth_inverted,
-                            reset,
-                        };
-                        match context.generate(list, &frame) {
-                            Ok(old) => replaced_history = old,
-                            Err(why) => failure = Some(why),
+                        // MVFG moves all it is given, the interface too. As with
+                        // DittoSR, it is given the picture without the interface,
+                        // and the interface is put back over each generated frame,
+                        // unmoved ([`crate::mvfg::interface`]).
+                        // Both passes take tables from MVFG's ring: given the
+                        // title's picture when only the generation's fit, and
+                        // no generation this frame when none do.
+                        let ready = || mvfg_interface_on() && crate::mvfg::interface_ready();
+                        let outputs = pictures.generated.len();
+                        let candidate = bare_picture(hudless.as_ref(), &pictures.kept, ready);
+                        let pick = crate::mvfg::pick(tables_in_use, outputs, candidate.is_some());
+                        let bare = candidate.filter(|_| pick.bare());
+                        if pick == crate::mvfg::Pick::Full {
+                            tables_full = true;
+                        } else {
+                            tables_taken = pick.tables();
+                            #[cfg(feature = "diagnostics")]
+                            if candidate.is_some() && bare.is_none() {
+                                MVFG_INTERFACE_SKIPPED.fetch_add(1, Relaxed);
+                            }
+                            let frame = crate::mvfg::Frame {
+                                depth: &inputs.copies.depth,
+                                vectors: &inputs.copies.vectors,
+                                picture: bare.unwrap_or(&pictures.kept),
+                                outputs: &pictures.generated,
+                                size,
+                                format,
+                                render: feature.made_for.render,
+                                depth_size: inputs.render,
+                                vectors_scale: inputs.vectors_scale,
+                                planes: inputs.planes,
+                                depth_inverted: inputs.depth_inverted,
+                                reset,
+                                bare: bare.is_some(),
+                            };
+                            let generated = context.generate(list, &frame).map(|old| {
+                                replaced_history = old;
+                            });
+                            failure = bare_failure(generated, bare, |bare| {
+                                crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated, size, format)
+                            });
                         }
                     }
                 }
@@ -5033,6 +5201,10 @@ pub(crate) fn present(
         }
         Some(crate::reflex::FrameWork::Start(reflex))
     });
+    if ran {
+        let sent = p.sent;
+        p.mvfg_tables.hold(sent, tables_taken);
+    }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     // Earlier lists can still name these even though the same MVFG context now owns new copies.
@@ -5069,6 +5241,23 @@ pub(crate) fn present(
             || None,
         );
         return aside(p, failed);
+    }
+    if tables_full && failure.is_none() {
+        // Not a failure: the lists before this one have not run yet, and
+        // their descriptor tables are not rewritten. The title's picture
+        // is shown, and the next generation starts anew.
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                "MVFG frame generation: earlier lists of ours have not run; a frame is shown without generated ones (said once)"
+            );
+        }
+        // Like every other path that shows no generated frame: midframe
+        // counting does not run on across the skipped frame.
+        disable_midframe();
+        crate::mvfg::skipped(&mut p.anew, &mut p.earlier);
+        p.show(host, Shown::Kept, Some(reflex), PresentFrom::Title);
+        return true;
     }
     if (!use_proxy && feature.is_none()) || failure.is_some() {
         disable_midframe();
@@ -6152,7 +6341,8 @@ pub(crate) fn report(frames: f64) {
         "  frame generation {}: per second {:.1} frames generated by DLSS and {:.1} by FSR, {:.1} presented by \
          it, {:.1} of the title's frames; per frame of the title {:.2} input copies, {:.2} presented as they are \
          for no submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} failed with DLSS and \
-         {:.2} with FSR (generation, feature or list), {:.2} resets, {:.2} of its own pictures shown late (the \
+         {:.2} with FSR (generation, feature or list), {:.2} resets, {:.2} FSR interface skips, {:.2} MVFG \
+         interface skips, {:.2} mixed-picture history resets, {:.2} of its own pictures shown late (the \
          next frame was there), {:.2} generated pictures let go; {} inputs of lists never submitted, {} left \
          without a free set of input copies, {} with too many lists waiting for frame generation; since the \
          start {} DLSS features and {} FSR contexts made, {} input copy pairs",
@@ -6171,6 +6361,9 @@ pub(crate) fn report(frames: f64) {
         take(&FAILED[dlss]) / frames,
         take(&FAILED[fsr]) / frames,
         take(&RESETS) / frames,
+        take(&FSR_INTERFACE_SKIPPED) / frames,
+        take(&MVFG_INTERFACE_SKIPPED) / frames,
+        crate::mvfg::take_mixed_picture_resets() as f64 / frames,
         take(&LATE) / frames,
         take(&DROPPED) / frames,
         UNSUBMITTED.swap(0, Relaxed),
@@ -6687,38 +6880,63 @@ impl ForStreamline {
     /// include the camera's motion (`camera_motion_included`); the camera
     /// itself is the title's when there is one ([`StreamlineCameraConstants::of`]).
     pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
-        use crate::slfg::abi;
-        let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
-        let camera = StreamlineCameraConstants::of(self.camera.as_ref(), &self.projection);
-        let [right, up, forward, at] = camera.axes;
-        abi::Constants {
-            base: abi::BaseStructure::new(abi::CONSTANTS, 2),
-            camera_view_to_clip: camera.to_clip,
-            clip_to_camera_view: camera.from_clip,
-            clip_to_lens_clip: IDENTITY,
-            clip_to_prev_clip: camera.clip_to_prev_clip,
-            prev_clip_to_clip: camera.prev_clip_to_clip,
-            jitter_offset: self.jitter,
-            mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i] as f32),
-            camera_pinhole_offset: [0.0, 0.0],
-            camera_pos: at,
-            camera_up: up,
-            camera_right: right,
-            camera_fwd: forward,
-            camera_near: camera.near,
-            camera_far: camera.far,
-            camera_fov: camera.fov,
-            camera_aspect_ratio: camera.aspect,
-            motion_vectors_invalid_value: 0.0,
-            depth_inverted: abi::boolean(self.depth_inverted),
-            camera_motion_included: abi::TRUE,
-            motion_vectors_3d: abi::FALSE,
-            reset: abi::boolean(self.reset || reset_history),
-            orthographic_projection: abi::FALSE,
-            motion_vectors_dilated: abi::FALSE,
-            motion_vectors_jittered: abi::boolean(self.vectors_jittered),
-            min_relative_linear_depth_object_separation: 40.0,
-        }
+        streamline_constants(
+            self.camera.as_ref(),
+            &self.projection,
+            self.jitter,
+            self.vectors_scale,
+            self.vectors_size,
+            self.depth_inverted,
+            self.reset || reset_history,
+            self.vectors_jittered,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn streamline_constants(
+    camera_views: Option<&StreamlineCamera>,
+    projection: &StreamlineProjection,
+    jitter: [f32; 2],
+    vectors_scale: [f32; 2],
+    vectors_size: [u32; 2],
+    depth_inverted: bool,
+    reset: bool,
+    vectors_jittered: bool,
+) -> crate::slfg::abi::Constants {
+    use crate::slfg::abi;
+    let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
+    let camera = StreamlineCameraConstants::of(camera_views, projection);
+    let [right, up, forward, at] = camera.axes;
+    abi::Constants {
+        base: abi::BaseStructure::new(abi::CONSTANTS, 2),
+        camera_view_to_clip: camera.to_clip,
+        clip_to_camera_view: camera.from_clip,
+        clip_to_lens_clip: IDENTITY,
+        clip_to_prev_clip: camera.clip_to_prev_clip,
+        prev_clip_to_clip: camera.prev_clip_to_clip,
+        jitter_offset: jitter,
+        mvec_scale: [0, 1].map(|i| scale(vectors_scale[i]) / vectors_size[i] as f32),
+        camera_pinhole_offset: [0.0, 0.0],
+        camera_pos: at,
+        camera_up: up,
+        camera_right: right,
+        camera_fwd: forward,
+        camera_near: camera.near,
+        camera_far: camera.far,
+        camera_fov: camera.fov,
+        camera_aspect_ratio: camera.aspect,
+        // Streamline treats pixels whose MV equals `motion_vectors_invalid_value`
+        // as invalid; 0.0 wrongly invalidates every static pixel (sky, still camera).
+        motion_vectors_invalid_value: abi::INVALID_FLOAT,
+        depth_inverted: abi::boolean(depth_inverted),
+        camera_motion_included: abi::TRUE,
+        motion_vectors_3d: abi::FALSE,
+        reset: abi::boolean(reset),
+        orthographic_projection: abi::FALSE,
+        motion_vectors_dilated: abi::FALSE,
+        motion_vectors_jittered: abi::boolean(vectors_jittered),
+        min_relative_linear_depth_object_separation: 40.0,
     }
 }
 
@@ -6734,6 +6952,30 @@ mod pacer_wait_tests {
         assert_eq!(pacer_wait_ms(Duration::from_millis(1)), Some(1));
         assert_eq!(pacer_wait_ms(Duration::from_micros(15_900)), Some(15));
         assert_eq!(pacer_wait_ms(Duration::from_millis(500)), Some(250));
+    }
+
+    #[test]
+    fn streamline_constants_use_invalid_float_for_motion_vectors_invalid_value() {
+        let projection = StreamlineProjection {
+            to_clip: IDENTITY,
+            from_clip: IDENTITY,
+            near: 0.1,
+            far: 1000.0,
+            fov: 1.0,
+            aspect: 16.0 / 9.0,
+        };
+        let c = streamline_constants(
+            None,
+            &projection,
+            [0.0, 0.0],
+            [-1920.0, -1080.0],
+            [1920, 1080],
+            true,
+            false,
+            false,
+        );
+        assert_eq!(c.motion_vectors_invalid_value, crate::slfg::abi::INVALID_FLOAT);
+        assert_ne!(c.motion_vectors_invalid_value, 0.0);
     }
 }
 

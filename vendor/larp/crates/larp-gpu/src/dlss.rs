@@ -271,8 +271,7 @@ fn taken() -> u64 {
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    let scale_waits = own_scale_waits(upscaler_of(taken), OWN_SCALE.load(Relaxed), OWN_TAKEN.load(Relaxed));
-    if request != 0 && taken != NOT_TAKEN && (taken != asked_for() || scale_waits) {
+    if request != 0 && taken != NOT_TAKEN && (taken != asked_for() || own_scale_pending(upscaler_of(taken))) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -294,6 +293,19 @@ pub(crate) fn upscaler() -> u32 {
 /// was told anything (for the settings menu).
 pub(crate) fn on() -> bool {
     upscaler() != OWN
+}
+
+/// Active DLSS render scale (`render / output`) without mutating `TAKEN`, or
+/// `None` when DLSS is not answering (including FSR / Ditto / title TAA2).
+pub(crate) fn dlss_scale() -> Option<f32> {
+    if !wanted() || NOT_USED.get().is_some() {
+        return None;
+    }
+    let entry = match TAKEN.load(Relaxed) {
+        NOT_TAKEN => asked_for(),
+        taken => taken,
+    };
+    (upscaler_of(entry) == DLSS).then(|| f32::from_bits(entry as u32))
 }
 
 /// The title's frame reset is about to set its output and render size, the
@@ -351,15 +363,34 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
 static OWN_SCALE: AtomicU64 = AtomicU64::new(0);
 /// [`OWN_SCALE`] as the title's last frame reset took it.
 static OWN_TAKEN: AtomicU64 = AtomicU64::new(0);
+/// The title's own upscaler takes its sizes from [`own_sizes`]
+/// ([`own_sizes_placed`]).
+static OWN_PLACED: AtomicBool = AtomicBool::new(false);
+
+/// The detours that give the title's own upscaler the sizes of
+/// [`own_sizes`] are placed (`apps/larp`): from here on a render scale asked
+/// for it is taken by a frame reset.
+pub fn own_sizes_placed() {
+    OWN_PLACED.store(true, Relaxed);
+}
+
+/// Whether a frame reset is due for the render scale asked of the title's
+/// own upscaler, `upscaler` answering ([`own_scale_waits`]).
+pub fn own_scale_pending(upscaler: u32) -> bool {
+    own_scale_waits(OWN_PLACED.load(Relaxed), upscaler, OWN_SCALE.load(Relaxed), OWN_TAKEN.load(Relaxed))
+}
 
 /// Whether the title's own upscaler, answering, still has its sizes from
 /// another render scale than the settings ask: its frame reset is then
 /// asked for ([`render_frame_begins`]). The title's settings manager asks
 /// for one only when the value in its block changes, and the console
 /// default leaves the block as it was (1/1 to the console default changes
-/// nothing there).
-fn own_scale_waits(upscaler: u32, scale: u64, taken: u64) -> bool {
-    upscaler == OWN && scale != taken
+/// nothing there). Never while the sizes are the title's own (not
+/// `placed`): a reset would change nothing, and a scale kept in the
+/// settings would ask for it at the first frame of every start, where the
+/// title reads through a null pointer.
+fn own_scale_waits(placed: bool, upscaler: u32, scale: u64, taken: u64) -> bool {
+    placed && upscaler == OWN && scale != taken
 }
 
 /// Asks for a render size of `numerator / denominator` of the output size
@@ -398,11 +429,17 @@ mod own_scale_tests {
     #[test]
     fn a_scale_change_the_block_does_not_show_still_resets_the_frame() {
         // 1/1 to the console default: the title's block holds 1/1 both ways.
-        assert!(own_scale_waits(OWN, 0, packed(1, 1)));
-        assert!(own_scale_waits(OWN, packed(1, 1), 0));
-        assert!(!own_scale_waits(OWN, packed(1, 1), packed(1, 1)));
+        assert!(own_scale_waits(true, OWN, 0, packed(1, 1)));
+        assert!(own_scale_waits(true, OWN, packed(1, 1), 0));
+        assert!(!own_scale_waits(true, OWN, packed(1, 1), packed(1, 1)));
         // DLSS or FSR answering: the own upscaler's scale is not used.
-        assert!(!own_scale_waits(DLSS, packed(1, 1), 0));
+        assert!(!own_scale_waits(true, DLSS, packed(1, 1), 0));
+    }
+
+    #[test]
+    fn a_scale_the_title_does_not_read_asks_for_no_reset() {
+        assert!(!own_scale_waits(false, OWN, packed(1, 1), 0));
+        assert!(!own_scale_waits(false, OWN, 0, packed(1, 1)));
     }
 
     fn packed(n: u64, d: u64) -> u64 {
@@ -906,7 +943,7 @@ pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// A UTF-16 string, terminated.
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
@@ -1479,6 +1516,10 @@ struct Context {
     rr_held: AtomicBool,
     /// Dispatches in a row upscaled with ray reconstruction.
     rr_streak: AtomicU32,
+    /// NGX's refusals of ray reconstruction in a row, and the dispatches
+    /// since the last one ([`refusal_over`]).
+    rr_refusals: AtomicU32,
+    rr_refused_for: AtomicU32,
     /// Super resolution's feature was let go for ray reconstruction
     /// ([`should_release_sr`]): its next making counts in `sr_remade`.
     sr_released_for_rr: AtomicBool,
@@ -1503,6 +1544,8 @@ impl Context {
             rr: Mutex::new(Slot::Empty),
             rr_held: AtomicBool::new(false),
             rr_streak: AtomicU32::new(0),
+            rr_refusals: AtomicU32::new(0),
+            rr_refused_for: AtomicU32::new(0),
             sr_released_for_rr: AtomicBool::new(false),
             sr_remade: AtomicU32::new(0),
             sizes: Default::default(),
@@ -1810,8 +1853,7 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            let count = jitter_phase_count(render, display);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1851,6 +1893,17 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             FFX_UNKNOWN_DESCTYPE
         }
     }
+}
+
+/// Halton jitter phase count for a render-to-display width ratio, matching
+/// NVIDIA DLSS Programming Guide section 3.7.1 and FidelityFX FSR2/FSR3:
+/// `ceil(8 * (display / render)^2)`, clamped to at least 1.
+fn jitter_phase_count(render: u32, display: u32) -> i32 {
+    if render == 0 || display == 0 {
+        return 1;
+    }
+    let ratio = f64::from(display) / f64::from(render);
+    (8.0 * ratio * ratio).ceil().clamp(1.0, f64::from(i32::MAX)) as i32
 }
 
 fn once_unknown(call: &str, kind: u64) {
@@ -2322,6 +2375,7 @@ struct Upscaled {
 
 /// What ray reconstruction alone takes of a dispatch.
 struct RrInputs {
+    scene: usize,
     /// The title's type of the list the dispatch is in (`crate::list::kind_of`).
     list_kind: Option<u32>,
     frame: u64,
@@ -2341,16 +2395,16 @@ struct RrInputs {
 /// for anything (a menu without a G-buffer makes no feature); the feature,
 /// which the list holds from its making on; the guides; the evaluation. A
 /// feature NGX refused is known first of all, so it keeps no guides. The
-/// title's reactive mask is neither moved nor given: ray reconstruction's
-/// models take none.
-fn ray_reconstruct(pass: &Pass, state: &mut crate::draw::State, rr: &RrInputs) -> Upscaled {
+/// title's reactive `mask` is given as super resolution is given it: ray
+/// reconstruction takes the same bias of the current frame.
+fn ray_reconstruct(pass: &Pass, state: &mut crate::draw::State, rr: &RrInputs, mask: &Mask) -> Upscaled {
     let Pass { ngx, ctx, list, ref inputs, .. } = *pass;
     let without = |why, recorded| {
         crate::rr::fell_back(why);
         Upscaled { reset: None, recorded }
     };
     let asked = pass.asked(FeatureKind::RayReconstruction);
-    if refused(&ctx.rr, asked) {
+    if refused(&ctx.rr, asked) && !refusal_over(ctx) {
         return without(crate::rr::Fallback::Refused, false);
     }
     let sources = match crate::rr::preflight(list, rr.list_kind, inputs.render, rr.frame, rr.headroom) {
@@ -2359,6 +2413,7 @@ fn ray_reconstruct(pass: &Pass, state: &mut crate::draw::State, rr: &RrInputs) -
     };
     hold_ray_reconstruction(ctx, &RR_HOLDERS);
     let (feature, made_here) = ensure_feature(ngx, ctx, &ctx.rr, list, state, asked);
+    note_answer(ctx, feature.is_some(), made_here);
     let Some(feature) = feature else {
         crate::rr::release_targets();
         return without(crate::rr::Fallback::Refused, made_here);
@@ -2371,7 +2426,17 @@ fn ray_reconstruct(pass: &Pass, state: &mut crate::draw::State, rr: &RrInputs) -
         Ok(guides) => guides,
         Err(why) => return without(why, made_here),
     };
-    evaluate_guided(pass, state, &feature, &guides, view)
+    let water = crate::rr::water::enabled().then(|| {
+        rr.depth_inverted && !pass.title_reset && crate::rr::water::apply(
+            list, state, &guides, view.as_ref(), rr.scene, inputs.depth, inputs.render, rr.frame,
+        ).is_some()
+    });
+    let outcome = evaluate_guided(pass, state, &feature, &guides, view, mask);
+    if water.is_some() {
+        let prelude = list.rr.prelude();
+        crate::rr::water::evaluated(water, outcome.reset.is_some(), prelude.as_ref().map(|p| &p.pending_water));
+    }
+    outcome
 }
 
 /// Computes the `Reset` flag for one RR evaluation of `feature`, consuming
@@ -2391,26 +2456,40 @@ fn guided_reset(token: &crate::rr::HistoryToken, title_reset: bool) -> bool {
 }
 
 /// Evaluates ray reconstruction's `feature` for `pass` with the frame's
-/// `guides` and the dispatch's camera where it is known (`view`).
+/// `guides`, the dispatch's camera where it is known (`view`) and the
+/// title's reactive `mask`.
 fn evaluate_guided(
     pass: &Pass,
     state: &mut crate::draw::State,
     feature: &Feature,
     guides: &crate::rr::Guides,
     view: Option<crate::dlssfg::DispatchView>,
+    mask: &Mask,
 ) -> Upscaled {
     let Pass { ngx, ctx, list, dispatch, title_reset, ref inputs, .. } = *pass;
     // Read by NGX at the evaluation: alive on this stack until it returns.
     let matrices = view.map(|v| (v.world_to_view, v.view_to_clip));
     crate::cardzones::own(list, CARD_UPSCALING);
     let reset = guided_reset(&feature.rr_history, title_reset);
-    let (result, reset) = evaluate(ngx, feature, list.list.as_raw(), dispatch, reset, inputs, |map| {
-        let guide = |r: &ID3D12Resource| r.as_raw();
-        rr_parameters(
-            map,
-            [guide(&guides.diffuse_albedo), guide(&guides.specular_albedo), guide(&guides.normals_roughness)],
-            matrices.as_ref(),
-        );
+    let (result, reset) = mask.around(list, |mask_given| {
+        evaluate(ngx, feature, list.list.as_raw(), dispatch, reset, inputs, |map| {
+            let guide = |r: &ID3D12Resource| r.as_raw();
+            let hit_distance = if matrices.is_some() {
+                guides
+                    .specular_hit_distance
+                    .as_ref()
+                    .map_or(std::ptr::null_mut(), guide)
+            } else {
+                std::ptr::null_mut()
+            };
+            rr_parameters(
+                map,
+                [guide(&guides.diffuse_albedo), guide(&guides.specular_albedo), guide(&guides.normals_roughness)],
+                hit_distance,
+                matrices.as_ref(),
+                mask_given,
+            );
+        })
     });
     // NGX left the list in a state of its own.
     state.after_foreign(list);
@@ -2427,11 +2506,18 @@ fn evaluate_guided(
 /// A camera's world to view and view to clip matrices, row by row.
 type Matrices = ([[f32; 4]; 4], [[f32; 4]; 4]);
 
-/// Sets the parameters ray reconstruction alone takes: its guides (diffuse
-/// albedo, specular albedo, normals with the roughness in `.w`) and the
-/// camera's `matrices`, which must live until the evaluation. Every input not
-/// given is set to null: the map is kept from frame to frame.
-fn rr_parameters(map: &Map, guides: [*mut c_void; 3], matrices: Option<&Matrices>) {
+/// Sets the parameters ray reconstruction takes: its guides (diffuse albedo,
+/// specular albedo, normals with the roughness in `.w`), optional specular hit
+/// distance, the camera's `matrices`, which must live until the evaluation,
+/// and the title's reactive mask ([`set_mask`]). Every input not given is set
+/// to null: the map is kept from frame to frame.
+fn rr_parameters(
+    map: &Map,
+    guides: [*mut c_void; 3],
+    hit_distance: *mut c_void,
+    matrices: Option<&Matrices>,
+    mask: *mut c_void,
+) {
     let null = std::ptr::null_mut();
     let [diffuse_albedo, specular_albedo, normals_roughness] = guides;
     map.set_resource(c"DLSS.Input.DiffuseAlbedo", diffuse_albedo);
@@ -2440,8 +2526,9 @@ fn rr_parameters(map: &Map, guides: [*mut c_void; 3], matrices: Option<&Matrices
     // (In the normals' `.w`: `DLSS.Roughness.Mode`.)
     map.set_resource(c"GBuffer.Roughness", null);
     map.set_resource(c"GBuffer.SpecularMvec", null);
-    map.set_resource(c"DLSSD.SpecularHitDistance", null);
-    map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", null);
+    let hit_distance = if matrices.is_some() { hit_distance } else { null };
+    map.set_resource(c"DLSSD.SpecularHitDistance", hit_distance);
+    set_mask(map, mask);
     let (world_to_view, view_to_clip): (*const c_void, *const c_void) = match matrices {
         Some((world_to_view, view_to_clip)) => (world_to_view.as_ptr().cast(), view_to_clip.as_ptr().cast()),
         None => (std::ptr::null(), std::ptr::null()),
@@ -2459,16 +2546,17 @@ struct Reactive {
     title_out: This,
 }
 
-/// Whether super resolution is given the title's reactive mask
-/// (`LARP_DLSS_BIAS_MASK`): on unless the switch says `0`, `off`, `false` or
-/// `no`, so a player can rule the mask out when something smears or ghosts.
-/// Read once on first use; runtime only (`crate::pipeline::manifest`).
+/// Whether DLSS is given the title's reactive mask (`LARP_DLSS_BIAS_MASK`),
+/// super resolution and ray reconstruction alike: on unless the switch says
+/// `0`, `off`, `false` or `no`, so a player can rule the mask out when
+/// something smears or ghosts. Read once on first use; runtime only
+/// (`crate::pipeline::manifest`).
 fn bias_mask_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = bias_mask_wanted(std::env::var("LARP_DLSS_BIAS_MASK").ok().as_deref());
         if !on {
-            tracing::info!("DLSS: the title's reactive mask is not given to super resolution (LARP_DLSS_BIAS_MASK)");
+            tracing::info!("DLSS: the title's reactive mask is not given to the upscaler (LARP_DLSS_BIAS_MASK)");
         }
         on
     })
@@ -2479,7 +2567,7 @@ fn bias_mask_wanted(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// The NGX parameter super resolution reads the reactive mask from.
+/// The NGX parameter both features read the reactive mask from.
 const BIAS_MASK: &std::ffi::CStr = c"DLSS.Input.Bias.Current.Color.Mask";
 
 /// The reactive mask's copy, host texture and use, where `wanted`
@@ -2506,32 +2594,80 @@ fn bind_mask(mask: MaskUse, host_mask: Option<*mut c_void>, mut set: impl FnMut(
     set(BIAS_MASK, given);
 }
 
-/// Upscales `pass` with super resolution, given the title's reactive mask.
-fn super_resolve(pass: &Pass, state: &mut crate::draw::State, reactive: &Reactive) -> Upscaled {
-    let Pass { ngx, ctx, list, dispatch, title_reset, ref inputs, .. } = *pass;
-    let &Reactive { mask: reactive, stated, ref title_inputs, title_out } = reactive;
-    let wanted = bias_mask_on();
-    // Disabling the mask must skip its placed-view copy and host lookup too;
-    // otherwise NGX ignores it but the GPU still pays for preparing it.
-    let (placed, host_mask, mask) = prepare_mask(
-        wanted,
-        // Copies into placed views must precede moving the mask around evaluation.
-        || (place(list, reactive), crate::resource::host_resource(reactive).map(ID3D12Resource::as_raw)),
-        |placed, has_host| mask_use(reactive, stated, placed, has_host, title_inputs, title_out),
-    );
-    if wanted && mask == MaskUse::Left && !reactive.is_null() {
-        #[cfg(feature = "diagnostics")]
-        MISSING_REACTIVE.fetch_add(1, Relaxed);
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Relaxed) {
-            tracing::warn!(
-                host_copy = host_mask.is_some(),
-                out_of_date = placed == Placed::Stale,
-                is_the_output = reactive == title_out,
-                "DLSS: the reactive mask the title named cannot be read and is left out (said once)"
-            );
+/// The title's reactive mask as an evaluation of either feature takes it:
+/// worked out once a dispatch ([`Mask::of`]), after its inputs and before
+/// anything of the evaluation's is recorded.
+struct Mask {
+    resource: This,
+    placed: Placed,
+    /// Its host texture.
+    host: Option<*mut c_void>,
+    usage: MaskUse,
+}
+
+impl Mask {
+    /// The mask the title names in a dispatch, where [`bias_mask_on`]: its
+    /// copy is brought up to date if it is a placed view ([`place`]), the last
+    /// of the copies into placed views, so all of them stand before it is
+    /// moved, which is around the evaluation alone. One the title named that
+    /// cannot be read is counted and said once. Off, nothing is placed,
+    /// looked up or moved ([`prepare_mask`]).
+    fn of(list: &crate::host::HostList, reactive: &Reactive) -> Mask {
+        let &Reactive { mask: resource, stated, ref title_inputs, title_out } = reactive;
+        let wanted = bias_mask_on();
+        let (placed, host, usage) = prepare_mask(
+            wanted,
+            || (place(list, resource), crate::resource::host_resource(resource).map(ID3D12Resource::as_raw)),
+            |placed, has_host| mask_use(resource, stated, placed, has_host, title_inputs, title_out),
+        );
+        if wanted && usage == MaskUse::Left && !resource.is_null() {
+            #[cfg(feature = "diagnostics")]
+            MISSING_REACTIVE.fetch_add(1, Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(
+                    host_copy = host.is_some(),
+                    out_of_date = placed == Placed::Stale,
+                    is_the_output = resource == title_out,
+                    "DLSS: the reactive mask the title named cannot be read and is left out (said once)"
+                );
+            }
         }
+        Mask { resource, placed, host, usage }
     }
+
+    /// Runs an evaluation on `list` (`evaluate`, given the mask for NGX: null
+    /// where none is given) with the mask moved around it as
+    /// [`with_mask_moved`] says, so the title's own barriers find it where the
+    /// title left it.
+    fn around<R>(&self, list: &crate::host::HostList, evaluate: impl FnOnce(*mut c_void) -> R) -> R {
+        if matches!(self.usage, MaskUse::Moved { .. }) {
+            note_moved_mask(list, self.usage, crate::resource::host_copy(self.resource).as_ref());
+        }
+        let move_mask = |from, to| crate::barriers::title_transition(list, self.resource as usize, u32::MAX, from, to);
+        with_mask_moved(self.usage, move_mask, || {
+            if self.usage != MaskUse::Left {
+                read_by_shaders(list, self.resource, self.placed);
+            }
+            let mut given = std::ptr::null_mut();
+            bind_mask(self.usage, self.host, |_, mask| given = mask);
+            evaluate(given)
+        })
+    }
+}
+
+/// Sets the reactive mask an evaluation is given, `mask`, read from its top
+/// left: null where none is given, so the map (kept from frame to frame)
+/// never holds an earlier frame's mask.
+fn set_mask(map: &Map, mask: *mut c_void) {
+    map.set_resource(BIAS_MASK, mask);
+    map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.X", 0);
+    map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.Y", 0);
+}
+
+/// Upscales `pass` with super resolution, given the title's reactive `mask`.
+fn super_resolve(pass: &Pass, state: &mut crate::draw::State, mask: &Mask) -> Upscaled {
+    let Pass { ngx, ctx, list, dispatch, title_reset, ref inputs, .. } = *pass;
     let (feature, made_here) =
         ensure_feature(ngx, ctx, &ctx.sr, list, state, pass.asked(FeatureKind::SuperResolution));
     let Some(feature) = feature else {
@@ -2541,19 +2677,8 @@ fn super_resolve(pass: &Pass, state: &mut crate::draw::State, reactive: &Reactiv
         ctx.sr_remade.fetch_add(1, Relaxed);
     }
     crate::cardzones::own(list, CARD_UPSCALING);
-    if matches!(mask, MaskUse::Moved { .. }) {
-        note_moved_mask(list, mask, crate::resource::host_copy(reactive).as_ref());
-    }
-    let move_mask = |from, to| crate::barriers::title_transition(list, reactive as usize, u32::MAX, from, to);
-    let (result, reset) = with_mask_moved(mask, move_mask, || {
-        if mask != MaskUse::Left {
-            read_by_shaders(list, reactive, placed);
-        }
-        evaluate(ngx, &feature, list.list.as_raw(), dispatch, title_reset, inputs, |map| {
-            bind_mask(mask, host_mask, |name, value| map.set_resource(name, value));
-            map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.X", 0);
-            map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.Y", 0);
-        })
+    let (result, reset) = mask.around(list, |mask_given| {
+        evaluate(ngx, &feature, list.list.as_raw(), dispatch, title_reset, inputs, |map| set_mask(map, mask_given))
     });
     // NGX left the list in a state of its own.
     state.after_foreign(list);
@@ -2562,6 +2687,16 @@ fn super_resolve(pass: &Pass, state: &mut crate::draw::State, reactive: &Reactiv
     }
     once_failed("evaluating", result);
     Upscaled { reset: None, recorded: true }
+}
+
+/// Whether the stabiliser runs behind an evaluation: behind super
+/// resolution's picture, told by this dispatch alone (`by_rr`: ray
+/// reconstruction upscaled it). Not by [`crate::rr::running`], which stays
+/// true through up to seven frames in a row without it: a lone super
+/// resolution frame between frames of ray reconstruction's is stabilised as
+/// any other.
+fn stabilises(by_rr: bool) -> bool {
+    !by_rr
 }
 
 /// A dispatch was upscaled with ray reconstruction: every
@@ -2594,6 +2729,40 @@ fn refused<F>(slot: &Mutex<Slot<F>>, asked: Shape) -> bool {
     matches!(slot.lock().unwrap_or_else(|e| e.into_inner()).find(asked), Found::Refused)
 }
 
+/// Dispatches until NGX is asked again for the ray reconstruction it refused:
+/// this many, twice as many at each refusal in a row, at most
+/// [`RR_RETRY_DOUBLINGS`] times. A refusal may pass (the card had no memory
+/// for the feature), and one that does not costs next to nothing so seldom.
+const RR_RETRY_AFTER: u32 = 600;
+const RR_RETRY_DOUBLINGS: u32 = 6;
+
+/// A dispatch finds that NGX refused ray reconstruction on `ctx`: whether NGX
+/// is asked again, the refusal forgotten ([`RR_RETRY_AFTER`]).
+fn refusal_over(ctx: &Context) -> bool {
+    let wait = RR_RETRY_AFTER << ctx.rr_refusals.load(Relaxed).saturating_sub(1).min(RR_RETRY_DOUBLINGS);
+    if ctx.rr_refused_for.fetch_add(1, Relaxed).saturating_add(1) < wait {
+        return false;
+    }
+    ctx.rr_refused_for.store(0, Relaxed);
+    drop(emptied(&ctx.rr));
+    true
+}
+
+/// Ray reconstruction's feature on `ctx` was there or made (`got`), or NGX was
+/// asked for it now (`asked_here`) and refused. Each refusal has its whole wait
+/// before it ([`refusal_over`]): one that another request took the place of
+/// leaves nothing of its own.
+fn note_answer(ctx: &Context, got: bool, asked_here: bool) {
+    if got {
+        ctx.rr_refusals.store(0, Relaxed);
+    } else if asked_here {
+        ctx.rr_refusals.fetch_add(1, Relaxed);
+    }
+    if got || asked_here {
+        ctx.rr_refused_for.store(0, Relaxed);
+    }
+}
+
 /// What `slot` had, taken out of it, for the caller to drop with no lock
 /// held: a feature's release takes NGX's ([`Feature`]'s `Drop`).
 fn emptied<F>(slot: &Mutex<Slot<F>>) -> Slot<F> {
@@ -2618,6 +2787,8 @@ fn leave_ray_reconstruction(ctx: &Context, holders: &AtomicUsize) -> Option<bool
     }
     drop(emptied(&ctx.rr));
     ctx.rr_streak.store(0, Relaxed);
+    ctx.rr_refusals.store(0, Relaxed);
+    ctx.rr_refused_for.store(0, Relaxed);
     Some(holders.fetch_sub(1, Relaxed) == 1)
 }
 
@@ -2641,6 +2812,8 @@ fn retire(ctx: &Context, holders: &AtomicUsize, contexts: &AtomicUsize) {
 /// title's list stands.
 pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: evaluate");
+    let water = (crate::rr::active() && crate::rr::water::enabled())
+        .then(|| crate::rr::water::Evaluation(crate::frame::current()));
     if context.is_null() || desc.is_null() {
         return FFX_PARAMETER;
     }
@@ -2768,8 +2941,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     // Read before the title's list is locked: the card's room is a system
     // query under a lock of its own.
     let rr = crate::rr::active().then(|| RrInputs {
+        scene: depth as usize,
         list_kind: crate::list::kind_of(title_list),
-        frame: crate::frame::current(),
+        frame: water.as_ref().map_or_else(crate::frame::current, |w| w.0),
         headroom: crate::cardmem::headroom(),
         planes,
         fov,
@@ -2820,24 +2994,47 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             upscale,
             auto_exposure: ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none(),
         };
+        let mask = Mask::of(list, &Reactive { mask: reactive, stated: reactive_state, title_inputs, title_out });
         // Ray reconstruction where it runs; super resolution where it does
         // not, or the frame goes without it.
-        let mut done = rr.as_ref().map_or(Upscaled::default(), |rr| ray_reconstruct(&pass, state, rr));
-        if done.reset.is_some() {
+        let mut done = rr.as_ref().map_or(Upscaled::default(), |rr| ray_reconstruct(&pass, state, rr, &mask));
+        let by_rr = done.reset.is_some();
+        if by_rr {
             crate::rr::note_used();
             after_ray_reconstruction(ctx, rr.as_ref().and_then(|rr| rr.headroom));
         } else {
             ctx.rr_streak.store(0, Relaxed);
-            let reactive = Reactive { mask: reactive, stated: reactive_state, title_inputs, title_out };
             let recorded = done.recorded;
-            done = super_resolve(&pass, state, &reactive);
+            done = super_resolve(&pass, state, &mask);
             done.recorded |= recorded;
         }
         if let Some(reset) = done.reset {
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            let hdr = ctx.flags & FFX_HDR != 0;
+            if !stabilises(by_rr) {
+                // Not for ray reconstruction's picture; the stabiliser's
+                // history starts again behind it.
+                crate::stabilise::skipped();
+            } else {
+                crate::stabilise::record(
+                    list,
+                    state,
+                    &crate::stabilise::Frame {
+                        output: out,
+                        vectors: pass.inputs.vectors,
+                        render,
+                        upscale,
+                        vectors_scale: scale,
+                        vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                        vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                        hdr,
+                        reset,
+                    },
+                );
+            }
+            crate::sharpen::record(list, state, out, hdr, by_rr);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(
@@ -2899,7 +3096,7 @@ mod tests {
         BIAS_MASK, Context, FeatureKind, MaskUse, Placed, PreExposures, Shape, Slot, after_ray_reconstruction, default_preset,
         ensure_feature, feature_fits, feature_shape_for_create, find_or_make, fits_output, hint_preset,
         hold_ray_reconstruction, leave_ray_reconstruction, bind_mask, mask_use, parse_negate_jitter, parse_preset, perf_quality,
-        prepare_mask, preset_for_mode, retire, should_release_sr, with_mask_moved,
+        prepare_mask, preset_for_mode, retire, should_release_sr, stabilises, with_mask_moved,
     };
     use crate::ffx::History;
     use crate::mfg::Arch;
@@ -2917,6 +3114,19 @@ mod tests {
     const K: u32 = 11;
     const L: u32 = 12;
     const M: u32 = 13;
+
+    #[test]
+    fn a_lone_super_resolution_frame_after_ray_reconstruction_is_stabilised() {
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        crate::rr::note_used();
+        assert!(!stabilises(true), "a frame ray reconstruction upscaled");
+        // One frame falls back to super resolution: ray reconstruction is
+        // still said to run, but this frame is super resolution's.
+        crate::rr::fell_back(crate::rr::Fallback::Stale);
+        assert!(crate::rr::running());
+        assert!(stabilises(false), "the fallback frame");
+    }
 
     #[test]
     fn negate_jitter_flag_trims_environment_whitespace() {
@@ -3457,11 +3667,11 @@ mod tests {
     }
 
     fn rr_inputs(list_kind: Option<u32>) -> super::RrInputs {
-        super::RrInputs { list_kind, frame: 10, headroom: None, planes: [0.1, 0.0], fov: 1.0, depth_inverted: true }
+        super::RrInputs { scene: 0, list_kind, frame: 10, headroom: None, planes: [0.1, 0.0], fov: 1.0, depth_inverted: true }
     }
 
-    const NO_MASK: super::Reactive =
-        super::Reactive { mask: std::ptr::null(), stated: 0, title_inputs: [std::ptr::null(); 4], title_out: std::ptr::null() };
+    const NO_MASK: super::Mask =
+        super::Mask { resource: std::ptr::null(), placed: Placed::No, host: None, usage: MaskUse::Left };
 
     #[test]
     fn a_gap_over_one_second_resets_only_the_next_dlss_evaluation() {
@@ -3512,9 +3722,9 @@ mod tests {
         let before = [alone.fell_back(no_gbuffer), alone.fell_back(queue)];
         let pass = pass(&ngx, &ctx, &list, 1);
         let nothing = super::Upscaled { reset: None, recorded: false };
-        assert_eq!(super::ray_reconstruct(&pass, &mut state, &rr_inputs(Some(0))), nothing);
+        assert_eq!(super::ray_reconstruct(&pass, &mut state, &rr_inputs(Some(0)), &NO_MASK), nothing);
         // A compute queue's list (type 2).
-        assert_eq!(super::ray_reconstruct(&pass, &mut state, &rr_inputs(Some(2))), nothing);
+        assert_eq!(super::ray_reconstruct(&pass, &mut state, &rr_inputs(Some(2)), &NO_MASK), nothing);
         assert_eq!([alone.fell_back(no_gbuffer), alone.fell_back(queue)], before.map(|n| n + 1));
         assert!(fake::created().is_empty(), "a feature was made for a frame without guides");
         assert!(matches!(*ctx.rr.lock().unwrap(), Slot::Empty));
@@ -3539,10 +3749,76 @@ mod tests {
         let refused = crate::rr::Fallback::Refused;
         let before = alone.fell_back(refused);
         let nothing = super::Upscaled { reset: None, recorded: false };
-        assert_eq!(super::ray_reconstruct(&pass, &mut state, &rr_inputs(Some(0))), nothing);
+        assert_eq!(super::ray_reconstruct(&pass, &mut state, &rr_inputs(Some(0)), &NO_MASK), nothing);
         assert_eq!(alone.fell_back(refused), before + 1, "told before the guides are looked for");
         assert_eq!(super::super_resolve(&pass, &mut state, &NO_MASK).reset, Some(true));
         assert_eq!(fake::created(), [RR, SR]);
+    }
+
+    #[test]
+    fn a_refused_ray_reconstruction_is_asked_again_after_a_while_ever_less_often() {
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        let (ngx, ctx) = (fake::ngx(), context());
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let mut state = crate::draw::State::default();
+        let pass = pass(&ngx, &ctx, &list, 1);
+        let asked = pass.asked(FeatureKind::RayReconstruction);
+        let is_refused = || super::refused(&ctx.rr, asked);
+        let mut wait = super::RR_RETRY_AFTER;
+        for refusals in 1..=super::RR_RETRY_DOUBLINGS + 3 {
+            // As the dispatch that NGX refuses leaves it.
+            fake::refuse(true);
+            let (feature, made_here) = ensure_feature(&ngx, &ctx, &ctx.rr, &list, &mut state, asked);
+            assert!(feature.is_none());
+            super::note_answer(&ctx, false, made_here);
+            assert_eq!(ctx.rr_refusals.load(Relaxed), refusals);
+            fake::refuse(false);
+            // (No G-buffer here, so none of these comes to ask NGX.)
+            for _ in 1..wait {
+                super::ray_reconstruct(&pass, &mut state, &rr_inputs(Some(0)), &NO_MASK);
+            }
+            assert!(is_refused(), "refusal {refusals}: asked again too soon");
+            super::ray_reconstruct(&pass, &mut state, &rr_inputs(Some(0)), &NO_MASK);
+            assert!(!is_refused(), "refusal {refusals}: never asked again");
+            assert!(matches!(*ctx.rr.lock().unwrap(), Slot::Empty));
+            if refusals <= super::RR_RETRY_DOUBLINGS {
+                wait *= 2;
+            }
+        }
+        // This time NGX makes it.
+        assert!(ensure_feature(&ngx, &ctx, &ctx.rr, &list, &mut state, asked).0.is_some());
+    }
+
+    #[test]
+    fn a_refusal_after_a_request_that_changed_has_the_whole_first_wait() {
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        let (ngx, ctx) = (fake::ngx(), context());
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let mut state = crate::draw::State::default();
+        let first = pass(&ngx, &ctx, &list, 1).asked(FeatureKind::RayReconstruction);
+        let shape = |less: u32| super::Shape { render: [first.render[0] - less, first.render[1]], ..first };
+        // As the dispatch that asks NGX does.
+        let mut ask = |refuse: bool, asked: super::Shape| {
+            fake::refuse(refuse);
+            let (feature, made_here) = ensure_feature(&ngx, &ctx, &ctx.rr, &list, &mut state, asked);
+            assert!(made_here);
+            assert_eq!(feature.is_none(), refuse);
+            super::note_answer(&ctx, feature.is_some(), made_here);
+        };
+        let wait = |dispatches: u32| (0..dispatches).filter(|_| super::refusal_over(&ctx)).count();
+        // Refused, and nearly asked again when the request changes and is met.
+        ask(true, shape(0));
+        assert_eq!(wait(super::RR_RETRY_AFTER - 1), 0);
+        ask(false, shape(8));
+        ask(true, shape(16));
+        assert_eq!(wait(super::RR_RETRY_AFTER - 1), 0, "asked again too soon");
+        // The same where the changed request is refused as well: twice the wait.
+        ask(true, shape(24));
+        assert_eq!(wait(super::RR_RETRY_AFTER * 2 - 1), 0, "asked again too soon");
+        assert_eq!(wait(1), 1);
+        fake::refuse(false);
     }
 
     #[test]
@@ -3558,10 +3834,15 @@ mod tests {
         let feature_b = ensure_feature(&ngx, &ctx_b, &ctx_b.rr, &list, &mut state, asked_b).0.expect("feature B");
         let guide = crate::resource::copyback_tests::resource_interface;
         let guides =
-            crate::rr::Guides { diffuse_albedo: guide(), specular_albedo: guide(), normals_roughness: guide() };
+            crate::rr::Guides {
+                diffuse_albedo: guide(),
+                specular_albedo: guide(),
+                normals_roughness: guide(),
+                specular_hit_distance: None,
+            };
         let mut reset = |ctx: &super::Context, feature: &super::Feature, dispatch, title_reset| {
             let pass = super::Pass { title_reset, ..pass(&ngx, ctx, &list, dispatch) };
-            let done = super::evaluate_guided(&pass, &mut state, feature, &guides, None);
+            let done = super::evaluate_guided(&pass, &mut state, feature, &guides, None, &NO_MASK);
             assert_eq!(done.reset.map(u64::from), fake::given("Reset"), "what NGX is given is what is told");
             done.reset
         };
@@ -3589,18 +3870,59 @@ mod tests {
         let at = |n: usize| std::ptr::without_provenance_mut(n);
         map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", at(0x99));
         let camera = ([[1.0; 4]; 4], [[2.0; 4]; 4]);
-        super::rr_parameters(&map, [at(1), at(2), at(3)], Some(&camera));
+        super::rr_parameters(&map, [at(1), at(2), at(3)], at(4), Some(&camera), std::ptr::null_mut());
         assert_eq!(fake::given("DLSS.Input.Bias.Current.Color.Mask"), Some(0));
         assert_eq!(fake::given("DLSS.Input.DiffuseAlbedo"), Some(1));
         assert_eq!(fake::given("DLSS.Input.SpecularAlbedo"), Some(2));
         assert_eq!(fake::given("GBuffer.Normals"), Some(3));
-        for name in ["GBuffer.Roughness", "GBuffer.SpecularMvec", "DLSSD.SpecularHitDistance"] {
+        assert_eq!(fake::given("DLSSD.SpecularHitDistance"), Some(4));
+        for name in ["GBuffer.Roughness", "GBuffer.SpecularMvec"] {
             assert_eq!(fake::given(name), Some(0), "{name}");
         }
         assert_eq!(fake::given("WorldToViewMatrix"), Some(camera.0.as_ptr() as u64));
         assert_eq!(fake::given("ViewToClipMatrix"), Some(camera.1.as_ptr() as u64));
-        super::rr_parameters(&map, [at(1), at(2), at(3)], None);
+        // Without camera matrices, DLSS-RR requires SpecularHitDistance to be null.
+        super::rr_parameters(&map, [at(1), at(2), at(3)], at(4), None, at(0x55));
+        assert_eq!(fake::given("DLSSD.SpecularHitDistance"), Some(0));
         assert_eq!([fake::given("WorldToViewMatrix"), fake::given("ViewToClipMatrix")], [Some(0); 2]);
+        assert_eq!(fake::given("DLSS.Input.Bias.Current.Color.Mask"), Some(0x55), "a mask given is set");
+        for name in ["DLSS.Input.Bias.Current.Color.Subrect.Base.X", "DLSS.Input.Bias.Current.Color.Subrect.Base.Y"] {
+            assert_eq!(fake::given(name), Some(0), "{name}: read from its top left");
+        }
+    }
+
+    #[test]
+    fn ray_reconstruction_is_given_the_reactive_mask_super_resolution_is_given() {
+        let (ngx, ctx) = (fake::ngx(), context());
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let mut state = crate::draw::State::default();
+        let pass = pass(&ngx, &ctx, &list, 1);
+        let asked = pass.asked(FeatureKind::RayReconstruction);
+        let feature = ensure_feature(&ngx, &ctx, &ctx.rr, &list, &mut state, asked).0.expect("a feature");
+        let guide = crate::resource::copyback_tests::resource_interface;
+        let guides = crate::rr::Guides {
+            diffuse_albedo: guide(),
+            specular_albedo: guide(),
+            normals_roughness: guide(),
+            specular_hit_distance: None,
+        };
+        let host = std::ptr::without_provenance_mut(0x77);
+        let readable = super::Mask { host: Some(host), usage: MaskUse::AsIs, ..NO_MASK };
+        let unreadable = super::Mask { host: Some(host), usage: MaskUse::Left, ..NO_MASK };
+        let mask = || fake::given("DLSS.Input.Bias.Current.Color.Mask");
+        let mut guided = |mask: &super::Mask| {
+            super::evaluate_guided(&pass, &mut state, &feature, &guides, None, mask).reset.is_some()
+        };
+        assert!(guided(&readable));
+        assert_eq!(mask(), Some(0x77), "ray reconstruction is given the mask");
+        assert!(guided(&unreadable));
+        assert_eq!(mask(), Some(0), "one left out is not given, and the frame before's is not kept");
+        assert!(guided(&readable));
+        assert!(guided(&NO_MASK));
+        assert_eq!(mask(), Some(0), "none named");
+        // Super resolution, positive control: the same mask, the same parameter.
+        assert!(super::super_resolve(&pass, &mut state, &readable).reset.is_some());
+        assert_eq!(mask(), Some(0x77), "super resolution is given the mask");
     }
 
     #[test]
@@ -3755,6 +4077,22 @@ mod tests {
         for stated in [WRITTEN, COMPUTE_READ] {
             assert_eq!(mask(title(6), stated, Placed::No, true), MaskUse::Left, "stated {stated:#x}");
         }
+    }
+
+    #[test]
+    fn jitter_phase_count_rounds_up_per_dlss_spec() {
+        assert_eq!(super::jitter_phase_count(2560, 2560), 8);
+        // Quality 2560/1707 => 8 * 1.4997^2 = 17.993 -> 18 (not truncated to 17).
+        assert_eq!(super::jitter_phase_count(1707, 2560), 18);
+        // Ultra Quality 2560/1972 => 8 * 1.2982^2 = 13.482 -> 14 (not 13).
+        assert_eq!(super::jitter_phase_count(1972, 2560), 14);
+        // Balanced 2560/1484 => 8 * 1.725^2 = 23.80 -> 24 (not 23).
+        assert_eq!(super::jitter_phase_count(1484, 2560), 24);
+        // Performance 2560/1280 => 32.
+        assert_eq!(super::jitter_phase_count(1280, 2560), 32);
+        // Supersampling / zero guards clamp to >= 1.
+        assert_eq!(super::jitter_phase_count(8192, 1080), 1);
+        assert_eq!(super::jitter_phase_count(0, 2560), 1);
     }
 
     #[test]

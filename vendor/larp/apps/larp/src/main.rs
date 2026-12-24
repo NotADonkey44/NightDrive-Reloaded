@@ -27,7 +27,9 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod doctor;
 mod fgtools;
+mod gpu_report;
 mod header;
 mod heap_events;
 mod hooks;
@@ -44,9 +46,11 @@ mod recommend;
 mod record_room;
 mod run;
 mod safe_mode;
+mod saves;
 mod shader;
 mod startup_report;
 mod subrender;
+mod sunshadow;
 #[cfg(windows)]
 mod tdr_cmd;
 mod translate;
@@ -54,12 +58,14 @@ mod ziplogs;
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
+const BUILT_SHADER_REPLACEMENTS: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/shader-replacements.txt"));
+
 fn open_shader_replacements() -> Result<()> {
-    let built = include_str!(concat!(env!("OUT_DIR"), "/shader-replacements.txt"));
-    larp_gpu::shader_replace::open(built).map_err(anyhow::Error::msg)
+    larp_gpu::shader_replace::open(BUILT_SHADER_REPLACEMENTS).map_err(anyhow::Error::msg)
 }
 
 // Verified against bundled libmimalloc-sys-0.1.49 v3 (`mimalloc/v3/include/mimalloc.h`
@@ -301,6 +307,21 @@ enum Command {
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
     },
+    /// Prepare local shader translations in the gameplay shader cache.
+    PrepareShaders {
+        /// Search only these explicit files and directories.
+        #[arg(required = true, num_args = 1..)]
+        paths: Vec<PathBuf>,
+        /// Discover and report candidates without writing any cache entries.
+        #[arg(long)]
+        dry_run: bool,
+        /// Title manifest directory; required for a cache-writing run.
+        #[arg(long, required_unless_present = "dry_run")]
+        title: Option<PathBuf>,
+        /// Match a gameplay --console override; otherwise use the title setting.
+        #[arg(long, value_enum)]
+        console: Option<Console>,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -360,6 +381,13 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Check that larp.exe can resolve its replacement shader folder.
+    /// Supports packaged bin/ and Cargo target/ layouts; prints PASS/WARN/FAIL with fixes.
+    Doctor {
+        /// Print the checks as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs {
         /// The active play log when the launcher writes it outside the package.
@@ -371,6 +399,15 @@ enum Command {
         /// Use a specific log instead of looking in the usual logs folders.
         #[arg(long, value_name = "FILE")]
         log: Option<PathBuf>,
+    },
+    /// Print a hardware and capability report for support issues.
+    GpuReport {
+        /// Print one JSON object instead of Markdown.
+        #[arg(long)]
+        json: bool,
+        /// Write the report to this file instead of stdout.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
     },
     /// Show or set Windows' GPU timeout (`TdrDelay`, `TdrDdiDelay`) so slow
     /// frames are not reset as a hung GPU. Setting needs Administrator and a
@@ -384,6 +421,11 @@ enum Command {
         /// Delete both values, back to Windows' defaults.
         #[arg(long, conflicts_with = "delay")]
         reset: bool,
+    },
+    /// Find, check and back up the game's save folders without starting it.
+    Saves {
+        #[command(subcommand)]
+        command: saves::SavesCommand,
     },
     /// Inspect or configure NVIDIA's driver profile for larp: shader heap
     /// (`0x001ABC0F`), isolated DXCache directory (`0x00199FFF`), and shader
@@ -478,6 +520,9 @@ fn main() -> Result<()> {
         return shader::nightdrive_resolve(args[2].as_os_str().as_ref(), args[3].as_os_str().as_ref(), args[4].as_os_str().as_ref());
     }
     let cli = Cli::parse();
+    if let Command::PrepareShaders { paths, dry_run: true, .. } = &cli.command {
+        return translate::discover_preparable_shaders(paths);
+    }
     // The crash dump's helper loads nothing else: no log, no Direct3D 12
     // choice, no profiler wait. The crashed process waits for its exit code.
     #[cfg(windows)]
@@ -560,6 +605,10 @@ fn main() -> Result<()> {
                 larp_hle::translate_as_host(n);
             }
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
+        }
+        Command::PrepareShaders { paths, title, console, .. } => {
+            let title = title.context("pass --title with the directory containing MicrosoftGame.config")?;
+            translate::prepare_shaders(&paths, &title, console)
         }
         Command::Run {
             exe,
@@ -671,6 +720,20 @@ fn main() -> Result<()> {
             }
             #[cfg(feature = "diagnostics")]
             larp_hle::modules::lifecycle::on_orderly_shutdown(Box::new(larp_tracy::flush));
+            #[cfg(larp_pgo_generate)]
+            if execute {
+                larp_hle::modules::lifecycle::on_orderly_shutdown(Box::new(|| {
+                    unsafe extern "C" {
+                        fn __llvm_profile_write_file() -> i32;
+                    }
+                    // SAFETY: build.rs emits this cfg only if Cargo passes
+                    // -Cprofile-generate, which links this LLVM runtime symbol.
+                    let status = unsafe { __llvm_profile_write_file() };
+                    if status != 0 {
+                        tracing::warn!(status, "PGO: could not write the training profile");
+                    }
+                }));
+            }
             let result = run::run(
                 &exe,
                 unimplemented,
@@ -694,9 +757,17 @@ fn main() -> Result<()> {
             let heap = None;
             recommend::run(exe.as_deref(), apply, heap)
         }
+        Command::Doctor { json } => {
+            let code = doctor::run(json)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Command::Config { get } => show_config(get),
         Command::ZipLogs { play_log } => ziplogs::run(play_log.as_deref()),
         Command::StartupReport { log } => startup_report::run(log),
+        Command::Saves { command } => saves::run(command),
         #[cfg(windows)]
         Command::Tdr { delay, reset } => tdr_cmd::command(delay, reset),
         // Ended above, before the log is set up.
@@ -750,6 +821,7 @@ fn main() -> Result<()> {
                 nvprofile::status(&exes)
             }
         }
+        Command::GpuReport { json, out } => gpu_report::run(json, out),
     }
 }
 
@@ -761,7 +833,24 @@ mod tests {
         Cli, Command, ConfigKey, RelaunchState, config_get_path, describe_game_dir,
         parse_budget_mb, prepare_relaunch, resolved_pipelines, title_profile_paths,
     };
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn gpu_report_takes_json_and_an_output_file() {
+        let plain = Cli::try_parse_from(["larp", "gpu-report"]).unwrap();
+        assert!(matches!(
+            plain.command,
+            Command::GpuReport { json: false, out: None }
+        ));
+        let full = Cli::try_parse_from(["larp", "gpu-report", "--json", "--out", "report.json"]).unwrap();
+        match full.command {
+            Command::GpuReport { json, out } => {
+                assert!(json);
+                assert_eq!(out.as_deref(), Some(std::path::Path::new("report.json")));
+            }
+            _ => panic!("gpu-report should parse as Command::GpuReport"),
+        }
+    }
 
     #[test]
     fn relaunch_wait_disables_zone_trace_only_when_run_predecessor_is_unconfirmed() {
@@ -1086,6 +1175,55 @@ mod tests {
     #[test]
     fn config_does_not_guess_save_paths_without_a_title_id() {
         assert!(title_profile_paths(std::path::Path::new("data"), "<Game/>").is_none());
+    }
+
+    #[test]
+    fn saves_subcommands_parse() {
+        for args in [
+            vec!["larp", "saves", "locate"],
+            vec!["larp", "saves", "locate", "--json"],
+            vec!["larp", "saves", "verify", r"C:\Larp\data\7952987A"],
+            vec!["larp", "saves", "verify", "profile", "--json"],
+            vec![
+                "larp",
+                "saves",
+                "backup",
+                "--root",
+                r"C:\Larp\data\7952987A",
+                "--out",
+                r"C:\backups\saves.zip",
+                "--json",
+            ],
+            vec!["larp", "saves", "backup"],
+        ] {
+            assert!(Cli::try_parse_from(args.clone()).is_ok(), "{args:?}");
+        }
+        assert!(Cli::try_parse_from(["larp", "saves"]).is_err());
+        assert!(Cli::try_parse_from(["larp", "saves", "verify"]).is_err());
+        assert!(Cli::try_parse_from(["larp", "saves", "backup", "--root"]).is_err());
+    }
+
+    #[test]
+    fn generated_help_has_no_control_bytes() {
+        // The doc comments become clap's help text: a stray control byte
+        // there (0x08 once did, inside the doctor's folder name) renders
+        // as garbage in `--help`. Render every help text, top level and
+        // each subcommand, and require printable text plus the line
+        // breaks clap emits.
+        fn check(cmd: &mut clap::Command, path: &str) {
+            let help = cmd.render_help().to_string();
+            for (i, c) in help.chars().enumerate() {
+                assert!(
+                    c == '\n' || c == '\t' || (c as u32) >= 0x20,
+                    "{path}: help contains control byte U+{:04X} at char {i}",
+                    c as u32
+                );
+            }
+            for sub in cmd.get_subcommands_mut() {
+                check(sub, &format!("{path} {}", sub.get_name()));
+            }
+        }
+        check(&mut Cli::command(), "larp");
     }
 }
 

@@ -681,7 +681,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let read = readable(&named, &placed);
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
-        let moved = moves(&read, &stated, &placed, |r| crate::resource::host_side(r, false).is_some());
+        let moved = moves(&read, &stated, &placed, |r| crate::resource::host_side(r).is_some());
         for m in moved.iter().flatten() {
             if let Some(copy) = crate::resource::host_copy(m.resource) {
                 list.note_bracket(&copy);

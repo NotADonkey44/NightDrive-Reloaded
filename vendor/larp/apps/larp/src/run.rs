@@ -232,6 +232,10 @@ pub fn run(
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
     // heap reservation always fits.
     larp_hle::modules::xmem::reserve_low4g_cushion();
+    // Create the diagnostics worker here, not lazily from the first present.
+    if !larp_gpu::start_memory_diagnostics() {
+        tracing::warn!("memory diagnostics: background worker could not start");
+    }
     // Release DualSense adaptive triggers and stop pad rumble if `run` returns
     // normally or unwinds after startup.
     struct PadReleaseGuard;
@@ -322,6 +326,7 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::hooks::turn_limit(&hash, image.base());
     // The vignette switch (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::screenfx::install(&hash, image.base()) };
@@ -342,6 +347,9 @@ pub fn run(
     // build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // Live Cascade 0 sun shadow sharpness (F10 / LARP_SHADOW_SHARPNESS), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::sunshadow::install(image.base(), image.info().size_of_image as usize) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -1017,9 +1025,9 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
 }
 
 /// What `LARP_PROMPTS=auto` shows for the last device used. SDL Switch
-/// Pro and paired Joy-Con input selects Nintendo labels. Generic pads
-/// retain the existing PlayStation startup fallback; until any input,
-/// `at_start` is used.
+/// Pro and paired Joy-Con input selects Nintendo labels; PlayStation pads
+/// (native HID or SDL PS4/PS5) select PlayStation symbols; Xbox and other
+/// generic pads select Xbox labels. Until any input, `at_start` is used.
 fn follow_last_input(
     last: Option<larp_hle::modules::gameinput::LastInput>,
     at_start: Option<larp_game::prompts::Style>,
@@ -1031,7 +1039,7 @@ fn follow_last_input(
         Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
         Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
         Some(LastInput::NintendoPad) => Some(Style::Nintendo),
-        Some(LastInput::Pad) => (at_start == Some(Style::PlayStation)).then_some(Style::PlayStation),
+        Some(LastInput::Pad) => None,
     }
 }
 
@@ -1125,12 +1133,8 @@ mod prompt_style_tests {
         }
         for previous in [None, Some(Style::KeyCaps), Some(Style::PlayStation), Some(Style::Nintendo)] {
             assert_eq!(follow_last_input(Some(LastInput::NintendoPad), previous), Some(Style::Nintendo));
-            assert_eq!(
-                follow_last_input(Some(LastInput::Pad), previous),
-                (previous == Some(Style::PlayStation)).then_some(Style::PlayStation),
-            );
+            assert_eq!(follow_last_input(Some(LastInput::Pad), previous), None);
         }
-        assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::Nintendo)), None);
     }
 
     #[test]
@@ -1149,6 +1153,22 @@ mod prompt_style_tests {
     }
 }
 
+/// The lamps' contact shadows: 12 samples a pixel, moved at random every frame, that only the
+/// title's own upscaler averages out of sight. On by default; the menu's `auto` leaves them out
+/// with any other.
+const LAMP_CONTACT_SHADOWS: &str = "LARP_LAMP_CONTACT_SHADOWS";
+
+/// Whether the `upscaler` asked for (as written, none for the default) is the title's own.
+fn title_upscales(upscaler: Option<&str>) -> bool {
+    upscaler.is_some_and(|u| u.trim() == "0" || u.trim().eq_ignore_ascii_case("off"))
+}
+
+/// Whether the menu's `choice` leaves the lamps' contact shadows out by the `upscaler` asked for:
+/// only `auto` does, as unset keeps the title's picture.
+fn auto_leaves_lamp_shadows_out(choice: Option<&str>, upscaler: Option<&str>) -> bool {
+    choice == Some("auto") && !title_upscales(upscaler)
+}
+
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set (or sets blank) is set from it, each budget the command line
@@ -1160,8 +1180,17 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
-    let value = larp_hle::settings::menu_reader(&settings);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    menu_choices_from_settings(&settings, stream, card)
+}
+
+/// Apply the same menu environment as a gameplay launch, without creating storage.
+pub(crate) fn menu_choices_from_settings(
+    settings: &Path,
+    stream: Option<u64>,
+    card: Option<u64>,
+) -> (Option<u64>, Option<u64>) {
+    let value = larp_hle::settings::menu_reader(settings);
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "direct" => Some("direct"),
@@ -1208,6 +1237,11 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "10" => Some("10"),
             "12" => Some("12"),
             "14" => Some("14"),
+            _ => None,
+        }),
+        ("lamp_contact_shadows", LAMP_CONTACT_SHADOWS, |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
             _ => None,
         }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
@@ -1270,6 +1304,18 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             unsafe { std::env::set_var(var, to) };
             larp_hle::settings::set_by_menu(var);
             println!("settings       menu: {var}={to}");
+        }
+    }
+    let set = |var: &str| std::env::var_os(var).filter(|v| larp_hle::settings::env_chooses(Some(v)));
+    if set(LAMP_CONTACT_SHADOWS).is_none() {
+        let upscaler = set("LARP_UPSCALER")
+            .map(|v| v.to_string_lossy().into_owned())
+            .or_else(|| larp_hle::settings::layer_value(&settings, "upscaler"));
+        if auto_leaves_lamp_shadows_out(value("lamp_contact_shadows").as_deref(), upscaler.as_deref()) {
+            // SAFETY: as above.
+            unsafe { std::env::set_var(LAMP_CONTACT_SHADOWS, "0") };
+            larp_hle::settings::set_by_menu(LAMP_CONTACT_SHADOWS);
+            println!("settings       auto: {LAMP_CONTACT_SHADOWS}=0 (not the title's own upscaler)");
         }
     }
     let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
@@ -1399,5 +1445,32 @@ mod quiet_title_watchdog_tests {
             worker: Some(worker),
         });
         assert!(finished.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod lamp_contact_shadows_tests {
+    use super::{auto_leaves_lamp_shadows_out, title_upscales};
+
+    /// Auto keeps them only where the title's own upscaler was chosen.
+    #[test]
+    fn only_off_is_the_titles_own_upscaler() {
+        for own in ["off", " OFF ", "0"] {
+            assert!(title_upscales(Some(own)), "{own:?}");
+        }
+        for other in [None, Some("default"), Some("dlss"), Some("fsr"), Some("dittosr"), Some("1")] {
+            assert!(!title_upscales(other), "{other:?}");
+        }
+    }
+
+    /// Unset keeps the shadows with every upscaler; only a chosen `auto` goes by it.
+    #[test]
+    fn only_a_chosen_auto_goes_by_the_upscaler() {
+        for upscaler in [None, Some("off"), Some("dlss"), Some("fsr"), Some("dittosr")] {
+            for choice in [None, Some("1"), Some("0")] {
+                assert!(!auto_leaves_lamp_shadows_out(choice, upscaler), "{choice:?} {upscaler:?}");
+            }
+            assert_eq!(auto_leaves_lamp_shadows_out(Some("auto"), upscaler), upscaler != Some("off"), "{upscaler:?}");
+        }
     }
 }

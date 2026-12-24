@@ -10,6 +10,8 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+mod monitors;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -235,12 +237,15 @@ impl Drop for WorkGuard {
         let dispatch = {
             let mut term = lock(&self.0.term);
             term.outstanding -= 1;
-            // A terminate waiting from inside a task of the queue waits for
-            // `outstanding` to fall to its own count, not to 0: once the
-            // queue is terminated, every decrement wakes it.
-            if term.outstanding == 0 || term.terminated {
-                self.0.term_cv.notify_all();
+            // Both termination wait predicates are registered only after
+            // XTaskQueueTerminate sets this flag under this same mutex. An
+            // open queue needs neither a condvar wake nor callback dispatch.
+            if !term.terminated {
+                return;
             }
+            // Reentrant termination may wait for a positive threshold, so
+            // keep the wake on every decrement after termination begins.
+            self.0.term_cv.notify_all();
             if term.outstanding == 0 {
                 self.0.take_ready_termination_callbacks(&mut term)
             } else {
@@ -485,7 +490,7 @@ enum PoolWork {
     Monitors {
         queue: Arc<Queue>,
         port: u32,
-        monitors: Vec<(u64, usize, usize)>,
+        monitors: monitors::Snapshot,
     },
 }
 
@@ -1057,7 +1062,7 @@ fn deliver_delayed(delivery: DelayedDelivery) {
     // runs title code (`Immediate` port, monitor callbacks, or cancellation
     // callbacks) is handed off to `POOL`.
     let immediate = delivery.queue.ports[delivery.port as usize].mode == Mode::Immediate;
-    let has_monitors = !lock(&delivery.queue.monitors).is_empty();
+    let has_monitors = delivery.queue.monitors.any();
     if delivery.scheduled.is_canceled() || immediate || has_monitors {
         POOL.enqueue(PoolWork::Delayed(delivery));
         return;
@@ -1070,8 +1075,7 @@ fn deliver_delayed(delivery: DelayedDelivery) {
     } = delivery;
     match queue.ports[port as usize].submit(scheduled) {
         Ok(()) => {
-            let monitors = lock(&queue.monitors).clone();
-            if !monitors.is_empty() {
+            if let Some(monitors) = queue.monitor_snapshot() {
                 POOL.enqueue(PoolWork::Monitors {
                     queue,
                     port,
@@ -1120,7 +1124,8 @@ struct TermState {
 /// handle add and drop a reference.
 pub struct Queue {
     ports: [Arc<Port>; 2],
-    monitors: Mutex<Vec<(u64, usize, usize)>>,
+    // Delivery clones only an Arc; writers copy on mutation while a callback is in flight.
+    monitors: monitors::Monitors,
     accounting: Arc<QueueAccounting>,
 }
 
@@ -1128,7 +1133,7 @@ impl Queue {
     fn new(ports: [Arc<Port>; 2]) -> Arc<Queue> {
         Arc::new(Queue {
             ports,
-            monitors: Mutex::default(),
+            monitors: monitors::Monitors::default(),
             accounting: QueueAccounting::new(),
         })
     }
@@ -1189,14 +1194,18 @@ impl Queue {
     /// Returns the task if terminated or no worker could start.
     fn deliver(self: &Arc<Self>, port: u32, task: ScheduledTask) -> Result<(), ScheduledTask> {
         self.ports[port as usize].submit(task)?;
-        // Copied out: a monitor may unregister itself.
-        let monitors = lock(&self.monitors).clone();
-        self.invoke_monitors(port, monitors);
+        if let Some(monitors) = self.monitor_snapshot() {
+            self.invoke_monitors(port, monitors);
+        }
         Ok(())
     }
 
-    fn invoke_monitors(self: &Arc<Self>, port: u32, monitors: Vec<(u64, usize, usize)>) {
-        for (_, context, callback) in monitors {
+    fn monitor_snapshot(&self) -> Option<monitors::Snapshot> {
+        self.monitors.snapshot()
+    }
+
+    fn invoke_monitors(self: &Arc<Self>, port: u32, monitors: monitors::Snapshot) {
+        for &(_, context, callback) in monitors.iter() {
             // SAFETY: stored from a `MonitorCallback` in `register_monitor`.
             let callback: MonitorCallback = unsafe { std::mem::transmute(callback) };
             callback(context as *mut c_void, Arc::as_ptr(self), port);
@@ -1262,8 +1271,11 @@ pub fn XTaskQueueCreate(work: u32, completion: u32, out: *mut *const Queue) -> H
     S_OK
 }
 
-/// A port handle points at the port, which its queue keeps alive.
+/// A port handle points at the port, which its queue keeps alive. `handle` must be non-null.
 pub fn XTaskQueueGetPort(handle: *const Queue, port: u32, out: *mut *const c_void) -> HRESULT {
+    if handle.is_null() {
+        return E_INVALIDARG;
+    }
     let Some(queue) = queue(handle) else {
         return E_INVALIDARG;
     };
@@ -1471,7 +1483,7 @@ pub fn XTaskQueueRegisterMonitor(
         return E_INVALIDARG;
     }
     let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    lock(&queue.monitors).push((id, context as usize, callback as usize));
+    queue.monitors.register((id, context as usize, callback as usize));
     // SAFETY: checked non-null.
     unsafe { token.write(id) };
     S_OK
@@ -1479,7 +1491,7 @@ pub fn XTaskQueueRegisterMonitor(
 
 pub fn XTaskQueueUnregisterMonitor(handle: *const Queue, token: u64) {
     if let Some(queue) = queue(handle) {
-        lock(&queue.monitors).retain(|m| m.0 != token);
+        queue.monitors.unregister(token);
     }
 }
 
@@ -2382,7 +2394,7 @@ mod tests {
             queue: VecDeque::from([PoolWork::Monitors {
                 queue: Queue::new([Port::new(Mode::Manual), Port::new(Mode::Manual)]),
                 port: WORK,
-                monitors: Vec::new(),
+                monitors: Arc::new(Vec::new()),
             }]),
         };
         Pool::worker_unwound(&mut state, || Ok(()));
@@ -2397,7 +2409,7 @@ mod tests {
         let work = || PoolWork::Monitors {
             queue: queue.clone(),
             port: WORK,
-            monitors: Vec::new(),
+            monitors: Arc::new(Vec::new()),
         };
         let fail = || Err(std::io::Error::other("no thread"));
         assert!(pool.push_with(work(), fail).is_err());
@@ -2455,6 +2467,20 @@ mod tests {
         assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
         assert!(!q.is_null());
         q
+    }
+
+    #[test]
+    fn get_port_rejects_null_queue_without_writing_output() {
+        let sentinel = 0x1234usize as *const c_void;
+        let mut out = sentinel;
+        assert_eq!(XTaskQueueGetPort(std::ptr::null(), WORK, &mut out), E_INVALIDARG);
+        assert_eq!(out, sentinel);
+
+        let queue = manual_queue();
+        let mut port = std::ptr::null();
+        assert_eq!(XTaskQueueGetPort(queue, WORK, &mut port), S_OK);
+        assert!(!port.is_null());
+        XTaskQueueCloseHandle(queue);
     }
 
     /// Waits for a callback to publish a flag, with a bound so a broken test fails.
@@ -4883,4 +4909,171 @@ mod tests {
         assert_ne!(mon_tid, timer_tid);
         assert_ne!(other_tid, timer_tid);
     }
+}
+
+
+#[cfg(test)]
+mod monitor_snapshot_bench {
+    use super::lock;
+    use std::hint::black_box;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    /// Run with `cargo test -p larp-hle --lib monitor_snapshot_clone_benchmark --release -- --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "microbenchmark; run explicitly in release mode"]
+    fn monitor_snapshot_clone_benchmark() {
+        const ITERATIONS: usize = 1_000_000;
+        for count in [1usize, 4, 8] {
+            let entries: Vec<(u64, usize, usize)> =
+                (0..count).map(|i| (i as u64, i, i)).collect();
+            let old = Mutex::new(entries.clone());
+            let shared = Mutex::new(Arc::new(entries));
+            let start = Instant::now();
+            for _ in 0..ITERATIONS {
+                black_box(lock(&old).clone());
+            }
+            let vec_elapsed = start.elapsed();
+            let start = Instant::now();
+            for _ in 0..ITERATIONS {
+                black_box(Arc::clone(&lock(&shared)));
+            }
+            let arc_elapsed = start.elapsed();
+            eprintln!("monitors={count}: Vec clone {vec_elapsed:?}; Arc snapshot {arc_elapsed:?}");
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod monitor_snapshot_tests {
+    use super::*;
+
+    extern "system" fn noop_monitor(_: *mut c_void, _: *const Queue, _: u32) {}
+
+    #[test]
+    fn snapshot_survives_unregister_until_delivery_finishes() {
+        let queue = Queue::new([Port::new(Mode::Manual), Port::new(Mode::Manual)]);
+        let handle = Arc::into_raw(Arc::clone(&queue));
+        let mut token = 0;
+        assert_eq!(
+            XTaskQueueRegisterMonitor(handle, std::ptr::null_mut(), Some(noop_monitor), &mut token),
+            S_OK
+        );
+
+        let Some(snapshot) = queue.monitor_snapshot() else {
+            panic!("registered monitor must be visible in a delivery snapshot");
+        };
+        XTaskQueueUnregisterMonitor(handle, token);
+        assert_eq!(snapshot.len(), 1, "in-flight delivery keeps its old snapshot");
+        assert!(queue.monitor_snapshot().is_none(), "new deliveries see the unregister");
+
+        XTaskQueueCloseHandle(handle);
+    }
+}
+
+#[cfg(test)]
+mod monitor_delivery_bench {
+    // Reproducible whole-service component benchmark: same fixture for base and head.
+    use super::*;
+    use std::{ffi::c_void, hint::black_box, sync::Barrier, time::Instant};
+    extern "system" fn task(ctx: *mut c_void, canceled: bool) {
+        black_box((ctx, canceled));
+    }
+    extern "system" fn mon(ctx: *mut c_void, q: *const Queue, p: u32) {
+        black_box((ctx, q, p));
+    }
+    /// Run this fixture unchanged on the base and candidate in the same profile.
+    #[test]
+    #[ignore = "component A/B; run separately on a quiet machine"]
+    fn immediate_monitor_delivery_cost() {
+        for count in [0, 1, 4] {
+            for readers in [1, 4] {
+                let mut q = std::ptr::null();
+                assert_eq!(XTaskQueueCreate(3, 3, &mut q), 0);
+                for _ in 0..count {
+                    let mut t = 0;
+                    assert_eq!(
+                        XTaskQueueRegisterMonitor(q, std::ptr::null_mut(), Some(mon), &mut t),
+                        0
+                    );
+                }
+                let addr = q as usize;
+                let mut result = Vec::new();
+                for pass in 0..6 {
+                    let b = Barrier::new(readers + 1);
+                    let go = Barrier::new(readers + 1);
+                    let ns = std::thread::scope(|s| {
+                        let hs: Vec<_> = (0..readers)
+                            .map(|_| {
+                                s.spawn(|| {
+                                    b.wait();
+                                    go.wait();
+                                    for _ in 0..25_000 {
+                                        assert_eq!(
+                                            XTaskQueueSubmitDelayedCallback(
+                                                addr as *const Queue,
+                                                0,
+                                                0,
+                                                std::ptr::null_mut(),
+                                                Some(task)
+                                            ),
+                                            0
+                                        )
+                                    }
+                                })
+                            })
+                            .collect();
+                        b.wait();
+                        let t = Instant::now();
+                        go.wait();
+                        for h in hs {
+                            h.join().unwrap()
+                        }
+                        t.elapsed().as_nanos() as f64 / (25_000 * readers) as f64
+                    });
+                    if pass >= 2 {
+                        result.push(ns)
+                    }
+                }
+                XTaskQueueCloseHandle(q);
+                println!("count={count} readers={readers} ns={result:?}");
+            }
+        }
+    }
+
+    /// Registration and removal must not reallocate on each empty-to-one
+    /// cycle. Also measure writers with a stable set of existing entries.
+    #[test]
+    #[ignore = "component A/B; run separately on a quiet machine"]
+    fn monitor_registration_churn_cost() {
+        for fixed in [0, 1, 4, 32] {
+            let mut queue = std::ptr::null();
+            assert_eq!(XTaskQueueCreate(3, 3, &mut queue), 0);
+            let pair = || {
+                let mut token = 0;
+                assert_eq!(
+                    XTaskQueueRegisterMonitor(queue, std::ptr::null_mut(), Some(mon), &mut token),
+                    0
+                );
+                token
+            };
+            for _ in 0..fixed {
+                let _ = pair();
+            }
+            let mut samples = Vec::new();
+            for pass in 0..8 {
+                let start = Instant::now();
+                for _ in 0..30_000 {
+                    XTaskQueueUnregisterMonitor(queue, pair());
+                }
+                if pass >= 2 {
+                    samples.push(start.elapsed().as_nanos() as f64 / 30_000.0);
+                }
+            }
+            XTaskQueueCloseHandle(queue);
+            println!("fixed={fixed} ns/register+unregister={samples:?}");
+        }
+    }
+
 }

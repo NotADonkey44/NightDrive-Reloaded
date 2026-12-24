@@ -1,10 +1,10 @@
 # Vendored larp runtime
 
-Night Drive uses larp [`ba7841bc`](https://git.larpcity.xyz/larpcity/larp/src/commit/ba7841bca47d82c9a2a99d0aab3a1f8021299645) with local integration and carried patches. The committed `vendor/larp` tree is the corresponding source; the [reconstruction recipe](../tools/launcher/larp-reconstruction/recipe.json) records the pinned upstream tree, separately applied changes, and the cumulative layer with the remaining ports and Night Drive integration.
+Night Drive uses larp [`de284c54`](https://git.larpcity.xyz/larpcity/larp/src/commit/de284c54f1d9c73efc40250a410a84bd5ff0bb35) with local integration and carried patches. The committed `vendor/larp` tree is the corresponding source; the [reconstruction recipe](../tools/launcher/larp-reconstruction/recipe.json) records the pinned upstream tree, separately applied changes, and the cumulative layer with the remaining ports and Night Drive integration.
 
 ## Carried separately
 
-The [credits table](../README.md#upstream-pull-requests-carried-by-night-drive) lists the carried patches and their authors: `#1209`, `#1555`, `#2165`, `#2420`, `#2774`, `#3043`, `#3092`, `#3100`, `#3362`, `#3527`, `#3582`, `#3629`, `#4212`, `#4234`, `#4241`, `#6086`, `#6390`, `#6472`, `#5631`.
+The [credits table](../README.md#upstream-pull-requests-carried-by-night-drive) lists the carried patches and their authors: `#1209`, `#1555`, `#2165`, `#2774`, `#3043`, `#3092`, `#3527`, `#3582`, `#4212`, `#4234`, `#4241`, `#6086`, `#6390`, `#6472`, `#5631`.
 
 LarpCity forge `#5631` (originally GitHub `#5498` by vezlin1) is carried from head `c4778cccdfb99db6aad15c0208e6d0395742bf56`.
 
@@ -42,6 +42,11 @@ The recorder-owned draw state and scratch cursor from larp `#196` and the bind-b
 | `#6315` | The proposal by [AidenCB](https://github.com/AidenCB) is covered by upstream's bounded background writer (`92a9e40`, `1304d86`), including dropped-write reporting and cache-entry integrity checks. |
 | `#6604` | Upstream supplies optimized clear values and the per-mip clear path (`#154`) for existing render targets. Night Drive retains copy-based zero-fill for UAV-only pooled textures and does not add render-target flags to them. |
 | `#5404` | Supplied by upstream [#404](https://git.larpcity.xyz/larpcity/larp/pull/404) (`afdc891cc`), split out of the same patch by the same author: a copy's buffer is placed in a reused 128 MiB card heap, committed only when it does not fit. Night Drive carries no local copy of it now. |
+| `#2420` | Supplied by upstream [#721](https://git.larpcity.xyz/larpcity/larp/pull/721) (`f2baaff60`) as `LARP_LAZY_DEPTH_TWIN`. Night Drive keeps the switch **on by default**, the behaviour carried #2420 gave, since the twin has been deferred here since the port. |
+| `#3362` | Supplied by upstream [#800](https://git.larpcity.xyz/larpcity/larp/pull/800) (`98cf5b3f1`), the same SAS CNF port. Upstream flips the default to *keep* the title's limit unless `LARP_TURN_LIMIT=0`; Night Drive keeps it lifted unless an on word asks, so players see no silent change. |
+| `#3629` | Supplied by upstream [#1025](https://git.larpcity.xyz/larpcity/larp/pull/1025) (`c8a6e9985`) as `LARP_DSTORAGE_CACHE_ZLIB`, off by default and bounding the index at `MAX_ENTRIES`. Night Drive carries no local copy of the caching. |
+| `#3100` | Replaced by upstream [#418](https://git.larpcity.xyz/larpcity/larp/pull/418) (`fa80397a2`), which bounds retained draw-state memory by payload bytes (`SPARE_STATES_PAYLOAD_BYTES_MOST`) rather than the 128-state count Night Drive carried. |
+| `#4241` | Upstream [#726](https://git.larpcity.xyz/larpcity/larp/pull/726) (`1a991a0b3`) supplies staged-SRV deduplication (`SrvUse::record`). Night Drive's `HostList::uses_shader_read_batch` batching is still in the tree beside it and should be reconciled with upstream's next. |
 
 Upstream `#3330` splits submissions at terminal texture accesses; Night Drive retains its on-demand depth UAV backing. Upload-heap pre-reservation preserves upstream's retry behavior. The launcher keeps recipe import and export independent of the preparation scope.
 

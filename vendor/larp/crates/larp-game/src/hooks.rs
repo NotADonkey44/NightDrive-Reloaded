@@ -1442,17 +1442,13 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
+    /// The jump taken when the camera turned further since the last frame than
+    /// about 330 degrees a second allow. Its way moves the last frame's camera
+    /// towards this one's, and motion vectors are made from the two. Made
+    /// nops, a fast turn takes the way of a slow one.
+    pub turn_limit: Option<Load>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
-    /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, its `sas` branch, 3c3ed03):
-    /// the jump to where the title turns the last frame's camera towards
-    /// this one when the turn between them is above a rate (about 330
-    /// degrees a second) times the frame's time. The motion vectors are made
-    /// from that last camera, so a fast turn's are far too short (at 30
-    /// degrees a frame 105 pixels where 530 are true), and the upscaler and
-    /// frame generation draw things twice and break up what the camera
-    /// follows. Made nops of its length: the way of a slow turn.
-    pub turn_limit: Option<Load>,
     /// Where the take of a frame batch context breaks on an empty pool
     /// (issue #2989, `apps/larp` `hooks.rs` `frame_batch_take`).
     pub frame_batch_take: Option<FrameBatchTake>,
@@ -2252,6 +2248,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         prepare_sound: Function { rva: 0x2A9_B810, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
         prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
     }),
+    // ja +326h.
+    turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
     audio_mix_unlock: Some(AudioMixUnlock {
         // je title+0x526_7CFB (the epilogue and ret that skip the unlock).
         rva: 0x526_7747,
@@ -2310,8 +2308,6 @@ const HOOKS: &[Hooks] = &[Hooks {
             director_override_at: 0xE9,
         },
     }),
-    // ja +326h becomes nops.
-    turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
     frame_batch_take: Some(FrameBatchTake {
         pool: 0x99A_AD38,
         free_head: 0x20,
@@ -2488,6 +2484,19 @@ mod tests {
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
     }
 
+    /// The turn limit's `ja` becomes nops of its length, nothing beside it.
+    #[test]
+    fn the_turn_limit_is_one_jump() {
+        for l in HOOKS.iter().filter_map(|h| h.turn_limit) {
+            assert_eq!((l.old.len(), &l.old[..2]), (6, &[0x0F, 0x87][..]), "a ja rel32");
+            assert_eq!(l.new, [0x90; 6]);
+        }
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.turn_limit)
+            .expect("the build's entry");
+        assert_eq!(l.rva, 0x87_52D4);
+    }
+
     #[test]
     fn spatial_audio_init_prologue_meets_detour_invariants() {
         for h in HOOKS {
@@ -2512,23 +2521,6 @@ mod tests {
             &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53]
         );
         assert_eq!(s.force_stereo_rva, 0x9AE_A534);
-    }
-
-    /// The turn limit is one `ja rel32` made nops of the same length: the way
-    /// of a slow turn, with nothing else in the function moved.
-    #[test]
-    fn the_turn_limit_is_a_ja_made_nops_of_its_length() {
-        for h in HOOKS {
-            let Some(l) = h.turn_limit else { continue };
-            assert_eq!(l.old.len(), l.new.len());
-            assert_eq!(l.old[..2], [0x0F, 0x87], "a ja rel32");
-            assert!(l.new.iter().all(|&b| b == 0x90));
-        }
-        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
-            .and_then(|h| h.turn_limit)
-            .expect("1.0.2.1 turn_limit entry");
-        assert_eq!(l.rva, 0x87_52D4);
-        assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
     }
 
     #[test]

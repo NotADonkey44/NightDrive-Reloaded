@@ -24,7 +24,9 @@ Cosmetic documentation nits (typos, grammar, formatting, style or minor wording 
 A rule citation without a concrete reason is not enough. Do not speculate about code you did not inspect. Findings must concern this PR's changes; pre-existing problems belong in a separate, clearly labelled note.
 
 ## 3. Choose the right outcome
-- **`APPROVE`:** the change is useful, safe, and ready under the checks appropriate to its risk. Nits and follow-ups may remain.
+- **`APPROVE`:** the change is useful, safe, and fully reviewed for its risk; do not wait for pending CI to finish before approving. Nits and follow-ups may remain.
+- **CI is an independent merge gate:** every required CI check must pass before merge. Pending or failing CI blocks merge even when the PR is approved; request changes only when a failure reveals an actionable code defect or missing author work.
+- **`Windows Build & Tests` is skipped on a pull request to `main`:** GitHub shows a skipped check as passed, but it means "not tested on Windows yet". The merge queue runs it on the exact commit that `main` moves to, and a failure there keeps the PR out. A skipped check is no reason to request changes. If a change can behave differently on Windows than under Wine (window and input code, file locks and paths, drivers, `cfg(windows)` code, build scripts), add the label `test on Windows`: it runs the same tests on the PR as `Windows Tests (on request)`, and again after each push while the label is there. Apply it only to trusted PRs because it executes PR code on the self-hosted Windows runner.
 - **`REQUEST-CHANGES`:** the change is useful or potentially useful, but contains fixable defects or author-actionable missing evidence. Give a short, ordered repair list. Keep the PR open.
 - **`COMMENT`:** no code change is currently required from the author, but a non-blocking concern or an external validation/maintainer decision remains. State exactly what remains unverified. Do not use this to disguise a blocking defect.
 - **`PARK` (label `parked`):** use only when progress is temporarily blocked by an external dependency, unavailable hardware, an upstream decision, or a superseding stack. Keep the PR open; record the reason, owner if known, and the condition for resuming. Do not close a useful PR just to park it.
@@ -95,17 +97,31 @@ A new `COMMENT` review does **not** clear an earlier `CHANGES_REQUESTED` review 
 
 ### Who can do what
 - **Any reviewer:** re-review the exact head, account for their previous findings, and post the remaining gate. Outside contributors should supply the review ID, fixed head and resolution summary when requesting maintainer action; they need not have triage access to do useful review work.
-- **A reviewer with dismissal permission, or an authorized maintainer:** dismiss a resolved review, subject to the repository's review-dismissal restrictions. Do not assume that posting a review grants permission to dismiss it.
+- **A reviewer with dismissal permission, or an authorized maintainer:** dismiss a resolved review, subject to the repository's restrictions. A PR author may dismiss only under the documented fixed-review handoff below and only with existing dismissal permission. Neither authorship nor posting a review grants that permission.
 - **Someone with triage access or higher:** synchronize labels. Other contributors should request the label transition rather than attempt it or claim it occurred.
 
 ### Distinguish the remaining gate
 Use `REQUEST-CHANGES` (`CHANGES_REQUESTED` on GitHub) for unresolved author-actionable findings, including evidence the author must supply. Use `COMMENT`, not `APPROVE`, for maintainer-policy or external hardware/soak holds with no outstanding author action. Name that remaining gate explicitly.
 
+### Hand off a pending re-review
+
+- After addressing the blocking findings, the author replies to each finding with the fix, verification and exact head SHA, then requests re-review from **every previous reviewer** whose review is still relevant to the gate (including community reviewers wherever GitHub exposes the action), not just one reviewer or the Code Owner. A push alone is not a re-review request.
+- Once the author posts that evidence, a different applicable Code Owner may take over immediately; there is no waiting period and the original reviewer can also take it. Record who takes the re-review in the PR thread so reviewers do not duplicate work. A handoff does not expire or clear any blocker.
+- The receiving Code Owner must be independent of the author and verify each blocking finding against the current head, recording what was fixed and what remains. A newer approval, elapsed time or a green CI result alone does not clear a change request.
+- **Author dismissal after a fix:** If a new head addresses every blocker in a specific old review and the author has dismissal permission, the author may dismiss that review without waiting for the original reviewer. First post a fix-and-verification reply for every blocker and re-check the live head and review ID. Record the old review and reviewed SHA, current head, and evidence in the dismissal reason. Leave same-head, disputed, unanswered, or unverified blockers active; if in doubt, hand off for independent review before dismissing. Authors without permission request maintainer action.
+- Dismissal is bookkeeping, not approval: a qualifying independent Code Owner must still verify the fixes on the current head and give the required approval. Do not bypass required CI, thread resolution, or Merge Queue gates. Do not auto-dismiss based on a push or an unrelated approval.
+
 ### Retire only a verified, resolved review
 1. Read all reviews and comments and re-review the **exact current head SHA**. Map every blocking finding from your earlier review to a verified fix or an outstanding item. If any remains unresolved, keep that change request active and state what remains.
 2. If all your blocking findings are fixed, identify your earlier review by reviewer, review ID and reviewed commit. Immediately before dismissal, re-fetch the head and reviews; if the head changed, re-review it first. A newer `COMMENT` alone is never evidence that the earlier findings are resolved.
-3. With the necessary permission, dismiss **only your own resolved** `CHANGES_REQUESTED` review, recording the fixed head and resolved findings in the reason. Otherwise, ask a maintainer to dismiss that exact review with that reason; do not silently treat it as cleared. A maintainer acting on that request must verify the resolution first, not dismiss unrelated reviewers' decisions to make the aggregate state green.
+3. With the necessary permission, dismiss **only your own resolved** `CHANGES_REQUESTED` review (except for the documented author handoff above), recording the fixed head and resolved findings in the reason. Otherwise, ask a maintainer to dismiss that exact review with that reason; do not silently treat it as cleared. A maintainer acting on that request must verify the resolution first, not dismiss unrelated reviewers' decisions to make the aggregate state green.
 4. Submit a fresh `COMMENT` review on the verified head naming the remaining external gate, not `APPROVE` while required evidence is missing. Re-fetch the reviews to verify the dismissal and the new review. If dismissal is still awaiting a maintainer, say so; the new comment does not supersede it. Another active change request still blocks the PR.
 
 ### Synchronize labels without clearing other gates
 After verifying an updated head **and** an author re-request for review, a triager may move `pr:author-action` to `pr:review` only if no other author action remains. Keep outstanding hardware/evidence or maintainer holds visible (`needs-evidence`, `pr:maintainer` as applicable). If you cannot change labels, request the transition from a maintainer. A label change is not an approval and must not hide another reviewer's unresolved gate.
+
+## Addendum: Claude Opus 5.6
+
+- Treat another agent's or reviewer's warning as a claim to check against the code, not a rule. A standing change request still blocks the PR until it is resolved as described above.
+- Finish the review you were asked for. Report a minor side effect instead of stopping for it, and wait where this doc or the user requires an approval.
+- Write findings in full sentences. When a quote or code block belongs to a finding's bullet, indent it under that bullet.

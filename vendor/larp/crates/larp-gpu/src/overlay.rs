@@ -366,7 +366,8 @@ fn scale(panel: &Panel, width: u32, height: u32) -> u32 {
     s
 }
 
-/// A panel drawn: `width` x `height` pixels, RGB, rows top to bottom.
+/// A panel drawn in rows from top to bottom. Painted panels can supply
+/// RGBA alone, leaving the RGB vector empty.
 pub(crate) struct Picture {
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -602,6 +603,27 @@ fn half(v: f32) -> u16 {
 /// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
 /// at least `picture.width * texel.bytes()`.
 pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
+    // SAFETY: the caller provides full writable rows for this picture and texel.
+    unsafe {
+        if picture.pixels.is_empty() && let Some(rgba) = &picture.rgba {
+            encode_rows(picture, rgba, texel, to, pitch);
+        } else {
+            encode_rows(picture, &picture.pixels, texel, to, pitch);
+        }
+    }
+}
+
+/// Encodes RGB or RGBA rows as opaque texels for the solid copy path.
+///
+/// # Safety
+/// Same destination requirements as [`encode`].
+unsafe fn encode_rows<const N: usize>(
+    picture: &Picture,
+    pixels: &[[u8; N]],
+    texel: Texel,
+    to: *mut u8,
+    pitch: usize,
+) {
     // Each input channel is a byte. Convert its 256 possible values only once.
     static LINEAR: std::sync::LazyLock<[u16; 256]> = std::sync::LazyLock::new(|| {
         std::array::from_fn(|i| {
@@ -610,10 +632,11 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
         })
     });
     for y in 0..picture.height as usize {
-        let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
+        let row = &pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
         let out = unsafe { to.add(y * pitch) };
-        for (x, &[r, g, b]) in row.iter().enumerate() {
+        for (x, pixel) in row.iter().enumerate() {
+            let [r, g, b] = [pixel[0], pixel[1], pixel[2]];
             // SAFETY: as above; `x` is below the width.
             unsafe {
                 match texel {
@@ -968,8 +991,82 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     }
 }
 
+/// Reports existing overlay CPU upload preparation decisions for the last reporting window.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn prepare_probe_line() {
+    copy::prepare_probe_line();
+}
+
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
+    /// Observation of the existing CPU upload preparation, not of the
+    /// subsequent draw/copy into a potentially different swap-chain buffer.
+    #[cfg(feature = "diagnostics")]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum PrepareProbe {
+        Reused(u64),
+        Cold,
+        OutputChanged,
+        ContentChanged,
+        Unknown,
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn classify_prepare<S>(drawn: Option<&Drawn<S>>, output: Output, number: u64) -> PrepareProbe {
+        let Some(d) = drawn else { return PrepareProbe::Cold };
+        if d.output != output {
+            return PrepareProbe::OutputChanged;
+        }
+        if d.number != number {
+            return PrepareProbe::ContentChanged;
+        }
+        let Some((_, footprint)) = &d.buffer else { return PrepareProbe::Unknown };
+        let f = footprint.Footprint;
+        if f.Depth != 1 || f.Height == 0 || f.RowPitch == 0 {
+            return PrepareProbe::Unknown;
+        }
+        PrepareProbe::Reused(u64::from(f.RowPitch) * u64::from(f.Height))
+    }
+
+    #[cfg(feature = "diagnostics")]
+    static PREPARE_PROBE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+    #[cfg(all(feature = "diagnostics", test))]
+    thread_local! {
+        static LAST_PREPARE_PROBE: std::cell::Cell<Option<PrepareProbe>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn note_prepare(probe: PrepareProbe) {
+        #[cfg(test)]
+        LAST_PREPARE_PROBE.set(Some(probe));
+        use std::sync::atomic::Ordering::Relaxed;
+        let index = match probe {
+            PrepareProbe::Reused(bytes) => {
+                PREPARE_PROBE[5].fetch_add(bytes, Relaxed);
+                0
+            }
+            PrepareProbe::Cold => 1,
+            PrepareProbe::OutputChanged => 2,
+            PrepareProbe::ContentChanged => 3,
+            PrepareProbe::Unknown => 4,
+        };
+        PREPARE_PROBE[index].fetch_add(1, Relaxed);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn prepare_probe_line() {
+        // Independent relaxed counters may split a record across report windows.
+        let [reused, cold, output, content, unknown, bytes] =
+            PREPARE_PROBE.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed));
+        if (reused | cold | output | content | unknown | bytes) != 0 {
+            tracing::debug!(
+                reused, cold, output, content, unknown, padded_upload_bytes_avoided = bytes,
+                "classified overlay panel recordings: existing CPU upload preparation reuse (not GPU copy time)"
+            );
+        }
+    }
+
     use std::sync::{Arc, Mutex, OnceLock, TryLockError, mpsc};
 
     use windows::Win32::Graphics::Direct3D12::*;
@@ -1055,12 +1152,9 @@ mod copy {
             if width == 0 || height == 0 || pixels.len() != width.checked_mul(height)? as usize {
                 return None;
             }
-            let rgb = if o.mode == Mode::Blend {
-                Vec::new()
-            } else {
-                pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect()
-            };
-            Some((Picture { width, height, pixels: rgb, rgba: Some(pixels) }, 0))
+            // Both paths can use the painter's RGBA rows directly. Keep
+            // alpha through resampling and discard it only for solid output.
+            Some((Picture { width, height, pixels: Vec::new(), rgba: Some(pixels) }, 0))
         };
         let (picture, inset) = match &*job.content {
             Content::Panel(panel) => {
@@ -1617,6 +1711,25 @@ mod copy {
             assert_eq!(solid.pitch, 256);
         }
 
+        /// cargo test -p larp-gpu --lib solid_panel_cost -- --ignored --nocapture
+        #[test]
+        #[ignore = "CPU microbenchmark"]
+        fn solid_panel_cost() {
+            let mut j = job();
+            j.output.mode = Mode::Solid;
+            j.content = Arc::new(Content::Painted(Arc::new(|_, _| {
+                Some((288, 192, vec![[5, 6, 7, 42]; 288 * 192]))
+            })));
+            for scale in [4096, 3072] {
+                j.output.squeeze = (scale, 4096);
+                let start = Instant::now();
+                for _ in 0..32 {
+                    std::hint::black_box(render(&j).unwrap());
+                }
+                eprintln!("scale={scale} 32 solid panels {:?}", start.elapsed());
+            }
+        }
+
         fn target() -> Target {
             Target {
                 width: 1920,
@@ -1671,6 +1784,59 @@ mod copy {
                 prepare,
                 |snap| Some(*snap.slot),
             )
+        }
+
+        #[cfg(feature = "diagnostics")]
+        #[test]
+        fn prepare_probe_observes_owned_upload_reuse_but_not_failed_emit() {
+            let slot = Slot::empty();
+            let cache = Mutex::new(Cache::Available(None));
+            let mut target = Target {
+                width: 1280,
+                height: 720,
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                squeeze: (1, 1),
+                hdr: None,
+                language: "en",
+            };
+            let mut prepares = 0;
+            let mut emits = 0;
+            for (number, epoch, width, prepare_ready, emitted, expected) in [
+                (1, 1, 1280, true, Some(1), PrepareProbe::Cold),
+                (1, 1, 1280, true, Some(1), PrepareProbe::Reused(2048)),
+                (1, 1, 1280, true, None, PrepareProbe::Unknown),
+                // The worker has not produced 2 yet; we record the old upload.
+                (2, 1, 1280, false, Some(1), PrepareProbe::Unknown),
+                (2, 1, 1280, true, Some(2), PrepareProbe::ContentChanged),
+                (2, 1, 1920, true, Some(2), PrepareProbe::OutputChanged),
+                (2, 2, 1920, true, Some(2), PrepareProbe::OutputChanged),
+            ] {
+                set_slot(&slot, number, epoch);
+                target.width = width;
+                assert_eq!(
+                    record_one_with(
+                        &cache,
+                        &slot,
+                        Place::Corner,
+                        target,
+                        |_| (Mode::Text, 1.0),
+                        |d, job| {
+                            prepares += 1;
+                            if prepare_ready {
+                                install_upload(d, Arc::new(job.number), job.number);
+                            }
+                            Some(())
+                        },
+                        |snapshot| {
+                            emits += 1;
+                            emitted.map(|_| *snapshot.slot)
+                        }),
+                    emitted,
+                );
+                assert_eq!(LAST_PREPARE_PROBE.take(), Some(expected));
+            }
+            assert_eq!(prepares, 5);
+            assert_eq!(emits, 7);
         }
 
         #[test]
@@ -2119,7 +2285,11 @@ mod copy {
             let mut guard = match cache.try_lock() {
                 Ok(guard) => guard,
                 Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                Err(TryLockError::WouldBlock) => return None,
+                Err(TryLockError::WouldBlock) => {
+                    #[cfg(feature = "diagnostics")]
+                    note_prepare(PrepareProbe::Unknown);
+                    return None;
+                }
             };
             match &mut *guard {
                 Cache::Available(drawn) => {
@@ -2133,6 +2303,8 @@ mod copy {
         };
         match checkout {
             Checkout::Busy(snapshot) => {
+                #[cfg(feature = "diagnostics")]
+                note_prepare(PrepareProbe::Unknown);
                 let snapshot = snapshot?;
                 let live_epoch = slot.epoch.load(std::sync::atomic::Ordering::Acquire);
                 if !snapshot.output.matches_fallback(target, live_epoch) {
@@ -2148,6 +2320,8 @@ mod copy {
                     Err(TryLockError::WouldBlock) => None,
                 };
                 let Some(shown) = shown else {
+                    #[cfg(feature = "diagnostics")]
+                    note_prepare(PrepareProbe::Unknown);
                     let snapshot = restore.drawn.as_ref().and_then(Drawn::snapshot)?;
                     let live_epoch = slot.epoch.load(std::sync::atomic::Ordering::Acquire);
                     if !snapshot.output.matches_fallback(target, live_epoch) {
@@ -2168,17 +2342,37 @@ mod copy {
                     language: target.language,
                 };
                 let job = Job { place, number: shown.number, content: shown.content, output };
+                #[cfg(feature = "diagnostics")]
+                let probe = classify_prepare(restore.drawn.as_ref(), output, job.number);
                 let d = restore.drawn.get_or_insert_with(|| Drawn::new(output));
                 d.for_output(output);
                 if d.number != job.number {
-                    prepare(d, &job)?;
+                    if prepare(d, &job).is_none() {
+                        #[cfg(feature = "diagnostics")]
+                        note_prepare(PrepareProbe::Unknown);
+                        return None;
+                    }
                 }
                 // A hide or mode toggle during preparation must not resurrect the previous panel.
                 if slot.epoch.load(std::sync::atomic::Ordering::Acquire) != output.epoch {
+                    #[cfg(feature = "diagnostics")]
+                    note_prepare(PrepareProbe::Unknown);
                     return None;
                 }
-                let snapshot = d.snapshot()?;
-                emit(snapshot)
+                let Some(snapshot) = d.snapshot() else {
+                    #[cfg(feature = "diagnostics")]
+                    note_prepare(PrepareProbe::Unknown);
+                    return None;
+                };
+                let drawn = emit(snapshot);
+                // A worker can leave the previous upload installed while this job is pending.
+                #[cfg(feature = "diagnostics")]
+                note_prepare(if drawn.is_some() && d.number == job.number {
+                    probe
+                } else {
+                    PrepareProbe::Unknown
+                });
+                drawn
             }
         }
     }
@@ -2313,6 +2507,31 @@ mod tests {
 
     fn columns(row: &Row) -> Vec<u16> {
         row.spans.iter().map(|s| s.column).collect()
+    }
+
+    #[test]
+    fn solid_painted_rows_match_rgb_with_and_without_squeezing() {
+        use super::{Picture, Texel, encode, squeeze};
+        let rgba: Vec<_> = (0..35u8).map(|i| [i, 255 - i, i * 5, i * 7]).collect();
+        for (fx, fy) in [(1.0, 1.0), (0.7, 1.0), (1.0, 0.6), (0.7, 0.6)] {
+            let painted = squeeze(Picture { width: 7, height: 5, pixels: Vec::new(), rgba: Some(rgba.clone()) }, fx, fy);
+            let rgb = Picture {
+                width: painted.width,
+                height: painted.height,
+                pixels: painted.rgba.as_ref().unwrap().iter().map(|&[r, g, b, _]| [r, g, b]).collect(),
+                rgba: None,
+            };
+            for texel in [Texel::Rgba8, Texel::Bgra8, Texel::Rgb10a2, Texel::Rgba16f] {
+                let pitch = rgb.width as usize * texel.bytes() + 7;
+                let encoded = |picture| {
+                    let mut out = vec![0xa5; 1 + pitch * rgb.height as usize];
+                    // SAFETY: both inputs have the same dimensions, with full writable rows after the prefix.
+                    unsafe { encode(picture, texel, out.as_mut_ptr().add(1), pitch) };
+                    out
+                };
+                assert_eq!(encoded(&painted), encoded(&rgb));
+            }
+        }
     }
 
     #[test]

@@ -182,6 +182,9 @@ struct HudlessState<T> {
     drawn: Option<(T, [u32; 2])>,
     /// Where `drawn` came from (the frame without the interface only).
     kind: Option<Bare>,
+    /// Last logged `Bare` source kind; persists across per-frame `kind` resets so
+    /// steady-state frames do not spam `Streamline: HUD-less source kind`.
+    logged_kind: Option<Bare>,
 }
 
 type Hudless = HudlessState<ID3D12Resource>;
@@ -204,7 +207,24 @@ impl<T: Clone> HudlessState<T> {
             generation: 0,
             drawn: None,
             kind: None,
+            logged_kind: None,
         }
+    }
+
+    /// Clears the current frame's drawable texture and kind while keeping
+    /// `logged_kind` intact so steady-state frames do not re-log.
+    fn clear_frame(&mut self) -> Option<(T, [u32; 2])> {
+        self.kind = None;
+        self.drawn.take()
+    }
+
+    /// Records a newly drawn HUD-less frame, returning whether `bare` changed
+    /// since the last logged kind and any displaced texture to drop off-lock.
+    fn record_drawn(&mut self, bare: Bare, target: T, size: [u32; 2]) -> (bool, Option<(T, [u32; 2])>) {
+        let log = self.logged_kind != Some(bare);
+        self.logged_kind = Some(bare);
+        self.kind = Some(bare);
+        (log, self.drawn.replace((target, size)))
     }
 
     fn check_completed_value(&mut self, val: u64) -> Option<u64> {
@@ -228,13 +248,16 @@ impl<T: Clone> HudlessState<T> {
             self.device_removed = true;
             return Vec::new();
         }
+        // Retired resources are unordered; keep this Vec capacity while entries
+        // wait on fences instead of rebuilding it on every present.
         let mut dropped = Vec::new();
-        let entries = std::mem::take(&mut self.retired);
-        for entry in entries {
+        let mut at = 0;
+        while at < self.retired.len() {
+            let entry = &self.retired[at];
             if slot_is_busy(entry.1, entry.2, completed, present_completed) {
-                self.retired.push(entry);
+                at += 1;
             } else {
-                dropped.push(entry.0);
+                dropped.push(self.retired.swap_remove(at).0);
             }
         }
         dropped
@@ -395,8 +418,7 @@ fn query_fence_values(fence: Option<&ID3D12Fence>) -> (u64, Option<u64>) {
 fn clear_and_age_unlocked(mutex: &Mutex<Hudless>) {
     let (old_drawn, fence_snap) = {
         let mut held = mutex.lock().unwrap_or_else(|e| e.into_inner());
-        let old_drawn = held.drawn.take();
-        held.kind = None;
+        let old_drawn = held.clear_frame();
         let snap = (!held.device_removed && !held.retired.is_empty()).then(|| held.fence.clone());
         (old_drawn, snap)
     };
@@ -489,8 +511,7 @@ fn acquire_ring_texture(
     let (completed, present_completed) = query_fence_values(Some(&fence));
     let (plan, old_drawn, dropped) = {
         let mut held = mutex.lock().unwrap_or_else(|e| e.into_inner());
-        let old_drawn = held.drawn.take();
-        held.kind = None;
+        let old_drawn = held.clear_frame();
         let dropped = held.age_retired_at(completed, present_completed);
         let plan = if held.check_completed_value(completed).is_none() {
             RingPlan::Unavailable
@@ -739,11 +760,11 @@ fn record_hudless(
             held.pending_sources.push(source);
         }
         if drawn {
-            if held.kind != Some(bare) {
+            let (log, prev) = held.record_drawn(bare, target, size);
+            if log {
                 tracing::info!(?bare, ?size, format = out.0, "Streamline: HUD-less source kind");
             }
-            held.kind = Some(bare);
-            held.drawn.replace((target, size))
+            prev
         } else {
             None
         }
@@ -1145,6 +1166,30 @@ fn retire_idle_ring_defers_drop_until_fences_complete_and_skips_active_draws() {
     assert_eq!(dropped.len(), 1);
     drop(dropped);
     assert!(weak.upgrade().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn age_retired_at_reuses_capacity_and_visits_swapped_entries() {
+    use std::sync::Arc;
+
+    let mut state: HudlessState<Arc<usize>> = HudlessState::new();
+    state.retired.reserve_exact(64);
+    let retired_capacity = state.retired.capacity();
+    state.retired.push((Arc::new(0), 100, 100));
+    state.retired.push((Arc::new(1), 1, 1));
+    state.retired.push((Arc::new(2), 100, 100));
+
+    let dropped = state.age_retired_at(1, Some(1));
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(*dropped[0], 1);
+    assert_eq!(state.retired.len(), 2);
+    assert_eq!(state.retired.capacity(), retired_capacity);
+
+    let dropped = state.age_retired_at(100, Some(100));
+    assert_eq!(dropped.len(), 2);
+    assert!(state.retired.is_empty());
+    assert_eq!(state.retired.capacity(), retired_capacity);
 }
 
 /// The frame without the interface drawn for the present about to be made,
@@ -4419,7 +4464,122 @@ pub(super) mod tests {
         assert!(matches!(out, SwitchOutcome::Accepted { recompose: false, .. }));
         assert!(refused_state.recompose_refused);
     }
+
+    #[test]
+    fn hudless_logged_kind_persists_across_frame_clears() {
+        let mut state: HudlessState<u32> = HudlessState::new();
+        let size = [2560, 1440];
+        let mut logged = Vec::new();
+        for (i, bare) in [Bare::Scene, Bare::Scene, Bare::Whole, Bare::Whole, Bare::Scene]
+            .into_iter()
+            .enumerate()
+        {
+            // Both production frame resets clear `drawn` and `kind` before recording.
+            let _ = state.clear_frame();
+            assert!(state.drawn.is_none());
+            assert_eq!(state.kind, None);
+            let _ = state.clear_frame();
+            let (should_log, displaced) = state.record_drawn(bare, i as u32 + 1, size);
+            assert!(displaced.is_none());
+            assert_eq!(state.kind, Some(bare));
+            logged.push(should_log);
+        }
+        assert_eq!(logged, vec![true, false, true, false, true]);
+
+        // A skipped frame clears drawable state and preserves the previous logged kind.
+        let displaced = state.clear_frame();
+        assert_eq!(displaced, Some((5, size)));
+        assert!(state.drawn.is_none());
+        assert_eq!(state.kind, None);
+        let (should_log, _) = state.record_drawn(Bare::Scene, 6, size);
+        assert!(!should_log);
+    }
 }
 
 #[cfg(all(test, windows))]
 mod driver_test;
+
+
+/// Compare the previous rebuild algorithm with in-place aging for a fully
+/// fence-busy queue (the case that used to allocate on every pass).
+///
+/// Run with:
+/// `cargo test --release --locked -p larp-gpu --lib age_retired_at_rebuild_vs_in_place_throughput -- --ignored --nocapture`.
+#[cfg(test)]
+#[test]
+#[ignore = "benchmark"]
+fn age_retired_at_rebuild_vs_in_place_throughput() {
+    use std::sync::Arc;
+
+    const ENTRIES: usize = 1024;
+    const ROUNDS: usize = 2_000;
+
+    fn make_state() -> HudlessState<Arc<usize>> {
+        let mut state = HudlessState::new();
+        state.retired.reserve_exact(ENTRIES);
+        for value in 0..ENTRIES {
+            state.retired.push((Arc::new(value), 100, 100));
+        }
+        state
+    }
+
+    fn rebuild(state: &mut HudlessState<Arc<usize>>) -> Vec<Arc<usize>> {
+        let completed = 1;
+        let present_completed = Some(1);
+        if state.check_completed_value(completed).is_none() {
+            return Vec::new();
+        }
+        if present_completed.is_some_and(fence_device_removed) {
+            state.device_removed = true;
+            return Vec::new();
+        }
+
+        let retired = std::mem::take(&mut state.retired);
+        let mut dropped = Vec::new();
+        for (resource, graphics_busy_until, present_busy_until) in retired {
+            if slot_is_busy(
+                graphics_busy_until,
+                present_busy_until,
+                completed,
+                present_completed,
+            ) {
+                state
+                    .retired
+                    .push((resource, graphics_busy_until, present_busy_until));
+            } else {
+                dropped.push(resource);
+            }
+        }
+        dropped
+    }
+
+    fn in_place(state: &mut HudlessState<Arc<usize>>) -> Vec<Arc<usize>> {
+        state.age_retired_at(1, Some(1))
+    }
+
+    fn measure(
+        state: &mut HudlessState<Arc<usize>>,
+        age: fn(&mut HudlessState<Arc<usize>>) -> Vec<Arc<usize>>,
+    ) -> f64 {
+        let started = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            std::hint::black_box(age(state));
+            std::hint::black_box(state.retired.len());
+        }
+        started.elapsed().as_secs_f64() * 1e9 / ROUNDS as f64
+    }
+
+    let mut rebuild_state = make_state();
+    let mut in_place_state = make_state();
+    let mut rebuild_best = f64::MAX;
+    let mut in_place_best = f64::MAX;
+    for _ in 0..5 {
+        rebuild_best = rebuild_best.min(measure(&mut rebuild_state, rebuild));
+        in_place_best = in_place_best.min(measure(&mut in_place_state, in_place));
+    }
+
+    println!(
+        "retired queue ({ENTRIES} busy entries): rebuild {rebuild_best:.0} ns/pass,          in-place {in_place_best:.0} ns/pass, {:.2}x",
+        rebuild_best / in_place_best
+    );
+}

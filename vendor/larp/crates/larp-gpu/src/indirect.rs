@@ -362,8 +362,15 @@ unsafe impl Send for Clamp {}
 // SAFETY: as above.
 unsafe impl Sync for Clamp {}
 
+static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+
+/// An unknown future program may use OVER or the diagnostics check. Only
+/// a permanent pipeline failure rules both out across command lists.
+pub(crate) fn may_read_arguments() -> bool {
+    !matches!(CLAMP.get(), Some(None))
+}
+
 fn clamp() -> Option<&'static Clamp> {
-    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
     CLAMP
         .get_or_init(|| match make() {
             Ok(c) => Some(c),
@@ -571,7 +578,24 @@ pub(crate) fn bound_split(
 ) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, PART_BYTES as u32, 1);
     validate_layout(spec, src.1, None)?;
-    let (c, budget) = (clamp()?, list.budget()?);
+    let c = clamp()?;
+    if crate::barriers::scoped_rt_barriers() {
+        // Validate slot and clamp addresses before touching `list.budget()`, so a
+        // list where no clamp actually dispatches never zeroes or reads back `card_budget`.
+        let Some((dst, at)) = list.indirect_slot(plan.mode.bytes()) else {
+            #[cfg(feature = "diagnostics")]
+            list.note_budget_clamp_skipped();
+            return None;
+        };
+        if !can_record_clamp_at((&dst, at), src, None, spec) {
+            #[cfg(feature = "diagnostics")]
+            list.note_budget_clamp_skipped();
+            return None;
+        }
+        let budget = list.budget()?;
+        return clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at));
+    }
+    let budget = list.budget()?;
     let (dst, at) = list.indirect_slot(plan.mode.bytes())?;
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
 }
@@ -639,20 +663,72 @@ pub(crate) struct SplitPlan {
 /// None for a program executed as made. Even a one-record prefix keeps
 /// the clamp. Output can be smaller than the scene (see `output_mode::resolve`),
 /// so the GPU decides the tail.
-pub(crate) fn split_plan(hash: &str, output: (u32, u32)) -> Option<SplitPlan> {
+#[cfg(test)]
+fn split_plan(hash: &str, output: (u32, u32)) -> Option<SplitPlan> {
     split_mode().plan(hash, output)
 }
 
+/// Immutable facts of the first *final* host stage. Inspired by Vodka's
+/// per-pipeline classification (skuzadev, 59c056f589948deab312b25b7523929ca5fd39cb).
+/// Neither the current output dimensions nor any dispatch/resource lifetime
+/// decision is cached here: those are still evaluated on every use.
+pub(crate) struct FirstStageFacts {
+    grid: Option<Grid>,
+    pub(crate) stores: bool,
+    pub(crate) spatial_filter: bool,
+    pub(crate) after_compute: Option<crate::barriers::Wait>,
+    #[cfg(feature = "diagnostics")]
+    pub(crate) bound: Bound,
+    #[cfg(feature = "diagnostics")]
+    pub(crate) check_tag: u32,
+}
+
+impl FirstStageFacts {
+    pub(crate) fn new(stage: &crate::pipeline::host::Stage) -> Self {
+        let translated = stage.translated();
+        Self::from_parts(&stage.shader.hash, translated.stores || translated.stores_images)
+    }
+
+    fn from_parts(hash: &str, stores: bool) -> Self {
+        Self {
+            grid: grid_for(hash),
+            stores,
+            spatial_filter: hash == crate::rr::hit::SPATIAL_FILTER_HASH,
+            after_compute: crate::barriers::Wait::after_compute(hash),
+            #[cfg(feature = "diagnostics")]
+            bound: bounded(hash),
+            #[cfg(feature = "diagnostics")]
+            check_tag: hash.get(..8).and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(u32::MAX),
+        }
+    }
+
+    pub(crate) fn split_plan(&self, output: (u32, u32)) -> Option<SplitPlan> {
+        self.plan(split_mode(), output)
+    }
+
+    fn plan(&self, mode: SplitMode, output: (u32, u32)) -> Option<SplitPlan> {
+        mode.plan_grid(self.grid?, output)
+    }
+}
+
+fn grid_for(hash: &str) -> Option<Grid> {
+    OVER.binary_search_by_key(&hash, |&(h, _)| h).ok().map(|i| OVER[i].1)
+}
+
 impl SplitMode {
-    fn plan(self, hash: &str, (width, height): (u32, u32)) -> Option<SplitPlan> {
-        let i = OVER.binary_search_by_key(&hash, |&(h, _)| h).ok()?;
+    #[cfg(test)]
+    fn plan(self, hash: &str, output: (u32, u32)) -> Option<SplitPlan> {
+        self.plan_grid(grid_for(hash)?, output)
+    }
+
+    fn plan_grid(self, grid: Grid, (width, height): (u32, u32)) -> Option<SplitPlan> {
         let mut plan = SplitPlan { mode: self, unconditional: self.capacity() };
         // vkd3d-proton has to emulate count-buffered dispatches. Keep the
         // plain dispatches there and for grids we cannot estimate.
         if self == Self::Wine || !(1..=5120).contains(&width) || !(1..=2160).contains(&height) {
             return Some(plan);
         }
-        let groups = match OVER[i].1 {
+        let groups = match grid {
             Grid::Content => return Some(plan),
             Grid::Tile8 => width.div_ceil(8) * height.div_ceil(8),
             Grid::FinalGather => width.div_ceil(16) * height.div_ceil(16) * 8,
@@ -696,6 +772,7 @@ pub(crate) unsafe fn execute_split(
     // count, when present, is the first word of the same dispatch record.
     unsafe {
         for part in split_records(at, plan) {
+            crate::barriers::compute_run(list, 1);
             list.list.SetComputeRoot32BitConstant(param, part.base, dword);
             let count = part.count_at.map(|_| buffer);
             list.list.ExecuteIndirect(signature, 1, buffer, part.at, count, part.count_at.unwrap_or(0));
@@ -811,14 +888,28 @@ pub(crate) fn bounded(hash: &str) -> Bound {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), tag: u32) -> bool {
     let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
-    let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
+    let Some(c) = clamp() else { return false };
     // SAFETY: a live D3D12 buffer resource.
     let base = unsafe { src.GetGPUVirtualAddress() };
     let (src_gpu, args_offset) = match src_offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
         Some(_) => (base, src_offset as u32),
         None => (base + src_offset, 0),
     };
-    if !src_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+    let budget = if crate::barriers::scoped_rt_barriers() {
+        if !src_gpu.is_multiple_of(4) {
+            list.note_budget_clamp_skipped();
+            return false;
+        }
+        let Some(budget) = list.budget() else { return false };
+        budget
+    } else {
+        let Some(budget) = list.budget() else { return false };
+        if !src_gpu.is_multiple_of(4) {
+            return false;
+        }
+        budget
+    };
+    if !budget.is_multiple_of(4) {
         return false;
     }
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
@@ -867,9 +958,78 @@ fn clamp_into_at(
 ) -> bool {
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
-        crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+        crate::barriers::clamp_after(list, dst);
     }
     recorded
+}
+
+/// Resolved GPU addresses and offsets for one clamp pass, validated before
+/// touching `HostList::budget()` when `LARP_SCOPED_RT_BARRIERS=1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResolvedClamp {
+    src_gpu: u64,
+    args_offset: u32,
+    count_gpu: u64,
+    has_count: u32,
+    count_offset: u32,
+    dst_gpu: u64,
+}
+
+fn resolve_clamp_addresses(
+    dst_base: u64,
+    dst_at: u64,
+    src_base: u64,
+    src_offset: u64,
+    count: Option<(u64, u64)>,
+    (kind, stride, records): (u32, u32, u32),
+) -> Option<ResolvedClamp> {
+    let bytes = validate_layout((kind, stride, records), src_offset, count.map(|(_, off)| off))?;
+    let dst_gpu = dst_base.checked_add(dst_at)?;
+    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) {
+        return None;
+    }
+    let (src_gpu, args_offset) = match src_offset
+        .checked_add(bytes)
+        .filter(|&end| end <= u64::from(u32::MAX))
+    {
+        Some(_) => (src_base, src_offset as u32),
+        None => (src_base.checked_add(src_offset)?, 0),
+    };
+    let (count_gpu, has_count, count_offset) = match count {
+        Some((base, off)) => {
+            if !base.is_multiple_of(4) {
+                return None;
+            }
+            match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
+                Some(_) => (base, 1u32, off as u32),
+                None => (base.checked_add(off)?, 1u32, 0u32),
+            }
+        }
+        None => (src_gpu, 0u32, 0u32),
+    };
+    Some(ResolvedClamp {
+        src_gpu,
+        args_offset,
+        count_gpu,
+        has_count,
+        count_offset,
+        dst_gpu,
+    })
+}
+
+fn can_record_clamp_at(
+    (dst, dst_at): (&ID3D12Resource, u64),
+    (src, src_offset): (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+) -> bool {
+    // SAFETY: live D3D12 buffer resources.
+    let (src_base, dst_base) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress()) };
+    let count_addrs = count.map(|(buf, off)| {
+        // SAFETY: live D3D12 buffer resource.
+        (unsafe { buf.GetGPUVirtualAddress() }, off)
+    });
+    resolve_clamp_addresses(dst_base, dst_at, src_base, src_offset, count_addrs, spec).is_some()
 }
 
 /// Records the clamp, the records written from `dst_at` bytes into `dst`,
@@ -888,51 +1048,21 @@ fn record_clamp_at(
     (kind, stride, records): (u32, u32, u32),
     how: u32,
 ) -> bool {
-    let Some(bytes) = validate_layout(
-        (kind, stride, records),
-        src_offset,
-        count.map(|(_, off)| off),
-    ) else {
-        return false;
-    };
-    // SAFETY: live D3D12 buffer resources.
-    let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
-    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+    if !budget.is_multiple_of(4) {
         return false;
     }
-    let (src_gpu, args_offset) = match src_offset
-        .checked_add(bytes)
-        .filter(|&end| end <= u64::from(u32::MAX))
-    {
-        Some(_) => (src_base, src_offset as u32),
-        None => {
-            let Some(rebased) = src_base.checked_add(src_offset) else {
-                return false;
-            };
-            (rebased, 0)
-        }
+    // SAFETY: live D3D12 buffer resources.
+    let (src_base, dst_base) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress()) };
+    let count_addrs = count.map(|(buf, off)| {
+        // SAFETY: live D3D12 buffer resource.
+        (unsafe { buf.GetGPUVirtualAddress() }, off)
+    });
+    let Some(r) = resolve_clamp_addresses(dst_base, dst_at, src_base, src_offset, count_addrs, (kind, stride, records))
+    else {
+        return false;
     };
-    let (count_gpu, has_count, count_offset) = match count {
-        Some((buf, off)) => {
-            // SAFETY: a live D3D12 buffer resource.
-            let base = unsafe { buf.GetGPUVirtualAddress() };
-            if !base.is_multiple_of(4) {
-                return false;
-            }
-            match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
-                Some(_) => (base, 1u32, off as u32),
-                None => {
-                    let Some(rebased) = base.checked_add(off) else {
-                        return false;
-                    };
-                    (rebased, 1u32, 0u32)
-                }
-            }
-        }
-        None => (src_gpu, 0u32, 0u32),
-    };
-    let constants = [kind, stride, records, args_offset, has_count | how, count_offset];
-    record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)]);
+    let constants = [kind, stride, records, r.args_offset, r.has_count | how, r.count_offset];
+    record_passes(c, l, budget, &[(r.src_gpu, r.count_gpu, r.dst_gpu, constants, records)]);
     true
 }
 
@@ -989,6 +1119,34 @@ mod clamp_shader_tests {
             assert_eq!(super::select_pipeline(records, 0, Some(1)), u32::from(records == 1));
             assert_eq!(super::select_pipeline(records, 0, None), 0);
         }
+    }
+
+    #[test]
+    fn resolve_clamp_addresses_rejects_invalid_inputs_before_budget_touch() {
+        let spec = (2, super::PART_BYTES as u32, 1);
+        // Valid 4-byte aligned addresses.
+        let ok = super::resolve_clamp_addresses(0x1000, 0x40, 0x2000, 0x80, None, spec)
+            .expect("aligned clamp inputs resolve");
+        assert_eq!(ok.src_gpu, 0x2000);
+        assert_eq!(ok.args_offset, 0x80);
+        assert_eq!(ok.dst_gpu, 0x1040);
+        assert_eq!(ok.has_count, 0);
+
+        // Rebase past 4 GiB offset.
+        let big_off = u64::from(u32::MAX) + 1;
+        let rebased = super::resolve_clamp_addresses(0x1000, 0, 0x2000, big_off, None, spec)
+            .expect("rebased >4GiB src offset resolves");
+        assert_eq!(rebased.src_gpu, 0x2000 + big_off);
+        assert_eq!(rebased.args_offset, 0);
+
+        // Unaligned src, dst, or count must fail cleanly before list.budget() is called.
+        assert!(super::resolve_clamp_addresses(0x1000, 0x40, 0x2002, 0x80, None, spec).is_none());
+        assert!(super::resolve_clamp_addresses(0x1000, 0x42, 0x2000, 0x80, None, spec).is_none());
+        assert!(super::resolve_clamp_addresses(0x1000, 0x40, 0x2000, 0x80, Some((0x3002, 0)), spec).is_none());
+        // Overflow in dst_base + dst_at, short stride, or unaligned src_offset must fail cleanly.
+        assert!(super::resolve_clamp_addresses(u64::MAX - 4, 16, 0x2000, 0, None, spec).is_none());
+        assert!(super::resolve_clamp_addresses(0x1000, 0, 0x2000, 0, None, (2, 8, 1)).is_none());
+        assert!(super::resolve_clamp_addresses(0x1000, 0, 0x2000, 2, None, spec).is_none());
     }
 
     #[test]
@@ -1325,6 +1483,11 @@ mod clamp_shader_tests {
             assert_eq!(*wrap_budget_p.add(6), 64, "all 64 records counted");
         }
     }
+}
+
+/// Water ray preparation with and without screen-space hits.
+pub(crate) fn water_prepass(hash: &str) -> bool {
+    matches!(hash, "049459e0c78e0d50" | "11276d0c8bbe180a")
 }
 
 #[cfg(test)]
@@ -1701,5 +1864,96 @@ void main(uint3 group : SV_GroupID) {
             &[("LARP_D3D12_DEBUG", "1")],
             check_on_card,
         );
+    }
+}
+
+#[cfg(test)]
+mod first_stage_facts_tests {
+    use super::*;
+
+    fn original(mode: SplitMode, hash: &str, (width, height): (u32, u32)) -> Option<(u32, u32)> {
+        let i = OVER.binary_search_by_key(&hash, |&(h, _)| h).ok()?;
+        let capacity = mode.capacity();
+        if mode == SplitMode::Wine || !(1..=5120).contains(&width) || !(1..=2160).contains(&height) {
+            return Some((capacity, capacity));
+        }
+        let groups = match OVER[i].1 {
+            Grid::Content => return Some((capacity, capacity)),
+            Grid::Tile8 => width.div_ceil(8) * height.div_ceil(8),
+            Grid::FinalGather => width.div_ceil(16) * height.div_ceil(16) * 8,
+        };
+        Some((capacity, groups.div_ceil(PART).min(capacity)))
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn precomputed_diagnostic_bounds_preserve_every_classified_program() {
+        for &(hash, expected) in BOUNDED {
+            let facts = FirstStageFacts::from_parts(hash, false);
+            assert_eq!(facts.bound, expected, "{hash}");
+            assert_eq!(facts.check_tag, u32::from_str_radix(&hash[..8], 16).unwrap());
+        }
+    }
+
+    /// Compare the old per-record classifier to the final-stage facts without
+    /// any GPU work. Use changing output sizes to keep the live plan calculation.
+    #[test]
+    #[ignore = "component timing on an idle host"]
+    fn first_stage_classification_cost() {
+        use std::{hint::black_box, time::Instant};
+        let hashes: Vec<_> = OVER.iter().map(|&(h, _)| h).chain(["unknown", crate::rr::hit::SPATIAL_FILTER_HASH]).collect();
+        let facts: Vec<_> = hashes.iter().map(|h| FirstStageFacts::from_parts(h, false)).collect();
+        let sizes = [(1280, 720), (1920, 1080), (3840, 2160), (5121, 2160)];
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        for pair in 0..9 {
+            for cached in [pair % 2 == 0, pair % 2 != 0] {
+                let t = Instant::now();
+                let mut sum = 0u64;
+                for i in 0..131_072 {
+                    let k = black_box(i % hashes.len());
+                    let size = black_box(sizes[i % sizes.len()]);
+                    let mode = black_box(SplitMode::Native);
+                    let n = if cached {
+                        facts[k].plan(mode, size).map(|p| p.unconditional)
+                    } else {
+                        original(mode, black_box(hashes[k]), size).map(|p| p.1)
+                    };
+                    sum += u64::from(n.unwrap_or(0));
+                }
+                black_box(sum);
+                let elapsed = t.elapsed().as_nanos();
+                if cached { new.push(elapsed); } else { old.push(elapsed); }
+            }
+        }
+        old.sort_unstable();
+        new.sort_unstable();
+        eprintln!("classification median ns per 131072 records: old={} new={} ranges={:?}/{:?}, fact_size={}", old[4], new[4], (old[0], old[8]), (new[0], new[8]), std::mem::size_of::<FirstStageFacts>());
+    }
+
+    #[test]
+    fn precomputed_first_stage_facts_match_dynamic_classifier_and_resize() {
+        for hash in OVER.iter().map(|&(h, _)| h).chain([
+            "", "unknown", "bad", "00000000", "FFFFFFFF",
+            crate::rr::hit::SPATIAL_FILTER_HASH, "a1f6cdf8874960a9",
+        ]) {
+            for stores in [false, true] {
+                let facts = FirstStageFacts::from_parts(hash, stores);
+                assert_eq!(facts.stores, stores);
+                assert_eq!(facts.spatial_filter, hash == crate::rr::hit::SPATIAL_FILTER_HASH);
+                assert!(facts.after_compute == crate::barriers::Wait::after_compute(hash));
+                #[cfg(feature = "diagnostics")]
+                {
+                    assert_eq!(facts.bound, bounded(hash));
+                    assert_eq!(facts.check_tag, hash.get(..8).and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(u32::MAX));
+                }
+                for mode in [SplitMode::Wine, SplitMode::Native, SplitMode::Extended] {
+                    for size in [(0, 0), (1, 1), (1280, 720), (1920, 1080), (2041, 2048), (3840, 2160), (5120, 2160), (5121, 2160), (5120, 2161), (u32::MAX, u32::MAX)] {
+                        let actual = facts.plan(mode, size).map(|p| (p.mode.capacity(), p.unconditional));
+                        assert_eq!(actual, original(mode, hash, size), "{hash} {size:?}");
+                    }
+                }
+            }
+        }
     }
 }

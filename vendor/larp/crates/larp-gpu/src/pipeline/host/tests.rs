@@ -636,14 +636,8 @@ fn the_largest_root_signatures_stay_within_their_budget() {
     assert_eq!((largest, compute), (56, 49));
 }
 
-#[test]
-fn a_program_with_list_words_has_the_lists_built_that_they_come_from() {
-    use larp_shader::emit::SLOT_TABLES;
-
-    // A bind fills list words (`USER_TABLE_WORD`) from the lists it builds for the
-    // program's tables (`State::bind`): a program that reads its list words alone,
-    // without `t<SLOT_TABLES>`, still has them built.
-    let translated = |mut host: larp_shader::emit::HostShader| super::super::Translated {
+fn translated(mut host: larp_shader::emit::HostShader) -> super::super::Translated {
+    super::super::Translated {
         code: super::super::Code::take(&mut host),
         host,
         used: Vec::new(),
@@ -654,7 +648,100 @@ fn a_program_with_list_words_has_the_lists_built_that_they_come_from() {
         diag: None,
         threads: None,
         replaced: false,
-    };
+        binding_plan: Default::default(),
+    }
+}
+
+// These are the five-word records that the shader cache hands to Plan::of.
+// A root constant masked to ten bits selects a 32-byte descriptor.
+fn heap_plan(records: &[u32], strides: bool, replaced: bool) -> super::Plan {
+    super::Plan::of(&heap_translation(records, strides, replaced))
+}
+
+fn heap_translation(records: &[u32], strides: bool, replaced: bool) -> super::super::Translated {
+    let mut host = dense(larp_shader::HwStage::Cs, 2);
+    if strides {
+        host.root_srvs.push(larp_shader::emit::SLOT_STRIDES);
+    }
+    host.root_indexed_views = records.iter().map(|&constant_dword| larp_shader::resource::RootIndexedView {
+        table_slot: 0,
+        constant_slot: 0,
+        constant_dword,
+        byte_offset: 0,
+        shift: 5,
+    }).collect();
+    let mut t = translated(host);
+    t.replaced = replaced;
+    t
+}
+
+const ROOT_BUFFER: u32 = (3 << 30) | (10 << 8) | 6;
+const DYNAMIC_BUFFER: u32 = 1 << 30;
+const HEAP_TEXTURE: u32 = 2 << 30;
+
+#[test]
+fn stride_pruned_heap_buffers_keep_copy_dependencies() {
+    for (record, known) in [(HEAP_TEXTURE, true), (DYNAMIC_BUFFER, false), (ROOT_BUFFER, false)] {
+        let t = heap_translation(&[record], false, false);
+        let plan = t.binding_plan();
+        assert!(!plan.needs_strides);
+        let stage = super::Stage {
+            shader: super::super::Shader::for_test("compute", "heap-hazards", t, None),
+            user_data: None,
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            walks_listed: false,
+            heap_structures: false,
+            quad: false,
+            fallback: false,
+            plan,
+        };
+        assert_eq!(crate::host::stage_buffers_known(&stage), known, "{record:#x}");
+    }
+}
+
+#[test]
+fn a_heap_buffer_survives_stride_pruning_and_keeps_its_exact_pick() {
+    let plan = heap_plan(&[ROOT_BUFFER], false, false);
+    assert!(plan.uses_heap_buffers && !plan.needs_strides);
+    assert_eq!(plan.heap_buffer, Some(larp_shader::resource::HeapUse::RootIndexedHeap {
+        slot: 0, dword: 6, right: 0, mask: 1023, left: 5, offset: 0,
+    }));
+}
+
+#[test]
+fn mixed_and_unresolved_heap_buffers_require_the_sweep() {
+    for records in [&[DYNAMIC_BUFFER][..], &[ROOT_BUFFER, DYNAMIC_BUFFER], &[ROOT_BUFFER, ROOT_BUFFER + 1]] {
+        let plan = heap_plan(records, false, false);
+        assert!(plan.uses_heap_buffers && !plan.needs_strides, "{records:?}");
+        assert_eq!(plan.heap_buffer, None, "{records:?}");
+    }
+}
+
+#[test]
+fn heap_textures_alone_do_not_prepare_buffers() {
+    let plan = heap_plan(&[HEAP_TEXTURE], false, false);
+    assert!(!plan.uses_heap_buffers && !plan.needs_strides);
+    assert_eq!(plan.heap_buffer, None);
+}
+
+#[test]
+fn explicit_replacement_strides_require_the_sweep_even_without_heap_metadata() {
+    for records in [&[][..], &[ROOT_BUFFER]] {
+        let plan = heap_plan(records, true, true);
+        assert!(plan.uses_heap_buffers && plan.needs_strides);
+        assert_eq!(plan.heap_buffer, None);
+    }
+}
+
+#[test]
+fn a_program_with_list_words_has_the_lists_built_that_they_come_from() {
+    use larp_shader::emit::SLOT_TABLES;
+
+    // A bind fills list words (`USER_TABLE_WORD`) from the lists it builds for the
+    // program's tables (`State::bind`): a program that reads its list words alone,
+    // without `t<SLOT_TABLES>`, still has them built.
     for (stage, _) in STAGES {
         let words = super::Plan::of(&translated(dense(stage, 8)));
         assert!(words.words && words.lists, "{stage:?}");
@@ -665,4 +752,100 @@ fn a_program_with_list_words_has_the_lists_built_that_they_come_from() {
         let neither = super::Plan::of(&translated(dense(stage, 2)));
         assert!(!neither.words && !neither.lists, "{stage:?}");
     }
+}
+
+#[test]
+fn live_pipeline_variants_share_their_translation_plan_without_pinning_it() {
+    use std::sync::{Arc, Barrier};
+
+    fn translated(n: u32, half_dwords: &[u32]) -> super::super::Translated {
+        let mut host = dense(larp_shader::HwStage::Cs, n);
+        host.half_views = half_dwords.iter().map(|&dword| (1, dword)).collect();
+        host.slot_views = vec![(1, 65)];
+        super::super::Translated {
+            code: super::super::Code::take(&mut host),
+            host,
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            depth_first: false,
+            diag: None,
+            threads: None,
+            replaced: false,
+            binding_plan: Default::default(),
+        }
+    }
+
+    let shader = super::super::Shader::for_test(
+        "compute",
+        "binding-plan-sharing",
+        translated(8, &[17, 8, 17]),
+        Some(translated(2, &[33])),
+    );
+    let prepare = |fallback| {
+        let translated = if fallback {
+            shader.translate_unreplaced(false).expect("fixture fallback")
+        } else {
+            shader.translated().expect("fixture normal translation")
+        };
+        super::Stage {
+            shader: Arc::clone(&shader),
+            user_data: None,
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            walks_listed: false,
+            heap_structures: false,
+            quad: false,
+            fallback,
+            plan: translated.binding_plan(),
+        }
+    };
+
+    // Retain every stage until all workers finish. Even if the cold work is
+    // serialized by the OS, all of their published plans must overlap.
+    const WORKERS: usize = 8;
+    let start = Barrier::new(WORKERS);
+    let mut stages = std::thread::scope(|scope| {
+        let prepare = &prepare;
+        let start = &start;
+        (0..WORKERS)
+            .map(|_| scope.spawn(move || {
+                start.wait();
+                prepare(false)
+            }))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|join| join.join().expect("concurrent plan"))
+            .collect::<Vec<_>>()
+    });
+    let last = stages.pop().expect("a live stage");
+    assert!(stages.iter().all(|stage| Arc::ptr_eq(&stage.plan, &last.plan)));
+
+    let fallback = prepare(true);
+    assert!(!Arc::ptr_eq(&last.plan, &fallback.plan));
+    assert!(!fallback.plan.words && !fallback.plan.lists);
+    assert_eq!(fallback.plan.tables[0].halves, [4]);
+
+    let check_normal = |plan: &super::Plan| {
+        assert!(plan.words && plan.lists);
+        assert_eq!(plan.tables.len(), 1);
+        let table = &plan.tables[0];
+        assert_eq!(table.slot, 1);
+        assert_eq!(table.half_dwords, [17, 8, 17]);
+        assert_eq!(table.halves, [1, 2]);
+        assert_eq!(table.slot_bits, [0, 2]);
+    };
+    check_normal(&last.plan);
+    let old = Arc::downgrade(&last.plan);
+    drop(stages);
+    assert_eq!(old.strong_count(), 1);
+    drop(last);
+    assert!(old.upgrade().is_none(), "shader and fallback do not pin the normal plan");
+    assert_eq!(fallback.plan.tables[0].halves, [4]);
+
+    let rebuilt = prepare(false);
+    check_normal(&rebuilt.plan);
+    assert!(!old.ptr_eq(&Arc::downgrade(&rebuilt.plan)));
 }

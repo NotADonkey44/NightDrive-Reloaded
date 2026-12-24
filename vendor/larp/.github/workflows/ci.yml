@@ -115,6 +115,9 @@ jobs:
       - name: Test PR guardrail and issue triage scripts
         run: node --test .github/tests/pr-guardrails-cache.test.cjs .github/tests/issue-triage.test.cjs
 
+      - name: Test Windows test-binary build diagnostics
+        run: bash .github/tests/test_xwin_build_diagnostics.sh
+
   # Shellcheck and the test suites of the Linux scripts. The tests run the
   # scripts against stand-ins (Steam, Proton, Nix, xset, D-Bus): no GPU, game
   # or network needed. Skipped when the branch has no linux/ folder.
@@ -207,9 +210,16 @@ jobs:
             grep -zvx tools/shader_replacement_audit |
             xargs -0 -r -n1 -t "$PYTHON" -m unittest discover -s
 
+  # Not on a pull request to main: the merge queue runs it on the commit that
+  # main moves to, and nothing gets into main without it. A skipped job counts
+  # as passed for the required check, so such a PR can enter the queue. To test
+  # a PR on Windows before that, give it the label `test on Windows`
+  # (windows-on-request.yml). Other base branches have no merge queue: their
+  # pull requests are still tested here.
   windows-build-test:
     name: Windows Build & Tests
     needs: hygiene
+    if: github.event_name != 'pull_request' || github.base_ref != 'main'
     runs-on: [self-hosted, "${{ github.event_name == 'merge_group' && 'larp-win-mq' || 'larp-win' }}"]
     # A cold build on a busy runner has taken 45 minutes; 60 leaves room and
     # still stops a hung job well inside the merge queue's own timeout.
@@ -217,6 +227,11 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
+      # A green Windows run must execute the DXIL reference and disassembly assertions.
+      DXIL_CONFORMANCE_REQUIRED: "1"
+      # Test builds keep file and line numbers for backtraces and leave out the data only a
+      # debugger reads: less to compile, link and store. The release build is not affected.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
         with:
@@ -225,7 +240,8 @@ jobs:
 
       # What a run does, by event. Each commit on main is tested once, in the
       # merge queue, and built once more for its binary:
-      #   pull_request        the tests, no release build (docs/locales-only: no Rust at all)
+      #   pull_request        not to main (see above); to another branch the tests, no
+      #                       release build (docs/locales-only: no Rust at all)
       #   merge_group         the tests and the release build: the full check before main moves
       #   push to main        the release build and its upload only; the merge queue has
       #                       already run the tests on this very commit
@@ -241,7 +257,7 @@ jobs:
               release=false
               BASE="${{ github.event.pull_request.base.sha }}"
               HEAD="${{ github.event.pull_request.head.sha }}"
-              NON_DOCS=$(git diff --name-only "$BASE" "$HEAD" | grep -vE '^(docs/|locales/|\.github/ISSUE_TEMPLATE/|README\.md$|CONTRIBUTING\.md$|LICENSE)' || true)
+              NON_DOCS=$(git diff --name-only "$BASE" "$HEAD" | grep -vE '^(docs/|locales/|apps/launcher/|\.github/ISSUE_TEMPLATE/|README\.md$|CONTRIBUTING\.md$|LICENSE)' || true)
               if [ -z "$NON_DOCS" ]; then
                 echo "Docs/locales-only PR detected: skipping the Rust steps."
                 code_changed=false
@@ -275,25 +291,24 @@ jobs:
       # actions/checkout cleans the workspace, so the folder sits outside it.
       # bash, as the step above: the runners have Git's bash but not pwsh, and
       # Windows PowerShell 5.1 would write a byte-order mark into GITHUB_ENV.
+      #
+      # The downloaded packages stay in CARGO_HOME on the runner, so no cache
+      # step brings them. The runners of one machine share that folder: a cache
+      # unpacked into it by one job broke a package the other was reading.
       - name: Use a per-runner build folder outside the workspace
         if: steps.filter.outputs.code_changed == 'true'
         shell: bash
         run: |
           dir="C:/cargo-target/${RUNNER_NAME:?}"
           mkdir -p "$dir"
+          # Once per runner: the test build with full debug data goes, so that both do not lie side by side.
+          if [ ! -e "$dir/line-tables-only" ]; then
+            rm -rf "$dir/debug"
+            touch "$dir/line-tables-only"
+          fi
           echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
-
-      - name: Cache Cargo dependencies
-        if: steps.filter.outputs.code_changed == 'true'
-        uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.event_name == 'push' }}
-          cache-targets: false
-          # Leave CARGO_HOME\bin alone. On a self-hosted runner it holds
-          # rustup itself, shared by the runners on that machine: when the
-          # cache was saved, its clean-up deleted rustup.exe from there and
-          # every later job on that machine failed to start cargo.
-          cache-bin: false
+          # No incremental data: the folder is kept, and it would only grow.
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
 
       - name: Run workspace unit tests (includes PSO blob scoping regression)
         if: steps.filter.outputs.code_changed == 'true' && steps.filter.outputs.tests == 'true'
@@ -301,7 +316,7 @@ jobs:
 
       - name: Check diagnostics feature build
         if: steps.filter.outputs.code_changed == 'true' && steps.filter.outputs.tests == 'true'
-        run: cargo check --locked --workspace --features diagnostics
+        run: cargo check --locked --workspace --features diagnostics --tests
 
       - name: Run shader tests with diagnostics
         if: steps.filter.outputs.code_changed == 'true' && steps.filter.outputs.tests == 'true'
@@ -321,6 +336,75 @@ jobs:
           path: ${{ env.CARGO_TARGET_DIR }}/release/larp.exe
           retention-days: 7
           if-no-files-found: error
+
+  # The launcher (apps/launcher) is a package of its own, outside the workspace,
+  # so the jobs above never build it, and a change only under apps/launcher/
+  # skips their Rust steps. These two jobs test it instead, and only when it or
+  # this file changes: the check runs on a small Linux runner so that other
+  # pull requests do not take a Windows runner for it.
+  launcher-changes:
+    name: Launcher change check
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    runs-on: [self-hosted, larp-linux-fast]
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide whether the launcher is tested
+        id: filter
+        run: |
+          run=true BASE=
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              BASE="${{ github.event.pull_request.base.sha }}"
+              HEAD="${{ github.event.pull_request.head.sha }}" ;;
+            merge_group)
+              BASE="${{ github.event.merge_group.base_sha }}"
+              HEAD="${{ github.event.merge_group.head_sha }}" ;;
+          esac
+          if [ -n "$BASE" ]; then
+            if ! CHANGED=$(git diff --name-only "$BASE" "$HEAD"); then
+              echo "Could not list the changed files: testing the launcher."
+            elif ! grep -qE '^(apps/launcher/|\.github/workflows/ci\.yml$)' <<< "$CHANGED"; then
+              echo "No change under apps/launcher/ or to this workflow: skipping."
+              run=false
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+  launcher:
+    name: Launcher Build & Tests (Windows)
+    needs: launcher-changes
+    if: needs.launcher-changes.outputs.run == 'true'
+    runs-on: [self-hosted, "${{ github.event_name == 'merge_group' && 'larp-win-mq' || 'larp-win' }}"]
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+
+      # Its own folder beside the workspace's, so the two builds never clean
+      # each other's files.
+      - name: Use a per-runner build folder outside the workspace
+        shell: bash
+        run: |
+          dir="C:/cargo-target/${RUNNER_NAME:?}-launcher"
+          mkdir -p "$dir"
+          echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
+
+      - name: Run the launcher's tests
+        run: cargo test --locked --manifest-path apps/launcher/Cargo.toml
 
   # Builds the workspace's Windows test binaries on Linux (cargo-xwin) and runs
   # them under Wine. Runs beside the Windows job, not after it (no `needs:`).
@@ -378,7 +462,7 @@ jobs:
           fi
           BASE="${{ github.event.pull_request.base.sha }}"
           HEAD="${{ github.event.pull_request.head.sha }}"
-          NON_DOCS=$(git diff --name-only "$BASE" "$HEAD" | grep -vE '^(docs/|locales/|\.github/ISSUE_TEMPLATE/|README\.md$|CONTRIBUTING\.md$|LICENSE)' || true)
+          NON_DOCS=$(git diff --name-only "$BASE" "$HEAD" | grep -vE '^(docs/|locales/|apps/launcher/|\.github/ISSUE_TEMPLATE/|README\.md$|CONTRIBUTING\.md$|LICENSE)' || true)
           if [ -z "$NON_DOCS" ]; then
             echo "code_changed=false" >> "$GITHUB_OUTPUT"
           else
@@ -495,24 +579,28 @@ jobs:
           fi
           mkdir -p "$dir"
           echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
-
-      - name: Cache Cargo dependencies
-        if: steps.filter.outputs.code_changed == 'true'
-        uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.event_name == 'push' }}
-          # The build folder is kept on the runner (the step above), so it is
-          # neither uploaded nor downloaded here.
-          cache-targets: false
-          # The runners share one CARGO_HOME: leave its bin folder (rustup,
-          # cargo-xwin) alone, as on the Windows runners.
-          cache-bin: false
+          # No incremental data: the folder is kept, and it would only grow.
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
 
       - name: Build Windows test binaries
         if: steps.filter.outputs.code_changed == 'true'
         run: |
+          # BEGIN xwin-build-diagnostics
+          set +e
           cargo xwin test --workspace --locked --no-run \
             --target x86_64-pc-windows-msvc --message-format=json > "$RUNNER_TEMP/build.json"
+          cargo_status=$?
+          set -e
+          if [ "$cargo_status" -ne 0 ]; then
+            echo "::group::Cargo compiler errors"
+            token="$(openssl rand -hex 16)"
+            echo "::stop-commands::$token"
+            jq -r 'select(.reason == "compiler-message" and .message.level == "error")
+              | (.message.rendered // .message.message)' "$RUNNER_TEMP/build.json" || true
+            echo "::$token::"
+            echo "::endgroup::"
+            exit "$cargo_status"
+          fi
           jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable)
             | "\(.manifest_path)\t\(.executable)"' "$RUNNER_TEMP/build.json" > "$RUNNER_TEMP/tests.tsv"
           cat "$RUNNER_TEMP/tests.tsv"
@@ -520,6 +608,7 @@ jobs:
             echo "::error::no test binaries found in the cargo build output"
             exit 1
           fi
+          # END xwin-build-diagnostics
 
       - name: Create a Wine prefix for this job
         if: steps.filter.outputs.code_changed == 'true'

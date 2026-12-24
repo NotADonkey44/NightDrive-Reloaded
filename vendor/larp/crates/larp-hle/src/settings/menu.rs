@@ -150,6 +150,8 @@ fn control_rows() -> Vec<ControlRow> {
 struct Rebind {
     control_idx: usize,
     grouped: bool,
+    /// Primary/Alternate slot for grouped Direct KBM bindings; None for legacy controls.
+    slot: Option<usize>,
     /// Wait for the Enter/A press that started rebinding to be released first.
     wait_release: bool,
 }
@@ -157,6 +159,9 @@ struct Rebind {
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
+    /// Earliest instant a debounced `When::Reset` block change may be handed
+    /// over while F10 remains open (`None` when idle or flushed on menu close).
+    pub(super) reset_hold_until: Option<Instant>,
     playtime: Option<crate::playtime::Minutes>,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
@@ -210,14 +215,35 @@ pub(super) fn value(s: &State, key: &str) -> Option<String> {
     }
 }
 
+fn edited_menu_values<'a>(
+    s: &State,
+    updates: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> (std::collections::BTreeMap<String, String>, String) {
+    let mut v = values(s);
+    for (key, to) in updates {
+        match to {
+            Some(to) => v.insert(key.to_owned(), to.to_owned()),
+            None => v.remove(key),
+        };
+    }
+    let text = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
+    (v, text)
+}
+
+/// Writes preset backup edits before publishing them in the menu.
+pub(super) fn set_values<'a>(
+    s: &mut State,
+    updates: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> std::io::Result<()> {
+    let (v, text) = edited_menu_values(s, updates);
+    save(&super::menu_path(&s.path), &text)?;
+    s.menu.values = Some(v);
+    Ok(())
+}
+
 /// A value of the menu's own file set (`None`: taken out) and the file written.
 pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
-    let mut v = values(s);
-    match to {
-        Some(to) => v.insert(key.to_owned(), to.to_owned()),
-        None => v.remove(key),
-    };
-    let text: String = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
+    let (v, text) = edited_menu_values(s, [(key, to)]);
     s.menu.values = Some(v);
     if let Err(e) = save(&super::menu_path(&s.path), &text) {
         println!("settings       menu: menu file not written ({e})");
@@ -449,9 +475,14 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                     s.menu.note = Some(super::look::text("bindings.cancelled").into());
                 } else {
                     let name = mouse::vk_name(vk);
-                    s.menu.note = Some(match super::bindings::ROWS[rb.control_idx].apply(Some(&name)) {
+                    let row = &super::bindings::ROWS[rb.control_idx];
+                    let result = match rb.slot {
+                        Some(slot) => row.apply_slot(slot, &name),
+                        None => row.apply(Some(&name)),
+                    };
+                    s.menu.note = Some(match result {
                         Ok(_) => super::look::text("bindings.saved").into(),
-                        Err(error) => error,
+                        Err(error) => super::look::binding_error_note(error),
                     });
                 }
                 s.menu.repeat = None;
@@ -590,6 +621,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
+    s.menu.reset_hold_until = None;
     s.menu.review = None;
     s.menu.look.choosing = None;
     super::set_menu_open(false);
@@ -609,14 +641,18 @@ pub(super) fn close(s: &mut State) {
     overlay::hide();
 }
 
-pub(super) fn begin_binding(s: &mut State, row: usize) {
+pub(super) fn begin_binding(s: &mut State, row: usize, slot: Option<usize>) {
     mouse::set_capturing_action_rebind();
     s.menu.repeat = None;
-    s.menu.rebind = Some(Rebind { control_idx: row, grouped: true, wait_release: true });
+    s.menu.rebind = Some(Rebind { control_idx: row, grouped: true, slot, wait_release: true });
 }
 
 pub(super) fn capturing_binding(s: &State, row: usize) -> bool {
     s.menu.rebind.is_some_and(|r| r.grouped && r.control_idx == row)
+}
+
+pub(super) fn capturing_binding_slot(s: &State, row: usize) -> Option<usize> {
+    s.menu.rebind.filter(|r| r.grouped && r.control_idx == row).and_then(|r| r.slot)
 }
 
 fn keep_cursor_in_view(s: &mut State) {
@@ -689,7 +725,7 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & CONFIRM != 0 && !special(o) {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
-                s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
+                s.menu.note = Some(super::fixed_note(var));
             }
             None => s.menu.edit = Some(index(s.opts[o].wanted)),
         }
@@ -947,6 +983,7 @@ fn act_on_controls(s: &mut State, act: u32) {
                 s.menu.rebind = Some(Rebind {
                     control_idx,
                     grouped: false,
+                    slot: None,
                     wait_release: true,
                 });
                 s.menu.note = Some(larp_core::i18n::text("controls.note.press_key").to_owned());
@@ -962,23 +999,19 @@ fn act_on_controls(s: &mut State, act: u32) {
     keep_cursor_in_view(s);
 }
 
-/// The file's value of option `o` becomes `to`: written to the file at
-/// once, and given to the title at once or at the next start.
-pub(super) fn change(s: &mut State, o: usize, to: Pick) {
-    let opt = &mut s.opts[o];
-    if opt.wanted == to {
-        return;
-    }
-    let (was, def) = (opt.text(opt.wanted), opt.def);
+fn stage_opt_change(
+    opt: &mut super::Opt,
+    file: &mut super::file::File,
+    live: bool,
+    menu_open: bool,
+    reset_hold_until: &mut Option<Instant>,
+    to: Pick,
+) -> String {
+    let def = opt.def;
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
-    s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
-    };
-    let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
+    file.set(def.key, text, def.page);
+    match opt.when(live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
@@ -991,6 +1024,9 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         }
         w @ (When::Now | When::Reset) => {
             opt.queued = Some(to);
+            if w == When::Reset && menu_open {
+                *reset_hold_until = Some(Instant::now() + super::RESET_DEBOUNCE);
+            }
             QUEUED.store(true, std::sync::atomic::Ordering::Release);
             if w == When::Now {
                 "at once"
@@ -1000,13 +1036,113 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
             .to_owned()
         }
         When::Start(why) => format!("at the next start ({why})"),
+    }
+}
+
+fn follow_legacy_screen_gradient(s: &mut State) {
+    let Some(to) = super::legacy_screen_gradient_pick(&s.file, &s.opts) else {
+        return;
+    };
+    let Some(i) = s.opts.iter().position(|o| o.def.key == "screen_gradient") else {
+        return;
+    };
+    if s.opts[i].wanted == to {
+        return;
+    }
+    // Apply the inherited value without writing a new screen_gradient key.
+    // Its absence is what keeps the setting linked to vignette.
+    let mut file = s.file.clone();
+    let _ = stage_opt_change(
+        &mut s.opts[i],
+        &mut file,
+        s.live,
+        s.menu.open,
+        &mut s.menu.reset_hold_until,
+        to,
+    );
+}
+
+/// Writes a preset's settings once, then applies its live/startup changes.
+pub(super) fn change_many(
+    s: &mut State,
+    changes: impl IntoIterator<Item = (usize, Pick)>,
+) -> std::io::Result<usize> {
+    let inherits_screen_gradient =
+        super::legacy_screen_gradient_pick(&s.file, &s.opts).is_some();
+    let changed: Vec<_> = changes
+        .into_iter()
+        .filter(|&(o, to)| {
+            s.opts[o].wanted != to
+                || (inherits_screen_gradient && s.opts[o].def.key == "screen_gradient")
+        })
+        .collect();
+    if changed.is_empty() {
+        return Ok(0);
+    }
+    let mut file = s.file.clone();
+    for &(o, to) in &changed {
+        let def = s.opts[o].def;
+        file.set(def.key, to.map_or("default", |i| def.choices[i].text), def.page);
+    }
+    save(&s.path, &file.text())?;
+    let menu_open = s.menu.open;
+    for &(o, to) in &changed {
+        let opt = &mut s.opts[o];
+        let (was, key) = (opt.text(opt.wanted), opt.def.key);
+        let when = stage_opt_change(
+            opt,
+            &mut s.file,
+            s.live,
+            menu_open,
+            &mut s.menu.reset_hold_until,
+            to,
+        );
+        println!(
+            "settings       menu: {key} {was} -> {}, {when}; written to {}",
+            opt.text(to), s.path.display()
+        );
+    }
+    if changed.iter().any(|&(o, to)| {
+        s.opts[o].def.key == "vignette"
+            || (s.opts[o].def.key == "screen_gradient" && to.is_none())
+    }) {
+        follow_legacy_screen_gradient(s);
+    }
+    Ok(changed.len())
+}
+
+/// The file's value of option `o` becomes `to`: written once and applied
+/// to the title now or at its next start.
+pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+    let opt = &s.opts[o];
+    let same_inherited_gradient = opt.def.key == "screen_gradient"
+        && super::legacy_screen_gradient_pick(&s.file, &s.opts).is_some();
+    if opt.wanted == to && !same_inherited_gradient {
+        return;
+    }
+    let was = opt.text(opt.wanted);
+    let key = opt.def.key;
+    let live = s.live;
+    let menu_open = s.menu.open;
+    let when = stage_opt_change(
+        &mut s.opts[o],
+        &mut s.file,
+        live,
+        menu_open,
+        &mut s.menu.reset_hold_until,
+        to,
+    );
+    let saved = match save(&s.path, &s.file.text()) {
+        Ok(()) => format!("written to {}", s.path.display()),
+        Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
     println!(
-        "settings       menu: {} {} -> {}, {when}; {saved}",
-        def.key,
-        was,
-        opt.text(to)
+        "settings       menu: {key} {was} -> {}, {when}; {saved}",
+        s.opts[o].text(to)
     );
+    if key == "vignette" || (key == "screen_gradient" && to.is_none()) {
+        follow_legacy_screen_gradient(s);
+    }
 }
 
 fn persist_first_person_start(s: &mut State) {
@@ -1520,7 +1656,7 @@ fn show_classic(s: &State) {
             (Some((text, _)), Some(var)) => (
                 larp_core::i18n::format("menu.effect.env", &[&var, text]),
                 Tone::Fixed,
-                String::new(),
+                super::fixed_note(var),
             ),
             _ => {
                 let when = o.when(s.live);
@@ -1802,5 +1938,177 @@ mod dialog_cap_tests {
             assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
             assert!(s.menu.dialog_release.is_none());
         }
+    }
+}
+
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    fn test_state(dir: &std::path::Path) -> State {
+        std::fs::create_dir_all(dir).expect("create settings batch test directory");
+        let path = dir.join("settings.ini");
+        let defaults = super::super::file::default_text();
+        std::fs::write(&path, &defaults).expect("write default settings for batch test");
+        let opts = larp_game::settings::SETTINGS
+            .iter()
+            .map(|def| super::super::Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        State {
+            path,
+            file: super::super::file::File::parse(&defaults),
+            opts,
+            menu: Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    #[test]
+    fn batched_menu_and_setting_changes_each_write_once() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is before the Unix epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "larp-settings-batch-{}-{stamp}",
+            std::process::id()
+        ));
+        let mut s = test_state(&dir);
+
+        super::super::reset_save_count();
+        set_values(
+            &mut s,
+            [
+                ("backup_a", Some("default")),
+                ("backup_b", Some("high")),
+                ("backup", Some("1")),
+            ],
+        )
+        .expect("save backup settings");
+        assert_eq!(super::super::save_count(), 1);
+        assert_eq!(value(&s, "backup_a").as_deref(), Some("default"));
+        assert_eq!(value(&s, "backup_b").as_deref(), Some("high"));
+        let menu_text = std::fs::read_to_string(super::super::menu_path(&s.path))
+            .expect("read batched menu settings");
+        assert!(menu_text.contains("backup_a = default"));
+
+        super::super::reset_save_count();
+        set_values(&mut s, [("backup_a", None), ("backup_b", None), ("backup", None)])
+            .expect("clear backup settings");
+        assert_eq!(super::super::save_count(), 1);
+        assert_eq!(value(&s, "backup_a"), None);
+
+        let index = s
+            .opts
+            .iter()
+            .position(|o| o.def.key == "object_detail_distance")
+            .expect("object_detail_distance setting is registered");
+        let pick = super::super::parse(s.opts[index].def, "0.5")
+            .expect("0.5 is a supported object detail distance");
+        super::super::reset_save_count();
+        assert_eq!(change_many(&mut s, [(index, pick)]).expect("save settings"), 1);
+        assert_eq!(super::super::save_count(), 1);
+        assert_eq!(s.opts[index].wanted, pick);
+        let settings_text = std::fs::read_to_string(&s.path).expect("read batched game settings");
+        assert!(settings_text.contains("object_detail_distance = 0.5"));
+
+        super::super::reset_save_count();
+        assert_eq!(change_many(&mut s, [(index, pick)]).expect("save settings"), 0);
+        assert_eq!(super::super::save_count(), 0);
+        std::fs::remove_dir_all(&dir).expect("remove settings batch test directory");
+    }
+
+    #[test]
+    fn resetting_screen_gradient_follows_legacy_vignette_in_change_and_batch() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is before the Unix epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "larp-settings-legacy-gradient-reset-{}-{stamp}",
+            std::process::id()
+        ));
+        let mut s = test_state(&dir);
+        s.file.set("vignette", "off", larp_game::settings::Page::Picture);
+        s.file.set("screen_gradient", "on", larp_game::settings::Page::Picture);
+        let vignette = s.opts.iter().position(|o| o.def.key == "vignette").unwrap();
+        let gradient = s.opts.iter().position(|o| o.def.key == "screen_gradient").unwrap();
+        let off = super::super::parse(s.opts[gradient].def, "off").unwrap();
+        let on = super::super::parse(s.opts[gradient].def, "on").unwrap();
+        s.opts[vignette].wanted = super::super::parse(s.opts[vignette].def, "off").unwrap();
+        s.opts[gradient].wanted = on;
+        s.opts[gradient].running = on;
+        std::fs::write(&s.path, &s.file.text()).expect("write explicit screen gradient");
+
+        assert_eq!(
+            super::super::legacy_screen_gradient_pick(&s.file, &s.opts),
+            None,
+            "an explicit gradient overrides Vignette"
+        );
+        change(&mut s, gradient, None);
+        assert_eq!(s.opts[gradient].wanted, off);
+        assert_eq!(s.opts[gradient].running, off);
+        assert_eq!(
+            s.file.entries().filter(|e| e.key == "screen_gradient").last().map(|e| e.value),
+            Some("default")
+        );
+        assert_eq!(
+            super::super::legacy_screen_gradient_pick(&s.file, &s.opts),
+            Some(off)
+        );
+        let reloaded = super::super::file::File::parse(
+            &std::fs::read_to_string(&s.path).expect("read reset screen gradient"),
+        );
+        assert_eq!(
+            super::super::legacy_screen_gradient_pick(&reloaded, &s.opts),
+            Some(off),
+            "the saved default must inherit Vignette after restart"
+        );
+        let duplicate_default = super::super::file::File::parse(
+            &["[picture]", "screen_gradient = on", "screen_gradient = DEFAULT", ""].join("\n"),
+        );
+        assert_eq!(
+            super::super::legacy_screen_gradient_pick(&duplicate_default, &s.opts),
+            Some(off),
+            "the last default entry wins over an older explicit entry"
+        );
+
+        s.file.set("screen_gradient", "on", larp_game::settings::Page::Picture);
+        s.opts[gradient].wanted = on;
+        s.opts[gradient].running = on;
+        std::fs::write(&s.path, &s.file.text()).expect("restore explicit screen gradient");
+        assert_eq!(
+            change_many(&mut s, [(gradient, None)]).expect("reset screen gradient in batch"),
+            1
+        );
+        assert_eq!(s.opts[gradient].wanted, off);
+        assert_eq!(s.opts[gradient].running, off);
+        assert_eq!(
+            s.file.entries().filter(|e| e.key == "screen_gradient").last().map(|e| e.value),
+            Some("default")
+        );
+        assert_eq!(
+            super::super::legacy_screen_gradient_pick(&s.file, &s.opts),
+            Some(off)
+        );
+        let reloaded = super::super::file::File::parse(
+            &std::fs::read_to_string(&s.path).expect("read batched reset screen gradient"),
+        );
+        assert_eq!(
+            super::super::legacy_screen_gradient_pick(&reloaded, &s.opts),
+            Some(off),
+            "the batched saved default must inherit Vignette after restart"
+        );
+        std::fs::remove_dir_all(&dir).expect("remove legacy gradient reset test directory");
     }
 }

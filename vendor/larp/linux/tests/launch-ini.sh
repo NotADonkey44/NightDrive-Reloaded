@@ -156,6 +156,9 @@ assert_eq "a switch after a BOM is read" "40" \
 printf '\xef\xbb\xbfLARP_GUARD_HOT = 40\n' > "$WORK/bom-key.ini"
 assert_eq "a BOM-prefixed switch is read" "40" \
   "$(value_of LARP_GUARD_HOT "$WORK/bom-key.ini")"
+printf '\xef\xbb\xbf\xef\xbb\xbfLARP_GUARD_HOT = 41\n\xef\xbb\xbfLARP_GUARD_HOT = 99\n' > "$WORK/bom-twice.ini"
+assert_eq "repeated leading BOM: the first key is read, later marker is not removed" "41" \
+  "$(value_of LARP_GUARD_HOT "$WORK/bom-twice.ini" 2>/dev/null)"
 
 # A value with spaces in it is quoted, as docs/linux.md tells users to do. larp
 # reads a value as written, so the quotes are taken off here; a quote that is
@@ -261,7 +264,8 @@ mkdir -p "$PKG/linux" "$PKG/bin" "$PKG/proton"
 cp "$TESTS_DIR/../run.sh" "$PKG/linux/run.sh"
 cp "$COMMON_SH" "$PKG/linux/common.sh"
 cp "$TESTS_DIR/../launch.ini" "$PKG/linux/launch.ini"
-touch "$PKG/bin/larp.exe" "$PKG/proton/proton" "$PKG/game.exe"
+printf 'binary fixture\n' > "$PKG/bin/larp.exe"
+touch "$PKG/proton/proton" "$PKG/game.exe"
 : > "$PKG/linux.env"
 printf 'LARP_HDR = 1\nLARP_D3D12_DRED = 1\nLARP_TEXTURE_DETAIL = low\n' > "$PKG/launch.ini"
 

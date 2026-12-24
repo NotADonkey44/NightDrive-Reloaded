@@ -195,10 +195,18 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         "crates/victory-gpu/d3d12ma/D3D12MemAlloc.cpp" |
         "crates/victory-gpu/d3d12ma/D3D12MemAlloc.h" |
         "crates/victory-gpu/d3d12ma/shim.cpp");
+    // Upstream's launcher artwork and fonts: its own icons and the Inter font
+    // (SIL OFL, `OFL.txt` beside it), compiled into the launcher UI. Real PNG
+    // and TTF binaries, so the text-only heuristics below do not apply; the
+    // forbidden-magic scan still runs against them.
+    let launcher_artwork = path.strip_prefix("vendor/larp/apps/launcher/assets/").is_some_and(|relative| {
+        let file = relative.strip_prefix("fonts/").unwrap_or(relative);
+        !file.contains('/') && matches!(ext.as_deref(), Some("png" | "ttf"))
+    });
     // `test_shim.cpp` is upstream's D3D12MA test-only helper (heaps on virtual blocks);
     // the crate's dev-dependency compiles it, no shipped build holds it, and like the
     // two allocator files below it is upstream source, not title material.
-    let allowed = launcher_source || allocator_source || larp_replacement
+    let allowed = launcher_source || allocator_source || larp_replacement || launcher_artwork
         || path == "vendor/larp/tools/caps-probe/probe.cpp"
         // Upstream's settings overlay icon, stored as SVG source.
         || path == "vendor/larp/crates/larp-hle/src/settings/wrench.svg"
@@ -214,6 +222,10 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         // Upstream's HLE keymap tables: its own input-mapping data (context to
         // action), compiled into the runtime and no title material.
         || (path.starts_with("vendor/larp/crates/larp-hle/src/") && ext.as_deref() == Some("tsv"))
+        // Upstream's input-table test fixtures: its own keymap/UI samples, plain
+        // text; binary checks still apply below.
+        || (path.starts_with("vendor/larp/tools/input-tables/fixtures/")
+            && matches!(ext.as_deref(), Some("xml" | "tsv")))
         || matches!(path, "tools/launcher/larp/LarpLauncher.cs" | "tools/launcher/larp/LarpRuntimeStore.cs" | "tools/launcher/larp/LarpSetup.cs" | "tools/launcher/larp/LarpRecipePack.cs" | "tools/launcher/larp/LarpSaveBackup.cs" | "tools/launcher/larp/LarpCacheLocation.cs" | "tools/launcher/larp/NvidiaShaderHeap.cs" | "tools/launcher/larp/ControlsPage.cs" | "tools/launcher/larp/KeyBindings.cs" | "tools/launcher/larp/NightDriveChrome.cs" | "tools/launcher/larp/NightDriveLauncher.csproj")
         // Launcher screenshots for README.md: our own UI, exact paths only.
         // These stay inside `check`, unlike the EXCEPTIONS list, so the
@@ -233,9 +245,9 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         4 * MAX_FILE_SIZE
     } else if path == "vendor/larp/crates/larp-gpu/src/host.rs" {
         // Larp's host module exceeds the default limit; all other checks still apply.
-        MAX_FILE_SIZE + 600 * 1024
+        MAX_FILE_SIZE + 768 * 1024
     } else if path == "vendor/larp/crates/larp-shader/src/emit/lower.rs" {
-        MAX_FILE_SIZE + 128 * 1024
+        MAX_FILE_SIZE + 224 * 1024
     } else {
         MAX_FILE_SIZE
     };
@@ -255,13 +267,14 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let launcher_screenshot = matches!(path,
         "docs/images/play.png" | "docs/images/controls.png"
         | "docs/images/settings.png" | "docs/images/smoother.png");
-    if !launcher_screenshot && content.contains(&0) {
+    let text_only = launcher_screenshot || launcher_artwork;
+    if !text_only && content.contains(&0) {
         problems.push("binary content (NUL bytes)".to_owned());
-    } else if !launcher_screenshot && let Some(run) = longest_encoded_run(content)
+    } else if !text_only && let Some(run) = longest_encoded_run(content)
         && run > MAX_ENCODED_RUN
     {
         problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
-    } else if !launcher_screenshot {
+    } else if !text_only {
         let digits = longest_hex_literal_run(content);
         // This upstream array holds instruction RVAs, not instruction bytes.
         let hud_site_limit = if path == "vendor/larp/apps/larp/src/hud_virtual.rs" {
@@ -402,10 +415,45 @@ mod tests {
     #[test]
     fn upstream_host_module_size_allowance_still_refuses_game_sized_blobs() {
         let host = format!("vendor/larp/crates/larp-gpu/src/host.rs");
-        let just_under = vec![b' '; 1024 * 1024 + 600 * 1024];
+        let just_under = vec![b' '; 1024 * 1024 + 768 * 1024];
         assert!(check(&host, &just_under).is_empty());
-        let over = vec![b' '; 1024 * 1024 + 600 * 1024 + 1];
+        let over = vec![b' '; 1024 * 1024 + 768 * 1024 + 1];
         assert!(!check(&host, &over).is_empty());
+    }
+
+    /// Upstream's launcher artwork and fonts: allowed only in that assets
+    /// directory, only the two types, and only their own magic-free content is
+    /// relaxed — a PE at the same path is still refused.
+    #[test]
+    fn upstream_launcher_artwork_allowance_is_scoped_and_still_refuses_game_blobs() {
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 0, 3];
+        assert!(check("vendor/larp/apps/launcher/assets/mark-128.png", &png).is_empty());
+        assert!(check("vendor/larp/apps/launcher/assets/fonts/Inter-Bold.ttf", &png).is_empty());
+        // Only those two types, in that directory.
+        assert!(!check("vendor/larp/apps/launcher/assets/thing.dds", &png).is_empty());
+        assert!(!check("docs/images/other.png", &png).is_empty());
+        assert!(!check("vendor/larp/apps/launcher/other/mark.png", &png).is_empty());
+        // Forbidden magic still wins over the allowance.
+        assert!(!check("vendor/larp/apps/launcher/assets/mark-128.png", b"MZ\x90\0").is_empty());
+    }
+
+    /// Upstream's input-table fixtures are plain text at their own paths.
+    #[test]
+    fn upstream_input_table_fixtures_are_scoped_and_still_refuse_binary() {
+        assert!(check("vendor/larp/tools/input-tables/fixtures/ui.xml", b"<ui/>\n").is_empty());
+        assert!(check("vendor/larp/tools/input-tables/fixtures/keymap_default.tsv", b"a\tb\n").is_empty());
+        assert!(!check("vendor/larp/tools/input-tables/fixtures/thing.bin", b"a\n").is_empty());
+        assert!(!check("docs/fixtures/ui.xml", b"<ui/>\n").is_empty());
+        assert!(!check("vendor/larp/tools/input-tables/fixtures/ui.xml", b"<ui>\0</ui>").is_empty());
+    }
+
+    /// The grown shader emitter has room, but not unlimited.
+    #[test]
+    fn upstream_lower_emitter_size_allowance_stops_short_of_game_blobs() {
+        let lower_under = vec![b' '; 1024 * 1024 + 224 * 1024];
+        assert!(check("vendor/larp/crates/larp-shader/src/emit/lower.rs", &lower_under).is_empty());
+        let lower_over = vec![b' '; 1024 * 1024 + 224 * 1024 + 1];
+        assert!(!check("vendor/larp/crates/larp-shader/src/emit/lower.rs", &lower_over).is_empty());
     }
 
     #[test]

@@ -228,6 +228,7 @@ fn prune_manifests(dir: &Path, own: &Path, max_kept: usize) {
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, shader dumps, stall and crash diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    "LARP_DSTORAGE_CACHE_ZLIB",
     "LARP_NIGHTDRIVE_EARLY_PLAY_QUEUE",
     "LARP_NIGHTDRIVE_MIPS_READ_POOL",
     "LARP_NIGHTDRIVE_MIPS_AHEAD_MIB",
@@ -270,10 +271,19 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_INPUT_SCRIPT",
     "LARP_WARM_MANIFEST",
     "LARP_TITLE_TEXTURES_IN_HEAPS",
+    // Eviction of CPU-backed buffer copies is independent of pipeline identity.
+    "LARP_SHED_UPLOADED_COPIES",
     // Alias-pool sharing selects resource backing memory, independent of the PSO description.
     "LARP_ALIAS_SHARE",
     // Copy-list submission strategy only; it changes no pipeline description or translation.
+    "LARP_COPY_ARENA_RETIRE",
     "LARP_COPY_ENHANCED_BARRIER",
+    // Opt-in scoped RT/prelude/budget barriers (`barriers`, `rt`, `host`, `indirect`):
+    // runtime synchronization only, never alters shader translation or PSO descriptions.
+    "LARP_SCOPED_RT_BARRIERS",
+    // Opt-in barrier scope compiler (`barrier_compiler`, `barriers`, `draw`, `host`, `rt`):
+    // runtime synchronization only, never alters shader translation or PSO descriptions.
+    "LARP_BARRIER_COMPILER",
     "LARP_ANTILAG2",
     "LARP_SWAP_BUFFERS",
     "LARP_EVEN_PACING",
@@ -286,6 +296,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // single graphics queue. Present timing only; no pipeline's description
     // or translation follows from it.
     "LARP_FG_MIDFRAME",
+    // Whether MVFG is given the picture without the interface (`dlssfg`
+    // `mvfg_interface_on`): which picture an internal pass reads. No title
+    // pipeline's description or translation follows from it.
+    "LARP_MVFG_INTERFACE",
     // Whether the interface alone is drawn and tagged for Streamline's DLSS-G
     // (`slfg` `ui_wanted`): a texture of larp's own, beside the title's
     // pipelines, so no pipeline's description or translation follows from it.
@@ -303,11 +317,17 @@ const RUNTIME_ONLY: &[&str] = &[
     // same description at any ceiling, so no pipeline's description or
     // translation follows from either.
     "LARP_KEPT_MIPS_MB",
+    // Where host textures lie in the card's memory: no description follows.
+    "LARP_TEXHEAP_MB",
+    "LARP_TEXHEAP_FIT",
     "LARP_COMMIT_PRESSURE",
     "LARP_FSR_VERSION",
     // Whether DLSS super resolution is given the title's reactive mask
     // (`dlss`): an input of the evaluation, never a pipeline.
     "LARP_DLSS_BIAS_MASK",
+    "LARP_RR_WATER",
+    "LARP_COMPACT_CARD_HEAPS",
+    "LARP_LAZY_DEPTH_TWIN",
     "LARP_STALL_S",
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
@@ -327,6 +347,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // description, so live A/B keeps the warm manifest.
     "LARP_DSP_REVERB",
     "LARP_SUBRENDER_WORKERS",
+    "LARP_DSTORAGE_WORKERS",
+    "LARP_DSTORAGE_BARRIER_PRIO",
+    "LARP_DSTORAGE_RESOURCE_RETRY",
     "LARP_REA_SCHED",
     // Recording and submission queue selection leave the PSO unchanged.
     "LARP_ASYNC_COMPUTE",
@@ -339,8 +362,18 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_OPT_RECORD_PRIORITY",
     // Which threads translate recorded lists; scheduling only, not a PSO input.
     "LARP_DEFER_LISTS",
+    // Upload batching, submission timing and cross-queue waits leave PSOs unchanged.
+    "LARP_HEAPFEED_GAP",
+    "LARP_HEAPFEED_BRIDGE_CAP",
+    "LARP_HEAPFEED_DETACHED",
+    "LARP_EARLY_FEED_RANGE",
+    "LARP_EARLY_PREFIX_SUBMIT",
+    "LARP_EXACT_UNTOLD",
+    "LARP_DYNAMIC_TEX_ORDER",
     // The title's record allocation and overflow guard leave PSOs unchanged.
     "LARP_RECORD_POOL",
+    // How far the streamed pool's budget may rise; no pipeline input.
+    "LARP_STREAM_ELASTIC",
     // The input mapping and button prompts, and the mouse and driving knobs
     // with them: the play launchers set different values of the first four
     // (mnk/pad, keys/xbox/playstation) and of the last two between them, and
@@ -356,12 +389,17 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MOUSE_CAMERA",
     "LARP_KEYBOARD_DRIVING",
     "LARP_VEHICLE_AUTO_CENTER",
+    // Title code of the camera; no pipeline.
+    "LARP_TURN_LIMIT",
     "LARP_SMOOTH_STEERING",
+    "LARP_SMOOTH_THROTTLE",
     // The water disturbers' order (`larp_hle::water_order`): hooks on the
     // title's CPU code that order its disturber records and count reads. It
     // reaches no pipeline's description, and its off and on runs must start
     // from the same warm manifest to be compared at all.
     "LARP_WATER_DISTURBER_ORDER",
+    // Barriers between dispatches.
+    "LARP_COMPUTE_RUN",
     // The view-age switch (`texevents`): whether a streamed texture's view
     // is made ahead and its slot held, or the young ones only counted. It
     // is read at record time and reaches no pipeline's description, so an
@@ -413,6 +451,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_FAST_HEAP_TABLES",
     // Telemetry counters and periodic diagnostics (`shadow`, `sessionwatch`).
     "LARP_OWNED_COPY_STATS",
+    "LARP_OWNED_SLAB_SMALL_BINS",
     "LARP_SESSION_WATCH",
     // WDDM residency priority tagging (`residency`): only selects priority
     // tiers on existing allocations; resource and PSO descriptions stay equal.
@@ -421,15 +460,23 @@ const RUNTIME_ONLY: &[&str] = &[
     // Whether the NVIDIA driver's mapped DXCache views are trimmed from our
     // working set (`crate::drivercache`): memory only.
     "LARP_DRIVER_CACHE_TRIM",
+    // The card's memory reserved for the process on a small card, opt-in
+    // (`crate::cardmem`): what the system keeps for it, not how a pipeline
+    // is made.
+    "LARP_VRAM_RESERVE",
     // HLE working-set accounting (`xmem`), movie-skip hooks (`bink`), audio
     // thread MMCSS (`audio`), frame-wait spinning (`frame`), and title
     // scheduler/float hints (`placement`, `kernel`): never reach GPU pipeline
     // creation or shader translation.
     "LARP_TITLE_MEMORY",
+    // How the process ends.
+    "LARP_CLEAN_EXIT",
     "LARP_SKIP_INTRO",
+    "LARP_GAME_LANGUAGE",
     "LARP_SKIP_BINK",
     "LARP_SOUND_THREADS",
     "LARP_FRAME_SPIN_US",
+    "LARP_FRAME_WAITABLE_TIMER",
     "LARP_DENORMALS",
     "LARP_TITLE_PRIORITY_MAX",
     // Background upload heap/arena pre-creation and single-maker coalescing
@@ -452,8 +499,9 @@ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
 /// `LARP_HOST_FLOAT` is hashed as effective bits, `LARP_HOST_NVIDIA` as
 /// the probed host vendor (used only by the offline translate command, not
 /// runtime device selection), and `LARP_HOST_NATIVE16` as whether native
-/// 16-bit code is in use.
+/// 16-bit code is in use. Fast replacements are keyed by effective mode.
 const TRANSLATION_SETTINGS_ENV: &[&str] = &[
+    "LARP_FAST_REPLACE",
     "LARP_HOST_FLOAT",
     "LARP_HOST_NVIDIA",
     "LARP_HOST_NATIVE16",
@@ -1103,6 +1151,7 @@ struct Parts {
     sites_counted: bool,
     /// The shader replacements mode/open status (`crate::shader_replace::mode_identity`).
     replacements: [u8; 32],
+    fast_replace: bool,
     /// The NVIDIA driver's version and whether the GPU is a Blackwell
     /// (they choose a replacement's variant).
     driver: Option<u32>,
@@ -1166,6 +1215,10 @@ impl Parts {
             part(key);
             part(value);
         }
+        // Leave the exact-mode byte stream unchanged.
+        if self.fast_replace {
+            part(b"LARP_FAST_REPLACE=1");
+        }
         *hash.finalize().as_bytes()
     }
 }
@@ -1181,6 +1234,7 @@ fn identity_now(dir: &Path) -> [u8; IDENTITY] {
         diagnostics: cfg!(feature = "diagnostics"),
         sites_counted: larp_shader::emit::sites::counted(),
         replacements: crate::shader_replace::mode_identity(),
+        fast_replace: crate::shader_replace::fast_enabled(),
         driver: host.and_then(|h| h.nvidia_driver_version()),
         blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
         mesh_shaders: host.is_some_and(|h| h.mesh_shaders()),
@@ -1416,6 +1470,7 @@ mod tests {
             diagnostics: false,
             sites_counted: false,
             replacements: [3; 32],
+            fast_replace: false,
             driver: Some(61664),
             blackwell: false,
             mesh_shaders: false,
@@ -1505,7 +1560,7 @@ mod tests {
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_RELEASE_SHADER_CODE",
             "LARP_TITLE_COMPILE_LIMIT", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_INPUT_SCRIPT", "LARP_WARM_MANIFEST", "LARP_DSP_REVERB",
-            "LARP_SUBRENDER_WORKERS", "larp_log", "PATH", "LARPX",
+            "LARP_SUBRENDER_WORKERS", "LARP_DSTORAGE_WORKERS", "LARP_DSTORAGE_BARRIER_PRIO", "LARP_DSTORAGE_RESOURCE_RETRY", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "LARP_SHADER_SAVE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
@@ -1526,6 +1581,9 @@ mod tests {
             ("LARP_INDIRECT_PARTS", "6"),
             ("LARP_DSP_REVERB", "0"),
             ("LARP_SUBRENDER_WORKERS", "6"),
+            ("LARP_DSTORAGE_WORKERS", "4"),
+            ("LARP_DSTORAGE_BARRIER_PRIO", "1"),
+            ("LARP_DSTORAGE_RESOURCE_RETRY", "1"),
             ("LARP_OPT_RECORD_PRIORITY", "1"),
             ("LARP_OPT_RECORD_PRIORITY", "ab"),
             ("LARP_OPT_RECORD_PRIORITY", "0"),
@@ -1565,12 +1623,16 @@ mod tests {
             ("LARP_FAST_HEAP_TABLES", "1"),
             ("LARP_OWNED_COPY_STATS", "0"),
             ("LARP_OWNED_COPY_STATS", "1"),
+             ("LARP_OWNED_SLAB_SMALL_BINS", "0"),
+             ("LARP_OWNED_SLAB_SMALL_BINS", "1"),
             ("LARP_SESSION_WATCH", "0"),
             ("LARP_SESSION_WATCH", "1"),
             ("LARP_RESIDENCY_PRIORITY", "0"),
             ("LARP_RESIDENCY_PRIORITY", "1"),
             ("LARP_RESIDENCY_ALIAS_POOL", "0"),
             ("LARP_RESIDENCY_ALIAS_POOL", "1"),
+            ("LARP_VRAM_RESERVE", "0"),
+            ("LARP_VRAM_RESERVE", "1"),
             ("LARP_TITLE_MEMORY", "process"),
             ("LARP_TITLE_MEMORY", "title"),
             ("LARP_SKIP_INTRO", "0"),
@@ -1591,9 +1653,11 @@ mod tests {
         for longer in [
             "LARP_KEEP_COMPUTE_2",
             "LARP_OPT_COPY_BATCH_2",
+             "LARP_OWNED_SLAB_SMALL_BINS_EXTRA",
             "LARP_OPT_DRAW_BIND_2",
             "LARP_SESSION_WATCH_2",
             "LARP_SKIP_INTRO_2",
+            "LARP_VRAM_RESERVE_2",
             "LARP_SAFE_MODE",
         ] {
             let mut changed = base.clone();
@@ -1873,6 +1937,33 @@ mod tests {
         assert_ne!(with(Some(("LARP_STAGING_HOST_2", "1"))), base);
     }
 
+    #[test]
+    fn heapfeed_and_submission_switches_keep_the_warm_manifest() {
+        let with = |key: &str, value: &str| {
+            let mut p = parts();
+            p.env = blob_env(std::iter::once((OsString::from(key), OsString::from(value))));
+            p.identity()
+        };
+        let mut unset = parts();
+        unset.env.clear();
+        let base = unset.identity();
+        for key in [
+            "LARP_HEAPFEED_GAP",
+            "LARP_HEAPFEED_BRIDGE_CAP",
+            "LARP_HEAPFEED_DETACHED",
+            "LARP_EARLY_FEED_RANGE",
+            "LARP_EARLY_PREFIX_SUBMIT",
+            "LARP_EXACT_UNTOLD",
+            "LARP_DYNAMIC_TEX_ORDER",
+        ] {
+            assert!(!affects_blobs(OsStr::new(key)), "{key}");
+            for value in ["0", "1"] {
+                assert_eq!(with(key, value), base, "{key}={value} changed the identity");
+            }
+        }
+        assert_ne!(with("LARP_RT_COUNTS", "1"), base);
+    }
+
     /// Enabling or disabling the opt-in subrender scheduler keeps the warm
     /// manifest: recording queue order and phase splits name no blob.
     #[test]
@@ -1928,13 +2019,20 @@ mod tests {
     /// shader replacements, or the blobs' own switch.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
+        assert!(RUNTIME_ONLY.contains(&"LARP_FRAME_WAITABLE_TIMER"));
+        assert!(!affects_blobs(OsStr::new("LARP_FRAME_WAITABLE_TIMER")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DIAG_CHECKS"));
         assert!(RUNTIME_ONLY.contains(&"LARP_DUMP_TARGETS"));
         assert!(RUNTIME_ONLY.contains(&"LARP_CAPTURE_FRAMES"));
         assert!(RUNTIME_ONLY.contains(&"LARP_CAPTURE_FULL"));
+        assert!(!affects_blobs(OsStr::new("LARP_COMPUTE_RUN")));
         assert!(RUNTIME_ONLY.contains(&"LARP_RECORD_POOL"));
         assert!(!affects_blobs(OsStr::new("larp_record_pool")));
+        assert!(!affects_blobs(OsStr::new("LARP_SHED_UPLOADED_COPIES")));
+        assert!(!affects_blobs(OsStr::new("LARP_CLEAN_EXIT")));
         assert!(RUNTIME_ONLY.contains(&"LARP_DEFER_LISTS"));
+        assert!(RUNTIME_ONLY.contains(&"LARP_SCOPED_RT_BARRIERS"));
+        assert!(RUNTIME_ONLY.contains(&"LARP_BARRIER_COMPILER"));
         assert!(!affects_blobs(OsStr::new("LARP_DEFER_LISTS")));
         // Night Drive: `LARP_SHADER_REPLACE` is one of PLACES (its folder is not
         // part of the identity; the replacement files themselves are hashed per
@@ -1977,6 +2075,9 @@ mod tests {
         assert!(decode(&bytes, &on).is_none(), "a manifest made with the switch unset is read with it on");
         // A decoy knob that is runtime-only keeps the identity, so the difference above is the switch's.
         assert_eq!(with(Some(("LARP_TRACY_FINE", "1"))), unset);
+        for value in ["0", "1"] {
+            assert_eq!(with(Some(("LARP_RR_WATER", value))), unset);
+        }
     }
 
     /// A run with its data, captures and input script somewhere else (as a
@@ -2029,14 +2130,19 @@ mod tests {
     }
 
     #[test]
-    fn frame_spin_switch_preserves_the_warm_manifest() {
+    fn frame_spin_and_waitable_timer_switches_preserve_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
-        for val in ["0", "1500"] {
-            let mut tuned = base.clone();
-            tuned.env.extend(blob_env([(OsString::from("LARP_FRAME_SPIN_US"), OsString::from(val))].into_iter()));
-            let entries = decode(&bytes, &tuned.identity()).expect("LARP_FRAME_SPIN_US invalidated the manifest");
-            assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
+        for spin in ["0", "1500"] {
+            for timer in ["0", "1"] {
+                let mut tuned = base.clone();
+                tuned.env.extend(blob_env([
+                    (OsString::from("LARP_FRAME_SPIN_US"), OsString::from(spin)),
+                    (OsString::from("LARP_FRAME_WAITABLE_TIMER"), OsString::from(timer)),
+                ].into_iter()));
+                let entries = decode(&bytes, &tuned.identity()).expect("frame timing switch invalidated the manifest");
+                assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
+            }
         }
     }
 
@@ -2830,11 +2936,13 @@ mod tests {
         // Use the headless path before setting the simulated host capability.
         assert!(crate::host::host_cell().set(None).is_ok());
         larp_shader::emit::set_host_max_wave(lanes);
+        larp_shader::emit::set_host_nvidia(std::env::var("LARP_HOST_NVIDIA").as_deref() == Ok("1"));
         larp_shader::emit::set_host_native16(native16);
         let mut current = parts();
         current.sources = *source_digest();
         current.build_config = env!("LARP_BUILD_CONFIG");
         current.translation = translation_settings();
+        current.fast_replace = crate::shader_replace::fast_enabled();
         current.env = blob_env(std::env::vars_os());
         let keys = [current.identity(), crate::shader_cache::tests::live_key()];
         std::fs::write(path, keys.concat()).unwrap();
@@ -2863,13 +2971,14 @@ mod tests {
         let probe = |switches: &[(&str, &str)], lanes: &str, native16: &str| {
             let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
             cmd.args(["--exact", "pipeline::manifest::tests::translation_key_probe", "--ignored"])
+                .env_remove("LARP_HOST_NVIDIA")
                 .env(KEY_PROBE, &path)
                 .env(KEY_PROBE_WAVE, lanes)
                 .env(KEY_PROBE_NATIVE16, native16);
             for name in larp_shader::SWITCHES {
                 cmd.env_remove(name);
             }
-            cmd.envs(switches.iter().copied());
+            cmd.env_remove("LARP_FAST_REPLACE").envs(switches.iter().copied());
             let output = cmd.output().unwrap();
             assert!(output.status.success(), "{switches:?}: {}", String::from_utf8_lossy(&output.stdout));
             let bytes = std::fs::read(&path).unwrap();
@@ -2878,6 +2987,12 @@ mod tests {
             (manifest, shader)
         };
         let (manifest, shader) = probe(&[], "64", "0");
+        for value in ["0", "false", "no", "yes", "on", "10", "1x", "1 "] {
+            assert_eq!(probe(&[("LARP_FAST_REPLACE", value)], "64", "0"), (manifest, shader), "{value:?}");
+        }
+        let (fast_manifest, fast_shader) = probe(&[("LARP_FAST_REPLACE", "1")], "64", "0");
+        assert_ne!(fast_manifest, manifest);
+        assert_eq!(fast_shader, shader);
         let recorded = encode(&manifest, vec![(name(1), [4u8; SCOPE], name(2))]);
         let check = |label, (candidate_manifest, candidate_shader), reuse| {
             assert_eq!(decode(&recorded, &candidate_manifest).is_some(), reuse, "{label}");
@@ -2906,6 +3021,30 @@ mod tests {
             probe(&[("LARP_MESH_EDGE_FLAGS", "1")], "64", "0"),
             "cmd padding must leave both identities unchanged",
         );
+
+        let nv = ("LARP_HOST_NVIDIA", "1");
+        let nvidia = probe(&[nv], "32", "0");
+        for (key, value) in [
+            ("LARP_HOST_FLOAT", "255"),
+            ("LARP_FAST_BUF_ADDR", "1"),
+        ] {
+            check(key, probe(&[(key, value)], "64", "0"), true);
+        }
+        for word in ["1", "on", "7", "256", "999", "abc"] {
+            assert_eq!(probe(&[nv, ("LARP_HOST_FLOAT", word)], "32", "0"), nvidia);
+        }
+        let mut previous = nvidia;
+        for mask in ["15", "31", "63", "127", "255"] {
+            let next = probe(&[nv, ("LARP_HOST_FLOAT", mask)], "32", "0");
+            assert_ne!(next.0, previous.0, "manifest mask {mask}");
+            assert_ne!(next.1, previous.1, "shader mask {mask}");
+            previous = next;
+        }
+        let fast = "LARP_FAST_BUF_ADDR";
+        assert_eq!(probe(&[nv, (fast, "0")], "32", "0"), nvidia);
+        let changed = probe(&[nv, (fast, "1")], "32", "0");
+        assert_ne!(changed.0, nvidia.0, "manifest {fast}");
+        assert_ne!(changed.1, nvidia.1, "shader {fast}");
 
         let d2 = "LARP_SHADER_D2";
         check("default passes", opt("127", "0"), true);
