@@ -10,7 +10,7 @@ larp is not an Xbox 360-style emulator and it does not recompile the title ahead
 
 Night Drive is **not a 1:1 match with upstream larp**, and it is not meant to be. The launcher and the runtime ship together, and the runtime carries Night Drive's own fixes and enhancements alongside upstream larp pull requests that have not been merged, where they measurably help this build.
 
-On the runtime side that means, among other things: preparation that runs in the background without a title window, choosing which recorded pipeline list a play session loads, a ray-tracing switch for troubleshooting, and the LOD setting actually holding the value you asked for. On the launcher side it means the rebinding interface, the NVIDIA shader heap control, and profiles and caches that stay apart from each other. The upstream pull requests carried on top are listed in full, with their commit heads, in [vendor/larp-upstream.md](vendor/larp-upstream.md).
+On the runtime side that means, among other things: preparation that runs in the background without a title window, choosing which recorded pipeline list a play session loads, a ray-tracing switch for troubleshooting, and the LOD setting actually holding the value you asked for. On the launcher side it means the rebinding interface, the NVIDIA shader heap control, and profiles and caches that stay apart from each other. The carried contributions, source references, and upstream replacements are recorded in [vendor/larp-upstream.md](vendor/larp-upstream.md).
 
 That has been the pattern from the start. Night Drive began from Marvisak's VIctory: we took it, started fixing it ourselves, and pulled in the pull requests upstream was not taking when they had a positive effect on our build. The same continues with larp, and will continue with whatever comes next.
 
@@ -174,6 +174,10 @@ Upstream now supplies #2420 (as #721, `LARP_LAZY_DEPTH_TWIN`), #3362 (as #800, t
 This table lists patches carried separately, including closed PRs whose changes are still
 included here. Work supplied by the pinned larp revision is recorded in the upstream ledger.
 If you authored one of these and would rather not be named, open an issue and it will be removed.
+
+### Additional runtime contributions
+
+The experimental asynchronous texture residency option ([LarpCity #6357](https://git.larpcity.xyz/larpcity/larp/issues/6357)) is adapted from [MorizBrasco’s AMER](https://github.com/MorizBrasco/amer/blob/ba2798174330159677355362f2ca96ac16aa736a/crates/larp-gpu/src/async_residency.rs) and [iPixzl’s original change](https://github.com/iPixzl/larp/commit/a0267cf). The memory-pressure pipeline admission change ([#6356](https://git.larpcity.xyz/larpcity/larp/issues/6356)) and bounded preference for re-requested textures ([#6358](https://git.larpcity.xyz/larpcity/larp/issues/6358)) are adapted from AMER’s work. See the [upstream ledger](vendor/larp-upstream.md) for the source references and integration details.
 
 ### Earlier Night Drive builds
 

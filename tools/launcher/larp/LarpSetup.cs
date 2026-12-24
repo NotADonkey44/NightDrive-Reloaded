@@ -67,7 +67,7 @@ internal static class LarpSetup {
         yield return Agility;
         if(sr||dlssFg)yield return VendorSetup.Nvidia.Select("NVIDIA DLSS",
             row=>row[0]=="streamline/license.txt"||row[0]=="streamline/nvngx_dlss.license.txt"||
-                (sr&&row[0]=="streamline/nvngx_dlss.dll")||(dlssFg&&row[0]=="streamline/nvngx_dlssg.dll"),
+                ((sr||dlssFg)&&row[0]=="streamline/nvngx_dlss.dll")||(dlssFg&&row[0]=="streamline/nvngx_dlssg.dll"),
             name=>"dlss/"+Path.GetFileName(name));
         if(fsr||fsrFg) {
             yield return Amd.Select("AMD FidelityFX 2.3.0",row=>row[0].EndsWith("loader_dx12.dll")||
@@ -118,6 +118,8 @@ internal static class LarpSetup {
         var amd=files("","2x","",false,false);
         var mixed=files("","off","",false,null);
         var ditto=files("dittosr","off","",true,true);
+        var dittoDlss=files("dittosr","2x","dlss",false,true);
+        if(!new[]{"dlss/nvngx_dlss.dll","dlss/nvngx_dlssg.dll","dittosr/amd_fidelityfx_dx12.dll"}.All(dittoDlss.Contains)||dittoDlss.Any(f=>f.StartsWith("fsr/")))throw new Exception("DittoSR upscaling with DLSS frame generation dependencies failed");
         var dittoFg=files("dittosr","2x","ditto",false,true);
         if(!new[]{"dittosr/amd_fidelityfx_dx12.orig.dll","dittosr/amd_fidelityfx_upscaler_dx12.dll","dittosr/amd_fidelityfx_framegeneration_dx12.dll","dittosr/LICENSE-AMD.md"}.All(dittoFg.Contains)||ditto.Any(f=>f.EndsWith(".orig.dll")))throw new Exception("DittoSR frame-generation provider selection failed");
         string scratch=Path.Combine(Path.GetTempPath(),"nightdrive-ditto-test-"+Guid.NewGuid().ToString("N"));
