@@ -23,10 +23,12 @@ New-Item -ItemType Directory -Path $dstShaders | Out-Null
 foreach($f in $shaderFiles){
     $rel=[IO.Path]::GetRelativePath($srcShaders,$f.FullName).Replace('\','/')
     if($f.Attributes -band [IO.FileAttributes]::ReparsePoint){throw "Linked replacement shader entry: $rel"}
+    # The build's own record (locks and the generated manifest) is not shipped.
+    if($rel -eq '.build-state' -or $rel.StartsWith('.build-state/')){continue}
     if($f.PSIsContainer){
-            if($rel -notin @('heap-2097152','intel','intel/heap-2097152','nvidia-od','nvidia-od/heap-2097152','rt-counts','rt-counts/heap-2097152')){throw "Unexpected replacement shader folder: $rel"}
+            if($rel -notin @('heap-2097152','intel','intel/heap-2097152','nvidia-od','nvidia-od/heap-2097152','rt-counts','rt-counts/heap-2097152','fast','fast/heap-2097152')){throw "Unexpected replacement shader folder: $rel"}
         } else {
-            if($rel -notmatch '^(nvidia-od/|rt-counts/|intel/)?(heap-2097152/)?[a-f0-9]{16}\.[a-z]+\.(dxil|interface|views)$'){throw "Unexpected replacement shader file: $rel"}
+            if($rel -notmatch '^(nvidia-od/|rt-counts/|intel/|fast/)?(heap-2097152/)?[a-f0-9]{16}\.[a-z]+\.(dxil|interface|views)$'){throw "Unexpected replacement shader file: $rel"}
         $dest=Join-Path $dstShaders $rel
         New-Item -ItemType Directory -Path (Split-Path $dest) -Force | Out-Null
         Copy-Item -LiteralPath $f.FullName -Destination $dest
