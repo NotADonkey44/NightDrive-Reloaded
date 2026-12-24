@@ -32,7 +32,7 @@ Open **F10 → Controls** in the title to edit bindings or select a control layo
 - **Balanced** selects Series X, 1080p output, and Balanced render scale.
 - Both **Quality** and **Balanced** default to NVIDIA Reflex off and **Cache texture address lookups** off.
 - **Lower memory — Series S** selects Series S and 1080p output.
-- All presets default to **DittoSR upscaling** and **2× DittoSR frame generation**. Explicit choices in saved profiles are preserved; choose **Use this preset** to adopt the new defaults.
+- All presets default to **DittoSR upscaling** and **2× DLSS frame generation** (requires compatible NVIDIA hardware). Explicit choices in saved profiles are preserved; choose **Use this preset** to adopt the new defaults.
 
 **Active settings** shows the matching preset, or **Custom** if the applied settings differ from all three. Choosing or resetting a preset does not change the cache folder.
 
