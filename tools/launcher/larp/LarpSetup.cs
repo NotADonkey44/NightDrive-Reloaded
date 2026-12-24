@@ -75,7 +75,39 @@ internal static class LarpSetup {
             yield return AmdLicense;
         }
         if(upscaler=="dittosr"||(fg&&generator=="ditto"))yield return Ditto;
+        if(fg&&generator=="ditto") {
+            // Ditto forwards frame-generation contexts to AMD's provider. The
+            // SDK 2.x loader must find its companion providers beside itself.
+            yield return Amd.Select("DittoSR frame-generation provider",row=>true,name=>
+                "dittosr/"+(name.EndsWith("loader_dx12.dll")?"amd_fidelityfx_dx12.orig.dll":Path.GetFileName(name)));
+            yield return AmdLicense.Select("DittoSR AMD licence",row=>true,name=>"dittosr/LICENSE-AMD.md");
+        }
         if(sdl)yield return Sdl;
+    }
+
+    internal static void ConfigureDitto(string root,string frameGeneration,string generator) {
+        if(frameGeneration=="off"||generator!="ditto")return;
+        string file=Path.Combine(root,"dittosr","dittosr.ini");
+        string previous=File.Exists(file)?File.ReadAllText(file):"";
+        string text=previous;
+        foreach(var pair in new[]{"frame_gen=1","menu_key=0","reload_key=0","toggle_key=0"}) {
+            int equals=pair.IndexOf('=');string key=pair.Substring(0,equals);
+            var lines=text.Replace("\r\n","\n").Split('\n').ToList();
+            int start=lines.FindIndex(line=>line.Trim().Equals("[dittosr]",StringComparison.OrdinalIgnoreCase));
+            if(start<0){lines.Add("[dittosr]");start=lines.Count-1;}
+            int end=start+1;while(end<lines.Count&&!lines[end].TrimStart().StartsWith("["))end++;
+            int found=-1;
+            for(int i=start+1;i<end;i++) {
+                string line=lines[i].Trim();int at=line.IndexOf('=');
+                if(at>=0&&line.Substring(0,at).Trim().Equals(key,StringComparison.OrdinalIgnoreCase)) {
+                    if(found<0){lines[i]=pair;found=i;}else {lines.RemoveAt(i);i--;end--;}
+                }
+            }
+            if(found<0)lines.Insert(end,pair);
+            text=String.Join("\n",lines);
+        }
+        Directory.CreateDirectory(Path.GetDirectoryName(file));
+        if(text!=previous)File.WriteAllText(file,text);
     }
 
     internal static void Test() {
@@ -86,6 +118,21 @@ internal static class LarpSetup {
         var amd=files("","2x","",false,false);
         var mixed=files("","off","",false,null);
         var ditto=files("dittosr","off","",true,true);
+        var dittoFg=files("dittosr","2x","ditto",false,true);
+        if(!new[]{"dittosr/amd_fidelityfx_dx12.orig.dll","dittosr/amd_fidelityfx_upscaler_dx12.dll","dittosr/amd_fidelityfx_framegeneration_dx12.dll","dittosr/LICENSE-AMD.md"}.All(dittoFg.Contains)||ditto.Any(f=>f.EndsWith(".orig.dll")))throw new Exception("DittoSR frame-generation provider selection failed");
+        string scratch=Path.Combine(Path.GetTempPath(),"nightdrive-ditto-test-"+Guid.NewGuid().ToString("N"));
+        try {
+            Directory.CreateDirectory(Path.Combine(scratch,"dittosr"));
+            string ini=Path.Combine(scratch,"dittosr","dittosr.ini");
+            File.WriteAllText(ini,"[dittosr]\nsharpness=0.6\nframe_gen=0\nframe_gen=0\n[debug]\nenabled=0\n");
+            ConfigureDitto(scratch,"2x","ditto");
+            string configured=File.ReadAllText(ini);
+            if(!configured.Contains("sharpness=0.6")||!configured.Contains("[debug]\nenabled=0")||configured.Split('\n').Count(line=>line=="frame_gen=1")!=1||!new[]{"menu_key=0","reload_key=0","toggle_key=0"}.All(configured.Contains))throw new Exception("DittoSR configuration failed");
+            ConfigureDitto(scratch,"2x","ditto");
+            if(File.ReadAllText(ini)!=configured)throw new Exception("DittoSR configuration is not idempotent");
+            ConfigureDitto(scratch,"off","ditto");
+            if(File.ReadAllText(ini)!=configured)throw new Exception("Disabled frame generation changed DittoSR configuration");
+        } finally {if(Directory.Exists(scratch))Directory.Delete(scratch,true);}
         if(native.Any(f=>!f.StartsWith("D3D12/"))||!native.Contains("D3D12/D3D12Core.dll")||
             !dlss.Contains("dlss/nvngx_dlss.dll")||dlss.Any(f=>f.StartsWith("fsr/")||f.EndsWith("dlssg.dll"))||
             amd.Any(f=>f.StartsWith("dlss/"))||!amd.Contains("fsr/amd_fidelityfx_framegeneration_dx12.dll")||

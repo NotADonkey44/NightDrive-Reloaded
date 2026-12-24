@@ -816,8 +816,12 @@ internal sealed class LarpLauncher {
         bool sdl=Get("controller-backend")=="sdl"&&Get("LARP_CONTROLS")!="mnk";
         // One shared folder for every build: the components are identical files, and keeping
         // them beside each build re-downloaded and re-verified them on every update.
-        return log=>VendorSetup.Ensure(LarpRuntimeStore.VendorRoot(AppRoot),LarpSetup.Plan(up,fg,generator,sdl,
-            up==""||(fg!="off"&&generator=="")?LarpSetup.NvidiaOnly():null),log,true);
+        return log=> {
+            string root=LarpRuntimeStore.VendorRoot(AppRoot);
+            VendorSetup.Ensure(root,LarpSetup.Plan(up,fg,generator,sdl,
+                up==""||(fg!="off"&&generator=="")?LarpSetup.NvidiaOnly():null),log,true);
+            LarpSetup.ConfigureDitto(root,fg,generator);
+        };
     }
     ProcessStartInfo Plan(bool warm,bool shaders=false,string shaderSource=null) {
         string session=Session(), runtime=LarpRuntimeStore.Resolve(AppRoot),runtimeDir=Path.GetDirectoryName(runtime);
