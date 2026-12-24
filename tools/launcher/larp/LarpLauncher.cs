@@ -632,6 +632,9 @@ internal sealed class LarpLauncher {
         var values=choices.ToDictionary(pair=>pair.Key,pair=>(string)((ComboBoxItem)pair.Value.Items[0]).Tag);
         values["LARP_RESOLUTION"]=index==0?"1440p":"1080p";
         values["LARP_UPSCALER_SCALE"]=index==1?"balanced":"quality";
+        values["LARP_UPSCALER"]="dittosr";
+        values["LARP_FRAME_GENERATION"]="2x";
+        values["LARP_FRAME_GENERATOR"]="ditto";
         if(index==2)values["console"]="series-s";
         if(index<2) {
             values["LARP_REFLEX"]="off";
@@ -1247,6 +1250,7 @@ internal sealed class LarpLauncher {
                 var plan=Plan(false);
                 var preparation=Plan(true);
                 if(Get("LARP_UPSCALER")!="dittosr"||Env.Of(plan,EarlyPlaySwitch)!="1"||Env.Of(preparation,EarlyPlaySwitch)!=null)throw new Exception("Preset pipeline or upscaler default mismatch");
+                if(Get("LARP_FRAME_GENERATION")!="2x"||Get("LARP_FRAME_GENERATOR")!="ditto"||Env.Of(plan,"LARP_FRAME_GENERATION")!="2x"||Env.Of(plan,"LARP_FRAME_GENERATOR")!="ditto")throw new Exception("Preset DittoSR frame generation default mismatch");
                 if(Get("console")!=(i==2?"series-s":"series-x")||Get("LARP_RESOLUTION")!=(i==0?"1440p":"1080p")||Get("LARP_UPSCALER_SCALE")!=(i==1?"balanced":"quality")||Env.Of(plan,"LARP_DSTORAGE_WORKERS")!=null||Env.Of(preparation,"LARP_DSTORAGE_WORKERS")!=null)throw new Exception("Preset display or decompression default mismatch");
                 foreach(var launch in new[]{plan,preparation}) {
                     if(Env.Of(launch,"LARP_REFLEX")!=(i<2?"off":"on")||Env.Of(launch,"LARP_TEXTURE_AT_CACHE")!=(i<2?"0":null)||new[]{"LARP_DRAW_TIMES","LARP_CARD_TIMES"}.Any(key=>Env.Of(launch,key)!=null))throw new Exception("Preset advanced or diagnostic default mismatch");
