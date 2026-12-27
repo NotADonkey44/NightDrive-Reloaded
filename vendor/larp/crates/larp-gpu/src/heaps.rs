@@ -4157,7 +4157,7 @@ mod tests {
             return;
         }
         let attempt = pools()[Kind::Card as usize].creation.begin(Instant::now).expect("fresh pool");
-        let Some(heap) = make_heap(&device, Kind::Card, attempt, PRESSURED_CARD_HEAP) else {
+        let Some(heap) = make_heap(&device, Kind::Card, Some(attempt), PRESSURED_CARD_HEAP) else {
             eprintln!("Placed Card spare hardware: INCONCLUSIVE bounded heap unavailable");
             return;
         };

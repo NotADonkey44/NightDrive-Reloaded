@@ -200,6 +200,21 @@ internal sealed class LarpLauncher {
         form.Children.Add(new TextBlock{Style=(Style)view.Resources["Hint"],Text="Back up your progress to a file or restore it here. Restoring keeps a backup of the saves it replaces. Settings and graphics caches aren’t included."});
         var save=new WrapPanel();Button(save,"Back up saves…",()=>TransferSaves(false));Button(save,"Restore saves…",()=>TransferSaves(true));form.Children.Add(save);
         var history=new WrapPanel();Button(history,"Choose save history…",ImportSaveHistory);Button(history,"Copy existing save…",ImportSave);form.Children.Add(history);
+        // Keep the two optional tool cards alongside each other when collapsed;
+        // expanded tools retain the full page width, and narrow windows stack them.
+        var playPage=Find<StackPanel>("Page0");var tuningCard=(Border)Find<Expander>("PlayTuning").Parent;var savesBorder=(Border)saveCard.Parent;
+        playPage.Children.Remove(tuningCard);playPage.Children.Remove(savesBorder);
+        var tools=new Grid();tools.ColumnDefinitions.Add(new ColumnDefinition());tools.ColumnDefinitions.Add(new ColumnDefinition());
+        tools.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});tools.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
+        tools.Children.Add(tuningCard);tools.Children.Add(savesBorder);playPage.Children.Add(tools);
+        var saves=(Expander)saveCard.Children[0];var tuning=Find<Expander>("PlayTuning");
+        Action arrangeTools=()=> {
+            bool beside=tools.ActualWidth>=620&&!saves.IsExpanded&&!tuning.IsExpanded;
+            Grid.SetColumn(savesBorder,beside?1:0);Grid.SetRow(savesBorder,beside?0:1);
+            Grid.SetColumnSpan(tuningCard,beside?1:2);Grid.SetColumnSpan(savesBorder,beside?1:2);
+            tuningCard.Margin=new Thickness(0,0,beside?6:0,12);savesBorder.Margin=new Thickness(beside?6:0,0,0,12);
+        };
+        tools.SizeChanged+=(s,e)=>arrangeTools();saves.Expanded+=(s,e)=>arrangeTools();saves.Collapsed+=(s,e)=>arrangeTools();tuning.Expanded+=(s,e)=>arrangeTools();tuning.Collapsed+=(s,e)=>arrangeTools();arrangeTools();
 
         var settings=Find<StackPanel>("Page2");
         settings.Children.Remove(Find<StackPanel>("CustomRuntimeSettings"));
@@ -397,6 +412,11 @@ internal sealed class LarpLauncher {
                     if(Find<Grid>("HeroScene").ActualHeight>300)throw new Exception("Decorative artwork inflated the Play hero.");
                 }
             }
+            var tuningCard=(Border)tuning.Parent;var tools=(Grid)tuningCard.Parent;
+            if(Grid.GetColumnSpan(tuningCard)!=1||Grid.GetRow((UIElement)tools.Children[1])!=0)throw new Exception("Collapsed Play tools do not share a row.");
+            tuning.IsExpanded=true;root.Measure(new Size(1000,740));root.Arrange(new Rect(0,0,1000,740));root.UpdateLayout();
+            if(Grid.GetColumnSpan(tuningCard)!=2||viewport.ScrollableHeight<=0)throw new Exception("Expanded Play options cannot use the full width and scroll.");
+            tuning.IsExpanded=false;
             root.Measure(new Size(760,480));root.Arrange(new Rect(0,0,760,480));root.UpdateLayout();
             if(viewport.ScrollableHeight<=0)throw new Exception("Small Play windows cannot scroll to their content.");
         } finally {journey.Visibility=oldJourney;tuning.IsExpanded=oldTuning;}
