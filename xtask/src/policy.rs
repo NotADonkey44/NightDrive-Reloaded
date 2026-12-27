@@ -213,6 +213,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         || (path.starts_with("vendor/larp/crates/larp-gpu/ffx/Kits/FidelityFX/") && ext.as_deref() == Some("h"))
         || (path.starts_with("vendor/larp/patches/") && ext.as_deref() == Some("patch"))
         || path == "tools/launcher/larp/LarpMods.cs"
+        || path == "tools/launcher/larp/ModsPage.cs"
         // Upstream's settings overlay icon, stored as SVG source.
         || path == "vendor/larp/crates/larp-hle/src/settings/wrench.svg"
         || matches!(path, "vendor/larp/docs/options-16gb-8gb.example.ini" | "vendor/larp/docs/settings-16gb-8gb.example.ini")
@@ -409,6 +410,7 @@ mod tests {
             "vendor/larp/crates/larp-gpu/ffx/Kits/FidelityFX/api/internal/gpu/ffx_core.h",
             "vendor/larp/patches/fsr3-car-disocclusion.patch",
             "tools/launcher/larp/LarpMods.cs",
+            "tools/launcher/larp/ModsPage.cs",
         ] {
             assert!(check(path, b"// source\n").is_empty());
             assert!(!check(path, b"MZ\0").is_empty());

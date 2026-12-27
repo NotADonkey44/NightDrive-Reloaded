@@ -64,11 +64,15 @@ Use **Import recipes…** to open either format. For an older backup folder or a
 
 ## Mods and VISE
 
-Open **Settings → Mods & VISE**. Native mods and VISE are separate loaders, so disabling native DLL / ASI mods does not disable VISE. Graphics preparation always disables both loaders. Changing a graphics preset keeps your mod preferences.
+Open the **Mods** tab. Its installed-file list shows native mods, VISE plugins and Luau scripts together, with enabled/disabled counts, type and state filters, search, and file details. Select one or several rows (Ctrl/Shift) and choose **Enable selected** or **Disable selected**. Conflicting or linked files are shown for attention, not changed automatically.
+
+Native mods and VISE have separate loader controls above the list, so disabling native DLL / ASI mods does not disable VISE. **Enabled** in the list means a file is available for the next Play launch; it does not certify that it has loaded. Apply loader choices before Play. Graphics preparation always disables both loaders. Changing a graphics preset keeps your mod preferences.
+
+**Remove selected…** moves the selected mod files into a recovery folder without removing accompanying settings or data. Use **Open removed-mod backups** to recover a removed file. Installation and copying report progress on the Mods tab and in Activity without freezing the window. Close the title before changing installed mods.
 
 ### Native mods
 
-Use **Add native mods…** to copy trusted `.dll` or `.asi` files into `%LOCALAPPDATA%\larp\mods`, or open that folder to install a mod's accompanying files. This is larp's shared per-user folder, also used by other larp launchers. **Manage native mods…** enables or disables a file by renaming it to or from `.off`; it does not delete the mod. The native-mod switch controls the next Play launch.
+Use **Add native mods…** to copy trusted `.dll` or `.asi` files into `%LOCALAPPDATA%\larp\mods`, or open that folder to install a mod's accompanying files. This is larp's shared per-user folder, also used by other larp launchers. The installed-file list enables or disables a native mod by renaming it to or from `.off`; disabling does not delete the mod. The native-mod switch controls the next Play launch.
 
 ### VISE plugins and Luau scripts
 
@@ -77,7 +81,7 @@ Use **Add native mods…** to copy trusted `.dll` or `.asi` files into `%LOCALAP
 3. Follow the installation progress in **Activity**. Night Drive checks the bundle's file hashes and runs VISE's own installer without replacing your existing settings or custom plugins.
 4. Select **VISE script extender → On**, then **Apply** or **Play**. VISE's loader is copied beside the exact runtime Night Drive uses, without modifying the launcher package or game files.
 
-Use **Add VISE plugins…** or **Add Luau scripts…** to copy trusted `.asi` or `.luau` files into VISE's configured folders. **Manage VISE plugins…** and **Manage Luau scripts…** toggle files using VISE's own `.disabled` folders. **Open VISE folder** gives access to `vise.ini`, packages and accompanying mod files. Luau scripts require VISE's `vise-luau.asi` plugin. VISE settings and user files are kept separately from the per-build runtime folders so they can survive an update. Close the title before installing or changing mods.
+Use **Add VISE plugins…** or **Add Luau scripts…** to copy trusted `.asi` or `.luau` files into VISE's configured folders. The installed-file list toggles plugins and scripts using VISE's own `.disabled` folders. **Open VISE folder** gives access to `vise.ini`, packages and accompanying mod files. Luau scripts require VISE's `vise-luau.asi` plugin. VISE settings and user files are kept separately from the per-build runtime folders so they can survive an update. Close the title before installing or changing mods.
 
 VODKA is a different larp-based launcher, not a dependency of Night Drive. A mod advertised for VODKA may use the shared native/VISE interfaces, or may depend on VODKA-specific hooks. Follow the mod author's requirements: support for a loader is not a guarantee that every mod works with every runtime. Only install code you trust; native plugins and VISE run with your Windows account's permissions. VISE has its own optional update checks and configuration.
 

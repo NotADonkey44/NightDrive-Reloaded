@@ -61,6 +61,9 @@ internal sealed class LarpLauncher {
     // every job's output to the wrong page.
     internal const int ControlsTab = 3;
     internal const int ActivityTab = 4;
+    internal const int ModsTab = 5;
+    internal const int TabCount = 6;
+    ModsPage modsPage;
     // Read once when the window is built, then refreshed when the person asks to apply it.
     readonly NvidiaShaderHeap shaderHeap = new NvidiaShaderHeap();
     // The Controls page. Rebuilt when the person opens the tab so a profile or
@@ -233,7 +236,7 @@ internal sealed class LarpLauncher {
             ReportChange("Quality settings restored",before);
         });form.Children.Add(saveSettings);
         AddExpertSettings(settings);
-        AddModSettings(settings);
+        AddModSettings(Find<StackPanel>("Page"+ModsTab));
         var controls=Find<StackPanel>("Page"+ControlsTab);
         controlsPage=new ControlsPage(view,Session,()=>Lease(Session()),Activity);
         controlsPage.Build(controls);
@@ -275,7 +278,7 @@ internal sealed class LarpLauncher {
             System.Windows.Automation.AutomationProperties.SetHelpText(applyButton,
                 "Keep the settings on screen. Play also applies them before it starts.");
         }
-        for(int i=0;i<5;i++){int index=i;Click("Nav"+i,()=>Navigate(index));}
+        for(int i=0;i<TabCount;i++){int index=i;Click("Nav"+i,()=>Navigate(index));}
         Defaults(false); LoadProfile();
         game.TextChanged+=(s,e)=>RefreshGame();Navigate(0);RefreshGame();
         view.Closing+=(s,e)=>{if(busy) {e.Cancel=true;status.Text="Close the title before closing the launcher.";} else Guard(SaveProfile);};
@@ -350,15 +353,19 @@ internal sealed class LarpLauncher {
     void BrowseGame(){string path=ChooseFolder("Select the title folder",game.Text);if(path!=null)game.Text=path;}
     void Click(string name,Action action){Find<Button>(name).Click+=(s,e)=>Guard(action);}
     StackPanel Card(Panel page){var body=new StackPanel();page.Children.Add(new Border{Style=(Style)view.Resources["Card"],Child=body});return body;}
+    void SetWorkPagesEnabled(bool enabled) {
+        foreach(int page in new[]{0,1,2,ModsTab})Find<StackPanel>("Page"+page).IsEnabled=enabled;
+    }
     void Navigate(int page) {
         // Reject an out-of-range page instead of silently selecting nothing. A stray
         // index used to look like a working tab switch that happened to show no page.
-        if(page<0||page>ActivityTab)throw new ArgumentOutOfRangeException(nameof(page),page,"No such tab in the shell");
+        if(page<0||page>=TabCount)throw new ArgumentOutOfRangeException(nameof(page),page,"No such tab in the shell");
         // Leaving Controls while a key is being captured would otherwise leave the
         // row showing "Press a key…" for a binding that is no longer being edited.
         if(page!=ControlsTab&&controlsPage!=null)controlsPage.CancelCapture();
         if(page==ControlsTab&&controlsPage!=null)Guard(controlsPage.Reload);
-        for(int i=0;i<5;i++) {
+        if(page==ModsTab&&modsPage!=null)modsPage.Refresh();
+        for(int i=0;i<TabCount;i++) {
             Find<StackPanel>("Page"+i).Visibility=i==page?Visibility.Visible:Visibility.Collapsed;
             var nav=Find<Button>("Nav"+i);nav.Tag=i==page?"on":null;
             nav.Background=i==page?new SolidColorBrush(Color.FromRgb(18,42,51)):Brushes.Transparent;
@@ -624,25 +631,21 @@ internal sealed class LarpLauncher {
     ProgressBar cacheProgress;
     Button cacheCancelButton;
     void AddModSettings(StackPanel settings) {
-        form=Card(settings);Heading("Mods & VISE");
+        var loaderCard=Card(settings);form=loaderCard;Heading("Loaders — next Play launch");
+        var columns=new Grid();columns.ColumnDefinitions.Add(new ColumnDefinition());columns.ColumnDefinitions.Add(new ColumnDefinition());
+        form=new StackPanel {Margin=new Thickness(0,0,12,0)};columns.Children.Add(form);
         Choice(NativeModsSwitch,"Native DLL / ASI mods","Enabled|","Disabled|1");
-        Choice(ViseChoice,"VISE script extender","Off|0","On (requires installation)|1");
-        form.Children.Add(new TextBlock {Style=(Style)view.Resources["Hint"],Text="Native mods use larp’s shared per-user mods folder. VISE loads its own plugins and Luau scripts separately. Only install mods you trust: they execute code with your Windows account’s access. Graphics preparation always runs without either loader."});
-        var native=new WrapPanel();
-        Button(native,"Add native mods…",AddNativeMods);
-        Button(native,"Manage native mods…",()=>ManageModFiles(LarpMods.ModsRoot(),"Native mods"));
-        Button(native,"Open native mods folder",()=>OpenModFolder(LarpMods.ModsRoot()));
-        form.Children.Add(native);
-        var vise=new WrapPanel();
-        Button(vise,"VISE releases",()=>Process.Start(new ProcessStartInfo(LarpMods.ReleasesUrl){UseShellExecute=true}));
-        Button(vise,"Install / update VISE…",InstallVise);
-        Button(vise,"Add VISE plugins…",()=>AddViseFiles(false));
-        Button(vise,"Manage VISE plugins…",()=>ManageViseFiles(false));
-        Button(vise,"Add Luau scripts…",()=>AddViseFiles(true));
-        Button(vise,"Manage Luau scripts…",()=>ManageViseFiles(true));
-        Button(vise,"Open VISE folder",()=>OpenModFolder(LarpMods.Vise.Home(AppRoot)));
-        form.Children.Add(vise);
-        form.Children.Add(new TextBlock {Style=(Style)view.Resources["Hint"],Text="Download the Windows Runner Bundle from VISE’s releases and extract it into a separate folder, then select that folder here. Installation verifies its checksums and uses VISE’s own installer. Your VISE settings, plugins and scripts are kept across runtime updates. Turn VISE On and apply settings when you want to use it."});
+        form=new StackPanel();Grid.SetColumn(form,1);columns.Children.Add(form);
+        Choice(ViseChoice,"VISE script extender","Off|0","On (requires installation)|1");loaderCard.Children.Add(columns);
+        loaderCard.Children.Add(new TextBlock {Style=(Style)view.Resources["Hint"],Text="Loader choices are separate from each file’s enabled state. Apply changes before Play. Graphics preparation always runs without mods."});
+        form=Card(settings);Heading("Installed mods & scripts");
+        var add=new WrapPanel();Button(add,"Add native mods…",AddNativeMods);Button(add,"Add VISE plugins…",()=>AddViseFiles(false));Button(add,"Add Luau scripts…",()=>AddViseFiles(true));Button(add,"Install / update VISE…",InstallVise);form.Children.Add(add);
+        modsPage=new ModsPage(view,LarpMods.Vise.Home(AppRoot),Path.Combine(AppRoot,"removed-mods"),()=>busy,RunModJob,
+            ()=>"Native loader: "+(Get(NativeModsSwitch)=="1"?"disabled":"enabled")+"  •  VISE: "+(LarpMods.Vise.IsInstalled(LarpMods.Vise.Home(AppRoot))?(Get(ViseChoice)=="1"?"installed / enabled":"installed / off"):"not installed"));
+        form.Children.Add(modsPage.View);
+        var help=new StackPanel();help.Children.Add(new TextBlock {Style=(Style)view.Resources["Hint"],Text="Download the official Windows Runner Bundle using VISE releases, extract it separately, then choose Install / update VISE. Installation verifies checksums and preserves settings and custom files. VISE must be installed and its loader switched On for plugins and scripts to run. Native mods use larp’s shared per-user folder. Only install code you trust: mods run with your Windows account’s access."});
+        var folders=new WrapPanel();Button(folders,"VISE releases",()=>Process.Start(new ProcessStartInfo(LarpMods.ReleasesUrl){UseShellExecute=true}));Button(folders,"Open native mods folder",()=>OpenModFolder(LarpMods.ModsRoot()));Button(folders,"Open VISE folder",()=>OpenModFolder(LarpMods.Vise.Home(AppRoot)));help.Children.Add(folders);
+        form.Children.Add(new Expander {Header="Setup help & folders",Content=help});
     }
     void OpenModFolder(string path) {
         Directory.CreateDirectory(path);
@@ -679,16 +682,17 @@ internal sealed class LarpLauncher {
     // posted into Activity while the user can still see that the operation is alive.
     async void RunModJob(string name,Func<Action<string>,Task> job) {
         if(busy)return;
-        busy=true;for(int i=0;i<3;i++)Find<StackPanel>("Page"+i).IsEnabled=false;Find<Button>("Launch").IsEnabled=false;
-        OpenActivity();status.Text=name+"…";
-        var progress=new Progress<string>(line=> {Activity(line);status.Text=line;});
+        busy=true;SetWorkPagesEnabled(false);Find<Button>("Launch").IsEnabled=false;
+        Navigate(ModsTab);status.Text=name+"…";modsPage.ReportOperation(status.Text,true);
+        var progress=new Progress<string>(line=> {Activity(line);status.Text=line;modsPage.ReportOperation(line,true);});
         try {
+            if(LarpMods.Vise.IsRuntimeImageRunning(LarpRuntimeStore.Resolve(AppRoot)))throw new IOException("Close the title before changing installed mods.");
             Directory.CreateDirectory(AppRoot);
             using(var lease=GameLocation.Valid(game.Text.Trim())?Lease(Session()):new FileStream(Path.Combine(AppRoot,"mods.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None))
                 await job(line=>((IProgress<string>)progress).Report(line));
             status.Text=name+" complete.";Activity(status.Text);
         } catch(Exception error) {status.Text=error.Message;Activity(error.ToString());}
-        finally {busy=false;for(int i=0;i<3;i++)Find<StackPanel>("Page"+i).IsEnabled=true;Find<Button>("Launch").IsEnabled=GameLocation.Valid(game.Text.Trim());}
+        finally {busy=false;SetWorkPagesEnabled(true);Find<Button>("Launch").IsEnabled=GameLocation.Valid(game.Text.Trim());modsPage.ReportOperation(status.Text,false);modsPage.Refresh();}
     }
     void AddViseFiles(bool scripts) {
         if(busy)return;
@@ -709,41 +713,7 @@ internal sealed class LarpLauncher {
             }
         }));
     }
-    void ManageViseFiles(bool scripts) {
-        string home=LarpMods.Vise.Home(AppRoot);
-        if(!LarpMods.Vise.IsInstalled(home))throw new IOException("Install VISE before managing its plugins or scripts.");
-        Func<LarpMods.ModsView> read=()=> {
-            var items=scripts?LarpMods.Vise.EnumerateScripts(home):LarpMods.Vise.EnumeratePlugins(home);
-            return new LarpMods.ModsView {Root=items.ActiveDirectory,Enabled=items.Enabled,Disabled=items.Disabled,Conflicts=items.Conflicts,Unsafe=items.Unsafe};
-        };
-        ManageModFiles(read().Root,scripts?"VISE Luau scripts":"VISE plugins",read,(name,enabled)=> {
-            if(scripts)LarpMods.Vise.SetScriptEnabled(home,name,enabled);
-            else LarpMods.Vise.SetPluginEnabled(home,name,enabled);
-        });
-    }
-    void ManageModFiles(string root,string title,Func<LarpMods.ModsView> read=null,Action<string,bool> set=null) {
-        if(busy)return;
-        read=read??(()=>LarpMods.Enumerate(root));
-        set=set??((name,enabled)=>LarpMods.SetEnabled(root,name,enabled));
-        var manager=new Window {Owner=view,Title=title,Width=650,Height=480,WindowStartupLocation=WindowStartupLocation.CenterOwner};
-        var rows=new StackPanel {Margin=new Thickness(18)};
-        var scroll=new ScrollViewer {Content=rows,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};manager.Content=scroll;
-        Action refresh=null;
-        refresh=()=> {
-            rows.Children.Clear();var mods=read();
-            rows.Children.Add(new TextBlock {Text=mods.Root,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,0,0,12)});
-            foreach(string name in mods.Enabled.Concat(mods.Disabled).OrderBy(x=>x,StringComparer.OrdinalIgnoreCase)) {
-                var check=new CheckBox {Content=name,IsChecked=mods.Enabled.Contains(name),Margin=new Thickness(0,4,0,4)};
-                check.Click+=(s,e)=> {try {set(name,check.IsChecked==true);refresh();}catch(Exception error){MessageBox.Show(manager,error.Message,title);refresh();}};
-                rows.Children.Add(check);
-            }
-            if(mods.Enabled.Length+mods.Disabled.Length==0)rows.Children.Add(new TextBlock {Text="No mods or scripts in this folder yet."});
-            foreach(string name in mods.Conflicts)rows.Children.Add(new TextBlock {Text="Duplicate enabled and disabled copies: "+name,TextWrapping=TextWrapping.Wrap});
-            foreach(string name in mods.Unsafe)rows.Children.Add(new TextBlock {Text="Linked or unsupported name left unchanged: "+name,TextWrapping=TextWrapping.Wrap});
-            var actions=new WrapPanel();Button(actions,"Open folder",()=>OpenModFolder(read().Root));Button(actions,"Refresh",refresh);rows.Children.Add(actions);
-        };
-        refresh();manager.ShowDialog();
-    }
+
     void Heading(string text) { form.Children.Add(new TextBlock {Text=text,Style=(Style)view.Resources["Section"]}); }    void Row(string title,FrameworkElement control) {form.Children.Add(new TextBlock {Text=title,Foreground=(Brush)view.Resources["Muted"],TextWrapping=TextWrapping.Wrap});if(control is TextBox)control.Margin=new Thickness(0,4,0,12);System.Windows.Automation.AutomationProperties.SetName(control,title);form.Children.Add(control);}
     void Choice(string key,string title,params string[] options) {
         var box=new ComboBox();
@@ -1065,7 +1035,7 @@ internal sealed class LarpLauncher {
             if(!import&&!privateBackup&&!Path.GetExtension(file).Equals(".vlarp",StringComparison.OrdinalIgnoreCase))
                 throw new IOException("Use .vlarp for shareable recipes or .ndrecipes for a private backup.");
             busy=started=true;
-            for(int i=0;i<3;i++)Find<StackPanel>("Page"+i).IsEnabled=false;
+            SetWorkPagesEnabled(false);
             Find<Button>("Launch").IsEnabled=false;
             status.Text=import?"Importing recipes…":"Exporting recipes…";
             string catalogFolder=Path.Combine(CacheRoot(session),"pipelines");
@@ -1086,7 +1056,7 @@ internal sealed class LarpLauncher {
         finally {
             if(started) {
                 busy=false;
-                for(int i=0;i<3;i++)Find<StackPanel>("Page"+i).IsEnabled=true;
+                SetWorkPagesEnabled(true);
                 Find<Button>("Launch").IsEnabled=GameLocation.Valid(game.Text.Trim());
             }
         }
@@ -1171,7 +1141,7 @@ internal sealed class LarpLauncher {
             string file=dialog.FileName;
             if(restore&&MessageBox.Show(view,"Restore these saves to the selected title folder’s launcher session? Current saves that would be replaced are backed up first.","Restore saves",MessageBoxButton.OKCancel,MessageBoxImage.Warning,MessageBoxResult.Cancel)!=MessageBoxResult.OK)return;
             busy=started=true;
-            for(int i=0;i<3;i++)Find<StackPanel>("Page"+i).IsEnabled=false;
+            SetWorkPagesEnabled(false);
             Find<Button>("Launch").IsEnabled=false;
             status.Text=restore?"Restoring saves…":"Backing up saves…";
             var result=await Task.Run(()=> {
@@ -1184,7 +1154,7 @@ internal sealed class LarpLauncher {
         finally {
             if(started) {
                 busy=false;
-                for(int i=0;i<3;i++)Find<StackPanel>("Page"+i).IsEnabled=true;
+                SetWorkPagesEnabled(true);
                 Find<Button>("Launch").IsEnabled=GameLocation.Valid(game.Text.Trim());
             }
         }
@@ -1296,7 +1266,7 @@ internal sealed class LarpLauncher {
             if(MessageBox.Show(view,"Install the Microsoft Visual C++ Redistributable (x64), then try again. Open Microsoft’s download page?","Microsoft Visual C++ required",MessageBoxButton.YesNo)==MessageBoxResult.Yes)
                 Guard(()=>Process.Start(VendorSetup.VisualCppHelp));
         }catch(Exception e){status.Text=e.Message;updates.Enqueue(e.Message);}
-        finally{timer.Stop();flush();busy=false;for(int i=0;i<3;i++)Find<StackPanel>("Page"+i).IsEnabled=true;Find<Button>("Launch").IsEnabled=GameLocation.Valid(game.Text.Trim());}
+        finally{timer.Stop();flush();busy=false;SetWorkPagesEnabled(true);Find<Button>("Launch").IsEnabled=GameLocation.Valid(game.Text.Trim());}
     }
     static bool PipelinePreparationComplete(IEnumerable<string> lines) {
         bool finished=false, listComplete=false;
@@ -1375,7 +1345,11 @@ internal sealed class LarpLauncher {
         // All five tabs, not four. The old bound of 4 was why an off-by-one that sent
         // every job to the Controls tab instead of Activity went unnoticed: the loop
         // never visited the last tab, and no check asserted where a job navigates to.
-        for(int i=0;i<5;i++){Navigate(i);if(Find<StackPanel>("Page"+i).Visibility!=Visibility.Visible||!Equals(Find<Button>("Nav"+i).Tag,"on"))throw new Exception("Navigation failed for tab "+i);}
+        for(int i=0;i<TabCount;i++){Navigate(i);if(Find<StackPanel>("Page"+i).Visibility!=Visibility.Visible||!Equals(Find<Button>("Nav"+i).Tag,"on"))throw new Exception("Navigation failed for tab "+i);}
+        if(Find<Button>("Nav"+ModsTab).Content as string!="Mods"||modsPage==null||!inside(modsPage.View,"Page"+ModsTab))throw new Exception("Dedicated mod manager is missing from its tab.");
+        SetWorkPagesEnabled(false);
+        if(Find<StackPanel>("Page"+ModsTab).IsEnabled)throw new Exception("Mod changes remain enabled during Play.");
+        SetWorkPagesEnabled(true);
         // The nav labels must agree with the constants, so a future tab reorder fails here
         // instead of quietly retargeting everything that routes to a named tab.
         if(Find<Button>("Nav"+ControlsTab).Content as string!="Controls")throw new Exception("ControlsTab does not name the Controls tab");
@@ -1403,6 +1377,8 @@ internal sealed class LarpLauncher {
             } finally {Environment.SetEnvironmentVariable("VISE_DISABLE_BOOTSTRAP",null);}
             Set(ViseChoice,"0");Set(NativeModsSwitch,"");
             TestRecovery(tmp);
+            ModsPage.Test(Path.Combine(tmp,"mod-manager-tests"));
+            modsPage.TestView(Path.Combine(tmp,"mod-manager-tests"));
             LarpSaveBackup.Test(tmp);
             LarpCacheLocation.Test(AppRoot);
             LarpRecipePack.Test(tmp);
