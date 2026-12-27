@@ -40,11 +40,11 @@
 <Border CornerRadius="21" ClipToBounds="True" Margin="0,0,0,14">
  <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="#0D1329" Offset="0"/><GradientStop Color="#31203D" Offset="0.52"/><GradientStop Color="#174044" Offset="1"/></LinearGradientBrush></Border.Background>
   <Grid Name="HeroScene">
-   <!-- Decoration fills the measured hero but never sets its desired height. -->
-   <Canvas IsHitTestVisible="False" ClipToBounds="True"><Viewbox Name="HeroArtwork" Stretch="UniformToFill" Width="{Binding ActualWidth, ElementName=HeroScene}" Height="{Binding ActualHeight, ElementName=HeroScene}" Opacity="0.85">
+   <!-- Fit the complete scene at the lower-right without affecting hero sizing. -->
+   <Canvas IsHitTestVisible="False" ClipToBounds="True"><Viewbox Name="HeroArtwork" Stretch="Uniform" Canvas.Right="0" Canvas.Bottom="0" MaxWidth="{Binding ActualWidth, ElementName=HeroScene}" MaxHeight="{Binding ActualHeight, ElementName=HeroScene}" Opacity="0.85">
    <Canvas Width="780" Height="236">
-    <Ellipse Canvas.Left="542" Canvas.Top="13" Width="182" Height="182"><Ellipse.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#FFAE83" Offset="0"/><GradientStop Color="#E45D83" Offset="1"/></LinearGradientBrush></Ellipse.Fill></Ellipse>
-    <Path Fill="#151D37" Data="M 0,201 L 474,191 474,177 498,177 498,185 522,185 522,161 542,161 542,184 563,184 563,168 590,168 590,152 601,152 601,139 604,152 619,152 619,180 651,180 651,165 677,165 677,184 697,184 697,171 723,171 723,185 747,185 747,162 780,162 780,236 0,236 Z"/>
+    <Ellipse Name="HeroSun" Canvas.Left="542" Canvas.Top="13" Width="182" Height="182"><Ellipse.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#FFAE83" Offset="0"/><GradientStop Color="#E45D83" Offset="1"/></LinearGradientBrush></Ellipse.Fill></Ellipse>
+    <Path Name="HeroSkyline" Fill="#151D37" Data="M 0,201 L 474,191 474,177 498,177 498,185 522,185 522,161 542,161 542,184 563,184 563,168 590,168 590,152 601,152 601,139 604,152 619,152 619,180 651,180 651,165 677,165 677,184 697,184 697,171 723,171 723,185 747,185 747,162 780,162 780,236 0,236 Z"/>
     <Path Stroke="#B57CA1" StrokeThickness="1" Opacity="0.58" Data="M 352,201 L 780,201 M 497,209 L 730,209 M 559,217 L 771,217 M 424,225 L 586,225"/>
    </Canvas>
    </Viewbox></Canvas>

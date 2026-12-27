@@ -428,12 +428,13 @@ internal sealed class LarpLauncher {
         var before=Snapshot();
         try {
             tuning.IsExpanded=false;
-            if(Find<Viewbox>("HeroArtwork").Stretch!=Stretch.UniformToFill)throw new Exception("Hero artwork can distort its aspect ratio.");
+            if(Find<Viewbox>("HeroArtwork").Stretch!=Stretch.Uniform)throw new Exception("Hero artwork must fit without cropping or distortion.");
             double shortHero=0;
             foreach(bool first in new[]{false,true}) {
                 journey.Visibility=first?Visibility.Visible:Visibility.Collapsed;
                 foreach(var size in new[]{new Size(1000,740),new Size(1100,800),new Size(1920,1080),new Size(2560,1380)}) {
                     layout(size);
+                    TestHeroArtwork();
                     if(viewport.ScrollableHeight>1)throw new Exception("Play page overflows at "+size+" (first run="+first+", overflow="+viewport.ScrollableHeight+").");
                     double bottom=playBottom.TranslatePoint(new Point(0,playBottom.ActualHeight),viewport).Y;
                     if(Math.Abs(bottom-(viewport.ActualHeight-6))>2)throw new Exception("Play tools are not anchored to the viewport bottom: "+bottom+" / "+viewport.ActualHeight);
@@ -448,6 +449,7 @@ internal sealed class LarpLauncher {
             var keys=new[]{"", "LARP_RESOLUTION", "LARP_UPSCALER", "LARP_FRAME_GENERATION"};
             for(int i=0;i<4;i++) {
                 playOptionTabs.SelectedIndex=i;layout(new Size(1200,900));
+                TestHeroArtwork();
                 if(Grid.GetColumnSpan(tuningCard)!=2||viewport.ScrollableHeight>1)throw new Exception("Grouped Play options do not fit at a normal size: "+i+" / "+viewport.ScrollableHeight+" hero="+Find<Grid>("HeroScene").ActualHeight+" bottom="+playBottom.ActualHeight+" tabs="+playOptionTabs.ActualHeight);
                 var content=(Grid)((TabItem)playOptionTabs.Items[i]).Content;
                 if(i>0&&!choices[keys[i]].IsDescendantOf(content))throw new Exception("Play setting is not visible on its grouped tab.");
@@ -456,6 +458,22 @@ internal sealed class LarpLauncher {
             tuning.IsExpanded=false;journey.Visibility=Visibility.Visible;layout(new Size(760,480));
             if(viewport.ScrollableHeight<=0)throw new Exception("Small Play windows cannot scroll to their content.");
         } finally {journey.Visibility=oldJourney;tuning.IsExpanded=oldTuning;playOptionTabs.SelectedIndex=oldTab;}
+    }
+    void TestHeroArtwork() {
+        var scene=Find<Grid>("HeroScene");
+        var sun=Find<System.Windows.Shapes.Ellipse>("HeroSun");var city=Find<System.Windows.Shapes.Path>("HeroSkyline");
+        Rect bounds=new Rect(scene.RenderSize);
+        var sunBounds=sun.TransformToAncestor(scene).TransformBounds(VisualTreeHelper.GetDescendantBounds(sun));
+        var cityBounds=city.TransformToAncestor(scene).TransformBounds(VisualTreeHelper.GetDescendantBounds(city));
+        bounds.Inflate(1,1);
+        if(sunBounds.IsEmpty||cityBounds.IsEmpty||sunBounds.Width<=0||!bounds.Contains(sunBounds)||!bounds.Contains(cityBounds)||Math.Abs(sunBounds.Width-sunBounds.Height)>1)throw new Exception("Sun or skyline is cropped or distorted in the Play banner.");
+        if(Math.Abs(cityBounds.Bottom-scene.ActualHeight)>1)throw new Exception("Skyline is not anchored to the banner bottom.");
+        // Verify actual composed pixels, not only the transform: a cropped or
+        // covered sun could otherwise pass a size-only layout assertion.
+        var image=new System.Windows.Media.Imaging.RenderTargetBitmap((int)Math.Ceiling(scene.ActualWidth),(int)Math.Ceiling(scene.ActualHeight),96,96,PixelFormats.Pbgra32);
+        image.Render(scene);byte[] pixel=new byte[4];
+        image.CopyPixels(new Int32Rect((int)(sunBounds.X+sunBounds.Width/2),(int)(sunBounds.Y+sunBounds.Height/2),1,1),pixel,4,0);
+        if(pixel[2]<=pixel[0])throw new Exception("The banner's sun is not visible in its rendered pixels.");
     }
     void RefreshGame(){
         string folder=game.Text.Trim();bool valid=GameLocation.Valid(folder);
