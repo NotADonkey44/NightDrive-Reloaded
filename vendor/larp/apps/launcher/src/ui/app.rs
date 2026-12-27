@@ -7,7 +7,7 @@ use crate::core::config::{AppDirs, Config, ConsoleProfile, Theme};
 use crate::core::gamesettings::{self, GameSettings, Shared};
 use crate::core::inifile::{Dialect, KeyValueFile};
 use crate::core::larp::{ConsoleBuffer, Ended, Running, Wake};
-use crate::core::recommend::Review;
+use crate::core::recommend::{Agreed, Review};
 use crate::core::releases::{Flavor, Freshness, Kind, Release, ReleaseCache};
 use crate::core::replaced::Folders;
 use crate::core::search::Entry;
@@ -133,6 +133,7 @@ pub struct Task {
 pub mod own_folder;
 mod own_settings;
 pub mod pc_checks;
+pub mod setup;
 pub mod verify;
 pub mod shader_heap;
 
@@ -181,6 +182,7 @@ pub enum Action {
     ToggleTheme,
     OpenUrl(String),
     Recommended,
+    SetupAgain,
     Setting(&'static str),
 }
 
@@ -205,6 +207,9 @@ pub struct App {
     /// The place in `setup_steps`.
     pub onboarding_step: usize,
     pub first_window: first_window::FirstWindow,
+    pub setup_pc: setup::SetupPc,
+    /// The player goes through the setup again, from Settings.
+    setup_again: bool,
     pub path_input: String,
     pub onboarding_error: Option<String>,
     pub game: Option<game::GameInfo>,
@@ -390,6 +395,8 @@ impl App {
             page: Page::Home,
             onboarding_step: 0,
             first_window: Default::default(),
+            setup_pc: Default::default(),
+            setup_again: false,
             onboarding_error: None,
             stats,
             releases,
@@ -654,7 +661,7 @@ impl App {
         self.edits.clear();
         self.look_for_old_cache_again();
         self.disk.forget();
-        self.write_first_window();
+        self.write_first_answers();
         self.see_whether_window_is_asked();
     }
 
@@ -681,6 +688,7 @@ impl App {
                 self.cfg.game_dir = info.dir.to_string_lossy().into_owned();
                 self.path_input = self.cfg.game_dir.clone();
                 self.game = Some(info);
+                self.setup_pc = Default::default();
                 self.onboarding_error = None;
                 if self.larp_installed() {
                     let _ = larp::write_game_dir(&self.larp_root(), Path::new(&self.cfg.game_dir));
@@ -794,29 +802,45 @@ impl App {
         }
         self.look_for_old_cache_again();
         self.disk.forget();
+        // The setup looked at the folders as they were.
+        self.setup_pc = Default::default();
+        self.see_whether_window_is_asked();
     }
 
     pub fn finish_onboarding(&mut self) {
+        let first = !self.cfg.onboarded;
         self.cfg.onboarded = true;
+        self.setup_again = false;
         let answer = &self.first_window;
-        self.cfg.first_full_screen = answer.asked.then_some(answer.full_screen);
+        self.cfg.first_full_screen = (answer.asked && !answer.skipped).then_some(answer.full_screen);
+        let refused = self.refused_console();
+        let agreed = self.take_agreed();
         // The first choice of console, and only for a player who starts from nothing: the
         // two consoles do not share all they keep, so a folder with saves decides for itself.
-        if self.gpu.needs_series_s() && !saves::any(&self.places().data) {
+        // With the recommended settings the player has chosen it there.
+        if first && agreed.is_none() && !refused && self.gpu.needs_series_s() && !saves::any(&self.places().data) {
             self.cfg.profile = ConsoleProfile::SeriesS;
             self.notify(
                 NoticeKind::Info,
                 "Series S was chosen for this graphics card, because Series X needs more card memory. You can change it under Console on Home.",
             );
         }
-        self.page = if self.larp_installed() {
-            Page::Home
+        let installed = self.larp_installed();
+        self.page = if installed { Page::Home } else { Page::Versions };
+        // Replace both pending answers before a reload can apply an earlier setup.
+        self.cfg.first_recommended = if installed {
+            None
         } else {
-            Page::Versions
+            agreed.as_ref().map(|review| Agreed::to(review, self.monitor))
         };
         self.save_cfg();
-        self.write_first_window();
-        if !self.larp_installed() {
+        if installed {
+            // The window first: once there are settings, its answer does not count any more.
+            self.write_first_answers();
+            if let Some(review) = &agreed {
+                self.apply_recommended(review);
+            }
+        } else {
             self.refresh_releases(false);
         }
     }
@@ -889,7 +913,7 @@ impl App {
             1 => {
                 let dir = found.remove(0).dir.to_string_lossy().into_owned();
                 self.path_input = dir.clone();
-                if self.choose_game_dir(&dir) && !self.cfg.onboarded {
+                if self.choose_game_dir(&dir) && self.in_setup() {
                     self.onboarding_step = 1;
                 }
             }
@@ -2088,9 +2112,9 @@ impl App {
         match pick {
             Pick::Game => {
                 self.path_input = dir.clone();
-                if self.choose_game_dir(&dir) && !self.cfg.onboarded {
+                if self.choose_game_dir(&dir) && self.in_setup() {
                     self.onboarding_step = 1;
-                } else if let Some(e) = self.onboarding_error.clone().filter(|_| self.cfg.onboarded)
+                } else if let Some(e) = self.onboarding_error.clone().filter(|_| !self.in_setup())
                 {
                     self.notify(NoticeKind::Error, e);
                 }
@@ -2212,6 +2236,12 @@ impl App {
                 "best preset optimal graphics card performance",
                 "Action",
                 Action::Recommended,
+            ),
+            e(
+                "Run the setup again",
+                "first start onboarding wizard begin new",
+                "Action",
+                Action::SetupAgain,
             ),
             e(
                 "Bring in existing saves",
@@ -2358,6 +2388,7 @@ impl App {
                 self.page = Page::Settings;
                 self.review_recommended();
             }
+            Action::SetupAgain => self.run_setup_again(),
             Action::Setting(key) => {
                 self.page = Page::Settings;
                 self.scroll_to = Some(key);

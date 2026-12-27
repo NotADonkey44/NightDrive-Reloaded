@@ -47,6 +47,8 @@ pub struct Config {
     /// The answer of the first setup, whether the game opens over the whole screen, as
     /// long as there is no LARP whose settings can have it.
     pub first_full_screen: Option<bool>,
+    /// The recommended settings agreed to in the setup, just as long.
+    pub first_recommended: Option<super::recommend::Agreed>,
     pub theme: Theme,
     /// Folder with appxmanifest.xml and the game's executable.
     pub game_dir: String,
@@ -111,6 +113,7 @@ impl Default for Config {
         Self {
             onboarded: false,
             first_full_screen: None,
+            first_recommended: None,
             theme: Theme::Dark,
             game_dir: String::new(),
             larp_root: String::new(),

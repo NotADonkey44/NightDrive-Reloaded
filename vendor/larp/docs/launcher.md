@@ -8,8 +8,11 @@ Its source is in `apps/launcher`. It is built on Voltage's (Hi_Voltag3) launcher
 
 1. **Select Your Game Folder.** Choose the folder that holds `appxmanifest.xml` and the game's executable, or type its path and press Enter; the line under the field says whether the manifest is there. **Find it for me** looks in the `XboxGames` folder of each drive and takes the game it finds (or lists them when there are several). The launcher reads the game's name, version, icon and banner from that folder to show them; it copies nothing out of it.
 2. **Saves and Cache.** Keep the defaults (`data` and `cache` inside the Larp folder) or choose other folders. The compiled shader cache is several GB, so a fast drive with room helps.
-3. **How Should the Game Open?** Full screen or a window. Full screen is marked, and **Continue** uses the marked answer. It is kept as **Window mode** in Settings and in the F10 menu, so you can change it at any time, or press `Alt + Enter` while you play. You are asked only if there are no settings and no saves yet; otherwise nothing is changed.
-4. **Choose Your Look.** Light or dark. This and the text size can be changed later in Settings.
+3. **Check Your PC.** What the [PC checks](#pc-checks) found, the worst first, and the [recommended settings](#recommended-settings) for your card with a tick for each. **Use these settings** sets the ticked ones when the setup is over (or as soon as LARP is installed, unless that LARP folder has settings of its own by then), and **Put my settings back** in Settings undoes it. If the launcher does not know your card for certain, it says so and offers none.
+4. **How Should the Game Open?** Full screen or a window. Full screen is marked, and **Continue** uses the marked answer. It is kept as **Window mode** in Settings and in the F10 menu, so you can change it at any time, or press `Alt + Enter` while you play. You are asked only if there are no settings and no saves yet; otherwise nothing is changed.
+5. **Choose Your Look.** Light or dark. This and the text size can be changed later in Settings.
+
+**Skip this step** goes on without changing anything. **Run the setup again** in Settings, under Game and folders, goes through the steps once more; settings, saves and files you have stay as they are unless you choose something else, and **Close the setup** leaves it at any step.
 
 If the launcher is started from inside an unpacked LARP release (it sits in the `Larp` folder or beside it), it uses that copy. Otherwise it offers to download LARP on the Versions page.
 

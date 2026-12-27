@@ -194,7 +194,9 @@ internal sealed class LarpLauncher {
         // the desktop compositor instead, which is one frame behind but whole.
         Choice("LARP_NO_TEARING","Screen tearing","Allow (lowest latency)|","Prevent (composited)|1");
         form.Children.Add(new TextBlock {Style=(Style)view.Resources["Hint"],Text="Preventing tearing asks Windows to compose each frame before it reaches the screen. That costs about one frame of latency, so leave it on Allow unless you can see tearing."});
-        form=Card(Find<StackPanel>("Page0"));Heading("Saves");
+        var saveCard=Card(Find<StackPanel>("Page0"));
+        form=new StackPanel {Margin=new Thickness(0,8,0,0)};
+        saveCard.Children.Add(new Expander {Header="Saves",Content=form});
         form.Children.Add(new TextBlock{Style=(Style)view.Resources["Hint"],Text="Back up your progress to a file or restore it here. Restoring keeps a backup of the saves it replaces. Settings and graphics caches aren’t included."});
         var save=new WrapPanel();Button(save,"Back up saves…",()=>TransferSaves(false));Button(save,"Restore saves…",()=>TransferSaves(true));form.Children.Add(save);
         var history=new WrapPanel();Button(history,"Choose save history…",ImportSaveHistory);Button(history,"Copy existing save…",ImportSave);form.Children.Add(history);
@@ -380,6 +382,25 @@ internal sealed class LarpLauncher {
     // became Controls once that tab was added ahead of Activity, and a self-test that
     // navigated on its own passed regardless.
     void OpenActivity(){Navigate(ActivityTab);}
+    void TestPlayLayout() {
+        Navigate(0);
+        var journey=Find<Border>("SetupJourney");var tuning=Find<Expander>("PlayTuning");
+        var root=(FrameworkElement)view.Content;var viewport=Find<ScrollViewer>("Viewport");
+        var oldJourney=journey.Visibility;bool oldTuning=tuning.IsExpanded;
+        try {
+            tuning.IsExpanded=false;
+            foreach(bool first in new[]{false,true}) {
+                journey.Visibility=first?Visibility.Visible:Visibility.Collapsed;
+                foreach(var size in new[]{new Size(1000,740),new Size(1100,800),new Size(1920,1080),new Size(2560,1380)}) {
+                    root.Measure(size);root.Arrange(new Rect(size));root.UpdateLayout();
+                    if(viewport.ScrollableHeight>1)throw new Exception("Play page overflows at "+size+" (first run="+first+", overflow="+viewport.ScrollableHeight+").");
+                    if(Find<Grid>("HeroScene").ActualHeight>300)throw new Exception("Decorative artwork inflated the Play hero.");
+                }
+            }
+            root.Measure(new Size(760,480));root.Arrange(new Rect(0,0,760,480));root.UpdateLayout();
+            if(viewport.ScrollableHeight<=0)throw new Exception("Small Play windows cannot scroll to their content.");
+        } finally {journey.Visibility=oldJourney;tuning.IsExpanded=oldTuning;}
+    }
     void RefreshGame(){
         string folder=game.Text.Trim();bool valid=GameLocation.Valid(folder);
         bool first=FirstRun();
@@ -1352,6 +1373,7 @@ internal sealed class LarpLauncher {
         Find<Button>("HeroMods").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
         if(Find<StackPanel>("Page"+ModsTab).Visibility!=Visibility.Visible)throw new Exception("Play-page Mods shortcut opens the wrong page.");
         NightDriveChrome.TestWorkAreas();
+        TestPlayLayout();
         SetWorkPagesEnabled(false);
         if(Find<StackPanel>("Page"+ModsTab).IsEnabled)throw new Exception("Mod changes remain enabled during Play.");
         SetWorkPagesEnabled(true);

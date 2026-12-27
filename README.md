@@ -124,7 +124,7 @@ These are Night Drive's own interface, captured from the launcher itself. No gam
 - [Community compatibility and rights notice](COMMUNITY-POLICY.md)
 - [Launcher guide](tools/launcher/README.md)
 - [Build and package Night Drive](docs/release-packaging.md)
-- [larp runtime settings](https://git.larpcity.xyz/larpcity/larp/src/commit/507b0b8bec00c530f9ae593af10f60ef3d424d2b/docs/environment-variables.md)
+- [larp runtime settings](https://git.larpcity.xyz/larpcity/larp/src/commit/fec7a1f62f8092cc26a54912a2a9f4bc97dcab17/docs/environment-variables.md)
 - [Asset policy](docs/asset-policy.md)
 
 ## Credits

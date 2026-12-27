@@ -4,7 +4,7 @@
 
 use super::{App, Confirm, NoticeKind};
 use crate::core::config::ConsoleProfile;
-use crate::core::recommend::{self, Item, Review, Slot};
+use crate::core::recommend::{self, Agreed, Item, Review, Seen, Slot};
 use crate::core::replaced::{At, Back, Files, Group, Record, Write};
 use crate::core::settings_schema::{self, Target};
 use crate::core::{config, failpoint, saves};
@@ -30,7 +30,7 @@ impl App {
 
     /// The review from the files, overrides and folders as they are at this moment, or
     /// why there is none.
-    fn build_review(&mut self) -> Result<Review, (NoticeKind, String)> {
+    pub(super) fn build_review(&mut self) -> Result<Review, (NoticeKind, String)> {
         let error = |why: &str| (NoticeKind::Error, why.to_owned());
         let Some(game) = self.game.as_ref().map(|g| g.exe.clone()) else {
             return Err(error("Choose your game folder first (Settings)."));
@@ -86,8 +86,21 @@ impl App {
             game,
             folders,
             saves,
+            seen: self.seen(),
             again: None,
         })
+    }
+
+    /// Whose settings the launcher has open now.
+    fn seen(&self) -> Seen {
+        let data = self.places().data;
+        let game = self.game.as_ref().map(|g| g.exe.to_string_lossy().into_owned());
+        Seen {
+            game: game.unwrap_or_default(),
+            played: self.has_settings(),
+            saves: saves::any(&data),
+            data: data.to_string_lossy().into_owned(),
+        }
     }
 
     /// What is set for a line of the table, as the table spells it.
@@ -205,7 +218,34 @@ impl App {
             }
             return;
         }
-        let done = self.set_lines(seen);
+        self.set_and_say(seen);
+    }
+
+    /// Sets what the player agreed to in the setup, now that there is a LARP for it.
+    /// `fresh`: there are no settings and no saves in its folder.
+    pub(super) fn set_agreed(&mut self, agreed: &Agreed, fresh: bool) {
+        if !fresh && agreed.seen != self.seen() {
+            self.notify(
+                NoticeKind::Info,
+                "The recommended settings from the setup were not set, because this LARP folder has settings or saves of its own. You find them in Settings.",
+            );
+            return;
+        }
+        // The list depends on the display it was made for.
+        let monitor = std::mem::replace(&mut self.monitor, agreed.monitor);
+        let review = self.build_review();
+        self.monitor = monitor;
+        match review {
+            Ok(mut review) => {
+                agreed.tick(&mut review);
+                self.set_and_say(&review);
+            }
+            Err((kind, why)) => self.notify(kind, why),
+        }
+    }
+
+    fn set_and_say(&mut self, review: &Review) {
+        let done = self.set_lines(review);
         self.reload_files();
         match done {
             Ok(0) => {}

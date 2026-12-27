@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The first-start steps: game folder, save and cache folders, look, and for a player
-//! without settings also how the game opens.
+//! The first-start steps: game folder, save and cache folders, the PC and the settings
+//! for it, look, and for a player without settings also how the game opens.
 
 use super::{drag_area, folder_rows, game_icon, game_title, window_buttons};
 use crate::core::config::Theme;
@@ -27,28 +27,115 @@ pub fn show(ctx: &egui::Context, app: &mut App, art: &mut Art, p: &Palette) {
                     window_buttons(ui, app, p);
                 },
             );
-            let page = w::scroll().auto_shrink([false, false]).show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space((full.height() * 0.14).max(8.0));
-                    let steps = app.setup_steps();
-                    let at = app.onboarding_step.min(steps.len() - 1);
-                    match steps[at] {
-                        SetupStep::Folder => step_folder(ui, app, art, p),
-                        SetupStep::Game => step_game(ui, app, art, p),
-                        SetupStep::Window => step_window(ui, app, p),
-                        SetupStep::Look => step_look(ui, app, art, p),
-                    }
-                    ui.add_space(32.0);
-                    // The pager says where you are in words as well as dots.
-                    let of = app.setup_steps().len();
-                    let at = app.onboarding_step.min(of - 1);
-                    w::pager(ui, p, at, of);
-                    w::muted(ui, p, format!("Step {} of {of}", at + 1));
-                    ui.add_space(16.0);
-                });
-            });
+            let steps = app.setup_steps();
+            let at = app.onboarding_step.min(steps.len() - 1);
+            let step = steps[at];
+            // The step and the buttons under it, as high as they were drawn last.
+            let measured = egui::Id::new(("setup-heights", at));
+            let (content, buttons) = ui.data(|d| d.get_temp(measured)).unwrap_or((0.0, 0.0));
+            let room = ui.available_height();
+            let tight = content + buttons + LEAST_AIR > room;
+            let spared = if tight { SPARED } else { 0.0 };
+            // In the middle where there is room, and the empty part above gives way first.
+            let air = (room - content - buttons).min(full.height() * 0.14).max(LEAST_AIR);
+            ui.add_space(air);
+            let page = ui
+                .scope(|ui| {
+                    // Seen without the pointer on it: it is the sign that there is more.
+                    let bar = &mut ui.spacing_mut().scroll;
+                    bar.floating_width = 6.0;
+                    bar.dormant_handle_opacity = 0.7;
+                    bar.dormant_background_opacity = 0.4;
+                    // Nothing of the step is drawn past the line above the buttons.
+                    ui.visuals_mut().clip_rect_margin = 0.0;
+                    w::scroll()
+                        .id_salt(("setup", at))
+                        .auto_shrink([false, true])
+                        .min_scrolled_height(0.0)
+                        .max_height(room - air - (buttons - spared))
+                        .show(ui, |ui| {
+                            w::page_keys(ui);
+                            ui.vertical_centered(|ui| match step {
+                                SetupStep::Folder => step_folder(ui, app, art, p),
+                                SetupStep::Game => step_game(ui, app, art, p),
+                                SetupStep::Pc => step_pc(ui, app, p),
+                                SetupStep::Window => step_window(ui, app, p),
+                                SetupStep::Look => step_look(ui, app, art, p),
+                            });
+                        })
+                })
+                .inner;
             w::scroll_bar(ui, p, &page, "Page scroll bar");
+            let top = page.inner_rect.bottom();
+            if tight {
+                ui.painter().hline(full.x_range(), top, egui::Stroke::new(1.0_f32, p.border));
+            }
+            ui.vertical_centered(|ui| under_step(ui, app, p, step, at, tight));
+            let now = (page.content_size.y, ui.cursor().top() - top + spared);
+            if (now.0 - content).abs() > 0.5 || (now.1 - buttons).abs() > 0.5 {
+                ui.data_mut(|d| d.insert_temp(measured, now));
+                ui.ctx().request_discard("the setup's heights changed");
+            }
         });
+}
+
+/// The least space between the window's own buttons and the step.
+const LEAST_AIR: f32 = 8.0;
+/// What the gaps under the buttons give up when the step does not fit.
+const SPARED: f32 = 32.0;
+
+/// The buttons of a step, which stay in view while the step above them scrolls, and
+/// where in the setup it is.
+fn under_step(ui: &mut Ui, app: &mut App, p: &Palette, step: SetupStep, at: usize, tight: bool) {
+    // Together these give up SPARED.
+    let [pager, end] = if tight { [8.0, 8.0] } else { [32.0, 16.0] };
+    let settings = step == SetupStep::Pc && app.setup_pc.any_ticked();
+    let next = match step {
+        // It goes on by choosing a folder.
+        SetupStep::Folder => None,
+        SetupStep::Pc if settings => Some("Use these settings"),
+        SetupStep::Game | SetupStep::Pc | SetupStep::Window => Some("Continue"),
+        SetupStep::Look => Some("Get Started"),
+    };
+    if let Some(next) = next {
+        ui.add_space(16.0);
+        centred_row(ui, 282.0, 46.0, |ui| {
+            if w::secondary_pill(ui, "Back").clicked() {
+                app.onboarding_step = at - 1;
+            }
+            if w::primary_pill(ui, p, next, 190.0).clicked() {
+                match step {
+                    SetupStep::Look => return app.finish_onboarding(),
+                    SetupStep::Pc => app.setup_pc.agreed = settings,
+                    SetupStep::Window => app.first_window.skipped = false,
+                    SetupStep::Folder | SetupStep::Game => {}
+                }
+                app.onboarding_step = at + 1;
+            }
+        });
+    }
+    if step != SetupStep::Look {
+        ui.add_space(4.0);
+        // Goes on without changing anything of the player's.
+        if w::text_button(ui, "Skip this step").clicked() {
+            match step {
+                SetupStep::Pc => app.setup_pc.agreed = false,
+                SetupStep::Window => app.first_window.skipped = true,
+                SetupStep::Folder | SetupStep::Game | SetupStep::Look => {}
+            }
+            app.onboarding_step = at + 1;
+        }
+    }
+    ui.add_space(pager);
+    // The pager says where you are in words as well as dots.
+    let of = app.setup_steps().len();
+    let at = app.onboarding_step.min(of - 1);
+    w::pager(ui, p, at, of);
+    w::muted(ui, p, format!("Step {} of {of}", at + 1));
+    if app.cfg.onboarded && w::text_button(ui, "Close the setup").clicked() {
+        app.close_setup();
+    }
+    ui.add_space(end);
 }
 
 fn title(ui: &mut Ui, text: &str) {
@@ -161,14 +248,60 @@ fn step_game(ui: &mut Ui, app: &mut App, art: &mut Art, p: &Palette) {
     ui.add_space(8.0);
     let width = ui.available_width().min(460.0);
     ui.allocate_ui(Vec2::new(width, 0.0), |ui| folder_rows(ui, app, p));
+}
+
+/// How many of the findings have room here; the page has all of them.
+const FINDINGS: usize = 3;
+
+fn step_pc(ui: &mut Ui, app: &mut App, p: &Palette) {
+    app.look_for_setup();
+    title(ui, "Check Your PC");
+    ui.label(
+        RichText::new("What can make the game crash or stutter here, and the settings that work best on a card like yours.")
+            .color(p.text_muted),
+    );
     ui.add_space(16.0);
-    centred_row(ui, 282.0, 46.0, |ui| {
-        if w::secondary_pill(ui, "Back").clicked() {
-            app.onboarding_step = 0;
-        }
-        if w::primary_pill(ui, p, "Continue", 190.0).clicked() {
-            app.onboarding_step = 2;
-        }
+    let width = ui.available_width().min(640.0);
+    ui.allocate_ui_with_layout(Vec2::new(width, 0.0), Layout::top_down(Align::Min), |ui| {
+        w::card(ui, p, |ui| {
+            ui.set_width(ui.available_width());
+            let memory = match (app.sys.ram_mb + 512) >> 10 {
+                0 => String::new(),
+                gb => format!(", {gb} GB of memory"),
+            };
+            ui.label(theme::strong(format!("{}{memory}", app.gpu.summary())));
+            match app.pc_checks() {
+                None => w::muted(ui, p, "Checking this PC…"),
+                Some(checks) => ui.label(crate::core::pccheck::summary(&checks)),
+            };
+            let found = app.setup_findings();
+            for check in found.iter().take(FINDINGS) {
+                ui.add_space(4.0);
+                ui.label(theme::strong(format!("{}: {}", check.name, check.value)));
+                w::muted(ui, p, &check.advice);
+            }
+            if !found.is_empty() {
+                ui.add_space(4.0);
+                w::muted(ui, p, match found.len().saturating_sub(FINDINGS) {
+                    0 => "You find this again under PC checks, at the lower edge of the window.".to_owned(),
+                    more => format!("{more} more, and all of this again, under PC checks at the lower edge of the window."),
+                });
+            }
+        });
+        ui.add_space(8.0);
+        w::card(ui, p, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(theme::strong("Recommended settings"));
+            match &mut app.setup_pc.review {
+                None => {
+                    ui.label(&app.setup_pc.none);
+                }
+                Some(review) => {
+                    super::recommend::items(ui, p, review);
+                    w::muted(ui, p, "Only what is ticked is set, when the setup is over. \"Put my settings back\" in Settings undoes it.");
+                }
+            }
+        });
     });
 }
 
@@ -197,15 +330,6 @@ fn step_window(ui: &mut Ui, app: &mut App, p: &Palette) {
         }
     });
     ui.label("You can change this at any time: in Settings under Window mode, or with Alt+Enter while you play.");
-    ui.add_space(16.0);
-    centred_row(ui, 282.0, 46.0, |ui| {
-        if w::secondary_pill(ui, "Back").clicked() {
-            app.onboarding_step -= 1;
-        }
-        if w::primary_pill(ui, p, "Continue", 190.0).clicked() {
-            app.onboarding_step += 1;
-        }
-    });
 }
 
 fn step_look(ui: &mut Ui, app: &mut App, art: &Art, p: &Palette) {
@@ -228,15 +352,6 @@ fn step_look(ui: &mut Ui, app: &mut App, art: &Art, p: &Palette) {
                     ui.label(theme::strong(name));
                 },
             );
-        }
-    });
-    ui.add_space(16.0);
-    centred_row(ui, 282.0, 46.0, |ui| {
-        if w::secondary_pill(ui, "Back").clicked() {
-            app.onboarding_step = app.setup_steps().len() - 2;
-        }
-        if w::primary_pill(ui, p, "Get Started", 190.0).clicked() {
-            app.finish_onboarding();
         }
     });
 }

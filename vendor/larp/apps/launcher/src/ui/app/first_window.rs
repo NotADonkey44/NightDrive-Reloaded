@@ -15,6 +15,8 @@ const DISPLAY_MODE: &str = "LARP_DISPLAY_MODE";
 pub enum SetupStep {
     Folder,
     Game,
+    /// What the PC checks found, and the recommended settings.
+    Pc,
     Window,
     Look,
 }
@@ -24,6 +26,8 @@ pub struct FirstWindow {
     pub asked: bool,
     /// The marked answer.
     pub full_screen: bool,
+    /// The player went past the question: LARP's own default stays.
+    pub skipped: bool,
 }
 
 impl Default for FirstWindow {
@@ -31,6 +35,7 @@ impl Default for FirstWindow {
         Self {
             asked: false,
             full_screen: true,
+            skipped: false,
         }
     }
 }
@@ -38,21 +43,21 @@ impl Default for FirstWindow {
 impl App {
     /// The steps of the first setup; `onboarding_step` is the place in it.
     pub fn setup_steps(&self) -> &'static [SetupStep] {
-        use SetupStep::{Folder, Game, Look, Window};
+        use SetupStep::{Folder, Game, Look, Pc, Window};
         if self.first_window.asked {
-            &[Folder, Game, Window, Look]
+            &[Folder, Game, Pc, Window, Look]
         } else {
-            &[Folder, Game, Look]
+            &[Folder, Game, Pc, Look]
         }
     }
 
     pub(super) fn see_whether_window_is_asked(&mut self) {
-        self.first_window.asked = !self.cfg.onboarded && !self.has_settings();
+        self.first_window.asked = self.in_setup() && !self.has_settings();
     }
 
     /// Whether there are saves or settings in the data folder in use, or a window mode
     /// among the variables.
-    fn has_settings(&self) -> bool {
+    pub(super) fn has_settings(&self) -> bool {
         let data = self.places().data;
         let files = [Store::Settings.file_name(), Store::Menu.file_name()];
         let variable = Setting::by_key(DISPLAY_MODE).and_then(|s| self.variable(s));
@@ -69,30 +74,47 @@ impl App {
                 .any(|(key, _)| *key == DISPLAY_MODE)
     }
 
-    /// Writes the answer of the first setup into LARP's settings, as soon as there is a
-    /// LARP. Until then the launcher keeps it.
-    pub(super) fn write_first_window(&mut self) {
-        let Some(full_screen) = self.cfg.first_full_screen else {
+    /// Writes the answers of the setup into LARP's settings, as soon as there is a LARP.
+    /// Until then the launcher keeps them.
+    pub(super) fn write_first_answers(&mut self) {
+        if self.cfg.first_full_screen.is_none() && self.cfg.first_recommended.is_none() {
             return;
-        };
+        }
         if !self.larp_installed() || self.profile().is_none() || self.game_open() {
             return;
         }
         // A LARP folder chosen since then may have been played from.
-        let Some(setting) = Setting::by_key(DISPLAY_MODE) else {
+        let fresh = !self.has_settings();
+        if !self.write_first_window(fresh) {
             return;
+        }
+        // Taken out first: setting them reads the files again and comes back here.
+        if let Some(agreed) = self.cfg.first_recommended.take() {
+            self.save_cfg();
+            self.set_agreed(&agreed, fresh);
+        }
+    }
+
+    /// Whether the answer on the window is settled.
+    fn write_first_window(&mut self, fresh: bool) -> bool {
+        let Some(full_screen) = self.cfg.first_full_screen else {
+            return true;
         };
-        if !self.has_settings() {
+        let Some(setting) = Setting::by_key(DISPLAY_MODE) else {
+            return true;
+        };
+        if fresh {
             let mode = if full_screen {
                 "borderless"
             } else {
                 "windowed"
             };
             if !self.set_setting(setting, Some(mode)) {
-                return;
+                return false;
             }
         }
         self.cfg.first_full_screen = None;
         self.save_cfg();
+        true
     }
 }

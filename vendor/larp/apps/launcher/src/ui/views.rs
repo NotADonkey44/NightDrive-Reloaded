@@ -109,7 +109,7 @@ impl Shell {
             // Until the game is over, also when its start script has ended before it.
             ctx.request_repaint_after(Duration::from_secs(1));
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) && self.app.cfg.onboarded {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) && !self.app.in_setup() {
             self.app.search_open = !self.app.search_open;
             self.app.search_query.clear();
             self.app.search_selected = 0;
@@ -122,7 +122,7 @@ impl Shell {
         let p = theme::palette(self.app.cfg.theme);
         let art = self.art.get_or_insert_with(|| Art::load(ctx));
         let app = &mut self.app;
-        if app.cfg.onboarded {
+        if !app.in_setup() {
             if app.page == Page::Mods {
                 let dropped: Vec<PathBuf> = ctx.input(|i| {
                     i.raw

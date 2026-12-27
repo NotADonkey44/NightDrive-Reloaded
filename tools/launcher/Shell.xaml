@@ -32,16 +32,16 @@
 <StackPanel Name="Page0">
 <Border CornerRadius="21" ClipToBounds="True" Margin="0,0,0,14">
  <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="#0D1329" Offset="0"/><GradientStop Color="#31203D" Offset="0.52"/><GradientStop Color="#174044" Offset="1"/></LinearGradientBrush></Border.Background>
- <Grid>
-  <!-- Original, abstract sunset and waterfront silhouette. The artwork scales independently of the copy. -->
-  <Viewbox Stretch="Fill" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" IsHitTestVisible="False" Opacity="0.85">
+  <Grid Name="HeroScene">
+   <!-- Decoration fills the measured hero but never sets its desired height. -->
+   <Canvas IsHitTestVisible="False" ClipToBounds="True"><Viewbox Stretch="Fill" Width="{Binding ActualWidth, ElementName=HeroScene}" Height="{Binding ActualHeight, ElementName=HeroScene}" Opacity="0.85">
    <Canvas Width="780" Height="236">
     <Ellipse Canvas.Left="542" Canvas.Top="13" Width="182" Height="182"><Ellipse.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#FFAE83" Offset="0"/><GradientStop Color="#E45D83" Offset="1"/></LinearGradientBrush></Ellipse.Fill></Ellipse>
     <Path Fill="#151D37" Data="M 0,201 L 474,191 474,177 498,177 498,185 522,185 522,161 542,161 542,184 563,184 563,168 590,168 590,152 601,152 601,139 604,152 619,152 619,180 651,180 651,165 677,165 677,184 697,184 697,171 723,171 723,185 747,185 747,162 780,162 780,236 0,236 Z"/>
     <Path Stroke="#B57CA1" StrokeThickness="1" Opacity="0.58" Data="M 352,201 L 780,201 M 497,209 L 730,209 M 559,217 L 771,217 M 424,225 L 586,225"/>
    </Canvas>
-  </Viewbox>
-  <Rectangle IsHitTestVisible="False"><Rectangle.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#F20C1428" Offset="0"/><GradientStop Color="#ED0C1428" Offset="0.41"/><GradientStop Color="#7B0C1428" Offset="0.73"/><GradientStop Color="#180C1428" Offset="1"/></LinearGradientBrush></Rectangle.Fill></Rectangle>
+   </Viewbox></Canvas>
+   <Rectangle IsHitTestVisible="False"><Rectangle.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#F20C1428" Offset="0"/><GradientStop Color="#ED0C1428" Offset="0.41"/><GradientStop Color="#7B0C1428" Offset="0.73"/><GradientStop Color="#180C1428" Offset="1"/></LinearGradientBrush></Rectangle.Fill></Rectangle>
   <StackPanel Margin="24,23,20,24" MinHeight="181">
    <TextBlock Name="HeroKicker" Style="{StaticResource Eyebrow}" Text="FIRST RUN" Foreground="#FFB093"/>
    <TextBlock Name="WelcomeTitle" Text="Let’s get you on the road" FontFamily="Segoe UI Semibold" FontSize="34" Foreground="#FFF7F5" Margin="0,5,0,0"/>
@@ -50,11 +50,11 @@
   </StackPanel>
  </Grid>
 </Border>
-<Border Name="SetupJourney" Style="{StaticResource Card}"><StackPanel><TextBlock Text="Your first drive" Style="{StaticResource Section}"/>
+<Border Name="SetupJourney" Style="{StaticResource Card}"><Expander Header="Your first drive — setup steps"><StackPanel Margin="0,8,0,0">
 <Grid Margin="0,0,0,12"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/></Grid.ColumnDefinitions><Grid Width="24" Height="24" VerticalAlignment="Top"><Ellipse Name="StepRing1" Fill="#14262F" Stroke="#2A4A57" StrokeThickness="1"/><TextBlock Name="SetupMark1" Text="1" FontSize="12" FontWeight="SemiBold" Foreground="#9FB8BF" HorizontalAlignment="Center" VerticalAlignment="Center"/></Grid><StackPanel Grid.Column="1" Margin="12,0,0,0"><TextBlock Name="SetupLocation" Text="Title folder" FontWeight="SemiBold" Foreground="#E7F2F3"/><TextBlock Name="SetupLocationHint" Style="{StaticResource StepHint}" Text="Where your installation lives. Night Drive only reads it."/></StackPanel></Grid>
 <Grid Margin="0,0,0,12"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/></Grid.ColumnDefinitions><Grid Width="24" Height="24" VerticalAlignment="Top"><Ellipse Name="StepRing2" Fill="#14262F" Stroke="#2A4A57" StrokeThickness="1"/><TextBlock Name="SetupMark2" Text="2" FontSize="12" FontWeight="SemiBold" Foreground="#9FB8BF" HorizontalAlignment="Center" VerticalAlignment="Center"/></Grid><StackPanel Grid.Column="1" Margin="12,0,0,0"><TextBlock Name="SetupCache" Text="Smoother play" FontWeight="SemiBold" Foreground="#E7F2F3"/><TextBlock Name="SetupCacheHint" Style="{StaticResource StepHint}" Text="Optional. Doing this before your first run smooths out the opening minutes."/></StackPanel></Grid>
 <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/></Grid.ColumnDefinitions><Grid Width="24" Height="24" VerticalAlignment="Top"><Ellipse Fill="#14262F" Stroke="#2A4A57" StrokeThickness="1"/><TextBlock Text="3" FontSize="12" FontWeight="SemiBold" Foreground="#9FB8BF" HorizontalAlignment="Center" VerticalAlignment="Center"/></Grid><StackPanel Grid.Column="1" Margin="12,0,0,0"><TextBlock Text="Play" FontWeight="SemiBold" Foreground="#E7F2F3"/><TextBlock Style="{StaticResource StepHint}" Text="Start playing whenever you’re ready."/></StackPanel></Grid>
-</StackPanel></Border>
+</StackPanel></Expander></Border>
 <Border Style="{StaticResource Card}"><StackPanel><TextBlock Text="Title folder" Style="{StaticResource Section}"/><DockPanel><Button Name="BrowseGame" DockPanel.Dock="Right" Content="Browse…" Margin="8,0,0,0" VerticalAlignment="Top"/><TextBox Name="Game" AutomationProperties.Name="Title folder"/></DockPanel><TextBlock Name="FolderState" TextWrapping="Wrap" Margin="0,7,0,0" FontSize="12"/><TextBlock Name="SharedState" FontSize="12" Foreground="{StaticResource Muted}" Margin="0,2,0,0"/></StackPanel></Border>
 <Border Style="{StaticResource Card}"><Expander Name="PlayTuning" Header="Play options"><StackPanel Margin="0,8,0,0"><TextBlock Text="Display &amp; graphics" Style="{StaticResource Section}"/>
 <TextBlock Text="Quick presets"/><TextBlock Style="{StaticResource Hint}" Text="Start from a tested setup, then adjust anything you like. Quality is the default. Quality and Balanced restore their graphics and memory settings; Lower memory changes basic graphics. None of them touches your saves."/>

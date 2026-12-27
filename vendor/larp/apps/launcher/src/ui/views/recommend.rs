@@ -2,7 +2,7 @@
 //! The recommended settings: their row on the Settings page, and the review that
 //! shows every change before it is made.
 
-use crate::core::recommend::{label, shown, text};
+use crate::core::recommend::{Review, label, shown, text};
 use crate::ui::app::App;
 use crate::ui::theme::{self, Palette};
 use crate::ui::widgets as w;
@@ -33,6 +33,30 @@ pub fn row(ui: &mut Ui, app: &mut App, p: &Palette) {
     );
 }
 
+/// Every change, with a tick for each.
+pub fn items(ui: &mut Ui, p: &Palette, review: &mut Review) {
+    for item in &mut review.items {
+        let key = item.change.line.key;
+        let name = label(key);
+        let now = shown(key, &item.change.from);
+        if let Some(why) = &item.left {
+            ui.label(theme::strong(format!("{name}: not changed")));
+            w::muted(ui, p, why.as_str());
+        } else {
+            let to = shown(key, item.change.line.value);
+            ui.checkbox(&mut item.on, theme::strong(format!("{name}: {to}")));
+            w::muted(ui, p, format!("Now: {now}. {}", text(item.change.line.why)));
+            if key == "console" {
+                w::muted(ui, p, "The launcher chooses the console at every start. F10 cannot change it.");
+            }
+            if let Some(note) = item.note {
+                w::muted(ui, p, note);
+            }
+        }
+        ui.add_space(8.0);
+    }
+}
+
 pub fn review(ctx: &egui::Context, app: &mut App, p: &Palette) {
     let Some(mut review) = app.recommended.clone() else {
         return;
@@ -54,26 +78,7 @@ pub fn review(ctx: &egui::Context, app: &mut App, p: &Palette) {
             .max_height((window.height() - 240.0).max(120.0))
             .show(ui, |ui| {
                 w::page_keys(ui);
-                for item in &mut review.items {
-                    let key = item.change.line.key;
-                    let name = label(key);
-                    let now = shown(key, &item.change.from);
-                    if let Some(why) = &item.left {
-                        ui.label(theme::strong(format!("{name}: not changed")));
-                        w::muted(ui, p, why.as_str());
-                    } else {
-                        let to = shown(key, item.change.line.value);
-                        ui.checkbox(&mut item.on, theme::strong(format!("{name}: {to}")));
-                        w::muted(ui, p, format!("Now: {now}. {}", text(item.change.line.why)));
-                        if key == "console" {
-                            w::muted(ui, p, "The launcher chooses the console at every start. F10 cannot change it.");
-                        }
-                        if let Some(note) = item.note {
-                            w::muted(ui, p, note);
-                        }
-                    }
-                    ui.add_space(8.0);
-                }
+                items(ui, p, &mut review);
             });
         w::scroll_bar(ui, p, &list, "Recommended settings scroll bar");
         ui.add_space(8.0);

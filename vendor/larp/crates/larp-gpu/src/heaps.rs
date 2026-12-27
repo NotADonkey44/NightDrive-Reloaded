@@ -4053,6 +4053,245 @@ mod tests {
         }
     }
 
+    /// One actual 16 MiB Card parent, two placed 4 MiB siblings, no growth
+    /// path, queue work or OS pressure. Run the exact ignored test alone.
+    #[test]
+    #[ignore = "physical discrete adapter; exact test alone; one 16 MiB Card heap maximum"]
+    fn pressure_idle_spare_refunds_one_placed_card_heap_on_hardware() {
+        use crate::commit_pressure::CommitPressure::Normal;
+        use crate::hostmem::{self, Place, Pool as AccountPool};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory1, DXGI_ADAPTER_FLAG_REMOTE, DXGI_ADAPTER_FLAG_SOFTWARE,
+            DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+            DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter1, IDXGIAdapter3, IDXGIFactory4,
+        };
+
+        const MIB: u64 = 1 << 20;
+        const PART: u64 = 4 * MIB;
+        const ROOM: u64 = 512 * MIB;
+        assert_eq!(PRESSURED_CARD_HEAP, 16 * MIB);
+        assert!(crate::host::host_if_initialized().is_none());
+        assert_eq!(live_heap_count(&pools()), 0, "fresh isolated process only");
+
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation into our out pointer; no global host.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            eprintln!("Placed Card spare hardware: INCONCLUSIVE no D3D12 device");
+            return;
+        }
+        let Some(device) = device else {
+            eprintln!("Placed Card spare hardware: INCONCLUSIVE device creation returned no object");
+            return;
+        };
+        // SAFETY: adapter query on this device's actual LUID.
+        let adapter = unsafe {
+            CreateDXGIFactory1::<IDXGIFactory4>()
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+                .and_then(|a| a.GetDesc1().and_then(|desc| a.cast::<IDXGIAdapter3>().map(|a| (a, desc))))
+        };
+        let Ok((adapter, desc)) = adapter else {
+            eprintln!("Placed Card spare hardware: INCONCLUSIVE no adapter identity");
+            return;
+        };
+        let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+        // SAFETY: the live device writes this correctly sized feature struct.
+        let known_discrete = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_ARCHITECTURE1, (&raw mut arch).cast(), std::mem::size_of_val(&arch) as u32,
+            )
+        }.is_ok() && !arch.UMA.as_bool();
+        if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32 != 0
+            || desc.DedicatedVideoMemory == 0 || !known_discrete
+        {
+            eprintln!("Placed Card spare hardware: INCONCLUSIVE not a known discrete physical adapter");
+            return;
+        }
+        let figures = || {
+            let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: same-process read on our actual device's adapter.
+            unsafe {
+                adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local).ok()?;
+                adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared).ok()?;
+            }
+            Some([local.Budget, local.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        };
+        if !figures().is_some_and(|[budget, used, _, _]| budget.saturating_sub(used) >= ROOM) {
+            eprintln!("Placed Card spare hardware: INCONCLUSIVE no 512 MiB existing local headroom");
+            return;
+        }
+        eprintln!(
+            "Placed Card spare hardware: adapter={} luid={:08x}:{:08x} dedicated_bytes={} pid={}",
+            String::from_utf16_lossy(&desc.Description).trim_end_matches('\0'),
+            desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart, desc.DedicatedVideoMemory, std::process::id(),
+        );
+
+        let account = || {
+            let a = hostmem::now();
+            let [card, pc] = [Place::Card, Place::Pc].map(|p| p as usize);
+            [a.pools[AccountPool::Copies as usize][card], a.pools[AccountPool::Copies as usize][pc],
+             a.free[card], a.free[pc], a.total(Place::Card), a.total(Place::Pc)]
+        };
+        let base = account();
+        let start = Instant::now();
+        let sample = |stage: &str, pieces: u64, free: u64| {
+            let expected = [base[0] + pieces, base[1], base[2] + free, base[3], base[4] + pieces + free, base[5]];
+            for n in 0..=10 {
+                let counted = account();
+                assert_eq!(counted, expected, "{stage}: pool pieces/free/total");
+                eprintln!(
+                    "Placed Card spare hardware: stage={stage} sample={n} elapsed_ms={} utc_ms={} account_bytes={counted:?} dxgi_bytes={:?}",
+                    start.elapsed().as_millis(),
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis(),
+                    figures(),
+                );
+                if n != 10 { std::thread::sleep(Duration::from_millis(100)); }
+            }
+        };
+        sample("baseline", 0, 0);
+        // Preflight again after sampling. Never force a smaller effective
+        // budget/growth mode; install exactly the bounded production heap.
+        if !figures().is_some_and(|[budget, used, _, _]| budget.saturating_sub(used) >= ROOM) {
+            eprintln!("Placed Card spare hardware: INCONCLUSIVE local headroom lost");
+            return;
+        }
+        let attempt = pools()[Kind::Card as usize].creation.begin(Instant::now).expect("fresh pool");
+        let Some(heap) = make_heap(&device, Kind::Card, attempt, PRESSURED_CARD_HEAP) else {
+            eprintln!("Placed Card spare hardware: INCONCLUSIVE bounded heap unavailable");
+            return;
+        };
+        // SAFETY: query this actual heap, not a sum of placed-child sizes.
+        let info = unsafe { heap.GetDesc() };
+        assert_eq!(info.SizeInBytes, PRESSURED_CARD_HEAP);
+        assert_eq!(info.Properties.Type, D3D12_HEAP_TYPE_DEFAULT);
+        eprintln!("Placed Card spare hardware: parent_bytes={} alignment_bytes={}", info.SizeInBytes, info.Alignment);
+        let parent = Heap { heap: HostHeap(heap), free: Free::empty_heap(PRESSURED_CARD_HEAP), ahead: None };
+        let installed = {
+            let mut table = pools();
+            if live_heap_count(&table) == 0 {
+                Ok(table[Kind::Card as usize].install_heap(parent, attempt).0)
+            } else {
+                Err(parent)
+            }
+        };
+        let slot = match installed {
+            Ok(slot) => slot,
+            Err(parent) => {
+                release(Kind::Card, parent);
+                panic!("unexpected pool activity before isolated install");
+            }
+        };
+        sample("heap_owned", 0, PRESSURED_CARD_HEAP);
+
+        let cut = || card_buffer_if_available(
+            &device, AccountPool::Copies, PART, D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        );
+        let cleanup_failed_cut = || {
+            // No child remains. Only remove our own wholly empty slot, and
+            // refund the production heap charge off the pool lock.
+            let parent = {
+                let mut table = pools();
+                let card = &mut table[Kind::Card as usize];
+                assert!(card.heaps[slot].as_ref().is_some_and(Heap::empty));
+                card.idle_spare = None;
+                card.heaps[slot].take().unwrap()
+            };
+            release(Kind::Card, parent);
+            assert_eq!(account(), base);
+        };
+        let Some(first) = cut() else {
+            cleanup_failed_cut();
+            panic!("first placement failed; no growth or fallback");
+        };
+        let check_first_fit = |taken| {
+            let table = pools();
+            assert_eq!(live_heap_count(&table), 1);
+            let free = &table[Kind::Card as usize].heaps[slot].as_ref().expect("same sole parent").free;
+            assert_eq!(free.pieces.iter().map(|(&at, &len)| (at, len)).collect::<Vec<_>>(),
+                       [(taken, PRESSURED_CARD_HEAP - taken)]);
+        };
+        check_first_fit(PART);
+        let Some(sibling) = cut() else {
+            drop(first);
+            cleanup_failed_cut();
+            panic!("second placement failed; no growth or fallback");
+        };
+        check_first_fit(2 * PART);
+        let allocation = |piece: &ID3D12Resource| {
+            // SAFETY: descriptor, allocation info and address of live child.
+            let (d, info, at) = unsafe {
+                let d = piece.GetDesc();
+                (d, device.GetResourceAllocationInfo(0, &[d]), piece.GetGPUVirtualAddress())
+            };
+            assert_eq!(d.Width, PART);
+            assert_eq!(info.SizeInBytes, PART);
+            assert_ne!(at, 0);
+            eprintln!("Placed Card spare hardware: piece_width_bytes={} allocation_info_bytes={} alignment_bytes={} gpu_va={at:x}",
+                      d.Width, info.SizeInBytes, info.Alignment);
+            at
+        };
+        let _ = allocation(&first);
+        let _ = allocation(&sibling);
+        // GPU virtual address adjacency is not the allocation contract.
+        // The sole parent's first-fit free ranges prove offsets 0 and PART;
+        // the actual created objects must have distinct COM identities.
+        let first_identity = first.cast::<IUnknown>().expect("first COM identity");
+        let sibling_identity = sibling.cast::<IUnknown>().expect("sibling COM identity");
+        assert_ne!(first_identity.as_raw(), sibling_identity.as_raw());
+        drop((first_identity, sibling_identity));
+        eprintln!("Placed Card spare hardware: children_distinct_com=true parent_offsets_bytes=[0, {PART}]");
+        assert_eq!(live_heap_count(&pools()), 1);
+        let check_slot = |remaining_free, parked| {
+            let table = pools();
+            let card = &table[Kind::Card as usize];
+            assert_eq!(live_heap_count(&table), 1);
+            assert_eq!(card.heaps[slot].as_ref().expect("same sole parent").free.bytes, remaining_free);
+            assert_eq!(card.idle_spare.is_some(), parked);
+        };
+        check_slot(2 * PART, false);
+        sample("siblings_owned", 2 * PART, 2 * PART);
+
+        // Drive only the existing policy seam with a controlled age and local
+        // pressure flag. Do not query or impose actual small-budget pressure.
+        let sweep = |now, local| {
+            let mut dropped = 0;
+            second_in(&POOLS, now, Normal, local, || panic!("no budget query before ordinary 30s expiry"),
+                |kind, heap| {
+                    assert!(POOLS.try_lock().is_ok(), "physical retirement off pool lock");
+                    assert_eq!(kind, Kind::Card);
+                    assert!(heap.empty());
+                    assert_eq!(heap.free.size, PRESSURED_CARD_HEAP);
+                    dropped += 1;
+                    release(kind, heap);
+                });
+            dropped
+        };
+        let keep_sibling = sibling.clone();
+        drop(first);
+        drop(sibling);
+        check_slot(3 * PART, false);
+        assert_eq!(sweep(Instant::now() + CRITICAL_SPARE_IDLE, true), 0);
+        check_slot(3 * PART, false);
+        sample("sibling_retained", PART, 3 * PART);
+        drop(keep_sibling);
+        check_slot(PRESSURED_CARD_HEAP, true);
+        let (idle_slot, idle_since) = pools()[Kind::Card as usize].idle_spare.expect("last piece parked parent");
+        assert_eq!(idle_slot, slot);
+        sample("last_piece_parked", 0, PRESSURED_CARD_HEAP);
+        let due = idle_since + CRITICAL_SPARE_IDLE;
+        assert_eq!(sweep(due - Duration::from_millis(1), true), 0);
+        assert_eq!(sweep(due, false), 0);
+        check_slot(PRESSURED_CARD_HEAP, true);
+        assert_eq!(sweep(due, true), 1);
+        assert_eq!(live_heap_count(&pools()), 0);
+        assert!(pools()[Kind::Card as usize].idle_spare.is_none());
+        sample("cleanup", 0, 0);
+        assert!(crate::host::host_if_initialized().is_none());
+        eprintln!("Placed Card spare hardware: VERIFIED one 16 MiB parent refunded after two real placed siblings and controlled 5s age/pressure; DXGI is observational");
+    }
+
     #[test]
     fn local_spare_pressure_requires_opt_in_and_positive_small_local_shortfall() {
         let enabled = |value: Option<&str>| local_spare_pressure_trim_in(value.map(std::ffi::OsStr::new));

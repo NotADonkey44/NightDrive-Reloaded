@@ -464,6 +464,19 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
             });
         },
     );
+    w::field(
+        ui,
+        p,
+        "Setup",
+        "",
+        "The steps of the first start: game folder, PC checks, recommended settings and look. What you have stays as it is, unless you choose something else there.",
+        "",
+        |ui, _| {
+            if ui.button("Run the setup again").clicked() {
+                app.run_setup_again();
+            }
+        },
+    );
     if let Some(line) = app.shader_heap_line() {
         w::field(
             ui,

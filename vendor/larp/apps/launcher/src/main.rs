@@ -32,11 +32,12 @@ struct Tour {
     mods: Vec<larpcity_launcher::core::mods::Mod>,
 }
 
-const SCREENS: [&str; 29] = [
+const SCREENS: [&str; 32] = [
     "onboarding-1-folder",
     "onboarding-2-game",
-    "onboarding-3-window",
-    "onboarding-4-look",
+    "onboarding-3-pc",
+    "onboarding-4-window",
+    "onboarding-5-look",
     "home",
     "mods",
     "mods-browse",
@@ -56,15 +57,33 @@ const SCREENS: [&str; 29] = [
     "save-sync-off",
     "save-sync",
     "save-sync-choice",
-    // Smaller windows and larger text. The two at 150 % come last: the size is set
+    // Smaller windows and larger text. The ones at 150 % come last: the size is set
     // while the text is still at 100 %.
     "home-1280x720",
     "settings-1280x720",
     "home-1024x640",
     "settings-1024x640",
+    "onboarding-3-pc-860x560",
     "home-150pct",
     "settings-150pct",
+    "onboarding-3-pc-150pct",
 ];
+
+/// The card of the tour, and another for the step that shows recommended settings: there
+/// are none for a card whose name does not tell what it is.
+fn sample_card(recommended: bool) -> gpu::GpuInfo {
+    let (name, gb) = if recommended {
+        ("Example RTX card", 8)
+    } else {
+        ("Example graphics card", 12)
+    };
+    gpu::GpuInfo::from_adapters(vec![gpu::Adapter {
+        name: name.into(),
+        vendor: gpu::Vendor::Nvidia,
+        vram: gb << 30,
+        driver: "1.0".into(),
+    }])
+}
 
 /// Made-up states of the save sync for its pictures. No sync runs in them.
 fn sample_sync(app: &mut App, screen: &str) {
@@ -122,12 +141,18 @@ impl Tour {
         app.notices.clear();
         app.cfg.onboarded = !screen.starts_with("onboarding");
         // The demo player has saves; force the question into onboarding screenshots.
+        // (The step with the PC reads the files, and would take it out again.)
+        app.gpu = sample_card(screen.starts_with("onboarding-3"));
+        app.setup_pc = Default::default();
+        app.look_for_setup();
         app.first_window.asked = !app.cfg.onboarded;
         app.cfg.text_scale = if screen.ends_with("150pct") { 1.5 } else { 1.0 };
         let size = if screen.ends_with("1280x720") {
             [1280.0, 720.0]
         } else if screen.ends_with("1024x640") {
             [1024.0, 640.0]
+        } else if screen.ends_with("860x560") {
+            [860.0, 560.0]
         } else {
             [1400.0, 800.0]
         };
@@ -167,8 +192,9 @@ impl Tour {
         match screen {
             "onboarding-1-folder" | "onboarding-keyboard-focus" => app.onboarding_step = 0,
             "onboarding-2-game" => app.onboarding_step = 1,
-            "onboarding-3-window" => app.onboarding_step = 2,
-            "onboarding-4-look" => app.onboarding_step = 3,
+            "onboarding-3-pc" | "onboarding-3-pc-860x560" | "onboarding-3-pc-150pct" => app.onboarding_step = 2,
+            "onboarding-4-window" => app.onboarding_step = 3,
+            "onboarding-5-look" => app.onboarding_step = 4,
             "settings-1280x720" | "settings-1024x640" | "settings-150pct" => {
                 app.page = Page::Settings;
             }
@@ -361,12 +387,7 @@ fn main() -> eframe::Result {
     // the pictures show a made-up PC rather than this one.
     let touring = args.iter().any(|a| a == "--screenshots");
     let card = if touring {
-        gpu::GpuInfo::from_adapters(vec![gpu::Adapter {
-            name: "Example graphics card".into(),
-            vendor: gpu::Vendor::Nvidia,
-            vram: 12 << 30,
-            driver: "1.0".into(),
-        }])
+        sample_card(false)
     } else {
         gpu::detect().clone()
     };

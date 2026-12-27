@@ -109,7 +109,7 @@ fn onboarding_and_home_with_the_keyboard_only() {
     let mut app = App::new(dirs, Net::new(false), GpuInfo::default());
     app.dry_open = true;
     let mut h = harness(app, [1400.0, 800.0]);
-    assert!(has(&h, "Select Your Game Folder") && has(&h, "Step 1 of 3"));
+    assert!(has(&h, "Select Your Game Folder") && has(&h, "Step 1 of 4"));
 
     // Step 1: the folder can be typed; the dialog button is not the only way.
     let before = tab_to(&mut h, "Or type the folder path");
@@ -138,12 +138,16 @@ fn onboarding_and_home_with_the_keyboard_only() {
         has(&h, demo::TITLE),
         "the title comes from the game's own manifest"
     );
-    assert!(has(&h, "Step 2 of 3") && has(&h, "Default · data") && has(&h, "Default · cache"));
+    assert!(has(&h, "Step 2 of 4") && has(&h, "Default · data") && has(&h, "Default · cache"));
 
-    // Step 2 and 3.
+    // Step 2, 3 and 4.
     tab_to(&mut h, "Continue");
     press(&mut h, Key::Enter);
     assert_eq!(h.state().app.onboarding_step, 2);
+    assert!(has(&h, PC_STEP) && has(&h, "Step 3 of 4"));
+    tab_to(&mut h, "Continue");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().app.onboarding_step, 3);
     assert!(has(&h, "Choose Your Look"));
     tab_to(&mut h, "Light");
     assert_eq!(focused(&h).unwrap().0, egui::accesskit::Role::RadioButton);
@@ -326,7 +330,7 @@ fn every_control_on_every_page_has_a_name() {
     // Onboarding, each step.
     h.state_mut().app.cfg.onboarded = false;
     h.state_mut().app.first_window.asked = true;
-    for step in 0..4 {
+    for step in 0..5 {
         h.state_mut().app.onboarding_step = step;
         h.run_steps(3);
         let mut controls = 0;
@@ -395,17 +399,20 @@ fn click(h: &mut H, name: &str) {
 }
 
 const QUESTION: &str = "How Should the Game Open?";
+const PC_STEP: &str = "Check Your PC";
 
 #[test]
 fn a_new_player_is_asked_once_how_the_game_opens() {
     for (answer, mode) in [(None, "borderless"), (Some("Window"), "windowed")] {
         let (d, dirs, file) = new_player("ui-first-window");
         let mut h = first_start(&dirs, &d);
-        assert!(has(&h, "Step 1 of 4"));
+        assert!(has(&h, "Step 1 of 5"));
         click(&mut h, "Use this folder");
-        assert!(has(&h, "Step 2 of 4"));
+        assert!(has(&h, "Step 2 of 5"));
         click(&mut h, "Continue");
-        assert!(has(&h, QUESTION) && has(&h, "Step 3 of 4"));
+        assert!(has(&h, PC_STEP) && has(&h, "Step 3 of 5"));
+        click(&mut h, "Continue");
+        assert!(has(&h, QUESTION) && has(&h, "Step 4 of 5"));
         // The answer that Continue takes is marked, in words too.
         assert!(has(&h, "Full screen, selected") && !has(&h, "Window, selected"));
         assert!(has(&h, "in Settings under Window mode"));
@@ -419,7 +426,7 @@ fn a_new_player_is_asked_once_how_the_game_opens() {
             }
         }
         click(&mut h, "Continue");
-        assert!(has(&h, "Choose Your Look") && has(&h, "Step 4 of 4"));
+        assert!(has(&h, "Choose Your Look") && has(&h, "Step 5 of 5"));
         click(&mut h, "Back");
         assert!(has(&h, QUESTION), "Back leads to the question");
         click(&mut h, "Continue");
@@ -460,10 +467,11 @@ fn a_player_with_settings_is_not_asked_and_nothing_changes() {
         std::fs::write(&there, text).unwrap();
 
         let mut h = first_start(&dirs, &d);
-        assert!(has(&h, "Step 1 of 3"), "{name}");
+        assert!(has(&h, "Step 1 of 4"), "{name}");
         click(&mut h, "Use this folder");
         click(&mut h, "Continue");
-        assert!(has(&h, "Choose Your Look") && has(&h, "Step 3 of 3"), "{name}");
+        click(&mut h, "Continue");
+        assert!(has(&h, "Choose Your Look") && has(&h, "Step 4 of 4"), "{name}");
         click(&mut h, "Get Started");
         assert!(h.state().app.cfg.onboarded);
         assert_eq!(h.state().app.cfg.first_full_screen, None);
@@ -486,6 +494,7 @@ fn a_setup_closed_half_way_has_written_nothing_and_asks_again() {
     let mut h = first_start(&dirs, &d);
     click(&mut h, "Use this folder");
     click(&mut h, "Continue");
+    click(&mut h, "Continue");
     h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "Window").click();
     h.run_steps(3);
     assert!(has(&h, "Window, selected"));
@@ -496,8 +505,9 @@ fn a_setup_closed_half_way_has_written_nothing_and_asks_again() {
     assert!(!cfg.onboarded && cfg.first_full_screen.is_none());
 
     let mut h = first_start(&dirs, &d);
-    assert!(has(&h, "Step 1 of 4"));
+    assert!(has(&h, "Step 1 of 5"));
     click(&mut h, "Use this folder");
+    click(&mut h, "Continue");
     click(&mut h, "Continue");
     assert!(has(&h, QUESTION) && has(&h, "Full screen, selected"));
 }
@@ -507,6 +517,7 @@ fn first_window_choice_is_kept_when_settings_cannot_be_written() {
     let (d, dirs, file) = new_player("ui-first-write-blocked");
     let mut h = first_start(&dirs, &d);
     click(&mut h, "Use this folder");
+    click(&mut h, "Continue");
     click(&mut h, "Continue");
     assert!(has(&h, QUESTION));
 
@@ -531,6 +542,7 @@ fn the_answer_waits_for_a_larp_without_settings() {
         std::fs::rename(&d.larp_root, &away).unwrap();
         let mut h = first_start(&dirs, &d);
         click(&mut h, "Use this folder");
+        click(&mut h, "Continue");
         click(&mut h, "Continue");
         assert!(has(&h, QUESTION));
         click(&mut h, "Continue");
@@ -608,12 +620,14 @@ fn pages_survive_large_text_and_a_small_window() {
                 "{page:?} at {scale}: the footer stays"
             );
         }
-        for step in 0..4 {
+        for step in 0..5 {
             h.state_mut().app.cfg.onboarded = false;
+            // Reads the files once, and sees that this player has saves and is not asked.
+            h.state_mut().app.look_for_setup();
             h.state_mut().app.first_window.asked = true;
             h.state_mut().app.onboarding_step = step;
             h.run_steps(3);
-            assert!(has(&h, &format!("Step {} of 4", step + 1)));
+            assert!(has(&h, &format!("Step {} of 5", step + 1)));
         }
         h.state_mut().app.cfg.onboarded = true;
     }
@@ -2110,4 +2124,570 @@ fn play_asks_first_only_when_the_pc_can_end_the_game() {
     app.play();
     assert!(app.running.is_some() && app.pc.question.is_none(), "{:?}", app.notices);
     app.stop();
+}
+
+/// A card the table has settings for, as it reports itself.
+fn rtx_3070() -> GpuInfo {
+    GpuInfo::from_adapters(vec![Adapter {
+        name: "NVIDIA GeForce RTX 3070".into(),
+        vendor: Vendor::Nvidia,
+        vram: 8192 << 20,
+        driver: String::new(),
+    }])
+}
+
+/// The setup of a player with that card, up to the step with the PC.
+fn setup_at_pc(dirs: &AppDirs, d: &demo::Demo) -> H {
+    let mut h = first_start(dirs, d);
+    h.state_mut().app.gpu = rtx_3070();
+    click(&mut h, "Use this folder");
+    click(&mut h, "Continue");
+    assert!(has(&h, PC_STEP));
+    h
+}
+
+/// Every file under `dir` with what is in it.
+fn all_files(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut dirs = vec![dir.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if entry.path().is_dir() {
+                dirs.push(entry.path());
+            } else {
+                found.insert(entry.path(), std::fs::read(entry.path()).unwrap());
+            }
+        }
+    }
+    found
+}
+
+/// The whole setup without an answer: the game folder is not known afterwards, and no
+/// file of LARP's is there that was not before.
+#[test]
+fn every_step_of_the_setup_can_be_skipped() {
+    let (d, dirs, _) = new_player("ui-setup-skip");
+    let before = all_files(&d.larp_root);
+    let mut h = first_start(&dirs, &d);
+    h.state_mut().app.gpu = rtx_3070();
+    made_up_pc(&mut h.state_mut().app, 40, larp_pccheck::DriveKind::Ssd);
+    for step in 1..=4 {
+        assert!(has(&h, &format!("Step {step} of 5")));
+        click_in_view(&mut h, "Skip this step");
+    }
+    assert!(has(&h, "Choose Your Look") && !has(&h, "Skip this step"));
+    click(&mut h, "Get Started");
+    let app = &h.state().app;
+    assert!(app.cfg.onboarded && app.game.is_none());
+    assert!(app.cfg.first_full_screen.is_none() && app.cfg.first_recommended.is_none());
+    assert!(all_files(&d.larp_root) == before, "nothing of LARP's was written");
+    assert!(!app.undo_offered());
+
+    // With the game folder, and the rest skipped, it is the same.
+    let (d, dirs, _) = new_player("ui-setup-skip-rest");
+    let mut h = setup_at_pc(&dirs, &d);
+    let before = all_files(&d.larp_root);
+    assert!(has(&h, "Use these settings") && has(&h, "Only what is ticked is set"));
+    click_in_view(&mut h, "Skip this step");
+    assert!(has(&h, QUESTION));
+    click_in_view(&mut h, "Skip this step");
+    click(&mut h, "Get Started");
+    assert!(all_files(&d.larp_root) == before);
+    // The rule for a small card and no saves is as it was.
+    assert_eq!(h.state().app.cfg.profile, ConsoleProfile::SeriesS);
+}
+
+/// One click takes the list, and it is written with the answer on the window at the end.
+#[test]
+fn the_recommended_settings_are_set_when_the_setup_is_over() {
+    let (d, dirs, menu) = new_player("ui-setup-agree");
+    let settings = menu.with_file_name("settings.ini");
+    let mut h = setup_at_pc(&dirs, &d);
+    for line in ["Console: Series S", "Texture detail: 1 level down"] {
+        assert!(has(&h, line), "{line}");
+    }
+    click_in_view(&mut h, "Use these settings");
+    assert!(has(&h, QUESTION));
+    click(&mut h, "Continue");
+    assert!(!settings.exists() && !menu.exists(), "nothing is written before the end");
+    assert_eq!(h.state().app.cfg.profile, ConsoleProfile::SeriesX);
+    click(&mut h, "Get Started");
+    let app = &h.state().app;
+    assert_eq!(app.cfg.profile, ConsoleProfile::SeriesS);
+    assert!(app.undo_offered() && app.recommended.is_none(), "{:?}", app.notices);
+    let read = |file: &std::path::Path| std::fs::read_to_string(file).unwrap_or_default();
+    assert_eq!(read(&menu), "display_mode = borderless\nrecommend_prompt = done\n");
+    assert!(read(&settings).contains("upscaler_mode = balanced"));
+    assert!(read(&settings).contains("texture_detail = 1 level down"));
+
+    // A line without its tick stays out, also the console, which then no rule sets.
+    let (d, dirs, menu) = new_player("ui-setup-untick");
+    let settings = menu.with_file_name("settings.ini");
+    let mut h = setup_at_pc(&dirs, &d);
+    for line in ["Console: Series S", "Texture detail: 1 level down"] {
+        click_in_view(&mut h, line);
+    }
+    click_in_view(&mut h, "Use these settings");
+    click(&mut h, "Continue");
+    click(&mut h, "Get Started");
+    assert_eq!(h.state().app.cfg.profile, ConsoleProfile::SeriesX);
+    assert!(read(&settings).contains("upscaler_mode = balanced"));
+    assert!(!read(&settings).contains("texture_detail"));
+
+    // Nothing ticked at all: no settings, and the console is not chosen for the player.
+    let (d, dirs, menu) = new_player("ui-setup-untick-all");
+    let mut h = setup_at_pc(&dirs, &d);
+    for item in &mut h.state_mut().app.setup_pc.review.as_mut().unwrap().items {
+        item.on = false;
+    }
+    h.run_steps(3);
+    assert!(!has(&h, "Use these settings"));
+    click_in_view(&mut h, "Continue");
+    click(&mut h, "Continue");
+    click(&mut h, "Get Started");
+    assert_eq!(h.state().app.cfg.profile, ConsoleProfile::SeriesX);
+    assert!(!menu.with_file_name("settings.ini").exists());
+
+    // Taken, then thought better of.
+    let (d, dirs, menu) = new_player("ui-setup-back");
+    let mut h = setup_at_pc(&dirs, &d);
+    click_in_view(&mut h, "Use these settings");
+    click(&mut h, "Back");
+    click_in_view(&mut h, "Skip this step");
+    click(&mut h, "Continue");
+    click(&mut h, "Get Started");
+    assert_eq!(read(&menu), "display_mode = borderless\n");
+    assert!(!menu.with_file_name("settings.ini").exists());
+}
+
+/// Files the player has already: skipped they stay as they are, byte for byte, and with
+/// a yes only the lines on the list change, which go back the same way.
+#[test]
+fn the_setup_leaves_the_files_of_a_player_alone_without_a_yes() {
+    const SETTINGS: &str = "; mine\r\n[picture]\r\nupscaler_mode = native ; for photos\r\nhdr = on\r\n";
+    const MENU: &str = "display_mode = windowed\nstyle = new\n";
+    for agree in [false, true] {
+        let (d, dirs, menu) = new_player("ui-setup-files");
+        let settings = menu.with_file_name("settings.ini");
+        std::fs::create_dir_all(menu.parent().unwrap()).unwrap();
+        std::fs::write(&settings, SETTINGS).unwrap();
+        std::fs::write(&menu, MENU).unwrap();
+        let mut h = setup_at_pc(&dirs, &d);
+        assert!(has(&h, "Step 3 of 4"), "the window is not asked about");
+        let before = all_files(&d.larp_root);
+        click_in_view(&mut h, if agree { "Use these settings" } else { "Skip this step" });
+        click(&mut h, "Get Started");
+        if !agree {
+            assert!(all_files(&d.larp_root) == before);
+            continue;
+        }
+        let now = std::fs::read_to_string(&settings).unwrap();
+        assert!(now.starts_with("; mine\r\n[picture]\r\nupscaler_mode = balanced ; for photos\r\nhdr = on\r\n"), "{now}");
+        assert!(std::fs::read_to_string(&menu).unwrap().starts_with(MENU));
+        h.state_mut().app.undo_recommended();
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), SETTINGS);
+        assert_eq!(std::fs::read_to_string(&menu).unwrap(), MENU);
+    }
+}
+
+#[test]
+fn a_card_the_launcher_does_not_know_gets_no_settings_and_no_blame() {
+    let (d, dirs, menu) = new_player("ui-setup-unknown");
+    let mut h = first_start(&dirs, &d);
+    let app = &mut h.state_mut().app;
+    app.os = larpcity_launcher::core::Os::Windows;
+    app.sys = Default::default();
+    app.pc.made_up = Some(Default::default());
+    click(&mut h, "Use this folder");
+    click(&mut h, "Continue");
+    assert!(has(&h, PC_STEP) && has(&h, "No graphics card recognised"));
+    assert!(has(&h, "Nothing was found that gets in the game's way."));
+    assert!(has(&h, "cannot tell for certain which model"));
+    assert!(!has(&h, "Use these settings"));
+    click_in_view(&mut h, "Continue");
+    click(&mut h, "Continue");
+    click(&mut h, "Get Started");
+    assert_eq!(std::fs::read_to_string(&menu).unwrap(), "display_mode = borderless\n");
+    assert!(!menu.with_file_name("settings.ini").exists());
+}
+
+/// The step names the worst findings and says where the rest is.
+#[test]
+fn the_setup_shows_what_the_pc_checks_found() {
+    use larp_pccheck::{DriveKind, RamSpeed};
+    let (d, dirs, _) = new_player("ui-setup-found");
+    let mut h = first_start(&dirs, &d);
+    let app = &mut h.state_mut().app;
+    app.os = larpcity_launcher::core::Os::Windows;
+    made_up_pc(app, 8, DriveKind::HardDisk);
+    let pc = app.pc.made_up.as_mut().unwrap();
+    pc.power_saver = Some(true);
+    pc.ram_speed = Some(RamSpeed::Below { configured: 2133, rated: 3200 });
+    click(&mut h, "Use this folder");
+    click(&mut h, "Continue");
+    assert!(has(&h, "1 thing can end the game, and 3 more are worth a look."));
+    assert!(has(&h, "Memory left for the game: About 8 GB left."));
+    assert!(has(&h, "Speed of the memory: 2133 MT/s"));
+    assert!(has(&h, "Drive: D: for the game and your saves. Hard disk"));
+    assert!(!has(&h, "Power saver is on") && has(&h, "1 more, and all of this again"));
+}
+
+/// Agreed to before there is a LARP: set when there is one, but never over the settings
+/// of a folder that has been played from.
+#[test]
+fn what_was_agreed_to_waits_for_a_larp_without_settings() {
+    for played in [false, true] {
+        let (d, dirs, menu) = new_player("ui-setup-later");
+        let settings = menu.with_file_name("settings.ini");
+        let away = d.home.join("not here yet");
+        std::fs::rename(&d.larp_root, &away).unwrap();
+        let mut h = setup_at_pc(&dirs, &d);
+        click_in_view(&mut h, "Texture detail: 1 level down");
+        click_in_view(&mut h, "Use these settings");
+        click(&mut h, "Continue");
+        click(&mut h, "Get Started");
+        drop(h);
+        assert!(!d.larp_root.exists() || all_files(&d.larp_root).is_empty());
+        let kept = Config::load(&dirs).first_recommended.expect("kept until then");
+        assert!(kept.lines.iter().any(|(key, _, to)| key == "upscaler_mode" && to == "balanced"));
+
+        let _ = std::fs::remove_dir_all(&d.larp_root);
+        std::fs::rename(&away, &d.larp_root).unwrap();
+        if played {
+            std::fs::create_dir_all(menu.parent().unwrap()).unwrap();
+            std::fs::write(&settings, "[picture]\nhdr = on\n").unwrap();
+        }
+        let app = App::new(dirs.clone(), Net::new(false), rtx_3070());
+        assert!(app.cfg.first_recommended.is_none() && app.cfg.first_full_screen.is_none());
+        assert_eq!(Config::load(&dirs).first_recommended, None);
+        let text = std::fs::read_to_string(&settings).unwrap();
+        if played {
+            assert_eq!(text, "[picture]\nhdr = on\n");
+            assert!(!menu.exists());
+            assert!(app.notices.iter().any(|n| n.text.contains("were not set")), "{:?}", app.notices);
+        } else {
+            assert!(text.contains("upscaler_mode = balanced"), "{text}");
+            assert!(!text.contains("texture_detail"), "it was not ticked: {text}");
+            assert_eq!(app.cfg.profile, ConsoleProfile::SeriesS);
+            assert!(std::fs::read_to_string(&menu).unwrap().contains("display_mode = borderless"));
+            assert!(app.undo_offered());
+        }
+    }
+}
+
+#[test]
+fn only_the_last_finished_setup_counts_when_larp_is_installed_later() {
+    for (untick_all, end) in [
+        (false, "Close the setup"),
+        (false, "Get Started"),
+        (true, "Get Started"),
+    ] {
+        let (d, dirs, menu) = new_player("ui-setup-reconsider");
+        let mut cfg = Config::load(&dirs);
+        cfg.larp_root = d.home.join("not here yet").to_string_lossy().into_owned();
+        cfg.save(&dirs).unwrap();
+        let mut h = setup_at_pc(&dirs, &d);
+        click_in_view(&mut h, "Use these settings");
+        click(&mut h, "Continue");
+        click(&mut h, "Get Started");
+        let first = Config::load(&dirs);
+        assert!(first.first_recommended.is_some());
+        assert_eq!(first.first_full_screen, Some(true));
+
+        h.state_mut().app.run_setup_again();
+        h.run_steps(3);
+        click_in_view(&mut h, "Use this folder");
+        click(&mut h, "Continue");
+        assert!(has(&h, "Use these settings"));
+        if untick_all {
+            let review = h.state_mut().app.setup_pc.review.as_mut().expect("PC settings");
+            for item in &mut review.items {
+                item.on = false;
+            }
+            h.run_steps(3);
+            click_in_view(&mut h, "Continue");
+        } else {
+            click_in_view(&mut h, "Skip this step");
+        }
+        assert!(has(&h, QUESTION));
+        click_in_view(&mut h, "Skip this step");
+        let finished = end == "Get Started";
+        click_in_view(&mut h, end);
+        assert!(!h.state().app.in_setup());
+        drop(h);
+
+        let mut last = Config::load(&dirs);
+        if finished {
+            assert_eq!(last.first_recommended, None);
+            assert_eq!(last.first_full_screen, None);
+        } else {
+            assert_eq!(last.first_recommended, first.first_recommended);
+            assert_eq!(last.first_full_screen, first.first_full_screen);
+        }
+        last.larp_root = d.larp_root.to_string_lossy().into_owned();
+        last.save(&dirs).unwrap();
+        let app = App::new(dirs.clone(), Net::new(false), rtx_3070());
+        assert!(app.larp_installed() && app.profile().is_some());
+        assert_eq!(menu.exists(), !finished);
+        assert_eq!(menu.with_file_name("settings.ini").exists(), !finished);
+        assert_eq!(app.undo_offered(), !finished);
+    }
+}
+
+/// Agreed to for a folder with settings. It counts for that very folder and not for
+/// another one, and not once there are saves, which another console would hide.
+#[test]
+fn what_was_agreed_to_stays_with_the_folder_it_was_shown_for() {
+    for (other, saves) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (d, dirs, menu) = new_player("ui-setup-other-folder");
+        const SETTINGS: &str = "[picture]\nhdr = on\n";
+        let settings = menu.with_file_name("settings.ini");
+        std::fs::create_dir_all(menu.parent().unwrap()).unwrap();
+        std::fs::write(&settings, SETTINGS).unwrap();
+        // The folder of the setup: settings in it, and no LARP yet.
+        let away = d.home.join("LARP for later");
+        if other {
+            let mut cfg = Config::load(&dirs);
+            cfg.larp_root = d.home.join("first folder").to_string_lossy().into_owned();
+            cfg.save(&dirs).unwrap();
+            let at = settings.strip_prefix(&d.larp_root).unwrap();
+            let first = d.home.join("first folder").join(at);
+            std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+            std::fs::write(&first, SETTINGS).unwrap();
+        } else {
+            std::fs::rename(&d.larp_root, &away).unwrap();
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            std::fs::write(&settings, SETTINGS).unwrap();
+        }
+        let mut h = setup_at_pc(&dirs, &d);
+        assert!(has(&h, "Step 3 of 4"), "the settings are seen");
+        click_in_view(&mut h, "Use these settings");
+        click(&mut h, "Get Started");
+        drop(h);
+        let mut cfg = Config::load(&dirs);
+        let kept = cfg.first_recommended.clone().expect("kept until there is a LARP");
+        assert!(kept.lines.iter().any(|(key, _, to)| key == "console" && to == "series-s"));
+
+        if other {
+            cfg.larp_root = d.larp_root.to_string_lossy().into_owned();
+            cfg.save(&dirs).unwrap();
+        } else {
+            std::fs::remove_dir_all(&d.larp_root).unwrap();
+            std::fs::rename(&away, &d.larp_root).unwrap();
+        }
+        if saves {
+            let storage = settings.with_file_name("storage");
+            std::fs::create_dir_all(&storage).unwrap();
+            std::fs::write(storage.join("SGTA00000"), b"a save").unwrap();
+        }
+        let app = App::new(dirs.clone(), Net::new(false), rtx_3070());
+        assert!(app.larp_installed() && app.profile().is_some());
+        assert_eq!(larpcity_launcher::core::saves::any(&app.places().data), saves);
+        assert_eq!(app.cfg.first_recommended, None);
+        let now = std::fs::read_to_string(&settings).unwrap();
+        if other || saves {
+            assert_eq!(app.cfg.profile, ConsoleProfile::SeriesX, "{other} {saves}");
+            assert_eq!(now, SETTINGS);
+            assert!(!app.undo_offered());
+            assert!(app.notices.iter().any(|n| n.text.contains("were not set")), "{:?}", app.notices);
+        } else {
+            assert_eq!(app.cfg.profile, ConsoleProfile::SeriesS);
+            assert!(now.contains("upscaler_mode = balanced"), "{now}");
+            assert!(app.undo_offered());
+        }
+    }
+}
+
+/// Two games with settings in one data folder: what was agreed to for one is not set
+/// for the other, which the player chose in a setup that they closed.
+#[test]
+fn what_was_agreed_to_for_one_game_is_not_set_for_another() {
+    for same in [true, false] {
+        let (d, dirs, menu) = new_player("ui-setup-two-games");
+        const SETTINGS: &str = "[picture]\nhdr = on\n";
+        const OTHER: &str = "0F0F0F0F";
+        let game = d.home.join("Other Game Folder");
+        std::fs::create_dir_all(&game).unwrap();
+        for entry in std::fs::read_dir(&d.game_dir).unwrap().flatten() {
+            if entry.path().is_file() {
+                std::fs::copy(entry.path(), game.join(entry.file_name())).unwrap();
+            }
+        }
+        let config = game.join("MicrosoftGame.config");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, text.replace(demo::PROFILE, OTHER)).unwrap();
+        let first = menu.with_file_name("settings.ini");
+        let other = first.parent().unwrap().with_file_name(OTHER).join("settings.ini");
+        // LARP comes later: its folder is there, its program is not.
+        let exe = d.larp_root.join("bin/larp.exe");
+        std::fs::rename(&exe, d.home.join("larp.exe")).unwrap();
+        for file in [&first, &other] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, SETTINGS).unwrap();
+        }
+        let mut h = setup_at_pc(&dirs, &d);
+        assert!(!h.state().app.larp_installed());
+        click_in_view(&mut h, "Use these settings");
+        click(&mut h, "Get Started");
+        assert!(Config::load(&dirs).first_recommended.is_some());
+        h.state_mut().app.run_setup_again();
+        h.run_steps(3);
+        if !same {
+            assert!(h.state_mut().app.choose_game_dir(&game.to_string_lossy()));
+        }
+        h.state_mut().app.close_setup();
+        drop(h);
+
+        std::fs::rename(d.home.join("larp.exe"), &exe).unwrap();
+        let app = App::new(dirs.clone(), Net::new(false), rtx_3070());
+        assert!(app.larp_installed() && app.cfg.first_recommended.is_none());
+        assert_eq!(app.profile().as_deref(), Some(if same { demo::PROFILE } else { OTHER }));
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), SETTINGS);
+        let set = std::fs::read_to_string(&first).unwrap() != SETTINGS;
+        assert_eq!((set, app.undo_offered()), (same, same));
+        let console = if same { ConsoleProfile::SeriesS } else { ConsoleProfile::SeriesX };
+        assert_eq!(app.cfg.profile, console);
+    }
+}
+
+/// Back from the step with the PC to choose another folder for the saves: the step
+/// looks again, and what was agreed to for the folder before does not count.
+#[test]
+fn the_setup_looks_again_when_the_folder_of_the_saves_changes() {
+    let (d, dirs, _) = new_player("ui-setup-new-saves");
+    let mut h = setup_at_pc(&dirs, &d);
+    let ticked = |h: &H| {
+        let review = h.state().app.setup_pc.review.as_ref().expect("settings");
+        review.items.iter().any(|i| i.change.line.key == "console" && i.on)
+    };
+    assert!(ticked(&h), "Series S for a player without saves");
+    click_in_view(&mut h, "Use these settings");
+    assert!(has(&h, QUESTION));
+    click(&mut h, "Back");
+    click_in_view(&mut h, "Back");
+
+    let mine = d.home.join("my saves");
+    let storage = mine.join(demo::PROFILE).join("storage");
+    std::fs::create_dir_all(&storage).unwrap();
+    std::fs::write(storage.join("SGTA00000"), b"a save").unwrap();
+    let app = &mut h.state_mut().app;
+    app.apply_data_dir(larpcity_launcher::core::larp::DataFolder::Saves, mine.to_string_lossy());
+    assert!(!app.setup_pc.agreed);
+    h.run_steps(3);
+    click(&mut h, "Continue");
+    assert!(has(&h, PC_STEP) && has(&h, "Step 3 of 4"), "with saves the window is not asked about");
+    assert!(!ticked(&h), "the console of a player with saves is their own choice");
+}
+
+/// Again from Settings: the choices made since stay, whether it is closed half way or
+/// gone through.
+#[test]
+fn the_setup_can_be_run_again_from_settings() {
+    let (d, dirs, menu) = new_player("ui-setup-again");
+    let mut h = setup_at_pc(&dirs, &d);
+    click_in_view(&mut h, "Skip this step");
+    click(&mut h, "Continue");
+    click(&mut h, "Get Started");
+    // The player's own choice, against the rule of the first start.
+    h.state_mut().app.cfg.profile = ConsoleProfile::SeriesX;
+    h.state_mut().app.save_cfg();
+    let before = all_files(&d.larp_root);
+
+    for gone_through in [false, true] {
+        h.state_mut().app.page = Page::Settings;
+        h.run_steps(3);
+        click_in_view(&mut h, "Run the setup again");
+        assert!(has(&h, "Select Your Game Folder") && has(&h, "Step 1 of 4"), "no question on the window");
+        assert!(Config::load(&dirs).onboarded, "closed now, the launcher opens as usual");
+        click_in_view(&mut h, "Use this folder");
+        if gone_through {
+            for _ in 0..2 {
+                click_in_view(&mut h, "Skip this step");
+            }
+            click(&mut h, "Get Started");
+        } else {
+            click_in_view(&mut h, "Close the setup");
+        }
+        assert!(!h.state().app.in_setup() && !has(&h, "Step "));
+        assert!(all_files(&d.larp_root) == before);
+        assert_eq!(h.state().app.cfg.profile, ConsoleProfile::SeriesX);
+    }
+    // And this time the player takes the settings.
+    h.state_mut().app.run_setup_again();
+    h.run_steps(3);
+    click_in_view(&mut h, "Use this folder");
+    click(&mut h, "Continue");
+    click_in_view(&mut h, "Use these settings");
+    click(&mut h, "Get Started");
+    assert_eq!(h.state().app.cfg.profile, ConsoleProfile::SeriesS);
+    assert!(std::fs::read_to_string(menu.with_file_name("settings.ini")).unwrap().contains("balanced"));
+}
+
+/// The way on is in the window at every size and text size, whatever the list holds, and
+/// the end of the list is in reach of the wheel and of the keyboard.
+#[test]
+fn the_buttons_of_the_setup_stay_in_view_and_the_list_above_them_scrolls() {
+    const LAST: &str = "Only what is ticked is set";
+    for (size, scale) in [
+        ([1400.0, 800.0], 1.0),
+        ([860.0, 560.0], 1.0),
+        ([1400.0, 800.0], 1.5),
+        ([860.0, 560.0], 1.5),
+    ] {
+        let (d, dirs, _) = new_player("ui-setup-fits");
+        let mut h = first_start(&dirs, &d);
+        let app = &mut h.state_mut().app;
+        app.os = larpcity_launcher::core::Os::Windows;
+        app.gpu = rtx_3070();
+        made_up_pc(app, 22, larp_pccheck::DriveKind::HardDisk);
+        click(&mut h, "Use this folder");
+        click(&mut h, "Continue");
+        assert!(has(&h, PC_STEP) && has(&h, "Texture detail: 1 level down"));
+        h.set_size(egui::vec2(size[0], size[1]));
+        h.run_steps(1);
+        // From here on the same window has fewer points.
+        h.state_mut().app.cfg.text_scale = scale;
+        h.run_steps(4);
+        let points = h.ctx.content_rect().size();
+        assert!((points.x * scale - size[0]).abs() < 1.0, "{points:?} for {size:?} x {scale}");
+        // Nodes report physical pixels.
+        let window = h.ctx.content_rect() * h.ctx.pixels_per_point();
+        let at = |h: &H, name: &str| h.query_all_by_label_contains(name).next().unwrap().rect();
+        let what = format!("{size:?} x {scale}");
+        let in_view = |h: &H| {
+            for name in ["Back", "Use these settings", "Skip this step", "Step 3 of 5"] {
+                let r = at(h, name);
+                assert!(window.expand(1.0).contains_rect(r), "{what}: {name} {r:?} in {window:?}");
+            }
+        };
+        in_view(&h);
+        let reached = |h: &H| {
+            let line = at(h, LAST);
+            line.top() > window.top() && line.bottom() <= at(h, "Back").top()
+        };
+        assert!(!reached(&h), "{what}: there is more than fits");
+
+        // Over the list, not over the buttons.
+        h.event(egui::Event::PointerMoved(egui::pos2(points.x / 2.0, 100.0)));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -5000.0),
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(40);
+        assert!(reached(&h), "{what}: by the wheel, {:?}", at(&h, LAST));
+        in_view(&h);
+
+        tab_to(&mut h, "Page scroll bar");
+        press(&mut h, Key::Home);
+        h.run_steps(20);
+        assert!(!reached(&h), "{what}: back at the top");
+        press(&mut h, Key::End);
+        h.run_steps(20);
+        assert!(reached(&h), "{what}: by the keyboard, {:?}", at(&h, LAST));
+        in_view(&h);
+        tab_to(&mut h, "Use these settings");
+        press(&mut h, Key::Enter);
+        assert!(has(&h, QUESTION), "{what}");
+    }
 }

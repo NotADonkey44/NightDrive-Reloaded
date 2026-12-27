@@ -11,7 +11,7 @@ use super::replaced::Folders;
 use super::settings_schema::Setting;
 use super::sysinfo::SystemInfo;
 use larp_recommend::{Advice, Change, Display, Hardware};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -77,6 +77,7 @@ pub struct Review {
     pub game: PathBuf,
     pub folders: Folders,
     pub saves: bool,
+    pub seen: Seen,
     /// Why this list took the place of the one the player agreed to.
     pub again: Option<&'static str>,
 }
@@ -104,6 +105,53 @@ impl Review {
             if let Some(old) = seen.items.iter().find(|old| old.says(item)) {
                 item.on = old.on;
             }
+        }
+    }
+}
+
+/// Whose settings a list was made for, as they were when the player looked at it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Seen {
+    pub game: String,
+    pub data: String,
+    /// There were settings or saves in the data folder.
+    pub played: bool,
+    /// There were saves: another console would hide them.
+    pub saves: bool,
+}
+
+/// What the player agreed to in the setup before there was a LARP that could have it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Agreed {
+    /// The lines that were ticked: the key, what was set, and what it is to be.
+    pub lines: Vec<(String, String, String)>,
+    /// The display the list was made for.
+    pub monitor: Option<(u32, u32)>,
+    pub seen: Seen,
+}
+
+impl Agreed {
+    pub fn to(review: &Review, monitor: Option<(u32, u32)>) -> Self {
+        let ticked = review.items.iter().filter(|i| i.on && i.left.is_none());
+        Self {
+            lines: ticked.map(Self::line).collect(),
+            monitor,
+            seen: review.seen.clone(),
+        }
+    }
+
+    fn line(item: &Item) -> (String, String, String) {
+        let change = &item.change;
+        (change.line.key.to_owned(), change.from.clone(), change.line.value.to_owned())
+    }
+
+    /// Ticks in `review` what the player agreed to and nothing else: not a line that was
+    /// not on the list, and not one with another value now.
+    pub fn tick(&self, review: &mut Review) {
+        for item in &mut review.items {
+            item.on = self.lines.contains(&Self::line(item));
         }
     }
 }
