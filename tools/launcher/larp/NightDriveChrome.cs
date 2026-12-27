@@ -7,6 +7,7 @@ using System.Windows.Data;
 using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using System.Windows.Interop;
 
 // Night Drive's own window frame. The Windows title bar is removed so the palette
 // runs to the edge of the window, and the standard caption buttons are replaced by
@@ -27,6 +28,62 @@ internal static class NightDriveChrome {
 
     [DllImport("dwmapi.dll")]
     static extern int DwmSetWindowAttribute(IntPtr window,int attribute,ref int value,int size);
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativePoint {internal int X,Y;internal NativePoint(int x,int y){X=x;Y=y;}}
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeRect {internal int Left,Top,Right,Bottom;internal NativeRect(int left,int top,int right,int bottom){Left=left;Top=top;Right=right;Bottom=bottom;}}
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct MinMaxInfo {internal NativePoint Reserved,MaxSize,MaxPosition,MinTrackSize,MaxTrackSize;}
+    [StructLayout(LayoutKind.Sequential)]
+    struct MonitorInfo {internal int Size;internal NativeRect Monitor,Work;internal uint Flags;}
+    [DllImport("user32.dll")]
+    static extern IntPtr MonitorFromWindow(IntPtr window,uint flags);
+    [DllImport("user32.dll",CharSet=CharSet.Auto)]
+    [return:MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetMonitorInfo(IntPtr monitor,ref MonitorInfo info);
+    [DllImport("user32.dll")]
+    static extern IntPtr SendMessage(IntPtr window,int message,IntPtr wParam,IntPtr lParam);
+
+    // WM_GETMINMAXINFO uses physical pixels relative to this monitor, not WPF
+    // DIPs or the primary display. Respect taskbars on any edge and any monitor.
+    internal static void ApplyWorkArea(ref MinMaxInfo bounds,NativeRect monitor,NativeRect work) {
+        bounds.MaxPosition=new NativePoint(work.Left-monitor.Left,work.Top-monitor.Top);
+        bounds.MaxSize=new NativePoint(work.Right-work.Left,work.Bottom-work.Top);
+    }
+    static IntPtr WindowMessage(IntPtr window,int message,IntPtr wParam,IntPtr lParam,ref bool handled) {
+        if(message!=0x0024||lParam==IntPtr.Zero)return IntPtr.Zero;
+        var monitor=MonitorFromWindow(window,2); // MONITOR_DEFAULTTONEAREST
+        var info=new MonitorInfo {Size=Marshal.SizeOf<MonitorInfo>()};
+        if(monitor==IntPtr.Zero||!GetMonitorInfo(monitor,ref info))return IntPtr.Zero;
+        var bounds=Marshal.PtrToStructure<MinMaxInfo>(lParam);
+        ApplyWorkArea(ref bounds,info.Monitor,info.Work);
+        Marshal.StructureToPtr(bounds,lParam,false);
+        // Preserve WPF's minimum tracking dimensions; only maximize geometry changes.
+        handled=true;
+        return IntPtr.Zero;
+    }
+    internal static void TestWorkAreas() {
+        var monitor=new NativeRect(-2560,-200,0,1240);
+        foreach(var work in new[]{new NativeRect(-2560,-200,0,1192),new NativeRect(-2512,-200,0,1240),new NativeRect(-2560,-152,0,1240),new NativeRect(-2560,-200,-48,1240),monitor}) {
+            var bounds=new MinMaxInfo {MinTrackSize=new NativePoint(720,480)};
+            ApplyWorkArea(ref bounds,monitor,work);
+            if(bounds.MaxPosition.X+monitor.Left!=work.Left||bounds.MaxPosition.Y+monitor.Top!=work.Top||bounds.MaxSize.X!=work.Right-work.Left||bounds.MaxSize.Y!=work.Bottom-work.Top||bounds.MinTrackSize.X!=720||bounds.MinTrackSize.Y!=480)throw new Exception("Maximized chrome does not respect monitor work area.");
+        }
+        // Exercise the installed hook on a real HWND, without showing a window or
+        // altering the user's launcher. Synthetic cases above cover other displays.
+        var window=new Window {Content=new Grid(),ShowInTaskbar=false};Attach(window);
+        IntPtr data=Marshal.AllocHGlobal(Marshal.SizeOf<MinMaxInfo>());
+        try {
+            IntPtr handle=new WindowInteropHelper(window).EnsureHandle();
+            var info=new MonitorInfo {Size=Marshal.SizeOf<MonitorInfo>()};
+            if(!GetMonitorInfo(MonitorFromWindow(handle,2),ref info))throw new Exception("Cannot read monitor work area for chrome test.");
+            Marshal.StructureToPtr(new MinMaxInfo(),data,false);
+            SendMessage(handle,0x0024,IntPtr.Zero,data);
+            var actual=Marshal.PtrToStructure<MinMaxInfo>(data);
+            if(actual.MaxPosition.X!=info.Work.Left-info.Monitor.Left||actual.MaxPosition.Y!=info.Work.Top-info.Monitor.Top||actual.MaxSize.X!=info.Work.Right-info.Work.Left||actual.MaxSize.Y!=info.Work.Bottom-info.Work.Top)throw new Exception("Native maximize hook did not apply the monitor work area.");
+        } finally {Marshal.FreeHGlobal(data);window.Close();}
+    }
 
     static readonly Brush BarFill=Bgr(0x07,0x10,0x18), BarLine=Bgr(0x14,0x26,0x2F);
     static readonly Brush Accent=Bgr(0xFF,0x7A,0x5C), BarText=Bgr(0x7C,0x95,0x9D);
@@ -67,6 +124,8 @@ internal static class NightDriveChrome {
         view.SourceInitialized+=(s,e)=>{
             var handle=new System.Windows.Interop.WindowInteropHelper(view).Handle;
             if(handle==IntPtr.Zero)return;
+            var source=HwndSource.FromHwnd(handle);
+            if(source!=null)source.AddHook(WindowMessage);
             int dark=1;
             try {DwmSetWindowAttribute(handle,UseImmersiveDarkMode,ref dark,sizeof(int));} catch(Exception) {}
             int round=2;

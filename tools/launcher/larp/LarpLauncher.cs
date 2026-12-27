@@ -260,6 +260,7 @@ internal sealed class LarpLauncher {
         CacheFolderRow(form);
         Click("BrowseGame",BrowseGame);Click("NextStep",()=>{if(!GameLocation.Valid(game.Text.Trim()))BrowseGame();else if(FirstRun())Navigate(1);else Start(false);});
         Click("Launch",()=>Start(false));Click("HeroSecondary",()=>Navigate(1));
+        Click("HeroMods",()=>Navigate(ModsTab));
         Click("Logs",()=>Process.Start("explorer.exe",Quote(Directory.CreateDirectory(Session()).FullName)));
         // The bottom bar gains a plain answer to "is this in use yet": a note that counts the
         // settings that are not, and an Apply button beside Play. Play applies on its own, so
@@ -1347,6 +1348,10 @@ internal sealed class LarpLauncher {
         // never visited the last tab, and no check asserted where a job navigates to.
         for(int i=0;i<TabCount;i++){Navigate(i);if(Find<StackPanel>("Page"+i).Visibility!=Visibility.Visible||!Equals(Find<Button>("Nav"+i).Tag,"on"))throw new Exception("Navigation failed for tab "+i);}
         if(Find<Button>("Nav"+ModsTab).Content as string!="Mods"||modsPage==null||!inside(modsPage.View,"Page"+ModsTab))throw new Exception("Dedicated mod manager is missing from its tab.");
+        if(!inside(Find<Button>("HeroMods"),"Page0"))throw new Exception("Play-page Mods shortcut is missing.");
+        Find<Button>("HeroMods").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+        if(Find<StackPanel>("Page"+ModsTab).Visibility!=Visibility.Visible)throw new Exception("Play-page Mods shortcut opens the wrong page.");
+        NightDriveChrome.TestWorkAreas();
         SetWorkPagesEnabled(false);
         if(Find<StackPanel>("Page"+ModsTab).IsEnabled)throw new Exception("Mod changes remain enabled during Play.");
         SetWorkPagesEnabled(true);
