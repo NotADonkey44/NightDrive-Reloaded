@@ -21,6 +21,7 @@ The practical consequence is worth knowing when you go looking for answers: wher
 | | |
 | --- | --- |
 | **Runs the title natively** | Not an emulator and not a recompiler. The console executable runs directly against Direct3D 12. |
+| **Mod support and management** | A dedicated Mods tab for native DLL/ASI mods, optional VISE plugins and Luau scripts. Search and filter installed files, enable or disable multiple mods, and remove files with recoverable backups. See [mod setup](#mods-and-vise). |
 | **Controls you can rebind** | 44 actions across five groups, with press-to-bind capture, conflict detection, alternative bindings and profiles. |
 | **Stability fix for NVIDIA** | Raises the driver's shader heap from 512 MiB to 1 or 2 GiB through the driver's own profile, which removes a known long-session crash. |
 | **Graphics prepared before you play** | Builds shaders and pipelines from your installed title files so the first minutes in a new scene are not spent compiling. |
