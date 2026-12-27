@@ -15,7 +15,9 @@
 //!   filled;
 //! - per view heap a run of slots with a raw unordered access view of each
 //!   numbered copy (slot 0 of the run: a null view, for pages without a
-//!   copy);
+//!   copy); a new copy's view is written into every heap that has a run
+//!   before the directory shows its number, for all lists read the one
+//!   directory, also those recorded with another heap;
 //! - the **faults**: the page numbers shaders found empty, read back here
 //!   once a frame, so the copies exist from the next frame on. A pointer a
 //!   shader takes out of memory cannot be known before it runs; the
@@ -75,6 +77,13 @@ pub(crate) struct DirectoryPass {
     first: bool,
     read_after: Option<u64>,
     write_after: Option<u64>,
+}
+
+#[cfg(test)]
+impl DirectoryPass {
+    pub(crate) fn reads(&self, id: u64) -> bool {
+        self.read_after.is_some_and(|last| id > last)
+    }
 }
 
 impl DirectoryUse {
@@ -192,6 +201,8 @@ struct Memory {
     /// page offsets live only in the GPU-facing directory.
     copy_numbers: Vec<CopyNumber>,
     faults: (ID3D12Resource, *mut u32, u64),
+    /// Reused scratch space for fault pages read at each frame boundary.
+    fault_pages: Vec<u32>,
     /// Copy `n` is `copies[n - 1]`; None: a number given back
     /// ([`Memory::give_back`]), free for the next copy.
     copies: Vec<Option<Numbered>>,
@@ -241,9 +252,24 @@ impl Numbered {
 }
 
 struct HeapRun {
+    /// The heap the run is in; it stands while the run is in
+    /// [`Memory::heaps`] ([`forget_heap`]).
+    heap: *const HostHeap,
     base: u32,
     slots: DirectorySlots,
     handed: u64,
+}
+
+impl HeapRun {
+    /// Writes the view of copy `n` (an index), `len` bytes of `buffer` from
+    /// `at`, into the run now.
+    fn show(&mut self, n: usize, buffer: &ID3D12Resource, at: u64, len: u64) {
+        // SAFETY: `Heap::drop` takes the run out, under the table's lock the
+        // caller holds, before the heap goes.
+        let heap = unsafe { &*self.heap };
+        heap.raw_uav_at(self.base + 1 + n as u32, buffer, at, len);
+        self.slots.shown(n);
+    }
 }
 
 const SLOT_BITS: usize = u64::BITS as usize;
@@ -268,6 +294,13 @@ impl DirectorySlots {
 
     fn changed(&mut self, n: usize) {
         self.pending[n / SLOT_BITS] |= 1 << (n % SLOT_BITS);
+    }
+
+    /// The heap's slot `n` shows its latest occupant.
+    fn shown(&mut self, n: usize) {
+        let mask = 1 << (n % SLOT_BITS);
+        self.pending[n / SLOT_BITS] &= !mask;
+        self.bound[n / SLOT_BITS] |= mask;
     }
 
     // A heap can miss several hand-outs. Publish only the final occupant,
@@ -496,6 +529,7 @@ impl Memory {
             directory,
             copy_numbers: vec![0; MEMORY_PAGES as usize],
             faults,
+            fault_pages: Vec::new(),
             copies: Vec::new(),
             by_shadow: HashMap::new(),
             free: Vec::new(),
@@ -579,10 +613,14 @@ impl Memory {
                 // for: a structure is more than 64 KiB.
                 // shortcut: a page of a title buffer inside this one that
                 // has a copy of its own is given this copy too.
-                let (first, len) = {
-                    let (first, len) = shadow.span();
-                    section.map_or((first, len), |(at, n)| (first + at, n))
-                };
+                let (at, len) = section.unwrap_or((0, shadow.span().1));
+                let first = shadow.span().0 + at;
+                // Its view first, in every heap: a list recorded with
+                // another heap than this one's reads the same directory, and
+                // the slot there is whatever used it last.
+                for run in self.heaps.values_mut() {
+                    run.show(n, &shadow.buffer, at, len);
+                }
                 let number = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
                 let pages = whole_copy_fills(first, len, |page, off| {
                     if self.copy_number(page) != 0 {
@@ -598,9 +636,6 @@ impl Memory {
                     pages,
                     section,
                 });
-                for run in self.heaps.values_mut() {
-                    run.slots.changed(n);
-                }
                 n
             }
         };
@@ -753,33 +788,26 @@ impl Memory {
     /// The pages shaders found empty since the last frame: each gets its
     /// copy now.
     fn take_faults(&mut self) {
-        let mut pages = Vec::new();
-        for i in 1..MEMORY_FAULTS as usize {
-            // SAFETY: inside the faults' mapping; the GPU may be writing, a
-            // number missed now is written again next frame.
-            let at = unsafe { self.faults.1.add(i) };
-            // SAFETY: as above.
-            let page = unsafe { at.read_volatile() };
-            if page != 0 {
-                pages.push(page);
-                // SAFETY: as above.
-                unsafe { at.write_volatile(0) };
-            }
+        // SAFETY: `faults.1` maps `MEMORY_FAULTS` writable words; the GPU may
+        // write them concurrently, so the helper uses volatile accesses.
+        unsafe { collect_fault_pages(self.faults.1, &mut self.fault_pages) };
+        if self.fault_pages.is_empty() {
+            return;
         }
-        if !pages.is_empty() {
-            // Each is an access that read 0 or was dropped.
-            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 50 {
-                tracing::warn!(
-                    pages = pages.len(),
-                    first = format_args!("{:#x}", u64::from(pages[0]) * PAGE),
-                    "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); the copies are made now"
-                );
-            }
+        let mut pages = std::mem::take(&mut self.fault_pages);
+        // Each is an access that read 0 or was dropped.
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 50 {
+            tracing::warn!(
+                pages = pages.len(),
+                first = format_args!("{:#x}", u64::from(pages[0]) * PAGE),
+                "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); the copies are made now"
+            );
         }
-        for page in pages {
+        for page in pages.drain(..) {
             let _ = self.map(u64::from(page) * PAGE);
         }
+        self.fault_pages = pages;
     }
 
     /// What a dispatch names: the copy around `address` and the 4 MiB
@@ -787,6 +815,26 @@ impl Memory {
     fn name(&mut self, address: u64) {
         let _ = self.map(address);
         let _ = self.map((address & !(CELL - 1)) + CELL);
+    }
+}
+
+/// Collects nonzero GPU fault notes into reusable scratch storage and clears the slots.
+///
+/// # Safety
+///
+/// `faults` must point to `MEMORY_FAULTS` writable, properly aligned `u32` slots.
+unsafe fn collect_fault_pages(faults: *mut u32, pages: &mut Vec<u32>) {
+    pages.clear();
+    for i in 1..MEMORY_FAULTS as usize {
+        // SAFETY: the caller guarantees the mapped range; volatile reads observe GPU writes.
+        let at = unsafe { faults.add(i) };
+        // SAFETY: as above.
+        let page = unsafe { at.read_volatile() };
+        if page != 0 {
+            pages.push(page);
+            // SAFETY: as above; clear the consumed fault note.
+            unsafe { at.write_volatile(0) };
+        }
     }
 }
 
@@ -799,8 +847,9 @@ fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
     MEMORY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Drops the per-heap run record when a title descriptor heap's `HostHeap`
-/// is destroyed (`crate::descriptor::Heap::drop`). Rare enough that the
+/// Drops the per-heap run record before a title descriptor heap's `HostHeap`
+/// is destroyed (`crate::descriptor::Heap::drop`): until then new copies'
+/// views are written into the heap ([`HeapRun::show`]). Rare enough that the
 /// lock is fine even when `MEMORY` was never made.
 pub(crate) fn forget_heap(host: &HostHeap) {
     let gone = memory()
@@ -958,7 +1007,7 @@ pub(crate) fn ready(
         let base = heap.dynamic(COPIES + 1)?;
         heap.null_raw_uav_at(base);
         let slots = DirectorySlots::new(&m.copies);
-        m.heaps.insert(key, HeapRun { base, slots, handed: 0 });
+        m.heaps.insert(key, HeapRun { heap: std::ptr::from_ref(heap), base, slots, handed: 0 });
     }
     let (handed, copies) = (m.handed, &m.copies);
     let run = m.heaps.get_mut(&key)?;
@@ -1042,6 +1091,114 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fault_pages_reuse_scratch_capacity_and_clear_slots() {
+        let mut faults = vec![0u32; MEMORY_FAULTS as usize];
+        let mut pages = Vec::new();
+        faults[1] = 7;
+        faults[4] = 11;
+
+        // SAFETY: the test owns a writable array of the required length.
+        unsafe { collect_fault_pages(faults.as_mut_ptr(), &mut pages) };
+        assert_eq!(pages, [7, 11]);
+        assert_eq!(faults[1], 0);
+        assert_eq!(faults[4], 0);
+        let capacity = pages.capacity();
+
+        faults[2] = 13;
+        // SAFETY: same owned array and length.
+        unsafe { collect_fault_pages(faults.as_mut_ptr(), &mut pages) };
+        assert_eq!(pages, [13]);
+        assert_eq!(pages.capacity(), capacity);
+        assert_eq!(faults[2], 0);
+    }
+
+    fn fresh_fault_batches(
+        faults: &mut [u32],
+        active: usize,
+        iterations: usize,
+    ) -> std::time::Duration {
+        use std::hint::black_box;
+        let ptr = faults.as_mut_ptr();
+        let start = std::time::Instant::now();
+        for _ in 0..iterations {
+            faults[1..=active].fill(1);
+            let mut pages = Vec::new();
+            // SAFETY: `faults` owns at least MEMORY_FAULTS writable slots for the full call.
+            unsafe { collect_fault_pages(ptr, &mut pages) };
+            for page in pages {
+                black_box(page);
+            }
+        }
+        start.elapsed()
+    }
+
+    fn reused_fault_batches(
+        faults: &mut [u32],
+        scratch: &mut Vec<u32>,
+        active: usize,
+        iterations: usize,
+    ) -> std::time::Duration {
+        use std::hint::black_box;
+        let ptr = faults.as_mut_ptr();
+        let start = std::time::Instant::now();
+        for _ in 0..iterations {
+            faults[1..=active].fill(1);
+            // SAFETY: `faults` owns at least MEMORY_FAULTS writable slots for the full call.
+            unsafe { collect_fault_pages(ptr, scratch) };
+            if scratch.is_empty() {
+                continue;
+            }
+            let mut pages = std::mem::take(scratch);
+            for page in pages.drain(..) {
+                black_box(page);
+            }
+            *scratch = pages;
+        }
+        start.elapsed()
+    }
+
+    /// Run with `cargo test --release -p larp-gpu --lib fault_page_scratch_reuse_throughput -- --ignored --nocapture`.
+    /// Compares the old fresh-Vec batch with the retained scratch Vec on the same fault scan.
+    #[test]
+    #[ignore = "manual release-mode hot-path benchmark"]
+    fn fault_page_scratch_reuse_throughput() {
+        const ACTIVE: usize = 64;
+        const ITERATIONS: usize = 5_000;
+        let mut faults = vec![0u32; MEMORY_FAULTS as usize];
+        let mut scratch = Vec::new();
+        let mut fresh = Vec::with_capacity(3);
+        let mut reused = Vec::with_capacity(3);
+        for round in 0..3 {
+            if round % 2 == 0 {
+                fresh.push(fresh_fault_batches(&mut faults, ACTIVE, ITERATIONS));
+                reused.push(reused_fault_batches(
+                    &mut faults,
+                    &mut scratch,
+                    ACTIVE,
+                    ITERATIONS,
+                ));
+            } else {
+                reused.push(reused_fault_batches(
+                    &mut faults,
+                    &mut scratch,
+                    ACTIVE,
+                    ITERATIONS,
+                ));
+                fresh.push(fresh_fault_batches(&mut faults, ACTIVE, ITERATIONS));
+            }
+        }
+        fresh.sort();
+        reused.sort();
+        println!(
+            "{ITERATIONS} batches x {ACTIVE} faults: fresh Vec median {:?}; reused Vec median {:?}; retained capacity {}",
+            fresh[1],
+            reused[1],
+            scratch.capacity()
+        );
+        assert!(scratch.capacity() >= ACTIVE);
+    }
+
+    #[test]
     fn directory_slots_match_full_scan_across_independent_heaps() {
         let mut copies = vec![None; COPIES as usize];
         copies[63] = Some(1);
@@ -1064,6 +1221,52 @@ mod tests {
                 heap.sync(&copies, |_, _| panic!("unchanged slot"));
             }
         }
+    }
+
+    #[test]
+    fn a_slot_written_at_once_is_not_written_again_and_is_cleared_when_let_go() {
+        let mut copies = vec![None; COPIES as usize];
+        let mut slots = DirectorySlots::new(&copies);
+        copies[70] = Some(1);
+        slots.changed(70);
+        slots.shown(70);
+        slots.sync(&copies, |_, _| panic!("already shown"));
+        copies[70] = None;
+        slots.changed(70);
+        let mut writes = Vec::new();
+        slots.sync(&copies, |n, c| writes.push((n, c.copied())));
+        assert_eq!(writes, [(70, None)]);
+    }
+
+    /// cargo test -p larp-gpu --lib a_new_copy_is_in_every_view_heap -- --ignored --exact --nocapture
+    #[test]
+    #[ignore = "requires a D3D12 device and its own process"]
+    fn a_new_copy_is_in_every_view_heap_once_a_page_shows_it() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const LEN: usize = 2 * PAGE as usize;
+        let host = host().expect("a D3D12 host");
+        // Where the title's memory lies: the directory has no page for higher addresses.
+        // SAFETY: fresh memory at a free place, kept for the run.
+        let start = (0x10_0000_0000..0x1f_0000_0000usize)
+            .step_by(0x1000_0000)
+            .map(|at| unsafe { VirtualAlloc(at as *const _, LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64)
+            .find(|&at| at != 0)
+            .expect("free memory below 128 GiB");
+        crate::shadow::register(1, start, LEN as u64);
+        let heaps = [(); 2].map(|()| HostHeap::new(false, 1).expect("a view heap"));
+        let lists = [(); 2].map(|()| host.new_list().expect("a list"));
+        // Both lists' shaders read title memory; then the second names a buffer no page shows yet.
+        let base = [0, 1].map(|i| ready(&lists[i], &heaps[i], &[], &[], false).expect("ready").base);
+        ready(&lists[1], &heaps[1], &[start], &[], false).expect("ready");
+        let number = memory().as_ref().unwrap().copy_number(start / PAGE);
+        assert_ne!(number, 0, "the page has no copy");
+        let copy = crate::shadow::find(start, LEN as u64).expect("the buffer's copy");
+        for i in [1, 0] {
+            let shown = heaps[i].kept_by(base[i] + u32::from(number));
+            assert_eq!(shown.as_ref(), Some(&copy.buffer), "heap {i} reads page {:#x} as copy {number}", start / PAGE);
+        }
+        lists.iter().for_each(HostList::close);
+        heaps.iter().for_each(forget_heap);
     }
 
     /// cargo test --release -p larp-gpu --lib directory_slots_throughput -- --ignored --nocapture

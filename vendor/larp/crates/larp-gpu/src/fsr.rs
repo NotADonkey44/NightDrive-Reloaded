@@ -466,6 +466,13 @@ static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static RESETS: AtomicU64 = AtomicU64::new(0);
+
+/// Upscaled frames so far, FSR's and DittoSR's (a diagnostics build's reports begin the count
+/// anew).
+pub(crate) fn evaluated() -> u64 {
+    EVALUATED.load(Relaxed)
+}
+
 /// Diagnostics, since the last report: dispatches with a scalar replaced
 /// ([`sanitize_dispatch_scalars`]), and with an optional mask the title
 /// named that the runtime was not given, by [`OPTIONAL`] place.
@@ -669,7 +676,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let Some(api) = ffx::api(runtime.library) else { return ffx::ERROR };
     let mut code = ffx::ERROR;
     let mut ran = false;
-    crate::list::with_state(title_list, |list, state| {
+    crate::list::with_state_for_upscaler(title_list, |list, state| {
         ran = true;
         // Time the dispatch as its own zone in the `LARP_CARD_TIMES` sums.
         crate::cardzones::own(list, "layer: upscaler (FSR)");

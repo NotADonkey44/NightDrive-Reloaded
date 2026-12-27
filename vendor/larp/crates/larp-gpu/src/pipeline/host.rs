@@ -24,6 +24,9 @@ use crate::host::host;
 #[path = "host/tests.rs"]
 mod tests;
 
+mod user_data;
+pub(crate) use user_data::UserDataPlan;
+
 /// How long one host pipeline may take before the watchdog names it. The
 /// first compile of a large shader takes seconds; a call that has not
 /// returned after this many is the one a run stops at.
@@ -521,6 +524,31 @@ impl GraphicsState {
         self.depth.DepthEnable.as_bool() && self.depth_format.0 == 20 && self.topology.0 == 3 && self.samples.Count == 1
     }
 
+    /// Whether it draws colour behind the depth test of the title's own view:
+    /// depth format 20 and reversed depth (`GREATER_EQUAL`). In a catalog of
+    /// 83,652 creations its G-buffer, decal, alpha prepass and transparent
+    /// passes are of that kind; shadow maps and the maps seen from above that
+    /// are kept between frames test `LESS`, in other formats. Mirrors and
+    /// reflection probes are of that kind too: their targets tell them apart
+    /// (`crate::draw::State::in_settled_view`).
+    pub(crate) fn tests_view_depth(&self) -> bool {
+        self.targets.NumRenderTargets > 0
+            && self.depth.DepthEnable.as_bool()
+            && self.depth.DepthFunc == D3D12_COMPARISON_FUNC_GREATER_EQUAL
+            && self.depth_format.0 == 20
+    }
+
+    /// A state of [`GraphicsState::tests_view_depth`].
+    #[cfg(test)]
+    pub(crate) fn of_the_view_for_test() -> Self {
+        let mut g = Self::default();
+        g.targets.NumRenderTargets = 1;
+        g.depth.DepthEnable = true.into();
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        g.depth_format = DXGI_FORMAT(20);
+        g
+    }
+
     /// Console format 118 (`D16_UNORM_S8_UINT`) has no PC equivalent and is
     /// promoted to `D24_UNORM_S8_UINT` (45). In D3D12, `DepthBias` for UNORM
     /// depth formats is scaled by one step. The nearest integer scale
@@ -776,6 +804,10 @@ pub(crate) struct Stage {
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// The table buffer views it reads as root shader resource views
+    /// (`larp_shader::emit::HostShader::promoted_srvs`), each with its root
+    /// parameter.
+    pub(crate) promoted_srvs: Vec<PromotedBuffer>,
     /// The program walks structures by the sites table
     /// (`larp_shader::emit::sites::listed`) and binds no host structure
     /// view: what `crate::rt::walks_bound` is told of at each bind.
@@ -793,6 +825,49 @@ pub(crate) struct Stage {
     pub(crate) plan: Arc<Plan>,
 }
 
+/// A table's buffer view a stage reads as a root shader resource view
+/// ([`Stage::promoted_srvs`]): where a bind finds the view, what the program
+/// reads of it, and the root parameter it binds the view's bytes at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PromotedBuffer {
+    /// The table's root parameter in the title's root signature.
+    pub(crate) slot: u8,
+    /// The view's entry in the table.
+    pub(crate) entry: u32,
+    /// The bytes of the view the program's reads end at
+    /// (`larp_shader::emit::PromotedSrv::reach`).
+    pub(crate) reach: u32,
+    /// Its place among the stage's such views (its register less
+    /// `PROMOTED_SRV_BASE`): its two bits of `USER_PROMOTED_SHIFTS` are at
+    /// twice this.
+    pub(crate) place: u8,
+    /// Ours.
+    pub(crate) param: u32,
+    /// The program checks its other reads against the view's size, which a
+    /// bind gives it (`larp_shader::emit::PromotedSrv::sized`,
+    /// `USER_PROMOTED_SIZE`).
+    pub(crate) sized: bool,
+}
+
+/// [`PromotedBuffer`] of the view `view` of a translation, bound at root
+/// parameter `param`; none for one this host cannot bind as the program
+/// reads it: a register outside the views' own, or reads past what the
+/// buffer of zeros holds, which is bound where a table holds no such view
+/// (`crate::shadow::zeros`, 64 KiB). No translation gives either; an entry
+/// of the shader cache is only as right as its bytes.
+fn promoted_buffer(view: &larp_shader::emit::PromotedSrv, param: u32) -> Option<PromotedBuffer> {
+    use larp_shader::emit::{PROMOTED_SRV_BASE, PROMOTED_SRV_MOST};
+    let place = view.register.checked_sub(PROMOTED_SRV_BASE).filter(|&k| k < PROMOTED_SRV_MOST)?;
+    (view.reach <= 1 << 16).then_some(PromotedBuffer {
+        slot: view.slot,
+        entry: view.entry,
+        reach: view.reach,
+        place,
+        param,
+        sized: view.sized,
+    })
+}
+
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
 pub(crate) struct Plan {
@@ -804,9 +879,8 @@ pub(crate) struct Plan {
     pub(crate) heap_buffer: Option<larp_shader::resource::HeapUse>,
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
-    /// It reads list words from its user data (`USER_TABLE_WORD`), which a
-    /// bind fills from the lists it builds.
-    pub(crate) words: bool,
+    /// The two phases of immutable user-data reads, with list words first.
+    pub(crate) user_data: UserDataPlan,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
@@ -842,7 +916,8 @@ pub(crate) struct TablePlan {
     pub(crate) halves: Vec<u32>,
     pub(crate) half_dwords: Vec<u32>,
     /// The entries whose dword the shader takes as a view's slot alone
-    /// (`slot_views`), as bits (entry k is bit k % 64 of word k / 64);
+    /// (`slot_views`), and those whose reads need the view's end
+    /// ([`ended_entries`]), as bits (entry k is bit k % 64 of word k / 64);
     /// `every_slot`: every entry of the table. At the others a buffer
     /// view's bytes may be named by their place.
     pub(crate) slot_bits: Vec<u64>,
@@ -852,6 +927,33 @@ pub(crate) struct TablePlan {
     /// computed ones. Diagnostics builds.
     #[cfg(feature = "diagnostics")]
     pub(crate) constant_reads: Vec<(u32, u32, u32)>,
+}
+
+/// Whether the records of [`ended_entries`] get views with an end: on unless
+/// `LARP_HIT_RECORD_ENDS=0`.
+fn hit_record_ends() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| larp_core::switch::asked("LARP_HIT_RECORD_ENDS").unwrap_or(true));
+    *ON
+}
+
+/// The table entries (root parameter, entry) whose reads may pass the end of the title's view
+/// and rely on the zeros the console gives there. A buffer view named by its bytes' place has no
+/// end (`larp_shader::emit::BYTES_IN_HEAP`): such a read would return whatever memory follows.
+///
+/// They are the 64-byte records of the programs that look up what a ray hit: an object drawn in
+/// a batch reads its paint there by its number in the batch, and where the batch has no paint of
+/// its own the title binds one record, so that every object but the first reads past it. The
+/// programs are known by the two lists of the scene's records that only they read, of 68 and of
+/// 116 bytes each.
+fn ended_entries(table_used: &[larp_shader::UsedResource]) -> Vec<(u8, u32)> {
+    let records = |stride| {
+        table_used.iter().filter(move |u| u.kind == larp_shader::ResourceType::Srv && u.stride == stride)
+    };
+    if records(68).next().is_none() || records(116).next().is_none() {
+        return Vec::new();
+    }
+    records(64).map(|u| (u.slot, u.table_offset_dwords / 8)).collect()
 }
 
 impl Plan {
@@ -872,6 +974,7 @@ impl Plan {
                 .map(|u| (u.slot, u.dword));
         }
         let table_used: Vec<_> = t.used.iter().filter(|u| u.root == RootType::Table).copied().collect();
+        let ended = if hit_record_ends() { ended_entries(&table_used) } else { Vec::new() };
         let mut slots: Vec<u8> = host
             .user_data
             .iter()
@@ -911,7 +1014,13 @@ impl Plan {
                     half_dwords,
                     slot_bits: {
                         let mut bits = Vec::new();
-                        for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
+                        for v in host
+                            .slot_views
+                            .iter()
+                            .filter(|v| v.1 != larp_shader::emit::EVERY_ENTRY)
+                            .chain(&ended)
+                            .filter(|v| v.0 == slot)
+                        {
                             let at = v.1 as usize / 64;
                             if bits.len() <= at {
                                 bits.resize(at + 1, 0u64);
@@ -931,7 +1040,7 @@ impl Plan {
                 }
             })
             .collect();
-        let words = host.user_data.iter().any(|u| u.root == RootType::Other(larp_shader::emit::USER_TABLE_WORD));
+        let user_data = UserDataPlan::of(&host.user_data);
         use larp_shader::resource::HeapUse;
         let needs_strides = host.root_srvs.contains(&larp_shader::emit::SLOT_STRIDES);
         let mut buffers = host.root_indexed_views.iter().filter_map(|v| v.heap_use())
@@ -945,8 +1054,8 @@ impl Plan {
             // Lists also for a program that reads some of their words only
             // from its user data (`USER_TABLE_WORD`): building them is what
             // makes the views they name readable and what the words come from.
-            lists: host.root_srvs.contains(&SLOT_TABLES) || words,
-            words,
+            lists: host.root_srvs.contains(&SLOT_TABLES) || user_data.has_words(),
+            user_data,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
@@ -978,8 +1087,87 @@ impl Stage {
     }
 }
 
+/// The code of a mesh pipeline's two stages with the mesh shader handing its triangles to the
+/// pixel shader, which solves its barycentrics from them (`larp_shader::emit::with_triangles`):
+/// for a host without barycentrics. None where they do not translate so, where the mesh shader has
+/// no room for it, or where a stage's code is not the translator's: the pipeline is then refused
+/// as before.
+fn triangles_handed_on(stages: &[Stage]) -> Option<Vec<Arc<[u8]>>> {
+    triangles_handed_on_by(stages, |stage| {
+        let s = &stage.shader;
+        super::catch_translation(s.stage, &s.hash, stage.quad, || {
+            crate::shader_cache::host_shader_triangles(&s.container, Some(&s.blake3), stage.quad, stage.fallback)
+        })
+    })
+}
+
+/// [`triangles_handed_on`] with the translation of a stage for it from `translate`.
+fn triangles_handed_on_by(
+    stages: &[Stage],
+    translate: impl Fn(&Stage) -> Result<larp_shader::emit::HostShader, String>,
+) -> Option<Vec<Arc<[u8]>>> {
+    let shaders = || stages.iter().map(|s| &s.shader.hash).collect::<Vec<_>>();
+    let mut codes = Vec::new();
+    for stage in stages {
+        let t = stage.translated();
+        if t.replaced {
+            return None;
+        }
+        let host = match translate(stage) {
+            Ok(host) => host,
+            Err(error) => {
+                tracing::info!(%error, shaders = ?shaders(), "barycentrics behind a mesh shader: a stage does not translate for them");
+                return None;
+            }
+        };
+        if !bound_alike(&host, &t.host) {
+            tracing::warn!(shaders = ?shaders(), "barycentrics behind a mesh shader: a stage's bindings differ");
+            return None;
+        }
+        codes.push(Arc::<[u8]>::from(host.dxil));
+    }
+    if !(larp_shader::emit::hands_on_triangles(&codes[0]) && larp_shader::emit::solves_barycentrics(&codes[1])) {
+        tracing::info!(shaders = ?shaders(), "barycentrics behind a mesh shader: no room for its triangles");
+        return None;
+    }
+    Some(codes)
+}
+
+/// Whether `made` reads what a bind for `own` gives it: the root signature is made from a stage's
+/// own translation, and so is what each bind puts there (a user-data dword by its place, which
+/// under `LARP_USER_DATA_DENSE` is the order of the program's reads; the kind of a table's view;
+/// the table views bound as root views under `LARP_PROMOTE_SRVS`).
+fn bound_alike(made: &larp_shader::emit::HostShader, own: &larp_shader::emit::HostShader) -> bool {
+    made.user_data == own.user_data
+        && made.static_samplers == own.static_samplers
+        && made.root_cbvs == own.root_cbvs
+        && made.root_srvs == own.root_srvs
+        && made.root_uavs == own.root_uavs
+        && made.root_indexed_views == own.root_indexed_views
+        && made.half_views == own.half_views
+        && made.slot_views == own.slot_views
+        && made.promoted_srvs == own.promoted_srvs
+}
+
 fn should_retry_without_replacement(device_healthy: bool, any_replaced: bool) -> bool {
     device_healthy && any_replaced
+}
+
+/// Whether a stage translated as `t` has another translation to make a
+/// refused pipeline from ([`Shader::translate_unreplaced`]): its code is a
+/// replacement's, or it binds table buffer views as root views
+/// (`LARP_PROMOTE_SRVS`), which take two dwords each of a root signature's
+/// 64 (`larp_shader::emit::ROOT_SIGNATURE_DWORDS`) that its stages share.
+fn has_plain_translation(t: &Translated) -> bool {
+    t.replaced || !t.host.promoted_srvs.is_empty()
+}
+
+/// The dwords of the root parameters `params` where they pass a root
+/// signature's and a stage binds table buffer views as root views
+/// (`root_views`); none for a pipeline without such views, whatever its
+/// parameters take.
+fn past_with_root_views(params: &[D3D12_ROOT_PARAMETER1], root_views: bool) -> Option<u32> {
+    root_views.then(|| root_cost(params).0).filter(|&dwords| dwords > larp_shader::emit::ROOT_SIGNATURE_DWORDS)
 }
 
 enum BuildOutcome {
@@ -989,6 +1177,38 @@ enum BuildOutcome {
 
 fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
     if quad { s.quad_translated() } else { s.translated() }
+}
+
+/// Keeps the first bind of a host pipeline from running on two threads at once.
+///
+/// The title records on several threads, so two of them can be the first to
+/// bind the same new pipeline together. Direct3D allows that. On NVIDIA cards
+/// the driver has been seen to read through a null pointer with two threads at
+/// the same instruction and the same driver object: it seems to finish a
+/// pipeline at its first bind without a guard. The first bind here holds a lock
+/// that others of the same pipeline wait for; a later one costs one load.
+#[derive(Default)]
+pub(crate) struct FirstBind {
+    done: std::sync::atomic::AtomicBool,
+    first: std::sync::Mutex<()>,
+    /// Binds that found no first bind finished and went on to the lock.
+    #[cfg(test)]
+    arrived: std::sync::atomic::AtomicU32,
+}
+
+impl FirstBind {
+    pub(crate) fn run(&self, bind: impl FnOnce()) {
+        use std::sync::atomic::Ordering;
+        // Acquire: what the finished first bind did happens before this one.
+        if self.done.load(Ordering::Acquire) {
+            return bind();
+        }
+        #[cfg(test)]
+        self.arrived.fetch_add(1, Ordering::Relaxed);
+        let _first = self.first.lock().unwrap_or_else(|e| e.into_inner());
+        bind();
+        self.done.store(true, Ordering::Release);
+    }
 }
 
 pub(crate) struct HostPipeline {
@@ -1032,6 +1252,10 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// The same pipeline from its stages' plain translations ([`HostPipeline::plain`]);
+    /// `None` inside: it could not be made.
+    pub(crate) plain: OnceLock<Option<Box<HostPipeline>>>,
+    pub(crate) first_bind: FirstBind,
 }
 
 /// Group-base binding of a compute stage whose user data are the root constants at
@@ -1102,6 +1326,48 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        Self::new_as(shaders, g, quad, false)
+    }
+
+    /// The same pipeline with every buffer view of a table read through the table's list, once
+    /// a bind has met a view a root shader resource view cannot stand for
+    /// (`crate::draw::State::bind_fitting`): the bind after it, and every later one, runs with
+    /// this. None until then, for every pipeline that binds no such views (all of them without
+    /// `LARP_PROMOTE_SRVS`), and where it could not be made ([`HostPipeline::plain_tried`]).
+    pub(crate) fn plain(&self) -> Option<&HostPipeline> {
+        self.plain.get()?.as_deref()
+    }
+
+    /// Whether [`HostPipeline::plain`] was asked for: with none made, the views a root view
+    /// cannot stand for are bound as far as it can.
+    pub(crate) fn plain_tried(&self) -> bool {
+        self.plain.get().is_some()
+    }
+
+    /// [`HostPipeline::plain`], made at the first ask on the thread that asks (a second ask
+    /// waits for it): `shaders` and `g` are what this pipeline was made from. The draw or
+    /// dispatch waits, for it reads other data than the title's with this pipeline.
+    pub(crate) fn plain_or_make(&self, shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<&HostPipeline> {
+        self.plain
+            .get_or_init(|| {
+                let quad = self.quad_stage || self.stages.iter().any(|s| s.quad);
+                let made = Self::new_as(shaders, g, quad, true).map(Box::new);
+                // What the making left on this thread for the warm manifest is of another
+                // pipeline than the title pipeline's key names (`super::make`).
+                super::blobs::take_last_name();
+                super::samplers::take_run_own();
+                tracing::info!(
+                    pipeline = %self.name,
+                    made = made.is_some(),
+                    "table buffer views as root views: a table holds a view a root view cannot stand for, the \
+                     pipeline reads its tables through lists from here on"
+                );
+                made
+            })
+            .as_deref()
+    }
+
+    fn new_as(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool, plain: bool) -> Option<HostPipeline> {
         let host = host()?;
         // The adapter does not change for the process: ask DXGI once, not
         // once per pipeline.
@@ -1118,6 +1384,7 @@ impl HostPipeline {
             shaders,
             g,
             quad,
+            plain,
         );
         if made.is_some() {
             // The NVIDIA driver maps and reads its shader cache as pipelines are made.
@@ -1136,6 +1403,7 @@ impl HostPipeline {
         shaders: &[Arc<Shader>],
         g: Option<&GraphicsState>,
         quad: bool,
+        plain: bool,
     ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
@@ -1203,13 +1471,22 @@ impl HostPipeline {
                 fallbacks,
             )
         };
+        if plain {
+            // The stages that bind table buffer views as root views (a pixel or a compute
+            // stage's program, never a first stage's) from their plain translations, any other
+            // as it is.
+            let bound = |s: &Shader, q| translation(s, q).is_some_and(|t| !t.host.promoted_srvs.is_empty());
+            let fallbacks: Vec<bool> = stages.iter().map(|&(s, _, q)| bound(s, q)).collect();
+            let all = stages.iter().zip(&fallbacks).all(|(&(s, _, q), &f)| !f || s.translate_unreplaced(q).is_some());
+            return if all && fallbacks.contains(&true) { try_build(&stages, Some(fallbacks)).ok() } else { None };
+        }
         match try_build(&stages, None) {
             Ok(pso) => Some(pso),
             Err(BuildOutcome::PassedOver) => None,
             Err(BuildOutcome::Refused) => {
                 let any_replaced = stages
                     .iter()
-                    .any(|&(s, _, q)| translation(s, q).is_some_and(|t| t.replaced));
+                    .any(|&(s, _, q)| translation(s, q).is_some_and(has_plain_translation));
                 // SAFETY: plain COM query on a live device.
                 let healthy = unsafe { device.GetDeviceRemovedReason() }.is_ok();
                 if !should_retry_without_replacement(healthy, any_replaced) {
@@ -1218,7 +1495,7 @@ impl HostPipeline {
                 let fallbacks: Vec<bool> = stages
                     .iter()
                     .map(|&(s, _, q)| {
-                        translation(s, q).is_some_and(|t| t.replaced) && s.translate_unreplaced(q).is_some()
+                        translation(s, q).is_some_and(has_plain_translation) && s.translate_unreplaced(q).is_some()
                     })
                     .collect();
                 if !fallbacks.iter().any(|&fallback| fallback) {
@@ -1237,7 +1514,8 @@ impl HostPipeline {
                 }
                 tracing::warn!(
                     ?shaders,
-                    "host pipeline: refused with shader replacement on healthy device, retrying with translated stages"
+                    "host pipeline: refused with a shader replacement or with table views bound as root views on a \
+                     healthy device, retrying with the stages' plain translations"
                 );
                 try_build(&fallback_stages, Some(fallbacks)).ok()
             }
@@ -1317,6 +1595,7 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                promoted_srvs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: !fallback && crate::shader_replace::heap_structures(&shader.hash),
@@ -1411,6 +1690,30 @@ impl HostPipeline {
                     });
                 }
             }
+            // The table buffer views the stage reads as root shader resource
+            // views, at their own registers: root descriptors as the title's
+            // root SRVs are, bound at each draw to the address of the bytes
+            // of the view the table holds then (`crate::draw`). Their data
+            // is volatile ([`root_descriptor_flags`]): a view may be of
+            // bytes a dispatch writes while the address stays bound.
+            for view in &t.promoted_srvs {
+                let Some(bound) = promoted_buffer(view, params.len() as u32) else {
+                    tracing::warn!(?shaders, ?view, "host root signature: refused, a table buffer view it cannot bind as a root view");
+                    return Err(BuildOutcome::Refused);
+                };
+                stage.promoted_srvs.push(bound);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: u32::from(view.register),
+                            RegisterSpace: ROOT_CBV_SPACE,
+                            Flags: root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, view.register),
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+            }
             sampled.push(&t.static_samplers);
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
@@ -1454,9 +1757,25 @@ impl HostPipeline {
                 return Err(BuildOutcome::Refused);
             }
         };
+        // Behind a mesh shader no geometry stage can write what a pixel shader translated
+        // without barycentrics reads: both stages take their translations for that.
+        let codes = match codes.get(1) {
+            Some(ps) if is_mesh && larp_shader::emit::reads_emulated_barycentrics(ps) => {
+                triangles_handed_on(&bound).unwrap_or(codes)
+            }
+            _ => codes,
+        };
         // Where the driver keeps the static samplers: a part of the blobs'
         // names beside the root signature.
         let places = super::samplers::places(device, &sampled);
+        // A root signature holds 64 dwords. One that passes them with table
+        // views bound as root views (a pixel stage's beside a first stage
+        // with much user data) is made again from the stages' plain
+        // translations (`make_on`); any other goes to the host as it is.
+        if let Some(dwords) = past_with_root_views(&params, bound.iter().any(|s| !s.promoted_srvs.is_empty())) {
+            tracing::warn!(?shaders, dwords, "host root signature: refused, its parameters pass 64 dwords");
+            return Err(BuildOutcome::Refused);
+        }
         let (root, root_blob) = match root_signature(device, &params, &samplers, is_compute, deny) {
             Ok(root) => root,
             Err(e) => {
@@ -1514,6 +1833,7 @@ impl HostPipeline {
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             let group_base = bound.first().and_then(|stage| group_base_in(stage.user_data, &stage.translated().host));
             return Ok(HostPipeline {
+                first_bind: FirstBind::default(),
                 compute: true,
                 group_base,
                 mesh: false,
@@ -1533,6 +1853,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                plain: OnceLock::new(),
             });
         }
         let Some(g) = g else {
@@ -1597,6 +1918,7 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Ok(HostPipeline {
+                first_bind: FirstBind::default(),
                 compute: false,
                 group_base: None,
                 mesh: true,
@@ -1616,6 +1938,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: has_quad_stage,
                 card_name: std::sync::OnceLock::new(),
+                plain: OnceLock::new(),
             });
         }
 
@@ -1767,6 +2090,7 @@ impl HostPipeline {
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Ok(HostPipeline {
+            first_bind: FirstBind::default(),
             compute: false,
             group_base: None,
             mesh: false,
@@ -1785,6 +2109,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: has_quad_stage,
             card_name: std::sync::OnceLock::new(),
+            plain: OnceLock::new(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -2133,7 +2458,11 @@ fn shared_layout(
         sites::{SLOT_RT_COUNTS, SLOT_RTAS},
     };
     use crate::rt::{SLOT_INSTANCES, SLOT_POOL};
-    if is_amd || !shader.static_samplers.is_empty() || !shader.root_cbvs.is_empty() {
+    if is_amd
+        || !shader.static_samplers.is_empty()
+        || !shader.root_cbvs.is_empty()
+        || !shader.promoted_srvs.is_empty()
+    {
         return None;
     }
     let layout = match visibility {
@@ -2446,6 +2775,63 @@ fn cached_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3
 }
 
 #[cfg(test)]
+mod first_bind_tests {
+    use super::FirstBind;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    /// The first bind is held open until four others have passed the check for
+    /// a finished one, so each of them has to wait. A bind that does not wait
+    /// runs before the first is over, or without the lock.
+    #[test]
+    fn others_wait_for_the_first_bind_and_later_ones_do_not_wait() {
+        const OTHERS: u32 = 4;
+        const LONG: Duration = Duration::from_secs(30);
+        let (first, over) = (FirstBind::default(), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let (entered, inside) = channel();
+            let (leave, go) = channel::<()>();
+            let (first, over) = (&first, &over);
+            scope.spawn(move || {
+                first.run(|| {
+                    entered.send(()).unwrap();
+                    go.recv().unwrap();
+                    over.store(true, Ordering::Release);
+                });
+            });
+            inside.recv_timeout(LONG).unwrap();
+            let (bound, binds) = channel();
+            for _ in 0..OTHERS {
+                let bound = bound.clone();
+                scope.spawn(move || {
+                    first.run(|| {
+                        let locked = first.first.try_lock().is_err();
+                        bound.send((over.load(Ordering::Acquire), locked)).unwrap();
+                    });
+                });
+            }
+            // These bounds only end a broken run; nothing is concluded from time.
+            let since = Instant::now();
+            while first.arrived.load(Ordering::Relaxed) != 1 + OTHERS {
+                assert!(binds.try_recv().is_err(), "a bind ran before the first was over");
+                assert!(since.elapsed() < LONG, "the others never came to the lock");
+                std::thread::yield_now();
+            }
+            leave.send(()).unwrap();
+            for _ in 0..OTHERS {
+                assert_eq!(binds.recv_timeout(LONG), Ok((true, true)), "(first bind over, lock held)");
+            }
+        });
+        // Afterwards one bind may run inside another's time.
+        let mut nested = false;
+        first.run(|| first.run(|| nested = true));
+        assert!(nested);
+        assert_eq!(first.arrived.load(Ordering::Relaxed), 1 + 4, "a later bind took the lock");
+    }
+}
+
+#[cfg(test)]
 mod cache_tests {
     use super::*;
 
@@ -2613,6 +2999,30 @@ mod quad_mask_tests {
     }
 
     #[test]
+    fn the_views_depth_test_is_told_from_every_other() {
+        let view = GraphicsState::of_the_view_for_test;
+        assert!(view().tests_view_depth());
+        assert!(!GraphicsState::default().tests_view_depth());
+
+        let mut g = view();
+        g.targets.NumRenderTargets = 0;
+        assert!(!g.tests_view_depth(), "depth alone: a shadow map, a depth prepass");
+        let mut g = view();
+        g.depth.DepthEnable = false.into();
+        assert!(!g.tests_view_depth(), "no depth test: a full-screen pass");
+        for func in [D3D12_COMPARISON_FUNC_LESS, D3D12_COMPARISON_FUNC_LESS_EQUAL, D3D12_COMPARISON_FUNC_ALWAYS] {
+            let mut g = view();
+            g.depth.DepthFunc = func;
+            assert!(!g.tests_view_depth(), "{func:?}: a map drawn from elsewhere");
+        }
+        for format in [0, 40, 45, 55] {
+            let mut g = view();
+            g.depth_format = DXGI_FORMAT(format);
+            assert!(!g.tests_view_depth(), "depth format {format}");
+        }
+    }
+
+    #[test]
     fn the_default_state_does_not_take_the_quad_mask() {
         // Topology undefined and no depth format: not prewarmed.
         assert!(!GraphicsState::default().takes_quad_mask());
@@ -2649,6 +3059,7 @@ mod replacement_fallback_tests {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            promoted_srvs: Vec::new(),
         }
     }
 
@@ -2667,6 +3078,52 @@ mod replacement_fallback_tests {
             replaced,
             binding_plan: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_refused_pipeline_is_made_again_from_plain_translations_of_replaced_or_promoted_stages() {
+        // Neither: nothing else to make the pipeline from.
+        let t = translated(HwStage::Ps, vec![], 4, false);
+        assert!(!has_plain_translation(&t));
+        // A replacement's code.
+        assert!(has_plain_translation(&translated(HwStage::Ps, vec![], 4, true)));
+        // Table buffer views bound as root views (two dwords each of the signature's 64).
+        let mut t = translated(HwStage::Ps, vec![], 4, false);
+        t.host.promoted_srvs.push(larp_shader::emit::PromotedSrv { register: 128, slot: 1, entry: 2, reach: 16, sized: false });
+        assert!(has_plain_translation(&t));
+    }
+
+    #[test]
+    fn only_a_pipeline_with_root_views_of_table_buffers_is_refused_for_its_size_here() {
+        let view = D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV, ..Default::default() };
+        // 32 root views take the 64 dwords of a root signature whole.
+        let mut params = vec![view; 32];
+        assert_eq!(past_with_root_views(&params, true), None);
+        params.push(view);
+        assert_eq!(past_with_root_views(&params, true), Some(66));
+        // Without such views the host answers for it, as it did.
+        assert_eq!(past_with_root_views(&params, false), None);
+    }
+
+    #[test]
+    fn a_table_buffer_view_is_bound_as_a_root_view_only_as_its_program_reads_it() {
+        use larp_shader::emit::PromotedSrv;
+        let view = |register: u8, reach: u32| PromotedSrv { register, slot: 3, entry: 7, reach, sized: false };
+        // Its place among the stage's views is its register from 128 on; sixteen at most.
+        assert_eq!(
+            promoted_buffer(&view(128, 64), 9),
+            Some(PromotedBuffer { slot: 3, entry: 7, reach: 64, place: 0, param: 9, sized: false })
+        );
+        assert_eq!(promoted_buffer(&view(143, 1 << 16), 9).map(|b| b.place), Some(15));
+        assert_eq!(promoted_buffer(&view(144, 64), 9), None);
+        assert_eq!(promoted_buffer(&view(127, 64), 9), None);
+        // Reads past the 64 KiB of the buffer of zeros.
+        assert_eq!(promoted_buffer(&view(128, (1 << 16) + 4), 9), None);
+        // Its data may change while it is bound.
+        assert_eq!(
+            root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, 128),
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+        );
     }
 
     #[test]
@@ -2715,6 +3172,11 @@ mod replacement_fallback_tests {
         cs.root_cbvs.push(0);
         assert!(shared_layout(false, compute, &cs).is_none());
         cs.root_cbvs.clear();
+        // A table buffer view bound as a root view is a root parameter no shared layout has.
+        cs.promoted_srvs.push(larp_shader::emit::PromotedSrv { register: 128, slot: 1, entry: 2, reach: 16, sized: false });
+        assert!(shared_layout(false, compute, &cs).is_none());
+        cs.promoted_srvs.clear();
+        assert!(shared_layout(false, compute, &cs).is_some());
         cs.static_samplers.push(larp_shader::emit::StaticSampler::from_words([0; 4]));
         assert!(shared_layout(false, compute, &cs).is_none());
         assert!(shared_layout(false, compute, &host_shader(HwStage::Cs, vec![], 25)).is_none());
@@ -2741,7 +3203,7 @@ mod replacement_fallback_tests {
             t.host.root_srvs = vec![255, 252];
             t.host.root_uavs = vec![254];
             let cs = Shader::for_test("compute", "0000000000000001", t, None);
-            let pso = HostPipeline::make_on(&device, amd, false, false, || {}, &[cs], None, false)
+            let pso = HostPipeline::make_on(&device, amd, false, false, || {}, &[cs], None, false, false)
                 .expect("compute pipeline");
             (pso, super::super::blobs::take_last_name().expect("blob name"))
         };
@@ -2851,6 +3313,7 @@ mod replacement_fallback_tests {
             &[vs.clone(), ps.clone()],
             Some(&g),
             false,
+            false,
         )
         .expect("healthy device should fall back to translated PS after replacement is refused");
         let fallback_blob = super::super::blobs::take_last_name().expect("fallback blob name");
@@ -2875,6 +3338,7 @@ mod replacement_fallback_tests {
             &[vs.clone(), ps.clone()],
             Some(&g),
             false,
+            false,
         )
         .expect("second PSO should reuse the cached fallback translation");
         assert!(std::ptr::eq(cached_fallback, repeated_pso.stages[1].translated()));
@@ -2895,6 +3359,7 @@ mod replacement_fallback_tests {
             || {},
             &[vs, direct_ps],
             Some(&g),
+            false,
             false,
         )
         .expect("direct unreplaced PS builds");
@@ -2919,6 +3384,7 @@ mod replacement_fallback_tests {
                 unreplaced_ps.clone(),
             ],
             Some(&g),
+            false,
             false,
         );
         assert!(refused.is_none());

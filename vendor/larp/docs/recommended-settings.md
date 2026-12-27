@@ -10,6 +10,7 @@ larp can look at your PC and propose the settings that players with the same kin
   - *Never ask* changes nothing and is remembered (`recommend_prompt = never` in `menu_style.ini` beside `settings.ini`). Writing that line yourself before the first start turns the question off; there is no environment variable for it.
 - **Any time:** F10 > **Recommend settings for my PC** (Display tab of the new look, end of the Picture page of the classic panel). It shows the same review with **Apply** and **Cancel**.
 - **Command line:** `larp.exe recommend [<game exe or folder>]` prints the proposal with the source of each line and changes nothing; `larp.exe recommend --apply` writes it.
+- **In the launcher:** Settings > **Use recommended settings** shows the same lines for your card. You can untick any of them before you choose **Set these**, and **Put my settings back** undoes it. See [the launcher](launcher.md#recommended-settings).
 
 An option that an environment variable or the command line fixes (`LARP_UPSCALER_SCALE`, `--stream-budget`, the `--console` the `series-s.cmd` / `series-x.cmd` launchers pass) is shown as fixed and left alone; for the console the advice names the launcher to start instead.
 
@@ -34,9 +35,11 @@ Confidence: **high** = 6 or more independent reports or larp's own measurements;
 | Card memory | Console profile | Output size | Upscaler mode | Texture detail | Frame generation | Stream budget | Shader heap (NVIDIA, advice) |
 |---|---|---|---|---|---|---|---|
 | **under 6 GB / 6 GB** (RTX 2060, 3060 laptop) | Series S — *low*, 3 reports + docs | 4K → 1080p | left at default (performance) | 2 levels down — *low* | left off (base rate under 20) | default — *high* | 1024 |
-| **8 GB** (RTX 3060 Ti, 3070, 4060, 5060, RX 6600, 9060 XT 8 GB) | Series S — *high*, 10+ reports; Series X gives 2 to 12 fps | 4K → 1080p — *medium* | balanced — *high*, pinned preset + 6 confirmations + 4 | 1 level down — *high* | left as it is (2 reports of a lower base rate with it) | default — *high* (larp findings) | 1024 — *high*, 5 reports, 2 fixed crashes |
-| **10–12 GB** (RTX 3080, 3080 Ti, 3060 12 GB, 4070, RX 6700 XT) | Series S — *medium*, 5 reports (2 run Series X on an RTX 4070) | 1440p on a 16:9 1440p+ display — *high*, 7 reports | quality — *high*, 8 reports | left as it is | 2x on RTX 40/50 and Radeon, if not set — *medium*, 6 reports | default if above half the card | 1024 under 11 GB, else 2048 — *low* |
-| **16 GB and more** (RTX 4070 Ti Super, 4080, 4090, 5070 Ti, 5080, RX 7800 XT, 9070 XT) | left as it is (reports split) | 1440p on a 16:9 1440p+ display (keeps explicit 4K on 4K displays; default still gets 1440p) | quality | left as it is | 2x on RTX 40/50 and Radeon, if not set | default if above half the card | 2048 — *low*, 2 reports |
+| **8 GB** (RTX 3060 Ti, 3070, 4060, 5060, RX 6600, 9060 XT 8 GB) | Series S — *high*, 10+ reports; Series X gives 2 to 12 fps | 4K → 1080p — *medium* | balanced — *high*, pinned preset + 6 confirmations + 4 | 1 level down — *high* | left as it is; on an RTX 40, 2x in place of 3x to 6x (each further generated picture takes card memory; DLSS stops at 2x there without an unlocker) | default — *high* (larp findings) | 1024 — *high*, 5 reports, 2 fixed crashes |
+| **10–12 GB** (RTX 3080, 3080 Ti, 3060 12 GB, 4070, RX 6700 XT) | Series S — *medium*, 5 reports (2 run Series X on an RTX 4070) | 1440p on a 16:9 1440p+ display — *high*, 7 reports | quality — *high*, 8 reports | left as it is | 2x on RTX 40/50 and Radeon, if not set — *medium*, 6 reports | default if above half the card or below 2500 MB | 1024 below 11000 MiB reported, else 2048 — *low* |
+| **16 GB and more** (RTX 4070 Ti Super, 4080, 4090, 5070 Ti, 5080, RX 7800 XT, 9070 XT) | left as it is (reports split) | 1440p on a 16:9 1440p+ display (keeps explicit 4K on 4K displays; default still gets 1440p) | quality | left as it is | 2x on RTX 40/50 and Radeon, if not set | default if above half the card or below 3000 MB — *medium*, 3 logs | 2048 — *low*, 2 reports |
+
+On cards with 8 GB or less, the recommendation also sets texture_level_bias to 0 when it is default or negative. The title's default currently resolves to -1.5, which requests finer mips and can cancel the texture_detail reduction. The small-card profile sets it to 0 as well. For 8 GB cards, an already more conservative performance upscaler or two-level texture reduction is left alone rather than raised to balanced or one level down.
 
 Rows that are the same for every class:
 
@@ -45,14 +48,34 @@ Rows that are the same for every class:
 | Frame-rate cap | none | reports split between 30 (3) and 60 (pinned preset, 5) |
 | Motion blur | none | preference; 5 shared configs turn it off |
 | Reflex | none (default on) | disputed |
-| VRAM limit (`card_budget`) | default, if set above the card's memory | v1.3.0 release notes |
+| Card memory limit (`card_budget`) | default, if set above the card's memory | v1.3.0 release notes |
 | Global illumination | high, only if set to *ultra* on an RX 9000 | v1.3.0 release notes (triangle artifacts on cars) — *low*, 1 source |
 | Frame generator | none (the default picks DLSS where the card has it, else FSR) | — |
 | RTX 20 / 30 | no frame generation proposed | no DLSS frame generation of their own; reports of the built-in 2x at a base under 25 are poor |
 
+### One switch for cards with 6 GB or less
+
+**Small graphics card profile** (`small_card` in `settings.ini`, first row of the Memory tab in F10; the launcher offers it on Home when the card has 6 GB or less) goes further than the row above. While it is on, the game runs with these values:
+
+| Setting | Value |
+|---|---|
+| Console | Series S |
+| Output size | 1280x720 |
+| Upscaler mode | performance |
+| Texture detail | 2 levels down |
+| Texture sharpness | 0 |
+| Draw distance | 80% |
+| Cars | about half |
+| Frame generation, Ray Reconstruction | off |
+| Memory for textures, card memory limit | larp's own, sized to the card (one set in F10 or `options.ini` is left out) |
+
+It is off until you switch it on, and it takes effect at the next start. Your own settings are not overwritten: F10 shows these rows as set by the profile, and when you switch it off everything is as you left it. A variable you set yourself, for example `LARP_RESOLUTION`, still goes first.
+
+Cars a mission creates itself are not touched, but an ordinary parked car that a mission counts on may be missing. If that happens, switch the profile off for that mission, or set `LARP_TRAFFIC_DENSITY=1`.
+
 ### Never proposed
 
-- **A stream budget above the layer's own.** On 8 GB cards the community's values run from 2000 to 4500 MB and contradict each other; larp's own findings are that a budget above the card's share ends in eviction and a frame-rate collapse, and one under the title's pool starves streaming (stuck menus, a "TileHeap full" crash below about 2500). Left at default, larp takes the card's memory less 4096 MB, never below 2400 MB.
+- **A stream budget above the layer's own.** On 8 GB cards the community's values run from 2000 to 4500 MB and contradict each other; larp's own findings are that a budget above the card's share ends in eviction and a frame-rate collapse, and one under the title's pool starves streaming (stuck menus, a "TileHeap full" crash below about 2500). Left at default, larp takes the card's memory less 4096 MB, never below 2400 MB. A budget of your own that is far too low for a larger card is offered the default for the same reason: at 2048 and 2500 MB the game was refused 4 to 69 million loads in most minutes.
 - **OptiScaler on Radeon.** It is the route several Radeon players use for frame generation, and also the source of device-removed crashes right after loading, an "upscaler off before loading" workaround, and black flicker when it runs beside larp's own frame generation. It is the player's own install: larp mentions it as a warning only.
 - **MFG Unlocker, OptiScaler, Lossless Scaling, DLSS presets forced from outside.** Not shipped with larp, so never part of a proposal.
 - **Series X or 4K on 12 GB or less**, **ultra-performance upscaling** (blue shoreline artifacts reported), **1 screen-space sample** (blocky sun shadows reported).

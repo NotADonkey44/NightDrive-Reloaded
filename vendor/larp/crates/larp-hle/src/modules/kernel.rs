@@ -520,7 +520,7 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
         return Some(base as *mut c_void);
     }
     // DLLs the host has too are real host modules, whatever `--strict` says.
-    let host_dll = HostPolicy::default().allows(&file);
+    let host_dll = HostPolicy::default_allows(&file);
     if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(&file)) {
         if load {
             tracing::debug!(dll = file, "pseudo module: loaded");
@@ -537,14 +537,41 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
     Some(std::ptr::null_mut())
 }
 
+const MAX_REFUSED_DLL_PATHS: usize = 64;
+const MAX_LOGGED_PRIORITY_PAIRS: usize = 32;
+
+/// Remembers a refused guest path without allowing guest-controlled growth.
+fn remember_refused_path(seen: &mut Vec<String>, file: &str) -> bool {
+    if seen.len() >= MAX_REFUSED_DLL_PATHS
+        || seen
+            .iter()
+            .any(|refused| refused.eq_ignore_ascii_case(file))
+    {
+        return false;
+    }
+    seen.push(file.to_ascii_lowercase());
+    true
+}
+
+/// Bounds the set used to suppress duplicate thread-priority log entries.
+fn remember_priority_pair(seen: &mut Vec<(i32, i32)>, asked: i32, given: i32) -> bool {
+    let pair = (asked, given);
+    if seen.len() >= MAX_LOGGED_PRIORITY_PAIRS || seen.contains(&pair) {
+        return false;
+    }
+    seen.push(pair);
+    true
+}
+
 /// Logs a DLL name the title is refused, once.
 fn refuse(file: &str) {
     static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let file = file.to_ascii_lowercase();
-    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-    if !refused.contains(&file) {
+    let should_warn = {
+        let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+        remember_refused_path(&mut refused, file)
+    };
+    if should_warn {
         tracing::warn!(dll = file, "host DLL: outside the host policy, refused");
-        refused.push(file);
     }
 }
 
@@ -626,6 +653,9 @@ pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
+const THREAD_PRIORITY_IDLE: i32 = -15;
+const THREAD_PRIORITY_LOWEST: i32 = -2;
+const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
 const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
 const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
 const THREAD_MODE_BACKGROUND_END: i32 = 0x0002_0000;
@@ -634,6 +664,16 @@ const THREAD_MODE_BACKGROUND_END: i32 = 0x0002_0000;
 /// Unset, empty, `"off"` / `"none"`, or invalid/non-UTF-8 values keep `None`
 /// (invalid values warn via [`larp_core::switch::number_in`]).
 fn parse_title_priority_max(value: Option<&std::ffi::OsStr>) -> Option<i32> {
+    parse_title_priority("LARP_TITLE_PRIORITY_MAX", value).map(|n| n.clamp(-1, 2))
+}
+
+/// Parses `LARP_TITLE_PRIORITY_MIN` in the same way: an opt-in floor clamped
+/// to `-2..=0`.
+fn parse_title_priority_min(value: Option<&std::ffi::OsStr>) -> Option<i32> {
+    parse_title_priority("LARP_TITLE_PRIORITY_MIN", value).map(|n| n.clamp(-2, 0))
+}
+
+fn parse_title_priority(name: &str, value: Option<&std::ffi::OsStr>) -> Option<i32> {
     if let Some(text) = value
         .and_then(std::ffi::OsStr::to_str)
         .map(larp_core::switch::unquoted)
@@ -641,15 +681,80 @@ fn parse_title_priority_max(value: Option<&std::ffi::OsStr>) -> Option<i32> {
     {
         return None;
     }
-    larp_core::switch::number_in::<i32>("LARP_TITLE_PRIORITY_MAX", value)
-        .map(|n| n.clamp(-1, 2))
+    larp_core::switch::number_in::<i32>(name, value)
+}
+
+/// The most logical processors a PC may have for `auto` to cap the title's
+/// priorities. A larger PC has more room to run the layer's
+/// normal-priority threads beside the title's `HIGHEST` ones.
+const AUTO_CAP_PROCESSORS: u32 = 16;
+
+/// The cap `LARP_TITLE_PRIORITY_MAX=auto` stands for: `ABOVE_NORMAL` on
+/// native Windows with 1 to [`AUTO_CAP_PROCESSORS`] logical processors,
+/// otherwise none. `processors` counts the whole PC, not the cores the title
+/// is bound to; 0 (Windows could not say) gives no cap.
+fn auto_title_priority_max(processors: u32, wine: bool) -> Option<i32> {
+    (!wine && (1..=AUTO_CAP_PROCESSORS).contains(&processors)).then_some(1)
+}
+
+/// The cap for a value of `LARP_TITLE_PRIORITY_MAX`: `auto` asks `pc` for the
+/// PC's logical processors and whether this is Wine, anything else is read by
+/// [`parse_title_priority_max`].
+fn title_priority_cap(
+    value: Option<&std::ffi::OsStr>,
+    pc: impl FnOnce() -> (u32, bool),
+) -> Option<i32> {
+    let auto = value
+        .and_then(std::ffi::OsStr::to_str)
+        .map(larp_core::switch::unquoted)
+        .is_some_and(|text| larp_core::switch::match_word(text, &["auto"]).is_some());
+    if !auto {
+        return parse_title_priority_max(value);
+    }
+    let (processors, wine) = pc();
+    let cap = auto_title_priority_max(processors, wine);
+    tracing::info!(
+        processors,
+        wine,
+        cap = ?cap,
+        "title priorities: LARP_TITLE_PRIORITY_MAX=auto {}",
+        if cap.is_some() { "caps them at ABOVE_NORMAL" } else { "leaves them alone" }
+    );
+    cap
+}
+
+/// The PC's logical processors over all processor groups, whatever this
+/// process may use of them; 0 when Windows cannot say.
+fn pc_processors() -> u32 {
+    use windows_sys::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount};
+    // SAFETY: the call takes a plain number and touches no memory of ours.
+    unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }
 }
 
 fn title_priority_max() -> Option<i32> {
     static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
-        parse_title_priority_max(std::env::var_os("LARP_TITLE_PRIORITY_MAX").as_deref())
+        title_priority_cap(std::env::var_os("LARP_TITLE_PRIORITY_MAX").as_deref(), || {
+            (pc_processors(), larp_core::wine::on_wine())
+        })
     })
+}
+
+fn title_priority_min() -> Option<i32> {
+    static MIN: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        parse_title_priority_min(std::env::var_os("LARP_TITLE_PRIORITY_MIN").as_deref())
+    })
+}
+
+/// `asked` raised to the floor `min` if it is one of the three priorities
+/// below normal. Any other value stays: a call that Windows refuses (-14, or
+/// -7 outside the real-time class) must still fail for the title.
+fn raised_title_priority(asked: i32, min: Option<i32>) -> i32 {
+    match (asked, min) {
+        (THREAD_PRIORITY_IDLE | THREAD_PRIORITY_LOWEST | THREAD_PRIORITY_BELOW_NORMAL, Some(floor)) => asked.max(floor),
+        _ => asked,
+    }
 }
 
 fn clamped_title_priority(asked: i32, max: Option<i32>) -> i32 {
@@ -670,7 +775,7 @@ fn boost_disable_arg(asked_disable: i32, keep_boost: bool) -> i32 {
 }
 
 /// Optionally caps title-requested `SetThreadPriority` calls when opted into
-/// via `LARP_TITLE_PRIORITY_MAX` (`-1..=2`, default `off`/`"none"`), while
+/// via `LARP_TITLE_PRIORITY_MAX` (`-1..=2` or `auto`, default `off`/`"none"`), while
 /// explicitly preserving `THREAD_PRIORITY_TIME_CRITICAL` (`15`) and background
 /// mode flags.
 ///
@@ -678,20 +783,26 @@ fn boost_disable_arg(asked_disable: i32, keep_boost: bool) -> i32 {
 /// `THREAD_PRIORITY_ABOVE_NORMAL` (`1`) so title threads requesting `HIGHEST`
 /// do not starve normal-priority host GPU submission/present, audio, and
 /// watchdog threads on Windows. Default `off` leaves title priorities unchanged.
+///
+/// `LARP_TITLE_PRIORITY_MIN` (`-2..=0`, default `off`) is the floor: a title
+/// thread that asks for less gets it, so that busy threads above it cannot keep
+/// it from running for long. The cap wins where both apply.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    let given = clamped_title_priority(priority, title_priority_max());
+    let raised = raised_title_priority(priority, title_priority_min());
+    let given = clamped_title_priority(raised, title_priority_max());
     static SEEN: std::sync::Mutex<Vec<(i32, i32)>> = std::sync::Mutex::new(Vec::new());
-    {
+    let should_log = {
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        if !seen.contains(&(priority, given)) {
-            seen.push((priority, given));
-            tracing::info!(
-                asked = priority,
-                given,
-                max = ?title_priority_max(),
-                "SetThreadPriority: {priority} -> {given} (LARP_TITLE_PRIORITY_MAX)"
-            );
-        }
+        remember_priority_pair(&mut seen, priority, given)
+    };
+    if should_log {
+        tracing::info!(
+            asked = priority,
+            given,
+            max = ?title_priority_max(),
+            min = ?title_priority_min(),
+            "SetThreadPriority: {priority} -> {given} (LARP_TITLE_PRIORITY_MAX, LARP_TITLE_PRIORITY_MIN)"
+        );
     }
     host::set_thread_priority(thread, given)
 }
@@ -1072,6 +1183,37 @@ mod tests {
     }
 
     #[test]
+    fn refused_path_tracking_is_case_insensitive_and_bounded() {
+        let mut seen = Vec::new();
+        assert!(remember_refused_path(&mut seen, r"C:\Temp\Foo.dll"));
+        assert!(!remember_refused_path(&mut seen, r"c:\temp\foo.DLL"));
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0], r"c:\temp\foo.dll");
+
+        for index in 0..MAX_REFUSED_DLL_PATHS {
+            let path = format!(r"C:\Temp\refused-{index}.dll");
+            remember_refused_path(&mut seen, &path);
+        }
+        assert_eq!(seen.len(), MAX_REFUSED_DLL_PATHS);
+        assert!(!remember_refused_path(&mut seen, r"C:\Temp\overflow.dll"));
+        assert_eq!(seen.len(), MAX_REFUSED_DLL_PATHS);
+    }
+
+    #[test]
+    fn priority_log_tracking_is_deduplicated_and_bounded() {
+        let mut seen = Vec::new();
+        assert!(remember_priority_pair(&mut seen, 2, 1));
+        assert!(!remember_priority_pair(&mut seen, 2, 1));
+
+        for priority in 0..MAX_LOGGED_PRIORITY_PAIRS as i32 {
+            remember_priority_pair(&mut seen, priority, -priority);
+        }
+        assert_eq!(seen.len(), MAX_LOGGED_PRIORITY_PAIRS);
+        assert!(!remember_priority_pair(&mut seen, i32::MIN, i32::MAX));
+        assert_eq!(seen.len(), MAX_LOGGED_PRIORITY_PAIRS);
+    }
+
+    #[test]
     fn host_path_policy_blocks_dll_planting_outside_system32() {
         assert!(is_allowed_host_path("kernel32.dll"));
         assert!(is_allowed_host_path("user32"));
@@ -1238,6 +1380,84 @@ mod tests {
             let (got, warns) = parse(raw);
             assert_eq!(got, expected, "{raw:?}");
             assert!(warns.is_empty(), "{raw:?} unexpectedly warned: {warns:?}");
+        }
+    }
+
+    #[test]
+    fn title_priority_floor_raises_low_requests_and_the_cap_wins() {
+        for (raw, expected, warned) in [
+            (None, None, 0),
+            (Some("off"), None, 0),
+            (Some(" \"NONE\" "), None, 0),
+            (Some("-1"), Some(-1), 0),
+            (Some("0"), Some(0), 0),
+            (Some("-15"), Some(-2), 0),
+            (Some("2"), Some(0), 0),
+            (Some("low"), None, 1),
+        ] {
+            let (got, warns) = capture_warns(|| parse_title_priority_min(raw.map(std::ffi::OsStr::new)));
+            assert_eq!(got, expected, "{raw:?}");
+            assert_eq!(warns.len(), warned, "{raw:?}: {warns:?}");
+            assert!(warns.iter().all(|w| w.contains("LARP_TITLE_PRIORITY_MIN")), "{warns:?}");
+        }
+        let given = |asked, min, max| clamped_title_priority(raised_title_priority(asked, min), max);
+        for (asked, expected) in [
+            (-15, -1),
+            (-2, -1),
+            (-1, -1),
+            (0, 0),
+            (2, 2),
+            (15, 15),
+            (-16, -16),
+            (-14, -14),
+            (-8, -8),
+            (-3, -3),
+            (THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_BEGIN),
+            (THREAD_MODE_BACKGROUND_END, THREAD_MODE_BACKGROUND_END),
+        ] {
+            assert_eq!(given(asked, Some(-1), None), expected, "{asked}");
+            assert_eq!(given(asked, None, None), asked, "{asked}: no floor changes nothing");
+        }
+        assert_eq!(given(-15, Some(0), Some(-1)), -1, "the cap wins over the floor");
+        assert_eq!(given(2, Some(-1), Some(1)), 1);
+    }
+
+    #[test]
+    fn title_priority_auto_caps_small_native_pcs_only() {
+        let cap = |raw: Option<&str>, processors, wine| {
+            capture_warns(|| title_priority_cap(raw.map(std::ffi::OsStr::new), || (processors, wine)))
+        };
+        for (processors, wine, expected) in [
+            (0, false, None),
+            (1, false, Some(1)),
+            (12, false, Some(1)),
+            (16, false, Some(1)),
+            (17, false, None),
+            (24, false, None),
+            (128, false, None),
+            (12, true, None),
+        ] {
+            for word in ["auto", " AUTO ", "\"auto\""] {
+                let (got, warns) = cap(Some(word), processors, wine);
+                assert_eq!(got, expected, "{word:?} on {processors} processors, wine {wine}");
+                assert!(warns.is_empty(), "{word:?}: {warns:?}");
+            }
+        }
+        // Every other value keeps its meaning on a PC where `auto` caps, and
+        // the PC is not asked.
+        for (raw, expected, warned) in [
+            (None, None, 0),
+            (Some("off"), None, 0),
+            (Some("none"), None, 0),
+            (Some("0"), Some(0), 0),
+            (Some("2"), Some(2), 0),
+            (Some("automatic"), None, 1),
+        ] {
+            let (got, warns) = capture_warns(|| {
+                title_priority_cap(raw.map(std::ffi::OsStr::new), || panic!("{raw:?} asked the PC"))
+            });
+            assert_eq!(got, expected, "{raw:?}");
+            assert_eq!(warns.len(), warned, "{raw:?}: {warns:?}");
         }
     }
 

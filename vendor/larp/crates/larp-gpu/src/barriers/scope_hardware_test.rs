@@ -11,11 +11,11 @@ use windows::core::{IUnknown, Interface, PCSTR};
 
 use super::{
     ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_DEPTH_STENCIL_WRITE, ACCESS_NO_ACCESS,
-    ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, GROUP_TEXTURE, Group,
+    ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, BufferRecord, GROUP_BUFFER, GROUP_TEXTURE, Group,
     LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE, LAYOUT_DEPTH_STENCIL_READ, LAYOUT_DEPTH_STENCIL_WRITE,
     LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS,
     SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_DEPTH_STENCIL, SYNC_NONE,
-    SYNC_RENDER_TARGET, TextureRecord, WHOLE, title_groups, title_transition,
+    SYNC_RENDER_TARGET, TextureRecord, WHOLE, shares_memory, title_groups, title_transition,
 };
 use crate::copyback::{self, buffers};
 use crate::host::{Host, HostList, host, transition, wait_test_support};
@@ -228,7 +228,13 @@ impl Callback<Mutex<Vec<i32>>> {
     }
 
     pub(crate) fn assert_no_warnings(&self) {
-        let messages = self.2.lock().unwrap().clone();
+        self.assert_nothing_but(&[]);
+    }
+
+    /// No warnings or errors of other numbers than `known`.
+    pub(crate) fn assert_nothing_but(&self, known: &[i32]) {
+        let mut messages = self.2.lock().unwrap().clone();
+        messages.retain(|id| !known.contains(id));
         assert!(messages.is_empty(), "D3D12 warning/error IDs: {messages:?}");
         eprintln!("D3D12 Debug Layer: 0 warnings/errors");
     }
@@ -551,7 +557,7 @@ fn generated_copyback_scopes_on_hardware() {
 
     // Re-record the producer after the writer has finished, with its real submitted layouts.
     let mut moved = Vec::new();
-    let mut behind = copyback::behind(host, &runs, crate::host::finished() + 1, &mut moved)
+    let mut behind = copyback::behind(host, &runs, crate::host::finished() + 1, &mut moved, None)
         .expect("generated texture copyback");
     behind.sources.sort_unstable();
     let mut expected = [(plain.key(), false, false), (mixed.key(), true, true)];
@@ -734,6 +740,138 @@ fn terminal_depth_uav_twin_copy_on_hardware() {
             callback.assert_clean();
         }
     }
+}
+
+/// Copies between a depth texture and its twin that have nothing to bring are
+/// counted with `LARP_TWIN_COPY_SKIP=count`, and left out too with `1`; every
+/// other one is recorded, and the texels are the same in each case.
+#[test]
+#[ignore = "requires hardware D3D12 enhanced barriers and LARP_D3D12_DEBUG=1; run in isolation, without LARP_TWIN_COPY_SKIP, with count and with 1"]
+fn twin_copies_with_nothing_to_bring_can_be_left_out() {
+    let host = host().expect("D3D12 host with enhanced barriers");
+    eprintln!("D3D12 adapter: {}", wait_test_support::adapter_name(host));
+    static ERROR: AtomicI32 = AtomicI32::new(-1);
+    let callback = Callback::listen(host, &ERROR)
+        .expect("enable LARP_D3D12_DEBUG=1 with Windows Graphics Tools installed");
+    let mode = crate::twinsides::Mode::asked();
+    let depth = TitleTexture::new(
+        DXGI_FORMAT_D32_FLOAT,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        1,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    );
+    let twin = resource::host_side_with_twin(depth.guest()).expect("host texture").1.expect("D32 colour twin");
+    let view = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        Format: DXGI_FORMAT_D32_FLOAT,
+        ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+        ..Default::default()
+    };
+    let dsv = host.dsv(&depth.1.texture, Some(&view));
+    const WRITE: (u32, u32, u32) = (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE, LAYOUT_DEPTH_STENCIL_WRITE);
+    const UNORDERED: (u32, u32, u32) = (SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS);
+    const READ: (u32, u32, u32) = (SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE);
+    let clear = |list: &HostList, value: f32| {
+        list.count_command();
+        list.uses(depth.guest(), &depth.1, D3D12_RESOURCE_STATE_DEPTH_WRITE.0 as u32);
+        // SAFETY: an open list and a view of a live texture in DEPTH_STENCIL_WRITE.
+        unsafe { list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, value, 0, None) };
+    };
+    // A shader's write of the twin, through a view no list is told of.
+    let heap = |flags| {
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 1,
+            Flags: flags,
+            NodeMask: 0,
+        };
+        // SAFETY: plain object creation.
+        unsafe { host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&desc) }.unwrap()
+    };
+    let (seen, plain) = (heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE), heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE));
+    let colour = &twin.colour.texture;
+    let unordered = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        ..Default::default()
+    };
+    for heap in [&seen, &plain] {
+        // SAFETY: a live texture with unordered access and a heap of one slot.
+        unsafe {
+            host.device.CreateUnorderedAccessView(colour, None, Some(&unordered), heap.GetCPUDescriptorHandleForHeapStart())
+        };
+    }
+    let shade = |list: &HostList, value: f32| {
+        list.count_command();
+        // SAFETY: an open list; the twin rests in unordered access.
+        unsafe {
+            list.list.SetDescriptorHeaps(&[Some(seen.clone())]);
+            list.list.ClearUnorderedAccessViewUint(
+                seen.GetGPUDescriptorHandleForHeapStart(),
+                plain.GetCPUDescriptorHandleForHeapStart(),
+                colour,
+                &[value.to_bits(); 4],
+                &[],
+            );
+        }
+    };
+    let counts = || [2, 3, 4].map(|i| resource::TWINS[i].load(Relaxed));
+    // What `run` records of copies out, copies in and copies with nothing to bring.
+    let run = |record: &dyn Fn(&HostList)| {
+        let mut list = host.new_list().unwrap();
+        list.mark_title();
+        let before = counts();
+        record(&list);
+        let after = counts();
+        callback.assert_clean();
+        list.close();
+        host.execute(&[&list]);
+        callback.assert_clean();
+        std::array::from_fn::<u64, 3, _>(|i| after[i] - before[i])
+    };
+    let recorded = |all: [u64; 2], equal: [u64; 2]| {
+        let left_out = if mode == crate::twinsides::Mode::Skip { equal } else { [0; 2] };
+        let counted = if mode.follows() { equal[0] + equal[1] } else { 0 };
+        [all[0] - left_out[0], all[1] - left_out[1], counted]
+    };
+    let to = |list: &HostList, from, to| title_barrier(list, depth.entry(from, to, 0));
+
+    // In, out with nothing between, in again after reads: one copy of three brings anything.
+    let first = run(&|list| {
+        clear(list, 0.25);
+        to(list, WRITE, UNORDERED);
+        to(list, UNORDERED, READ);
+        to(list, READ, UNORDERED);
+    });
+    assert_eq!(first, recorded([1, 2], [1, 1]));
+    assert_eq!(read_twin_texel(host, &depth), 0.25f32.to_bits());
+
+    // The twin is written between: that copy out counts, the copy in behind it does not.
+    let second = run(&|list| {
+        shade(list, 0.5);
+        to(list, UNORDERED, READ);
+        to(list, READ, UNORDERED);
+    });
+    assert_eq!(second, recorded([1, 1], [0, 1]));
+    // A list knows nothing of the one before: its first copies are recorded.
+    let third = run(&|list| {
+        to(list, UNORDERED, READ);
+        list.count_command();
+        to(list, READ, WRITE);
+        to(list, WRITE, UNORDERED);
+    });
+    assert_eq!(third, recorded([1, 1], [0, 0]));
+    assert_eq!(read_twin_texel(host, &depth), 0.5f32.to_bits(), "the depth texture was given the twin's texels");
+
+    // The depth texture is cleared between: the copy in counts.
+    let fourth = run(&|list| {
+        to(list, UNORDERED, READ);
+        to(list, READ, WRITE);
+        clear(list, 0.75);
+        to(list, WRITE, READ);
+        to(list, READ, UNORDERED);
+    });
+    assert_eq!(fourth, recorded([1, 1], [0, 0]));
+    assert_eq!(read_twin_texel(host, &depth), 0.75f32.to_bits());
 }
 
 /// A pool of parts of `POOL_PART` bytes that show the same pages.
@@ -1057,6 +1195,13 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
             true,
         ),
         (
+            "volume, unordered only, on a card that takes more for a target",
+            shaped(true, typed, ua),
+            UNORDERED,
+            DISCARD,
+            true,
+        ),
+        (
             "typeless, unordered only",
             shaped(false, typeless, ua),
             UNORDERED,
@@ -1064,6 +1209,9 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
             true,
         ),
     ] {
+        // (Made without the flag there, and given its zeros by copies.)
+        let grown = what.ends_with("for a target");
+        resource::TEST_ALLOCATION.set(grown.then_some(resource::twice_for_a_target as _));
         // The title's pool is placed anew, and its members made, before one is used.
         place_pool(base, 2);
         let [first, second] = TitleTexture::in_pool([(base, &filler), (base + HALF, &desc)]);
@@ -1071,6 +1219,10 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
             first.1.pooled() && second.1.pooled(),
             "placed in the pool's heap"
         );
+        if grown {
+            // SAFETY: a plain query on a live resource.
+            assert_eq!(unsafe { second.1.texture.GetDesc() }.Flags, ua, "{what}");
+        }
 
         let mut list = host.new_list().unwrap();
         list.mark_title();
@@ -1137,6 +1289,98 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
             assert_ne!(stale, 0, "{what}: the two members do not share memory");
         }
     }
+}
+
+/// A buffer and a texture of a pool that shares memory, handed over in one
+/// call each way with no wait of the title's: the pool is asked which buffer
+/// is its own, and the debug layer takes the waits given in their place.
+#[test]
+#[ignore = "requires hardware D3D12 enhanced barriers and the debug layer (Graphics Tools)"]
+fn direct3d_takes_the_waits_given_in_shared_memory_on_hardware() {
+    crate::host::alone_in_process::alone(
+        module_path!(),
+        "direct3d_takes_the_waits_given_in_shared_memory_on_hardware",
+        &[("LARP_D3D12_DEBUG", "1"), ("LARP_ALIAS_SHARE", "1")],
+        shared_memory_waits,
+    );
+}
+
+fn shared_memory_waits() {
+    let Some(host) = host() else {
+        eprintln!("skipped: no host GPU here");
+        return;
+    };
+    eprintln!("D3D12 adapter: {}", wait_test_support::adapter_name(host));
+    static ERROR: AtomicI32 = AtomicI32::new(-1);
+    let Some(callback) = Callback::listen(host, &ERROR) else {
+        eprintln!("skipped: no D3D12 debug layer here (Windows Graphics Tools)");
+        return;
+    };
+    const HALF: usize = 64 << 20;
+    // Never given back: the title's memory outlives its resources. The last part is outside the pool.
+    let room = std::alloc::Layout::from_size_align(3 * HALF, 64 << 10).unwrap();
+    let base = unsafe { std::alloc::alloc_zeroed(room) } as usize;
+    assert_ne!(base, 0);
+    POOL_AT.store(base, Relaxed);
+    POOL_PART.store(HALF, Relaxed);
+    crate::regions::mapped_pages_from(parts_share);
+    place_pool(base, 2);
+
+    let one = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+    let bytes = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 1 << 20,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: one,
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let target = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 256,
+        Height: 256,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: one,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let [inside, outside] = [base, base + 2 * HALF].map(|at| TitleTexture::made_in_pool(at, &bytes));
+    let [texture] = TitleTexture::in_pool([(base + HALF, &target)]);
+    assert!(texture.1.pooled(), "placed in the pool's heap");
+    assert!(shares_memory(inside.as_raw() as usize) && !shares_memory(outside.as_raw() as usize));
+
+    const NOTHING: (u32, u32, u32) = (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED);
+    const TARGET: (u32, u32, u32) = (SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET, LAYOUT_RENDER_TARGET);
+    const WRITTEN: (u32, u32) = (SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS);
+    let mut list = host.new_list().unwrap();
+    list.mark_title();
+    let hand_over = |from: (u32, u32), to: (u32, u32), texture: TextureRecord| {
+        let buffer = BufferRecord {
+            sync: [from.0, to.0],
+            access: [from.1, to.1],
+            resource: inside.as_raw() as usize,
+            offset: 0,
+            size: u64::MAX,
+        };
+        let groups = [
+            Group { kind: GROUP_BUFFER, count: 1, records: from_ref(&buffer).cast() },
+            Group { kind: GROUP_TEXTURE, count: 1, records: from_ref(&texture).cast() },
+        ];
+        title_groups(&list, 2, groups.as_ptr().cast());
+    };
+    let none = (SYNC_NONE, ACCESS_NO_ACCESS);
+    hand_over(WRITTEN, none, texture.entry(NOTHING, TARGET, 1));
+    let rtv = host.rtv(0, Some(&texture.1.texture), None);
+    unsafe { list.list.ClearRenderTargetView(rtv, &[0.0; 4], None) };
+    hand_over(none, WRITTEN, texture.entry(TARGET, NOTHING, 0));
+    list.close();
+    host.execute(&[&list]);
+    callback.assert_clean();
 }
 
 /// The layer's clears to zero of pooled textures, through the calls the title
@@ -1415,6 +1659,11 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
     };
     let one = shared();
     assert_ne!(one, 0);
+    // The isolated fixture respects the actual switch. Default verifies
+    // zero discards; the experimental ON path needs separate ownership proof.
+    let alias_init = crate::poolheap::first_uses_on();
+    let first_uses = || crate::host::POOL_FIRST_USES.load(Relaxed);
+    assert_eq!(first_uses(), 0, "nothing was submitted yet");
 
     // The live one has texels to be found after the pool is placed again.
     const NOTHING: (u32, u32, u32) = (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED);
@@ -1434,6 +1683,7 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
     host.execute(&[&list]);
     drop(list);
     assert_clean();
+    assert_eq!(first_uses(), 2 * u64::from(alias_init), "only ON discards both members ahead of the first submission");
 
     drop(ended);
     place_pool(base, 2);
@@ -1464,6 +1714,7 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
         texels.iter().all(|&t| t == white),
         "the live member's texels"
     );
+    assert_eq!(first_uses(), 4 * u64::from(alias_init), "only ON discards the new placement's members");
     assert_eq!(slots.kept_by(ENDED), None);
     let still = |slot: u32, texture: &TitleTexture| {
         assert_eq!(

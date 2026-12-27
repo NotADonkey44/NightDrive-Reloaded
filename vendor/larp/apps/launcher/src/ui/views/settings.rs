@@ -2,12 +2,15 @@
 //! Settings, as one grid: a label column with the explanation under each label, and
 //! the control to its right. Jump links at the top lead to the sections.
 
-use super::folder_rows;
-use crate::core::config::Theme;
+use super::{folder_rows, recommend};
+use crate::core::Os;
+use crate::core::config::{Theme, WhilePlaying};
 use crate::core::larp::InputPreset;
 use crate::core::settings_schema::{self, Kind, Setting};
+use crate::core::shaderheap;
 use crate::core::timefmt;
-use crate::ui::app::{Action, App, Confirm, NoticeKind, Pick, SAVES_SECTION};
+use crate::ui::app::sync::Dialog;
+use crate::ui::app::{Action, App, Confirm, NoticeKind, Pick, SAVES_SECTION, SYNC_SECTION};
 use crate::ui::theme::Palette;
 use crate::ui::widgets::{self as w, CONTROL_WIDTH};
 use eframe::egui::{self, Align, CornerRadius, Key, Stroke, StrokeKind, Ui};
@@ -22,11 +25,18 @@ const FIND_MARK: std::time::Duration = std::time::Duration::from_secs(4);
 const JUMP_TIME: std::time::Duration = std::time::Duration::from_millis(700);
 
 const LOOK: &str = "Look and accessibility";
-const GAME: &str = "Game and folders";
+const GAME: &str = crate::ui::app::FOLDERS_SECTION;
 const SAVES: &str = SAVES_SECTION;
+const SYNC: &str = SYNC_SECTION;
 const SOURCES: &str = "Release sources";
 const DISCORD: &str = "Discord rich presence";
-const LAUNCHER: &str = "Launcher updates and links";
+const LAUNCHER: &str = "Launcher updates";
+
+/// Rich presence needs an application ID, and LarpCity has none to give. The section is
+/// there only for a player who has set one.
+fn shows_discord(app: &App) -> bool {
+    app.cfg.discord_presence || !app.cfg.discord_client_id.is_empty()
+}
 
 /// The short name of a section on its jump link.
 fn short(section: &'static str) -> &'static str {
@@ -37,9 +47,10 @@ fn short(section: &'static str) -> &'static str {
         settings_schema::GROUP_MODS => "Mods & safety",
         settings_schema::GROUP_CONTROLS => "Controls",
         SAVES => "Saves",
+        SYNC => "Save sync",
         SOURCES => "Sources",
         DISCORD => "Discord",
-        LAUNCHER => "Updates & links",
+        LAUNCHER => "Launcher updates",
         other => other,
     }
 }
@@ -121,7 +132,11 @@ fn setting_row(ui: &mut Ui, app: &mut App, p: &Palette, setting: &'static Settin
         p,
         setting.label,
         tag,
-        overruled.as_deref().or(unused).unwrap_or(setting.help),
+        overruled
+            .as_deref()
+            .or_else(|| app.setting_held(setting))
+            .or(unused)
+            .unwrap_or(setting.help),
         &tip,
         |ui, label| {
             if unused.is_some() {
@@ -226,7 +241,9 @@ pub fn links(ui: &mut Ui, app: &mut App, p: &Palette) {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                 let mut sections = vec![LOOK, GAME];
                 sections.extend(settings_schema::groups().iter().copied());
-                sections.extend([SAVES, SOURCES, DISCORD, LAUNCHER]);
+                sections.extend([SAVES, SYNC, SOURCES]);
+                sections.extend(shows_discord(app).then_some(DISCORD));
+                sections.extend(app.own_update_address.then_some(LAUNCHER));
                 let current = app.section_in_view.unwrap_or(LOOK);
                 for name in sections {
                     if w::nav_tab(ui, p, current == name, "", short(name), short(name))
@@ -254,6 +271,7 @@ pub fn links(ui: &mut Ui, app: &mut App, p: &Palette) {
 pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
     let groups = settings_schema::groups();
 
+    recommend::row(ui, app, p);
     section(ui, app, p, LOOK);
     w::field(ui, p, "Look", "", "", "", |ui, _| {
         ui.horizontal(|ui| {
@@ -349,7 +367,10 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
                 // there is, and the whole path is in its tooltip.
                 let width = (ui.available_width() - 184.0).clamp(CONTROL_WIDTH, 640.0);
                 let edit = ui
-                    .add(w::edit(&mut app.path_input, width).hint_text("D:\\Games\\MyGame"))
+                    .add(
+                        w::edit(&mut app.path_input, width)
+                            .hint_text(w::hint(p, "D:\\Games\\MyGame")),
+                    )
                     .labelled_by(label);
                 if !app.path_input.is_empty() {
                     edit.on_hover_text(app.path_input.clone());
@@ -368,8 +389,11 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
             });
         },
     );
+    super::verify::settings_row(ui, app, p);
     folder_rows(ui, app, p);
     ui.add_space(8.0);
+    super::carry::settings_row(ui, app, p);
+    super::disk::settings_row(ui, app, p);
     w::field(
         ui,
         p,
@@ -389,6 +413,24 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
             });
         },
     );
+    let own = app.variables_file();
+    let help = match app.os {
+        Os::Windows => {
+            "For LARP_ lines of your own that have no row here. The game reads user.env and not user.example.env, which only shows examples. What you write counts at the next start."
+        }
+        Os::Linux => {
+            "For LARP_ lines of your own that have no row here. What you write counts at the next start."
+        }
+    };
+    w::field(ui, p, "Your own settings file", "", help, "", |ui, _| {
+        if ui
+            .button(format!("Open {own}"))
+            .on_hover_text("Opens it in a text editor, and makes the file first if there is none")
+            .clicked()
+        {
+            app.run_action(Action::OpenVariables);
+        }
+    });
     if switch_row(
         ui,
         p,
@@ -397,6 +439,61 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
         &mut app.cfg.keep_intro,
     ) {
         app.save_cfg();
+    }
+    w::field(
+        ui,
+        p,
+        "While the game runs",
+        "",
+        "A minimised launcher comes back when the game ends. It is not closed, because it records the session and tells you when the game crashed.",
+        "",
+        |ui, _| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                for (choice, name) in [
+                    (WhilePlaying::KeepOpen, "Keep the launcher open"),
+                    (WhilePlaying::Minimise, "Minimise the launcher"),
+                ] {
+                    if ui
+                        .radio_value(&mut app.cfg.while_playing, choice, name)
+                        .changed()
+                    {
+                        app.save_cfg();
+                    }
+                }
+            });
+        },
+    );
+    if let Some(line) = app.shader_heap_line() {
+        w::field(
+            ui,
+            p,
+            "NVIDIA shader heap",
+            "",
+            "Memory the graphics driver keeps for compiled shaders. It is a setting of the driver for larp.exe, set once and only by an administrator.",
+            "",
+            |ui, _| {
+                ui.label(line);
+                let size = app.shader_heap_to_set();
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(mb) = size {
+                        if ui.button("Copy the command").clicked() {
+                            ui.ctx()
+                                .copy_text(shaderheap::command(&app.larp_exe(), mb));
+                            app.notify(NoticeKind::Success, "Command copied.");
+                        }
+                    }
+                    if ui.add_enabled(!app.shader_heap_pending(), egui::Button::new("Look again")).clicked() {
+                        app.read_shader_heap();
+                    }
+                });
+                if let Some(mb) = size {
+                    // Without the folder: it can have the player's name in it.
+                    w::muted(ui, p, format!("…\\larp.exe nv-profile --mb {mb}"));
+                    w::muted(ui, p, "Right-click Start, choose Terminal (Admin) or PowerShell (Admin), paste the command and press Enter. It counts from the next start of the game.");
+                }
+            },
+        );
     }
     w::field(
         ui,
@@ -511,7 +608,7 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
         "",
         |ui, _| {
             ui.horizontal_wrapped(|ui| {
-                w::labelled_edit(ui, "Name", &mut app.backup_label, "before-update", 160.0);
+                w::labelled_edit(ui, p, "Name", &mut app.backup_label, "before-update", 160.0);
                 if ui.button("Back up saves now").clicked() {
                     app.backup_saves();
                 }
@@ -527,6 +624,18 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
             });
         },
     );
+    if switch_row(
+        ui,
+        p,
+        "Copy saves by itself",
+        "Before the game starts and after it has closed, if the saves have changed. The newest 10 of these copies are kept. Backups you made are never deleted.",
+        &mut app.cfg.auto_save_copies,
+    ) {
+        app.save_cfg();
+    }
+    if !app.copies.status.text.is_empty() {
+        w::muted(ui, p, app.copies.status.text.clone());
+    }
     w::field(
         ui,
         p,
@@ -564,7 +673,12 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
         w::muted(ui, p, "No backups yet.");
     }
     let mut restore = None;
-    for b in app.backups.iter().take(12) {
+    let mut keep = None;
+    // The launcher's own copies must not push the player's out of the list.
+    let (own, mine): (Vec<_>, Vec<_>) =
+        app.backups.iter().partition(|b| app.copies.names.contains(&b.name));
+    let mine = mine.into_iter().take(12).map(|b| (b, false));
+    for (b, automatic) in mine.chain(own.into_iter().map(|b| (b, true))) {
         ui.horizontal_wrapped(|ui| {
             ui.label(&b.name);
             w::muted(
@@ -583,11 +697,25 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
             {
                 restore = Some(b.path.clone());
             }
+            if automatic
+                && ui
+                    .button("Keep")
+                    .on_hover_text(format!("Never delete {} to make room for a newer copy", b.name))
+                    .clicked()
+            {
+                keep = Some(b.name.clone());
+            }
         });
+    }
+    if let Some(name) = keep {
+        app.keep_copy(&name);
     }
     if let Some(path) = restore {
         app.confirm = Some(Confirm::RestoreSaves(path));
     }
+
+    section(ui, app, p, SYNC);
+    save_sync(ui, app, p);
 
     section(ui, app, p, SOURCES);
     w::muted(
@@ -617,7 +745,7 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 w::edit(&mut app.source_input, CONTROL_WIDTH)
-                    .hint_text("https://host/owner/repository"),
+                    .hint_text(w::hint(p, "https://host/owner/repository")),
             )
             .labelled_by(label);
             if ui.button("Add").clicked() {
@@ -642,17 +770,40 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
         app.save_cfg();
     }
 
+    if shows_discord(app) {
+        discord(ui, app, p);
+    }
+    if app.own_update_address {
+        section(ui, app, p, LAUNCHER);
+        if text_row(
+            ui,
+            p,
+            "Update check address",
+            "The launcher only tells you when a newer version exists; it never downloads or replaces itself. Empty: nothing is checked.",
+            "https://… (empty: off)",
+            &mut app.cfg.update_url,
+        ) {
+            app.save_cfg();
+        }
+    }
+    app.jump_to = None;
+    let seen = app.section_seen.take();
+    let now = app.section_pick.or(seen).or(Some(LOOK));
+    if now != app.section_in_view {
+        app.section_in_view = now;
+        ui.ctx().request_repaint();
+    }
+}
+
+fn discord(ui: &mut Ui, app: &mut App, p: &Palette) {
     section(ui, app, p, DISCORD);
-    if switch_row(
+    let mut save = switch_row(
         ui,
         p,
         "Show that I am playing in Discord",
         "Off unless you turn it on.",
         &mut app.cfg.discord_presence,
-    ) {
-        app.save_cfg();
-    }
-    let mut save = false;
+    );
     ui.add_enabled_ui(app.cfg.discord_presence, |ui| {
         save |= text_row(
             ui,
@@ -670,32 +821,136 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
             &mut app.cfg.discord_show_title,
         );
     });
-
-    section(ui, app, p, LAUNCHER);
-    save |= text_row(
-        ui,
-        p,
-        "Update check address",
-        "The launcher only tells you when a newer version exists; it never downloads or replaces itself. Empty: nothing is checked.",
-        "https://… (empty: off)",
-        &mut app.cfg.update_url,
-    );
-    save |= text_row(
-        ui,
-        p,
-        "Fluxer invite link",
-        "Empty: the Join Fluxer button is hidden.",
-        "https://…",
-        &mut app.cfg.fluxer_invite,
-    );
     if save {
         app.save_cfg();
     }
-    app.jump_to = None;
-    let seen = app.section_seen.take();
-    let now = app.section_pick.or(seen).or(Some(LOOK));
-    if now != app.section_in_view {
-        app.section_in_view = now;
-        ui.ctx().request_repaint();
+}
+
+/// The sync folder, what the last sync did, and what it needs from the player.
+fn save_sync(ui: &mut Ui, app: &mut App, p: &Palette) {
+    app.find_sync_places();
+    w::muted(
+        ui,
+        p,
+        "Go on playing on another PC. Choose a folder both PCs see: one of OneDrive, Google Drive, Dropbox or Syncthing, a network share or a USB stick. Newer saves are brought in when you press PLAY and sent when the game has closed. The launcher has no server or account for this. Settings, keys and game files are not sent.",
+    );
+    ui.add_space(8.0);
+    let on = app.sync_on();
+    w::field(
+        ui,
+        p,
+        "Sync folder",
+        "",
+        "The snapshots go to a folder \"LarpCity saves\" in it. Choose the same folder on the other PC.",
+        "",
+        |ui, label| {
+            if on {
+                ui.label(app.cfg.sync_folder.as_str());
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Open the sync folder").clicked() {
+                        let dir = std::path::PathBuf::from(&app.cfg.sync_folder);
+                        app.open_sync_folder(&dir);
+                    }
+                    if ui.button("Use another sync folder…").clicked() {
+                        app.pick_folder(Pick::SyncFolder);
+                    }
+                    if ui.button("Turn save sync off").clicked() {
+                        app.sync_off();
+                    }
+                });
+                return;
+            }
+            w::muted(ui, p, "Off");
+            let places = app.sync.places.clone();
+            for place in &places {
+                let text = format!("Use {}: {}", place.name, place.dir.display());
+                if ui.button(text).clicked() {
+                    app.choose_sync_folder(&place.dir.to_string_lossy());
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                let edit = ui
+                    .add(
+                        w::edit(&mut app.sync.folder_input, CONTROL_WIDTH)
+                            .hint_text(w::hint(p, "a folder both PCs see")),
+                    )
+                    .labelled_by(label);
+                let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if (ui.button("Use this folder").clicked() || entered)
+                    && !app.sync.folder_input.trim().is_empty()
+                {
+                    let dir = app.sync.folder_input.clone();
+                    app.choose_sync_folder(&dir);
+                }
+                if ui.button("Choose the sync folder…").clicked() {
+                    app.pick_folder(Pick::SyncFolder);
+                }
+            });
+        },
+    );
+    if on {
+        w::field(ui, p, "Status", "", "", "", |ui, _| {
+            match &app.sync.last {
+                Some(last) => {
+                    let from = if last.this_pc {
+                        "this PC".to_owned()
+                    } else {
+                        last.pc_name.clone()
+                    };
+                    ui.label(format!(
+                        "Last synced {}, with the saves from {from}.",
+                        timefmt::date_time(last.unix)
+                    ));
+                }
+                None => {
+                    ui.label("Not synced yet.");
+                }
+            }
+            let status = app.sync.status.clone();
+            if app.sync.busy() {
+                w::muted(ui, p, "Syncing…");
+            } else if status.problem {
+                ui.label(egui::RichText::new(format!("Note: {}", status.text)).color(p.danger));
+            } else if !status.text.is_empty() {
+                w::muted(ui, p, status.text);
+            }
+            ui.horizontal_wrapped(|ui| {
+                let idle = !app.sync.busy() && app.running.is_none();
+                if ui
+                    .add_enabled(idle, egui::Button::new("Sync now"))
+                    .on_disabled_hover_text("The saves are synced when the game has closed")
+                    .clicked()
+                {
+                    app.sync_now();
+                }
+                if app.sync.question.is_some() && idle {
+                    let choose = ui.button("Choose the saves…");
+                    if choose.clicked() {
+                        app.sync.dialog = Some(Dialog::Choose { starting: false });
+                    }
+                }
+            });
+        });
     }
+    let hint = app.sync_pc_name();
+    w::field(
+        ui,
+        p,
+        "Name of this PC",
+        "",
+        "Shown on the other PC beside these saves.",
+        "",
+        |ui, label| {
+            let edit = ui
+                .add(
+                    w::edit(&mut app.cfg.sync_pc_name, CONTROL_WIDTH)
+                        .char_limit(crate::core::savesync::store::MAX_NAME)
+                        .hint_text(w::hint(p, &hint)),
+                )
+                .labelled_by(label);
+            if edit.lost_focus() {
+                app.save_cfg();
+            }
+        },
+    );
 }

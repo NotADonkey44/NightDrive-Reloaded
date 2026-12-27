@@ -1,23 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Launcher state and everything the screens can ask it to do. No drawing here.
 
+mod recommend;
+
 use crate::core::config::{AppDirs, Config, ConsoleProfile, Theme};
 use crate::core::gamesettings::{self, GameSettings, Shared};
 use crate::core::inifile::{Dialect, KeyValueFile};
 use crate::core::larp::{ConsoleBuffer, Ended, Running, Wake};
+use crate::core::recommend::Review;
 use crate::core::releases::{Flavor, Freshness, Kind, Release, ReleaseCache};
+use crate::core::replaced::Folders;
 use crate::core::search::Entry;
 use crate::core::settings_schema::{self, Setting, Target};
 use crate::core::stats::{Session, Stats};
 use crate::core::userenv::UserEnv;
 use crate::core::{
-    Os, achievements, discord, download, game, gpu, install, larp, links, logs, mods, net::Net,
-    releases, safemode, saves, stats, sysinfo, timefmt, update,
+    Os, achievements, discord, download, endreason, game, gpu, install, larp, links, logs, mods,
+    net::Net, releases, safemode, saves, stats, sysinfo, timefmt, update,
 };
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
+
+pub mod copies;
+pub mod sync;
+mod unfinished;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -27,6 +35,7 @@ pub enum Page {
     Settings,
     Console,
     Versions,
+    PcChecks,
     About,
 }
 
@@ -46,10 +55,14 @@ impl Page {
             Page::Settings => "Settings",
             Page::Console => "Console",
             Page::Versions => "Versions",
+            Page::PcChecks => "PC checks",
             Page::About => "About",
         }
     }
 }
+
+pub mod first_window;
+pub mod window;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeKind {
@@ -62,6 +75,10 @@ pub enum NoticeKind {
 pub struct Notice {
     pub kind: NoticeKind,
     pub text: String,
+    /// Why, in a line of its own under the text.
+    pub reason: Option<String>,
+    /// A button under the text and what it does.
+    pub offer: Option<(&'static str, Action)>,
     /// When it appeared: notes and confirmations leave by themselves, problems stay.
     pub shown: std::time::Instant,
 }
@@ -71,8 +88,12 @@ pub enum Pick {
     Game,
     Saves,
     Cache,
+    /// An older Larp folder, or its cache folder.
+    OldCache,
     /// A folder with saves to copy in.
     OldSaves,
+    /// The folder both PCs see.
+    SyncFolder,
     LarpRoot,
     AchievementPack,
     /// A picture file for the Home banner.
@@ -80,15 +101,26 @@ pub enum Pick {
 }
 
 pub enum Msg {
-    Releases(Result<(ReleaseCache, Freshness), String>),
+    /// The answer, and whether the launcher asked by itself (then a failure is only logged).
+    Releases(Result<(ReleaseCache, Freshness), String>, bool),
     Installed(Result<String, String>),
+    Carry(carry::Done),
+    Disk(disk::Done),
     Report(Result<logs::Bundle, String>),
+    Files(verify::Done),
     Update(Result<Option<update::UpdateInfo>, String>),
     Folder(Pick, Option<String>),
+    ShaderHeap(PathBuf, u64, Result<crate::core::shaderheap::ShaderHeap, String>),
+    ShaderCache(PathBuf, u64, crate::core::shaderheap::CacheLimit),
+    /// What the PC checks asked the system for, and which asking it answers.
+    PcRead(u64, crate::core::pccheck::Reading),
     /// Something started in the background went wrong: a link or folder that was
     /// not opened, a file dialog that could not be shown.
     Problem(String),
 }
+
+pub mod carry;
+pub mod disk;
 
 /// A long job shown with a progress bar and a Cancel button.
 pub struct Task {
@@ -97,6 +129,12 @@ pub struct Task {
     pub total: Arc<AtomicU64>,
     pub cancel: Arc<AtomicBool>,
 }
+
+pub mod own_folder;
+mod own_settings;
+pub mod pc_checks;
+pub mod verify;
+pub mod shader_heap;
 
 /// The two halves of the Mods page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -111,9 +149,13 @@ pub enum ModsTab {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Confirm {
     RestoreSaves(PathBuf),
+    CarryCache(crate::core::carry::Plan),
+    ClearLeftovers(crate::core::disk::Leftovers),
     BringInSaves(saves::Found),
     Rollback,
     ResetSettings,
+    /// Put back what the recommended settings replaced, the console with them.
+    PutSettingsBack,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,21 +165,30 @@ pub enum Action {
     Stop,
     CollectLogs,
     BackupSaves,
+    CarryCache,
+    DiskSpace,
     BringInSaves,
+    SyncSaves,
     OpenSaves,
     OpenLogs,
     OpenMods,
     BrowseMods,
     OpenLarp,
+    OpenVariables,
+    CheckFiles,
     CheckUpdates,
     RefreshReleases,
     ToggleTheme,
     OpenUrl(String),
+    Recommended,
     Setting(&'static str),
 }
 
+/// The heading of the Settings section with the folders.
+pub const FOLDERS_SECTION: &str = "Game and folders";
 /// The heading of the Settings section with the saves.
 pub const SAVES_SECTION: &str = "Save backups";
+pub const SYNC_SECTION: &str = "Save sync";
 
 pub struct App {
     pub dirs: AppDirs,
@@ -148,8 +199,12 @@ pub struct App {
     pub net: Net,
     pub gpu: gpu::GpuInfo,
     pub sys: sysinfo::SystemInfo,
+    /// The Larp folder this launcher sits in.
+    pub own_folder: own_folder::OwnFolder,
     pub page: Page,
+    /// The place in `setup_steps`.
     pub onboarding_step: usize,
+    pub first_window: first_window::FirstWindow,
     pub path_input: String,
     pub onboarding_error: Option<String>,
     pub game: Option<game::GameInfo>,
@@ -157,16 +212,38 @@ pub struct App {
     pub releases: Option<ReleaseCache>,
     pub releases_note: String,
     pub task: Option<Task>,
+    /// The shader cache of an older version.
+    pub carry: carry::State,
+    /// What the folders that grow take.
+    pub disk: disk::State,
     pub running: Option<Running>,
+    /// The launcher's window during that run.
+    pub window: window::WindowForGame,
+    /// What the last "Check game files" found.
+    pub checked: Option<verify::Checked>,
+    /// Bounds the wait for nv-profile even if its result never arrives.
+    shader_heap_started: std::time::Instant,
+    /// NVIDIA's shader heap, as larp.exe last read it.
+    pub shader_heap: Option<shader_heap::Look>,
+    shader_heap_request: u64,
+    pub pc: pc_checks::PcChecks,
     pub console: ConsoleBuffer,
     pub notices: Vec<Notice>,
     pub confirm: Option<Confirm>,
+    /// PLAY found saves that were half replaced, and the player is asked how to go on.
+    pub unfinished: Option<saves::Before>,
+    /// The recommended settings, while the player looks at them.
+    pub recommended: Option<Review>,
+    /// The size in pixels of the display the window is on.
+    pub monitor: Option<(u32, u32)>,
     pub search_open: bool,
     pub search_query: String,
     pub search_selected: usize,
     pub env: KeyValueFile,
     /// Linux: `linux.env`, where the folder settings go.
     pub linux_env: KeyValueFile,
+    /// Loaded explicit folder overrides, converted to host spelling once.
+    folder_display: [Option<String>; 2],
     pub options: KeyValueFile,
     pub controls: KeyValueFile,
     /// controls.ini is optional; the launcher edits it only when the game has written one.
@@ -175,6 +252,8 @@ pub struct App {
     pub game_settings: Option<GameSettings>,
     /// The installed LARP version when they were read: an older one may lack a key.
     game_settings_version: Option<String>,
+    /// The folders those files and LARP's own are in, when `game_settings` is known.
+    settings_folders: Option<Folders>,
     /// When they were last read: F10 can change them at any time.
     game_settings_read: std::time::Instant,
     /// Settings that something the launcher does not write to sets, and what.
@@ -203,7 +282,10 @@ pub struct App {
     /// it reads the pack, and the page is drawn many times a second.
     pub achievement_names: Option<String>,
     pub backups: Vec<saves::Backup>,
+    /// The copies of the saves around a session.
+    pub copies: copies::SaveCopies,
     pub backup_label: String,
+    pub sync: sync::SaveSync,
     pub update: Option<update::UpdateInfo>,
     pub last_session: Option<Session>,
     pub source_input: String,
@@ -232,6 +314,10 @@ pub struct App {
     pub search_roots: Option<Vec<PathBuf>>,
     /// The folder path last checked for a manifest, and the answer.
     path_check: (String, bool),
+    /// Look for a new version once the window is there. Only for a real player.
+    pub look_at_start: bool,
+    /// The player had set an address of their own for news of the launcher.
+    pub own_update_address: bool,
     /// Tests and the screenshot tour: record what would be opened instead of opening
     /// a browser, a file manager or a folder dialog.
     pub dry_open: bool,
@@ -254,7 +340,9 @@ impl App {
 
     /// The launcher proper: the folders are those of the person running it.
     pub fn for_player(dirs: AppDirs, net: Net, gpu: gpu::GpuInfo) -> Self {
-        Self::with_user(dirs, net, gpu, UserEnv::real())
+        let mut app = Self::with_user(dirs, net, gpu, UserEnv::real());
+        app.look_at_start = true;
+        app
     }
 
     fn with_user(dirs: AppDirs, net: Net, gpu: gpu::GpuInfo, user: UserEnv) -> Self {
@@ -269,13 +357,14 @@ impl App {
             .collect();
         let (settings_frozen, stats_frozen) = (!loaded_cfg.may_write, !loaded_stats.may_write);
         let mut cfg = loaded_cfg.value;
+        let own_update_address = !cfg.update_url.trim().is_empty();
         let os = Os::current();
         // Shipped inside a Larp folder: use that copy instead of downloading another.
+        let own_root = std::env::current_exe()
+            .ok()
+            .and_then(|exe| install::bundled_root(&exe, os));
         if cfg.larp_root.is_empty() {
-            if let Some(root) = std::env::current_exe()
-                .ok()
-                .and_then(|exe| install::bundled_root(&exe, os))
-            {
+            if let Some(root) = &own_root {
                 cfg.larp_root = root.to_string_lossy().into_owned();
             }
         }
@@ -294,27 +383,45 @@ impl App {
             net,
             gpu,
             sys: sysinfo::read(),
+            own_folder: own_folder::OwnFolder {
+                root: own_root,
+                offer: None,
+            },
             page: Page::Home,
             onboarding_step: 0,
+            first_window: Default::default(),
             onboarding_error: None,
             stats,
             releases,
             releases_note: String::new(),
             task: None,
+            carry: Default::default(),
+            disk: Default::default(),
             running: None,
+            window: Default::default(),
+            checked: None,
+            shader_heap_started: std::time::Instant::now(),
+            shader_heap: None,
+            shader_heap_request: 0,
+            pc: Default::default(),
             console: ConsoleBuffer::default(),
             notices: Vec::new(),
             confirm: None,
+            unfinished: None,
+            recommended: None,
+            monitor: None,
             search_open: false,
             search_query: String::new(),
             search_selected: 0,
             env: KeyValueFile::parse("", larp::env_dialect(os)),
             linux_env: KeyValueFile::parse("", Dialect::Shell),
+            folder_display: [None, None],
             options: KeyValueFile::parse("", Dialect::Ini),
             controls: KeyValueFile::parse("", Dialect::Ini),
             controls_exists: false,
             game_settings: None,
             game_settings_version: None,
+            settings_folders: None,
             game_settings_read: std::time::Instant::now(),
             set_elsewhere: Vec::new(),
             safe_mode: None,
@@ -330,7 +437,9 @@ impl App {
             achievements: Vec::new(),
             achievement_names: None,
             backups: Vec::new(),
+            copies: Default::default(),
             backup_label: String::new(),
+            sync: Default::default(),
             update: None,
             last_session: None,
             source_input: String::new(),
@@ -349,6 +458,8 @@ impl App {
             found_games: Vec::new(),
             search_roots: None,
             path_check: (String::new(), false),
+            look_at_start: false,
+            own_update_address,
             dry_open: false,
             opened: Vec::new(),
             settings_frozen,
@@ -376,6 +487,12 @@ impl App {
             }
         }
         app.reload_files();
+        // What an earlier run could not send, and whether there is something newer.
+        if let Some(profile) = app.profile().filter(|_| app.sync_on()) {
+            app.sync.last = crate::core::savesync::last(&app.dirs.root, &profile);
+            app.sync_in(crate::core::savesync::Phase::Start);
+        }
+        app.say_if_cut_short();
         app
     }
 
@@ -383,14 +500,30 @@ impl App {
     pub fn attach(&mut self, ctx: &egui::Context) {
         let ctx = ctx.clone();
         self.wake = Arc::new(move || ctx.request_repaint());
+        if std::mem::take(&mut self.look_at_start) {
+            self.look_for_new_version();
+        }
     }
 
     pub fn notify(&mut self, kind: NoticeKind, text: impl Into<String>) {
-        let text = text.into();
+        self.notify_with(kind, text.into(), None, None);
+    }
+    fn notify_with(
+        &mut self,
+        kind: NoticeKind,
+        text: String,
+        reason: Option<String>,
+        offer: Option<(&'static str, Action)>,
+    ) {
         self.console.push(format!("[launcher] {text}"));
+        if let Some(reason) = &reason {
+            self.console.push(format!("[launcher] {reason}"));
+        }
         self.notices.push(Notice {
             kind,
             text,
+            reason,
+            offer,
             shown: std::time::Instant::now(),
         });
         if self.notices.len() > 4 {
@@ -443,10 +576,7 @@ impl App {
     }
     /// `v1.4-rc.2`, from the install record or BUILD.txt.
     pub fn larp_version(&self) -> Option<String> {
-        install::read_record(&self.larp_root())
-            .map(|r| r.tag)
-            .filter(|t| !t.is_empty())
-            .or_else(|| larp::version_of(&self.build_line()).map(str::to_owned))
+        crate::core::own_folder::version(&self.larp_root())
     }
     pub fn vendor(&self) -> gpu::Vendor {
         gpu::Vendor::from_setting(&self.cfg.gpu_override).unwrap_or_else(|| self.gpu.vendor())
@@ -468,6 +598,7 @@ impl App {
     pub fn reload_files(&mut self) {
         let root = self.larp_root();
         let at = self.places();
+        self.look_at_own_folder();
         self.unreadable.clear();
         let load = |target: Target,
                     path: PathBuf,
@@ -499,6 +630,7 @@ impl App {
             ),
             None => KeyValueFile::parse("", Dialect::Shell),
         };
+        self.refresh_folder_display(at.wine_prefix.as_deref());
         self.options = load(
             Target::Options,
             root.join("options.ini"),
@@ -518,8 +650,12 @@ impl App {
         self.mods = mods::list_all(&self.mod_folders);
         self.bin_hook = mods::bin_hook(&root);
         self.load_achievements(&at.data);
-        self.backups = saves::list(&self.dirs.save_backups());
+        self.reload_backups();
         self.edits.clear();
+        self.look_for_old_cache_again();
+        self.disk.forget();
+        self.write_first_window();
+        self.see_whether_window_is_asked();
     }
 
     pub fn save_cfg(&mut self) {
@@ -560,36 +696,110 @@ impl App {
         }
     }
 
-    /// Writes custom save and cache folders where LARP reads them.
-    pub fn apply_data_dirs(&mut self) {
-        // On Linux the two folders belong in linux.env, as larp.exe is given them.
-        let (target, saves, cache) = match self.os {
-            Os::Windows => (
-                Target::Env,
-                self.cfg.saves_dir.clone(),
-                self.cfg.cache_dir.clone(),
-            ),
-            Os::Linux => (
-                Target::LinuxEnv,
-                larp::host_to_wine(&self.cfg.saves_dir),
-                larp::host_to_wine(&self.cfg.cache_dir),
-            ),
+    fn data_folder_target(&self) -> Target {
+        match self.os {
+            Os::Windows => Target::Env,
+            Os::Linux => Target::LinuxEnv,
+        }
+    }
+
+    fn refresh_folder_display(&mut self, prefix: Option<&Path>) {
+        let target = self.data_folder_target();
+        self.folder_display = [larp::DataFolder::Saves, larp::DataFolder::Cache].map(|folder| {
+            self.file(target).get(folder.key()).filter(|v| !v.trim().is_empty()).map(|value| {
+                if target == Target::LinuxEnv {
+                    prefix.and_then(|prefix| larp::wine_to_host(&value, prefix))
+                        .map_or(value, |dir| dir.to_string_lossy().into_owned())
+                } else {
+                    value
+                }
+            })
+        });
+    }
+
+    /// The loaded explicit setting, not a possibly stale launcher preference.
+    /// No filesystem work in the immediate-mode UI.
+    pub fn data_folder_value(&self, folder: larp::DataFolder) -> Result<Option<String>, String> {
+        if let Some(why) = self.write_blocked(self.data_folder_target()) {
+            return Err(why);
+        }
+        let index = match folder {
+            larp::DataFolder::Saves => 0,
+            larp::DataFolder::Cache => 1,
         };
+        Ok(self.folder_display[index].clone())
+    }
+
+    /// Edit only the folder the player chose. A blank value removes only its
+    /// override. Re-read the destination at the time of the edit, since the
+    /// other path might have been configured outside the launcher.
+    pub fn apply_data_dir(&mut self, folder: larp::DataFolder, value: impl Into<String>) {
+        let target = self.data_folder_target();
         if let Some(why) = self.write_blocked(target) {
             self.notify(NoticeKind::Error, why);
             return;
         }
-        larp::set_data_dirs(
-            self.file_mut(target),
-            Some(saves.as_str()),
-            Some(cache.as_str()),
-        );
-        self.save_file(target);
-        self.save_cfg();
+        let at = self.places();
+        let (path, dialect) = match target {
+            Target::Env => (at.env_file, Dialect::Env),
+            Target::LinuxEnv => match at.linux_env {
+                Some(path) => (path, Dialect::Shell),
+                None => return,
+            },
+            _ => unreachable!("only the folder settings files"),
+        };
+        let mut file = match KeyValueFile::load(&path, dialect) {
+            Ok(file) => file,
+            Err(e) => {
+                let why = format!("{} could not be read ({e}), so the launcher will not change it.", path.display());
+                self.unreadable.push((target, why.clone()));
+                self.notify(NoticeKind::Error, why);
+                return;
+            }
+        };
+        let value = value.into();
+        let value = if value.trim().is_empty() { String::new() } else { value };
+        let stored = if target == Target::LinuxEnv { larp::host_to_wine(&value) } else { value.clone() };
+        let before = file.clone();
+        larp::set_data_dir(&mut file, folder, Some(stored.as_str()));
+        if file != before {
+            // Avoid overwriting a revision that changed while choosing the
+            // folder. The normal atomic replacement still owns the write.
+            match KeyValueFile::load(&path, dialect) {
+                Ok(current) if current == before => {}
+                Ok(_) => {
+                    self.notify(NoticeKind::Error, format!("{} changed while the folder was being edited. Re-read the settings and try again.", path.display()));
+                    return;
+                }
+                Err(e) => {
+                    let why = format!("{} could not be read ({e}), so the launcher will not change it.", path.display());
+                    self.unreadable.push((target, why.clone()));
+                    self.notify(NoticeKind::Error, why);
+                    return;
+                }
+            }
+            if let Err(e) = file.save(&path) {
+                self.notify(NoticeKind::Error, format!("Could not write {}: {e}", path.display()));
+                return;
+            }
+        }
+        // Do not change the local display or saved preference unless the
+        // actual runtime settings file was written successfully.
+        *self.file_mut(target) = file;
+        self.refresh_folder_display(at.wine_prefix.as_deref());
+        // A downgraded launcher reconstructs both keys from its settings. Keep
+        // its hints in sync, but never let them override the fresh runtime file.
+        if self.cfg.remember_previous_folders(&self.folder_display) {
+            self.save_cfg();
+        }
+        self.look_for_old_cache_again();
+        self.disk.forget();
     }
 
     pub fn finish_onboarding(&mut self) {
         self.cfg.onboarded = true;
+        let answer = &self.first_window;
+        self.cfg.first_full_screen = answer.asked.then_some(answer.full_screen);
         // The first choice of console, and only for a player who starts from nothing: the
         // two consoles do not share all they keep, so a folder with saves decides for itself.
         if self.gpu.needs_series_s() && !saves::any(&self.places().data) {
@@ -605,6 +815,7 @@ impl App {
             Page::Versions
         };
         self.save_cfg();
+        self.write_first_window();
         if !self.larp_installed() {
             self.refresh_releases(false);
         }
@@ -760,10 +971,10 @@ impl App {
             Target::LinuxEnv => &mut self.linux_env,
         }
     }
-    fn save_file(&mut self, target: Target) {
+    fn save_file(&mut self, target: Target) -> bool {
         if let Some(why) = self.write_blocked(target) {
             self.notify(NoticeKind::Error, why);
-            return;
+            return false;
         }
         let root = self.larp_root();
         let at = self.places();
@@ -773,14 +984,18 @@ impl App {
             Target::Controls => root.join("controls.ini"),
             Target::LinuxEnv => match at.linux_env {
                 Some(path) => path,
-                None => return,
+                None => return false,
             },
         };
-        if let Err(e) = self.file(target).save(&path) {
-            self.notify(
-                NoticeKind::Error,
-                format!("Could not write {}: {e}", path.display()),
-            );
+        match self.file(target).save(&path) {
+            Ok(()) => true,
+            Err(e) => {
+                self.notify(
+                    NoticeKind::Error,
+                    format!("Could not write {}: {e}", path.display()),
+                );
+                false
+            }
         }
     }
     fn save_env(&mut self) {
@@ -802,6 +1017,10 @@ impl App {
         self.game_settings = self
             .profile()
             .map(|profile| GameSettings::load(self.data_dir().join(profile)));
+        self.settings_folders = self
+            .game_settings
+            .as_ref()
+            .map(|g| Folders::of(&self.larp_root(), &g.dir, &self.places().env_file));
     }
     /// What sets a variable in a place the launcher only reads. It wins over F10's file.
     fn find_set_elsewhere(&self) -> Vec<(&'static str, &'static str)> {
@@ -813,19 +1032,21 @@ impl App {
         };
         gamesettings::SHARED
             .iter()
-            .filter_map(|s| {
+            .map(|s| s.var)
+            .chain([recommend::TEXTURE_DETAIL])
+            .filter_map(|var| {
                 let named = script.lines().any(|l| {
                     let l = l.trim_start();
                     !l.starts_with('#')
                         && l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                            .any(|word| word.eq_ignore_ascii_case(s.var))
+                            .any(|word| word.eq_ignore_ascii_case(var))
                 });
                 if named {
-                    Some((s.var, "user.ps1"))
-                } else if self.os == Os::Linux && self.linux_env.get(s.var).is_some() {
-                    Some((s.var, "linux.env"))
-                } else if self.os == Os::Linux && self.user.get(s.var).is_some() {
-                    Some((s.var, "the environment the launcher was started in"))
+                    Some((var, "user.ps1"))
+                } else if self.os == Os::Linux && self.linux_env.get(var).is_some() {
+                    Some((var, "linux.env"))
+                } else if self.os == Os::Linux && self.user.get(var).is_some() {
+                    Some((var, "the environment the launcher was started in"))
                 } else {
                     None
                 }
@@ -855,6 +1076,60 @@ impl App {
             setting.key
         ))
     }
+    /// The switch of the small graphics card profile in the table.
+    fn small_card() -> &'static Setting {
+        Setting::by_key(gamesettings::SMALL_CARD).expect("a row of the table")
+    }
+    /// Whether the small graphics card profile is on. A LARP from before it had one
+    /// makes nothing of the switch.
+    pub fn small_card_on(&self) -> bool {
+        let setting = Self::small_card();
+        self.in_game_file(setting).is_some() && self.setting_value(setting).as_deref() == Some("1")
+    }
+    /// The console the game is started as. The profile is Series S; the player's own
+    /// choice is kept for when it is off.
+    pub fn console_profile(&self) -> ConsoleProfile {
+        if self.small_card_on() {
+            ConsoleProfile::SeriesS
+        } else {
+            self.cfg.profile
+        }
+    }
+    /// The card's memory in GB when Home offers the small graphics card profile: the
+    /// card is for it, the LARP in use has it, and the player has not decided yet.
+    pub fn small_card_offer(&self) -> Option<u64> {
+        let setting = Self::small_card();
+        if self.cfg.small_card_declined
+            || self.running.is_some()
+            || !self.larp_installed()
+            || self.in_game_file(setting).is_none()
+            || self.setting_value(setting).is_some()
+        {
+            return None;
+        }
+        self.gpu.small_card_profile_gb()
+    }
+    pub fn use_small_card(&mut self) {
+        self.set_setting(Self::small_card(), Some("1"));
+        if self.small_card_on() {
+            self.notify(
+                NoticeKind::Success,
+                "The small graphics card profile is on from the next start. You can switch it off in Settings under Performance, or in the F10 menu under Memory.",
+            );
+        }
+    }
+    pub fn decline_small_card(&mut self) {
+        self.cfg.small_card_declined = true;
+        self.save_cfg();
+    }
+    /// Why a choice for `setting` waits, while the small graphics card profile holds it.
+    /// A variable goes before the profile.
+    pub fn setting_held(&self, setting: &Setting) -> Option<&'static str> {
+        (gamesettings::HELD_BY_SMALL_CARD.contains(&setting.key)
+            && self.variable(setting).is_none()
+            && self.small_card_on())
+        .then_some("The small graphics card profile sets this while it is on. A choice here counts once it is off.")
+    }
     /// The settings that a line among the variables fixes and that could be in F10's
     /// file instead, with the value they have.
     pub fn fixed_by_variables(&self) -> Vec<(&'static Setting, &'static str)> {
@@ -872,28 +1147,68 @@ impl App {
     }
     const GAME_OPEN: &'static str = "The game is open. Change this in its F10 menu, or close the game first: while it runs it would write over what the launcher sets.";
 
+    /// Read the variables that an F10 edit may remove, not a cached copy.
+    fn read_game_file_env(&self) -> Result<(PathBuf, KeyValueFile), String> {
+        if let Some(why) = self.write_blocked(Target::Env) {
+            return Err(why);
+        }
+        let path = self.places().env_file;
+        let env = KeyValueFile::load(&path, larp::env_dialect(self.os))
+            .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        Ok((path, env))
+    }
+
     /// Writes `value` to F10's file and takes the variable of the same meaning out.
-    /// Returns whether there was one. The file goes first: when it cannot be written
-    /// the variable still holds the choice. All files are read again before that.
+    /// This is an explicit new choice made by the player, not a migration.
     fn write_game_file(
         &mut self,
         entry: &'static Shared,
         setting: &'static Setting,
         value: Option<&str>,
     ) -> Result<bool, String> {
-        if let Some(why) = self.write_blocked(Target::Env) {
-            return Err(why);
-        }
-        let path = self.places().env_file;
-        let mut env = KeyValueFile::load(&path, larp::env_dialect(self.os))
-            .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        let (path, env) = self.read_game_file_env()?;
+        self.write_game_file_from_env(entry, setting, value, &path, env)
+    }
+
+    /// Moves a variable without changing its value. Read each variable again,
+    /// even if the earlier list had another value or the player removed it.
+    fn move_game_file_variable(
+        &mut self,
+        entry: &'static Shared,
+        setting: &'static Setting,
+    ) -> Result<Option<&'static str>, String> {
+        let (path, env) = self.read_game_file_env()?;
+        let Some(value) = env
+            .get(setting.key)
+            .filter(|raw| !raw.trim().is_empty())
+            .and_then(|raw| entry.listed(&raw))
+        else {
+            // There is nothing F10 can represent now; leave the file alone.
+            self.env = env;
+            return Ok(None);
+        };
+        self.write_game_file_from_env(entry, setting, Some(value), &path, env)?;
+        Ok(Some(value))
+    }
+
+    /// The file goes first: when it cannot be written the freshly read
+    /// variable still holds the player's choice.
+    fn write_game_file_from_env(
+        &mut self,
+        entry: &'static Shared,
+        setting: &'static Setting,
+        value: Option<&str>,
+        path: &Path,
+        mut env: KeyValueFile,
+    ) -> Result<bool, String> {
         self.reload_game_settings();
-        if let Some(files) = &mut self.game_settings {
-            files.write(entry, value)?;
-        }
+        let Some(files) = &mut self.game_settings else {
+            return Err("The game's settings folder is no longer available.".to_owned());
+        };
+        files.write(entry, value)?;
         let had = env.remove(setting.key);
         if had {
-            env.save(&path)
+            env.save(path)
                 .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
         }
         self.env = env;
@@ -905,17 +1220,23 @@ impl App {
             self.notify(NoticeKind::Error, Self::GAME_OPEN);
             return;
         }
+        self.reread_variables();
+        if let Some(why) = self.write_blocked(Target::Env) {
+            self.notify(NoticeKind::Error, why);
+            return;
+        }
         let mut moved = Vec::new();
-        for (setting, value) in self.fixed_by_variables() {
+        for (setting, _) in self.fixed_by_variables() {
             let Some(entry) = self.in_game_file(setting) else {
                 continue;
             };
-            match self.write_game_file(entry, setting, Some(value)) {
-                Ok(_) => moved.push(format!(
+            match self.move_game_file_variable(entry, setting) {
+                Ok(Some(value)) => moved.push(format!(
                     "{} ({})",
                     setting.label,
                     setting.describe(Some(value))
                 )),
+                Ok(None) => {}
                 Err(e) => {
                     self.notify(NoticeKind::Error, e);
                     break;
@@ -958,38 +1279,46 @@ impl App {
                 .map_or(value, |dir| dir.to_string_lossy().into_owned()),
         )
     }
-    /// Writes one LARP setting (`None`: remove the line, LARP's default applies).
-    pub fn set_setting(&mut self, setting: &'static Setting, value: Option<&str>) {
+    /// Writes one LARP setting (`None`: remove the line, LARP's default applies). Returns whether it was saved.
+    pub fn set_setting(&mut self, setting: &'static Setting, value: Option<&str>) -> bool {
         if let Some(entry) = self.in_game_file(setting) {
             if self.game_open() {
                 self.notify(NoticeKind::Error, Self::GAME_OPEN);
-                return;
+                return false;
             }
-            match self.write_game_file(entry, setting, value) {
-                Ok(false) => {}
-                Ok(true) => self.notify(
-                    NoticeKind::Info,
-                    format!(
-                        "{} is now kept where the F10 menu keeps it, so F10 can change it too. Its line {} was taken out of {}.",
-                        setting.label,
-                        setting.key,
-                        self.variables_file()
-                    ),
-                ),
-                Err(e) => self.notify(NoticeKind::Error, e),
-            }
-            return;
+            return match self.write_game_file(entry, setting, value) {
+                Ok(false) => true,
+                Ok(true) => {
+                    self.notify(
+                        NoticeKind::Info,
+                        format!(
+                            "{} is now kept where the F10 menu keeps it, so F10 can change it too. Its line {} was taken out of {}.",
+                            setting.label,
+                            setting.key,
+                            self.variables_file()
+                        ),
+                    );
+                    true
+                }
+                Err(e) => {
+                    self.notify(NoticeKind::Error, e);
+                    false
+                }
+            };
         }
         let Some(target) = setting.file_on(self.os) else {
             self.notify(
                 NoticeKind::Error,
                 format!("{}: {}", setting.label, settings_schema::NOT_ON_LINUX),
             );
-            return;
+            return false;
         };
+        if target == Target::Env {
+            self.reread_variables();
+        }
         if let Some(why) = self.write_blocked(target) {
             self.notify(NoticeKind::Error, why);
-            return;
+            return false;
         }
         let stored = value.map(|v| match target {
             Target::LinuxEnv => larp::host_to_wine(v),
@@ -1006,11 +1335,14 @@ impl App {
                     setting.label
                 ),
             );
-            return;
+            return false;
         }
         match setting.write(self.file_mut(target), stored.as_deref()) {
             Ok(()) => self.save_file(target),
-            Err(e) => self.notify(NoticeKind::Error, e),
+            Err(e) => {
+                self.notify(NoticeKind::Error, e);
+                false
+            }
         }
     }
     pub fn reset_settings(&mut self) {
@@ -1018,6 +1350,7 @@ impl App {
             self.notify(NoticeKind::Error, Self::GAME_OPEN);
             return;
         }
+        self.reread_variables();
         let mut n = 0;
         // F10's files first. A setting with a line among the variables as well is
         // counted there.
@@ -1081,6 +1414,7 @@ impl App {
             );
             return;
         }
+        self.reread_variables();
         preset.apply(&mut self.env);
         self.save_env();
     }
@@ -1091,8 +1425,14 @@ impl App {
         if self.running.is_some() {
             return Err("The game is already running.".into());
         }
+        if self.sync.starting() {
+            return Err("The launcher is looking for newer saves first.".into());
+        }
+        if self.copies.starting() {
+            return Err("The launcher is copying the saves first.".into());
+        }
         if self.task.is_some() {
-            return Err("Wait for the current download or install to finish.".into());
+            return Err("Wait for the current job to finish.".into());
         }
         if self.game.is_none() {
             return Err("Choose your game folder first (Settings).".into());
@@ -1103,9 +1443,40 @@ impl App {
         Ok(())
     }
 
+    /// Starts the game; with the save sync on, newer saves are brought in first.
     pub fn play(&mut self) {
+        let ready = self.can_play().is_ok();
+        if ready && self.asks_about_pc() {
+            return;
+        }
+        // A sync that runs may be replacing the saves right now: `start_game` looks then.
+        if ready && self.sync.idle() && self.asks_about_saves() {
+            return;
+        }
+        if self.sync_on() && ready {
+            self.sync_before_play();
+        } else {
+            self.start_game();
+        }
+    }
+
+    fn start_game(&mut self) {
+        if self.can_play().is_ok()
+            && self.sync.let_go()
+            && (self.asks_about_saves() || self.copy_before_play())
+        {
+            return;
+        }
+        self.start_game_now();
+    }
+
+    fn start_game_now(&mut self) {
         let result = (|| {
             self.can_play()?;
+            // Also with the sync turned off a moment ago.
+            if !self.sync.let_go() {
+                return Err("The saves are being put in place. Try again in a moment.".into());
+            }
             let game = self.game.clone().ok_or("No game folder.")?;
             let root = self.larp_root();
             // A folder holding files of two versions is never started.
@@ -1115,14 +1486,14 @@ impl App {
             let plan = larp::launch_plan(
                 &root,
                 self.os,
-                self.cfg.profile,
+                self.console_profile(),
                 self.cfg.keep_intro,
                 &game.exe,
             )?;
             self.console.push(format!(
                 "[launcher] starting {} as {}",
                 self.larp_version().unwrap_or_else(|| "LARP".into()),
-                self.cfg.profile.label()
+                self.console_profile().label()
             ));
             Running::start(&plan, &self.console, self.wake.clone())
         })();
@@ -1137,12 +1508,28 @@ impl App {
                     "Playing with LARP".to_owned()
                 };
                 self.presence = discord::Presence::connect(&self.cfg.discord_client_id).ok();
+                let console = self.console_profile().label();
                 if let Some(p) = &mut self.presence {
-                    let _ = p.set(&title, self.cfg.profile.label(), run.started_unix);
+                    let _ = p.set(&title, console, run.started_unix);
                 }
             }
             self.running = Some(run);
+            if self.cfg.while_playing == crate::core::config::WhilePlaying::Minimise {
+                self.window = window::WindowForGame::Minimise;
+            }
         }
+    }
+
+    /// What the launcher's window is to do now, asked once a frame: `Some(true)` be
+    /// minimised, `Some(false)` come back. `minimised` is what the system says of it.
+    pub fn window_command(&mut self, minimised: bool) -> Option<bool> {
+        if self.window == window::WindowForGame::Free {
+            return None;
+        }
+        // The start script can end before the game does. Coming back takes the
+        // keyboard, so it waits for the game itself.
+        let playing = self.game_open();
+        self.window.step(playing, minimised)
     }
 
     pub fn stop(&mut self) {
@@ -1167,8 +1554,7 @@ impl App {
     fn session_ended(&mut self, run: Running, ended: Ended) {
         let seconds = run.started.elapsed().as_secs();
         self.look_for_safe_mode(run.began);
-        // STOP leaves the sign of a crash behind, and the next start would be in safe
-        // mode for it.
+        // STOP leaves the sign of a crash behind, and the next start would ask about it.
         let forgotten =
             ended.stopped && safemode::forget_stopped_run(&self.places().cache, run.began);
         let log = stats::summarize_log_file(&self.places().play_log).unwrap_or_default();
@@ -1179,7 +1565,7 @@ impl App {
             seconds,
             average_fps: log.average_fps,
             lowest_fps: log.lowest_fps,
-            profile: self.cfg.profile.label().to_owned(),
+            profile: self.console_profile().label().to_owned(),
             build: self.larp_version().unwrap_or_default(),
             exit_code: code,
         };
@@ -1192,10 +1578,10 @@ impl App {
             let _ = self.stats.record(&stats_file, session.clone());
         }
         self.last_session = Some(session);
+        self.disk.forget();
         if let Some(mut p) = self.presence.take() {
             let _ = p.clear();
         }
-        const REPORT: &str = "Open Console and choose \"Collect logs for a bug report\" to get a zip for the report.";
         if ended.stopped {
             self.notify(
                 NoticeKind::Info,
@@ -1210,43 +1596,78 @@ impl App {
                 ),
             );
         } else if let Some(signal) = ended.signal {
-            self.notify(
-                NoticeKind::Error,
-                format!("The game was ended by signal {signal}. {REPORT}"),
-            );
+            self.game_failed(format!("The game was ended by signal {signal}."), run.began);
         } else if code == 0 {
             self.notify(
                 NoticeKind::Info,
                 format!("The game closed after {}.", timefmt::span(seconds)),
             );
         } else {
-            self.notify(
-                NoticeKind::Error,
-                format!("The game ended with code {code}. {REPORT}"),
-            );
+            self.game_failed(format!("The game ended with code {code}."), run.began);
         }
         let data = self.data_dir();
         self.load_achievements(&data);
         // What F10 changed during the run.
         self.reload_game_settings();
+        // However the run ended: the saves it made are there.
+        self.copy_after_play();
+    }
+
+    /// Says how the run started at `since` failed, why by its log, and offers the zip
+    /// for a bug report.
+    fn game_failed(&mut self, how: String, since: std::time::SystemTime) {
+        let reason = endreason::of_run(
+            &self.places().play_log,
+            since,
+            &self.build_line(),
+            &logs::Redactor::for_this_pc(&self.cfg.game_dir),
+        );
+        self.notify_with(
+            NoticeKind::Error,
+            how,
+            reason,
+            Some(("Collect logs", Action::CollectLogs)),
+        );
     }
 
     // ---------------------------------------------------------------- releases
 
     pub fn refresh_releases(&mut self, force: bool) {
+        self.ask_for_releases(force, false);
+    }
+
+    /// Asks for the version list once, by itself, when there is an installed LARP to
+    /// compare it with. A failure goes to the Console and nowhere else.
+    pub fn look_for_new_version(&mut self) {
+        if self.cfg.onboarded && self.larp_installed() && !self.cfg.sources.is_empty() {
+            self.ask_for_releases(false, true);
+        }
+    }
+
+    fn ask_for_releases(&mut self, force: bool, by_itself: bool) {
         let (tx, wake, net) = (self.tx.clone(), self.wake.clone(), self.net.clone());
         let (sources, cache) = (self.cfg.sources.clone(), self.dirs.release_cache());
         self.releases_note = "Looking for versions...".into();
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Releases(releases::load_releases(
-                &sources,
-                &cache,
-                &net,
-                timefmt::now_unix(),
-                force,
-            )));
+            let answer =
+                releases::load_releases(&sources, &cache, &net, timefmt::now_unix(), force);
+            let _ = tx.send(Msg::Releases(answer, by_itself));
             wake();
         });
+    }
+
+    /// The newest version there is for the installed build, if it is newer than that:
+    /// the same line (NVIDIA, AMD, Intel Arc, Linux), and one that Versions offers.
+    pub fn newer_version(&self) -> Option<&Release> {
+        let list = self.releases.as_ref()?;
+        let offered = self.flavors();
+        let line = install::read_record(&self.larp_root())
+            .and_then(|r| r.flavor)
+            .or_else(|| releases::flavor_of(&self.build_line()))
+            .or_else(|| (offered.len() == 1).then(|| offered[0]))
+            .filter(|line| offered.contains(line))?;
+        let installed = self.larp_version()?;
+        releases::newer(&list.releases, &installed, line, self.cfg.show_prereleases)
     }
 
     pub fn offered(&self) -> Vec<Release> {
@@ -1347,7 +1768,7 @@ impl App {
         if self.task.is_some() {
             self.notify(
                 NoticeKind::Error,
-                "Wait for the current download or install to finish.",
+                "Wait for the current job to finish.",
             );
             return;
         }
@@ -1365,23 +1786,8 @@ impl App {
     /// Registers an existing Larp folder instead of downloading one.
     pub fn use_larp_root(&mut self, dir: &str) {
         let path = PathBuf::from(dir.trim().trim_matches('"'));
-        if larp::is_root(&path, self.os) {
-            self.cfg.larp_root = path.to_string_lossy().into_owned();
-            if let Some(g) = &self.game {
-                let _ = larp::write_game_dir(&path, &g.dir);
-            }
-            self.save_cfg();
-            self.reload_files();
-            self.notify(
-                NoticeKind::Success,
-                format!("Using the LARP in {}.", path.display()),
-            );
-        } else {
-            let marker = larp::package_markers(self.os)[0];
-            self.notify(
-                NoticeKind::Error,
-                format!("That folder is not a Larp folder (it has no {marker})."),
-            );
+        if let Err(e) = self.use_larp_root_path(&path, None) {
+            self.larp_root_switch_failed(e);
         }
     }
 
@@ -1400,13 +1806,20 @@ impl App {
                 p.file_name().unwrap_or_default().to_string_lossy()
             )
         });
-        self.backups = saves::list(&self.dirs.save_backups());
+        self.reload_backups();
     }
 
     pub fn restore_saves(&mut self, archive: &Path) {
         if self.running.is_some() {
             self.notify(NoticeKind::Error, "Close the game before restoring saves.");
             return;
+        }
+        if self.sync_holds_saves() {
+            return;
+        }
+        // The player goes back to this one: it is theirs from now on.
+        if archive.parent().is_some_and(|dir| dir == self.dirs.save_backups()) {
+            self.keep_copy(&archive.file_name().unwrap_or_default().to_string_lossy());
         }
         let result = saves::restore(
             archive,
@@ -1421,7 +1834,7 @@ impl App {
             ),
             None => "Saves restored.".to_owned(),
         });
-        self.backups = saves::list(&self.dirs.save_backups());
+        self.reload_backups();
     }
 
     /// Looks for saves in the folder chosen and asks before anything is copied.
@@ -1451,6 +1864,9 @@ impl App {
         let Some(profile) = self.profile() else {
             return;
         };
+        if self.sync_holds_saves() {
+            return;
+        }
         let result = saves::bring_in(
             &found.folder,
             &self.data_dir(),
@@ -1471,15 +1887,18 @@ impl App {
                 found.files
             )
         });
-        self.backups = saves::list(&self.dirs.save_backups());
+        self.reload_backups();
     }
 
     pub fn collect_logs(&mut self) {
         let (tx, wake) = (self.tx.clone(), self.wake.clone());
         let at = self.places();
         let (root, data, out) = (self.larp_root(), at.data.clone(), self.dirs.reports());
-        // What Linux keeps outside the Larp folder.
-        let mut extra: Vec<(String, PathBuf)> = Vec::new();
+        // The launcher's own starts, and what Linux keeps outside the Larp folder.
+        let mut extra: Vec<(String, PathBuf)> = vec![(
+            "launcher/start.log".to_owned(),
+            crate::core::startup::log_file(&self.dirs.root),
+        )];
         if self.os == Os::Linux {
             extra.push(("linux/play.log".to_owned(), at.play_log.clone()));
             extra.push(("linux/launch.ini".to_owned(), at.env_file.clone()));
@@ -1491,7 +1910,7 @@ impl App {
             &self.sys,
             &self.gpu,
             &self.build_line(),
-            self.cfg.profile.label(),
+            self.console_profile().label(),
         );
         let console = self.console.snapshot();
         let redactor = logs::Redactor::for_this_pc(&self.cfg.game_dir);
@@ -1546,6 +1965,18 @@ impl App {
         };
         self.report(result, |_| String::new());
     }
+    pub fn open_power_settings(&mut self) {
+        self.open_windows_page(links::WindowsPage::Power);
+    }
+    pub fn open_windows_page(&mut self, page: links::WindowsPage) {
+        let result = if self.dry_open {
+            self.opened.push(page.uri().to_owned());
+            Ok(())
+        } else {
+            links::open_windows_page(page, self.open_failed())
+        };
+        self.report(result, |_| String::new());
+    }
     pub fn open_folder(&mut self, dir: &Path) {
         let _ = std::fs::create_dir_all(dir);
         let result = if self.dry_open {
@@ -1562,20 +1993,30 @@ impl App {
     /// Handles finished background work and the running game. Returns true while
     /// something is in flight (the caller then repaints once a second).
     pub fn poll(&mut self) -> bool {
+        self.look_for_old_cache();
+        self.look_at_disk();
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Releases(Ok((cache, fresh))) => {
+                Msg::Releases(Ok((cache, fresh)), by_itself) => {
                     self.releases_note = match fresh {
                         Freshness::Cached => format!("List from {} (checked {}).", cache.source, timefmt::date_time(cache.fetched_unix)),
                         Freshness::NotModified => format!("Nothing new at {}.", cache.source),
                         Freshness::Fetched => format!("List updated from {}.", cache.source),
                         Freshness::Stale => format!("Could not reach {}. Showing the list from {}.", cache.source, timefmt::date_time(cache.fetched_unix)),
                     };
+                    if by_itself && fresh == Freshness::Stale {
+                        self.console.push(format!("[launcher] {}", self.releases_note));
+                    }
                     self.releases = Some(cache);
                 }
-                Msg::Releases(Err(e)) => {
+                Msg::Releases(Err(e), by_itself) => {
                     self.releases_note = "No version list could be loaded.".into();
-                    self.notify(NoticeKind::Error, e);
+                    if by_itself {
+                        self.console
+                            .push(format!("[launcher] {} {e}", self.releases_note));
+                    } else {
+                        self.notify(NoticeKind::Error, e);
+                    }
                 }
                 Msg::Installed(result) => {
                     self.task = None;
@@ -1590,6 +2031,8 @@ impl App {
                     }
                     self.reload_files();
                 }
+                Msg::Carry(done) => self.carry_done(done),
+                Msg::Disk(done) => self.disk_done(done),
                 Msg::Report(result) => {
                     if let Some(bundle) = self.report(result, |b| format!("Report written: {} ({} files, personal paths replaced). Check it before you share it.", b.path.display(), b.files.len())) {
                         if let Some(dir) = bundle.path.parent() {
@@ -1598,6 +2041,7 @@ impl App {
                         }
                     }
                 }
+                Msg::Files(done) => self.files_checked(done),
                 Msg::Update(result) => {
                     if let Some(info) = self.report(result, |u| match u {
                         Some(u) => format!("Launcher {} is available. Open About to see where to get it.", u.version),
@@ -1608,6 +2052,9 @@ impl App {
                 }
                 Msg::Folder(pick, Some(dir)) => self.folder_picked(pick, dir),
                 Msg::Folder(_, None) => {}
+                Msg::ShaderHeap(exe, request, answer) => self.shader_heap_read(exe, request, answer),
+                Msg::ShaderCache(exe, request, cache) => self.shader_cache_read(exe, request, cache),
+                Msg::PcRead(request, reading) => self.pc_read(request, reading),
                 Msg::Problem(why) => self.notify(NoticeKind::Error, why),
             }
         }
@@ -1617,10 +2064,12 @@ impl App {
                 self.look_for_safe_mode(began);
             }
         }
-        // While Settings is open it follows what is changed in the F10 menu.
+        // While Settings is open it follows what is changed in the F10 menu, and in the
+        // player's own file by hand.
         if self.page == Page::Settings
             && self.game_settings_read.elapsed() > std::time::Duration::from_secs(1)
         {
+            self.reread_variables();
             self.reload_game_settings();
         }
         if let Some(ended) = self.running.as_mut().and_then(|r| r.poll()) {
@@ -1628,7 +2077,11 @@ impl App {
                 self.session_ended(run, ended);
             }
         }
-        self.running.is_some() || self.task.is_some()
+        self.look_at_pc();
+        self.look_at_shader_heap();
+        let copying = self.poll_copies();
+        let syncing = self.poll_sync();
+        self.running.is_some() || self.task.is_some() || copying || syncing
     }
 
     pub fn folder_picked(&mut self, pick: Pick, dir: String) {
@@ -1642,23 +2095,22 @@ impl App {
                     self.notify(NoticeKind::Error, e);
                 }
             }
-            Pick::Saves => {
-                self.cfg.saves_dir = dir;
-                self.apply_data_dirs();
-            }
-            Pick::Cache => {
-                self.cfg.cache_dir = dir;
-                self.apply_data_dirs();
-            }
+            Pick::Saves => self.apply_data_dir(larp::DataFolder::Saves, dir),
+            Pick::Cache => self.apply_data_dir(larp::DataFolder::Cache, dir),
             Pick::LarpRoot => self.use_larp_root(&dir),
             Pick::Banner => {
                 self.cfg.banner = dir;
                 self.save_cfg();
             }
+            Pick::OldCache => {
+                self.carry.input = dir.clone();
+                self.look_for_cache_in(&dir);
+            }
             Pick::OldSaves => {
                 self.old_saves_input = dir.clone();
                 self.look_for_old_saves(&dir);
             }
+            Pick::SyncFolder => self.choose_sync_folder(&dir),
             Pick::AchievementPack => {
                 self.cfg.achievements_pack = dir;
                 self.save_cfg();
@@ -1720,6 +2172,12 @@ impl App {
                 Action::Go(Page::Versions),
             ),
             e(
+                "PC checks",
+                "page file memory ram driver ssd hard disk crash stutter slow problem health",
+                "Page",
+                Action::Go(Page::PcChecks),
+            ),
+            e(
                 "About",
                 "credits license version links",
                 "Page",
@@ -1738,10 +2196,34 @@ impl App {
                 Action::BackupSaves,
             ),
             e(
+                "Copy an old shader cache",
+                "import pipeline stutter compile transfer migrate update older version",
+                "Action",
+                Action::CarryCache,
+            ),
+            e(
+                "See and clear disk space",
+                "size storage shader cache leftover old driver delete clean free drive full gb",
+                "Action",
+                Action::DiskSpace,
+            ),
+            e(
+                "Use recommended settings",
+                "best preset optimal graphics card performance",
+                "Action",
+                Action::Recommended,
+            ),
+            e(
                 "Bring in existing saves",
                 "import old save copy transfer migrate move connect",
                 "Action",
                 Action::BringInSaves,
+            ),
+            e(
+                "Sync saves with another PC",
+                "cloud save sync upload download onedrive dropbox drive laptop transfer",
+                "Action",
+                Action::SyncSaves,
             ),
             e(
                 "Open saves folder",
@@ -1758,16 +2240,22 @@ impl App {
                 Action::OpenLarp,
             ),
             e(
+                "Open my settings file",
+                &format!("{} edit variables own text", self.variables_file()),
+                "File",
+                Action::OpenVariables,
+            ),
+            e(
+                "Check game files",
+                "verify damaged corrupt missing broken rpf crash repair",
+                "Action",
+                Action::CheckFiles,
+            ),
+            e(
                 "Check for new LARP versions",
                 "update release refresh",
                 "Action",
                 Action::RefreshReleases,
-            ),
-            e(
-                "Check for launcher updates",
-                "update self",
-                "Action",
-                Action::CheckUpdates,
             ),
             e(
                 "Switch between light and dark",
@@ -1783,17 +2271,17 @@ impl App {
             ),
             e(
                 "Website",
-                "larpcity.xyz guide docs",
+                "larpcity.xyz guide docs community",
                 "Link",
                 Action::OpenUrl(crate::WEBSITE_URL.to_owned()),
             ),
         ];
-        if !self.cfg.fluxer_invite.is_empty() {
+        if !self.cfg.update_url.trim().is_empty() {
             out.push(e(
-                "Join Fluxer",
-                "community chat invite",
-                "Link",
-                Action::OpenUrl(self.cfg.fluxer_invite.clone()),
+                "Check for launcher updates",
+                "update self",
+                "Action",
+                Action::CheckUpdates,
             ));
         }
         out.extend(settings_schema::SETTINGS.iter().map(|s| {
@@ -1814,16 +2302,21 @@ impl App {
                 if page == Page::Versions && self.releases.is_none() {
                     self.refresh_releases(false);
                 }
+                if page == Page::PcChecks {
+                    self.check_pc_again();
+                }
             }
             Action::Play => self.play(),
             Action::Stop => self.stop(),
             Action::CollectLogs => self.collect_logs(),
             Action::BackupSaves => self.backup_saves(),
-            Action::BringInSaves => {
-                self.page = Page::Settings;
-                self.jump_to = Some(SAVES_SECTION);
-                self.jump_asked = std::time::Instant::now();
-                self.section_pick = Some(SAVES_SECTION);
+            Action::DiskSpace => self.go_to_section(FOLDERS_SECTION),
+            Action::BringInSaves => self.go_to_section(SAVES_SECTION),
+            Action::SyncSaves => {
+                self.go_to_section(SYNC_SECTION);
+                if self.sync_on() {
+                    self.sync_now();
+                }
             }
             Action::OpenSaves => self.open_folder(&self.data_dir()),
             Action::OpenLogs => self.open_folder(&self.places().logs_dir()),
@@ -1832,7 +2325,21 @@ impl App {
                 self.page = Page::Mods;
                 self.mods_tab = ModsTab::Browse;
             }
+            Action::CarryCache => {
+                self.page = Page::Settings;
+                self.jump_to = Some(FOLDERS_SECTION);
+                self.jump_asked = std::time::Instant::now();
+                self.section_pick = Some(FOLDERS_SECTION);
+            }
             Action::OpenLarp => self.open_folder(&self.larp_root()),
+            Action::OpenVariables => self.open_variables_file(),
+            Action::CheckFiles => {
+                self.page = Page::Settings;
+                self.jump_to = Some(FOLDERS_SECTION);
+                self.jump_asked = std::time::Instant::now();
+                self.section_pick = Some(FOLDERS_SECTION);
+                self.check_files(larp_archives::Mode::Quick);
+            }
             Action::CheckUpdates => self.check_update(),
             Action::RefreshReleases => {
                 self.page = Page::Versions;
@@ -1847,6 +2354,10 @@ impl App {
                 self.save_cfg();
             }
             Action::OpenUrl(url) => self.open_url(&url),
+            Action::Recommended => {
+                self.page = Page::Settings;
+                self.review_recommended();
+            }
             Action::Setting(key) => {
                 self.page = Page::Settings;
                 self.scroll_to = Some(key);
@@ -1855,12 +2366,23 @@ impl App {
         }
     }
 
+    /// Opens Settings at one of its sections.
+    pub fn go_to_section(&mut self, section: &'static str) {
+        self.page = Page::Settings;
+        self.jump_to = Some(section);
+        self.jump_asked = std::time::Instant::now();
+        self.section_pick = Some(section);
+    }
+
     pub fn confirmed(&mut self, what: Confirm) {
         match what {
             Confirm::RestoreSaves(path) => self.restore_saves(&path),
+            Confirm::CarryCache(plan) => self.carry_cache(plan),
+            Confirm::ClearLeftovers(found) => self.clear_leftovers(found),
             Confirm::BringInSaves(found) => self.bring_in_saves(&found),
             Confirm::Rollback => self.rollback(),
             Confirm::ResetSettings => self.reset_settings(),
+            Confirm::PutSettingsBack => self.put_settings_back(),
         }
     }
 }
@@ -1871,6 +2393,8 @@ impl Drop for App {
         if let Some(mut p) = self.presence.take() {
             let _ = p.clear();
         }
+        self.copies_closing();
+        self.sync_closing();
     }
 }
 

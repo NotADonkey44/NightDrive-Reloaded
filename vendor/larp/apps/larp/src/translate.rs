@@ -42,13 +42,7 @@ pub(crate) fn prepare_shaders(
         storage: title_data.join("storage"),
         ..title
     });
-    let chosen = larp_hle::settings::chosen_console(&settings);
-    larp_hle::settings::console_from_command_line(console.is_some());
-    let console = console.unwrap_or(if chosen == Some(true) {
-        crate::Console::SeriesS
-    } else {
-        crate::Console::SeriesX
-    });
+    let console = crate::run::console_of_run(console, &settings);
     larp_hle::console::set(match console {
         crate::Console::SeriesX => larp_hle::console::Console::SeriesX,
         crate::Console::SeriesS => larp_hle::console::Console::SeriesS,
@@ -82,13 +76,26 @@ pub(crate) fn prepare_shaders(
 }
 
 mod input;
+mod known;
 
 struct Discovery {
     unique: usize,
     incomplete: usize,
 }
 
-fn scan_preparable_shaders(paths: &[PathBuf], mut prepare: impl FnMut(&[u8])) -> Result<Discovery> {
+fn scan_preparable_shaders(paths: &[PathBuf], prepare: impl FnMut(&[u8])) -> Result<Discovery> {
+    scan_but(paths, MAX_FILE, known::holds_no_shader, prepare)
+}
+
+/// Reads every file in `paths` but those that `holds_no_shader` answers for. A
+/// file that is itself in `paths` is read in any case. One of more than `most`
+/// bytes counts as one whose shaders are missing.
+fn scan_but(
+    paths: &[PathBuf],
+    most: u64,
+    holds_no_shader: impl Fn(&Path, u64) -> bool,
+    mut prepare: impl FnMut(&[u8]),
+) -> Result<Discovery> {
     // Keep at most one candidate file, one unpacked record and the hash set in memory.
     let mut probe = input::Probe::default();
     let mut seen = HashSet::new();
@@ -97,6 +104,8 @@ fn scan_preparable_shaders(paths: &[PathBuf], mut prepare: impl FnMut(&[u8])) ->
     let mut ignored = 0usize;
     let mut incomplete = 0usize;
     let mut read_bytes = 0u64;
+    // Files left out, and their bytes.
+    let mut left_out = (0usize, 0u64);
     let mut last_report = std::time::Instant::now();
     for root in paths {
         let metadata = std::fs::symlink_metadata(root)
@@ -115,12 +124,18 @@ fn scan_preparable_shaders(paths: &[PathBuf], mut prepare: impl FnMut(&[u8])) ->
                 ignored = ignored.saturating_add(1);
                 continue;
             }
-            let examined = entry.metadata().ok().and_then(|metadata| {
-                if metadata.len() > MAX_FILE {
-                    return None;
-                }
+            let metadata = entry.metadata().ok();
+            // Before the limit on the size, which many of these are above.
+            if let Some(size) = metadata.as_ref().map(|m| m.len())
+                && entry.depth() != 0
+                && holds_no_shader(entry.path(), size)
+            {
+                left_out = (left_out.0 + 1, left_out.1 + size);
+                continue;
+            }
+            let examined = metadata.and_then(|_| {
                 let file = std::fs::File::open(entry.path()).ok()?;
-                probe.read(file, metadata.len(), MAX_FILE).ok()
+                probe.read_file(file, most).ok()
             });
             let Some(input) = examined else {
                 incomplete = incomplete.saturating_add(1);
@@ -137,6 +152,13 @@ fn scan_preparable_shaders(paths: &[PathBuf], mut prepare: impl FnMut(&[u8])) ->
                 last_report = std::time::Instant::now();
             }
         }
+    }
+    if left_out.0 != 0 {
+        println!(
+            "containers   {} files of the game without shaders not read, {} MB",
+            left_out.0,
+            left_out.1 / 1_000_000
+        );
     }
     println!(
         "containers   {} unique, {duplicates} duplicates; {files} files, {ignored} ignored, {incomplete} unread or oversized, {read_bytes} bytes read",
@@ -201,6 +223,59 @@ mod discovery_tests {
         assert_eq!(duplicates, 2, "stored pixel shader plus its standalone raw copy");
         assert_eq!(prepared, [ps.dxil, vs.dxil]);
         assert_eq!(seen.len(), 2);
+    }
+
+    /// A game folder with a known file, the same file changed, and one that was
+    /// added: only the first is left out, and nothing that is read is missed.
+    #[test]
+    fn only_a_known_file_without_shaders_is_left_out_of_a_folder() {
+        // Small enough to be a whole container.
+        let shader = |n: u8| {
+            let mut raw = vec![0u8; 32];
+            raw[..4].copy_from_slice(b"DXBC");
+            raw[4] = n;
+            raw[24] = 32;
+            raw
+        };
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-scan-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(dir.join("pack/mod")).unwrap();
+        // The known file's bytes hold a marker, so that reading it would show.
+        let known = [shader(1), vec![0; 68]].concat();
+        for (name, bytes) in [
+            ("levels.rpf", known.clone()),
+            ("pack/levels.rpf", [known.as_slice(), &[0]].concat()),
+            ("pack/mod/added.rpf", shader(2)),
+            ("game.exe", shader(3)),
+        ] {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        let is_known = |path: &Path, size: u64| size == 100 && path.extension().is_some_and(|e| e == "rpf");
+        // What is found, and how many files are above the limit on the size.
+        let found_under = |most, paths: &[PathBuf], known: &dyn Fn(&Path, u64) -> bool| {
+            let mut found = Vec::new();
+            let scanned = scan_but(paths, most, known, |raw| found.push(raw[4])).unwrap();
+            assert_eq!(scanned.unique, found.len());
+            found.sort_unstable();
+            (found, scanned.incomplete)
+        };
+        let found = |paths: &[PathBuf], known: &dyn Fn(&Path, u64) -> bool| {
+            let (found, above) = found_under(1000, paths, known);
+            assert_eq!(above, 0);
+            found
+        };
+        let folder = [dir.clone()];
+        // 1 is found in the changed copy only.
+        assert_eq!(found(&folder, &is_known), [1, 2, 3]);
+        std::fs::remove_file(dir.join("pack/levels.rpf")).unwrap();
+        assert_eq!(found(&folder, &is_known), [2, 3]);
+        assert_eq!(found(&folder, &|_, _| false), [1, 2, 3]);
+        // A known file above the limit is not one whose shaders are missing.
+        assert_eq!(found_under(99, &folder, &is_known), (vec![2, 3], 0));
+        assert_eq!(found_under(99, &folder, &|_, _| false), (vec![2, 3], 1));
+        // Asked for by name, it is read.
+        assert_eq!(found(&[dir.join("levels.rpf")], &is_known), [1]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -476,6 +551,14 @@ pub fn run(
     let asked = larp_gpu::native16_env_override();
     let (checked, f32tof16) = if pipelines {
         let host = Host::new().map_err(anyhow::Error::msg)?;
+        // As the runtime decides for its device; without one (no `--pipelines`) the card's own
+        // f16 conversions stay off.
+        let f16_conversion =
+            larp_gpu::probe_device_f16_conversion(&host.device, None, host.f16_conversion(), asked);
+        larp_shader::emit::set_host_f16_conversion(f16_conversion);
+        if f16_conversion {
+            println!("f16          by the card's own conversions (RADV under Wine)");
+        }
         let native16 = larp_gpu::probe_device_native16(&host.device, None, asked);
         (Some(native16), Some(larp_gpu::probe_device_f32tof16(&host.device, None)))
     } else {
@@ -654,18 +737,29 @@ fn translate(
         Ok(p) => p,
         Err(e) => return t.fail(e.to_string(), example),
     };
-    translate_programs(&container, &hash, programs, &example, t, checks);
+    translate_programs(&container, &hash, emit::container_hash(&container), programs, &example, t, checks);
 }
 
+/// `hash64`: the container's hash as the layer takes it ([`emit::container_hash`]).
 fn translate_programs(
     container: &Container,
     hash: &str,
+    hash64: u64,
     programs: Vec<NativeProgram>,
     example: &dyn Fn() -> String,
     t: &mut Tally,
     checks: &mut Checks,
 ) {
-    for p in programs {
+    for mut p in programs {
+        // As the layer does with `LARP_DEPTH_OF_FIELD` off (`emit::translate_native`).
+        let left_out = emit::depth_of_field_left_out(hash64, &p);
+        if let Some(in_focus) = emit::without_depth_of_field(hash64, &p) {
+            p = in_focus;
+        }
+        if t.list && let Some(left_out) = left_out {
+            let what = if left_out { "translated without its blur" } else { "not as expected, keeps its blur" };
+            t.lines.push(format!("{} {:?}  {what}", example(), p.stage));
+        }
         // A pixel program whose killed lanes go on with their quad and does not translate so:
         // once more with them leaving at the kill, as `emit::translate` does
         // (`structure::without_live_quads`).
@@ -1146,5 +1240,112 @@ mod host_max_wave_tests {
         for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
             assert_eq!(host_max_wave_from_env(value), None, "{value:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod depth_of_field_tests {
+    use super::*;
+    use larp_shader::native::{ComputeIo, StageIo};
+    use larp_shader::{ResourceType, RootParam, UsedResource};
+
+    /// A program that clamps to the circle of confusion's range and stores the result.
+    fn clamps_and_stores() -> NativeProgram {
+        let words: [u32; 12] = [
+            0xbe85_0380, // s_mov_b32 s5, 0: the upper half of the table's address
+            0xf408_0202,
+            0xfa00_0000, // load the buffer's descriptor into s8..11
+            0x7e02_0c00, // v_cvt_f32_u32 v1, s0
+            0xbe8c_03ff,
+            (-23.0f32).to_bits(), // s_mov_b32 s12, -23.0
+            0xd557_0000,
+            0xff << 18 | 12 << 9 | 257,
+            23.0f32.to_bits(), // v_med3_f32 v0, v1, s12, 23.0
+            0xe070_0000,
+            0x8002_0000, // store v0
+            0xbf81_0000,
+        ];
+        let param = |root, sgprs, user_data, slot| RootParam {
+            root, table_offset_dwords: 0, sgprs, base_register: 0, user_data, slot,
+        };
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![param(RootType::Constants, 4, 0, 0), param(RootType::Table, 1, 4, 1)],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [64, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// `larp translate` and the game's path (`emit::translate_native`) give the same program,
+    /// with `LARP_DEPTH_OF_FIELD` off and without it. A process reads the switch once, so each
+    /// value has a process of its own.
+    #[test]
+    fn the_offline_command_leaves_the_blur_out_as_the_game_does() {
+        const DIR: &str = "TEST_TRANSLATE_DEPTH_OF_FIELD_DIR";
+        const SWITCH: &str = "LARP_DEPTH_OF_FIELD";
+        const DUMP: &str = "LARP_EMIT_DUMP";
+        let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) else {
+            let dir = std::env::temp_dir().join(format!("larp-translate-dof-{}", std::process::id()));
+            for value in [None, Some("1"), Some("0")] {
+                std::fs::create_dir_all(&dir).expect("a folder for the translations");
+                let mut cmd = std::process::Command::new(std::env::current_exe().expect("test binary"));
+                cmd.args([
+                    "--exact",
+                    "translate::depth_of_field_tests::the_offline_command_leaves_the_blur_out_as_the_game_does",
+                ])
+                .env(DIR, &dir)
+                .env(DUMP, &dir)
+                .env("LARP_SHADER_REPLACE", "0")
+                .env_remove(SWITCH);
+                if let Some(value) = value {
+                    cmd.env(SWITCH, value);
+                }
+                let out = cmd.output().expect("run the isolated switch test");
+                let _ = std::fs::remove_dir_all(&dir);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                    "{SWITCH}={value:?}: {stdout}{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            return;
+        };
+
+        // As `run` does before the first program.
+        crate::open_shader_replacements().expect("no replacements");
+        let container = Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        let native = clamps_and_stores();
+        let translated = |hash64: u64| {
+            let hash = format!("{hash64:016x}");
+            let mut t = Tally { list: true, ..Tally::default() };
+            let mut checks = Checks { validator: None, host: None };
+            let programs = vec![native.clone()];
+            translate_programs(&container, &hash, hash64, programs, &|| format!("#{hash}"), &mut t, &mut checks);
+            assert_eq!(t.cs_emitted, 1, "{hash}: {:?}", t.failed);
+            let offline = std::fs::read(dir.join(format!("_{hash}_Cs.dxil"))).expect("the offline translation");
+            let (game, _) = emit::translate_native(&container, hash64, &native, false, false).expect("translate");
+            assert_eq!(offline, game.dxil, "{hash}");
+            (offline, t.lines.iter().any(|l| l.ends_with("translated without its blur")))
+        };
+        // CS_SceneColorTemporalResolveDOFAware, which has one clamp, and a program not listed.
+        const LISTED: u64 = 0x83d6_b673_93c1_aa6d;
+        let (listed, listed_said) = translated(LISTED);
+        let (other, other_said) = translated(LISTED ^ 1);
+        let out = std::env::var(SWITCH).is_ok_and(|v| v == "0");
+        assert_eq!(listed != other, out, "only the listed program changes, and only with the switch off");
+        assert_eq!((listed_said, other_said), (out, false));
     }
 }

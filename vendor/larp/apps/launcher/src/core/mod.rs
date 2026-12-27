@@ -4,10 +4,13 @@
 //! see README for credits.
 
 pub mod achievements;
+pub mod carry;
 pub mod catalog;
 pub mod config;
 pub mod discord;
+pub mod disk;
 pub mod download;
+pub mod endreason;
 pub(crate) mod failpoint;
 pub mod game;
 pub mod gamesettings;
@@ -17,13 +20,22 @@ pub mod install;
 pub mod larp;
 pub mod links;
 pub mod logs;
+pub mod own_folder;
+pub mod pccheck;
+pub(crate) mod preflight;
 pub mod mods;
 pub mod net;
+pub mod recommend;
 pub mod releases;
+pub mod replaced;
 pub mod safemode;
+pub mod savecopies;
 pub mod saves;
+pub mod savesync;
 pub mod search;
 pub mod settings_schema;
+pub mod shaderheap;
+pub mod startup;
 pub mod stats;
 pub mod sysinfo;
 pub mod timefmt;

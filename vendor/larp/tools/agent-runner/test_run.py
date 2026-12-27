@@ -43,6 +43,19 @@ class RunnerTests(unittest.TestCase):
             capture_dir=self.root / "captures", shader_replace=None, console="series-s",
         )
 
+    @patch.object(run, "require_windows")
+    @patch.object(run, "command")
+    def test_build_passes_the_profile_and_only_diag_adds_diagnostics(self, command, _require_windows):
+        for profile, features in (
+            ("release", []), ("diag", ["--features", "diagnostics"]), ("local-fast", []),
+        ):
+            with self.subTest(profile=profile):
+                options = run.parser().parse_args(["build", "--profile", profile])
+                options.handler(options)
+                self.assertEqual(command.call_args.args[0], [
+                    "cargo", "build", "--locked", "-p", "larp", "--profile", profile, *features,
+                ])
+
     @patch.object(run, "command")
     def test_smoke_inspects_without_executing_title(self, command):
         with patch.dict(os.environ, {"LARP_D3D12_DRED": "1", "RUNNER_TEST": "kept"}):
@@ -188,6 +201,7 @@ class RunnerTests(unittest.TestCase):
             "LARP_SHADER_REPLACE": "stale-path",
             "LARP_PIPELINE_CACHE_DIR": "stale-pipeline-cache",
             "larp_frame_rate": "30",
+            "LARP_SAFE_MODE": "1",
             "RUNNER_TEST": "kept",
         }
         result = subprocess.run(
@@ -204,6 +218,7 @@ class RunnerTests(unittest.TestCase):
             "LARP_CACHE_DIR": run.windows_path(state.resolve() / "cache", [sys.executable]),
             "LARP_DATA_DIR": run.windows_path(state.resolve() / "data", [sys.executable]),
             "LARP_CAPTURE": run.windows_path(capture.resolve(), [sys.executable]),
+            "LARP_SAFE_MODE": "0",
             "RUNNER_TEST": "kept",
         })
 

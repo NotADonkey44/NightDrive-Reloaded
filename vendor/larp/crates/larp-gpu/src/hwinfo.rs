@@ -7,79 +7,7 @@
 //! nothing here changes anything, and every read that fails leaves its
 //! field at "not known" (zero, `None`, [`Vendor::Other`]).
 
-/// Who made the card.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Vendor {
-    Nvidia,
-    Amd,
-    Intel,
-    Other,
-}
-
-impl Vendor {
-    /// By the adapter's PCI vendor id.
-    pub const fn of(id: u32) -> Self {
-        match id {
-            0x10DE => Self::Nvidia,
-            0x1002 | 0x1022 => Self::Amd,
-            0x8086 => Self::Intel,
-            _ => Self::Other,
-        }
-    }
-}
-
-/// The system larp.exe runs on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Os {
-    Windows10,
-    Windows11,
-    /// Wine or Proton on Linux.
-    Proton,
-    /// Proton on a Steam Deck (`SteamDeck=1`).
-    SteamDeck,
-}
-
-impl Os {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Windows10 => "Windows 10",
-            Self::Windows11 => "Windows 11",
-            Self::Proton => "Linux (Wine/Proton)",
-            Self::SteamDeck => "Steam Deck",
-        }
-    }
-
-    pub const fn on_wine(self) -> bool {
-        matches!(self, Self::Proton | Self::SteamDeck)
-    }
-}
-
-/// The desktop's display.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Display {
-    pub width: u32,
-    pub height: u32,
-    /// 0 when not known.
-    pub refresh_hz: u32,
-    /// Windows' HDR is on for it.
-    pub hdr: bool,
-}
-
-/// This PC, as far as it could be read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Hardware {
-    /// The card's name as the driver gives it; empty when none was found.
-    pub gpu: String,
-    pub vendor: Vendor,
-    /// The card's own memory in MiB (0: not known, or none of its own).
-    pub vram_mb: u64,
-    /// The system's memory in GiB, rounded to the nearest (0: not known).
-    pub ram_gb: u64,
-    /// Logical processors (0: not known).
-    pub threads: u32,
-    pub os: Os,
-    pub display: Option<Display>,
-}
+pub use larp_recommend::{Display, Hardware, Os, Vendor};
 
 /// GiB of system memory from its bytes: firmware keeps some back, so 16 GiB
 /// reads as 15.9 and rounds up again.
@@ -90,6 +18,31 @@ pub const fn ram_gb_of(bytes: u64) -> u64 {
 /// Windows 11 by its build number (22000 on).
 pub const fn windows_of(build: u32) -> Os {
     if build >= 22000 { Os::Windows11 } else { Os::Windows10 }
+}
+
+/// The processor's name as it gives it (CPUID's brand string).
+#[cfg(target_arch = "x86_64")]
+pub fn cpu_name() -> Option<String> {
+    use std::arch::x86_64::__cpuid;
+    if __cpuid(0x8000_0000).eax < 0x8000_0004 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(48);
+    for leaf in 0x8000_0002u32..=0x8000_0004 {
+        let r = __cpuid(leaf);
+        for reg in [r.eax, r.ebx, r.ecx, r.edx] {
+            bytes.extend_from_slice(&reg.to_le_bytes());
+        }
+    }
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let name = String::from_utf8_lossy(&bytes[..end]);
+    // The string is padded, and some have runs of spaces inside.
+    Some(name.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn cpu_name() -> Option<String> {
+    None
 }
 
 /// Bytes of physical system memory Windows reports (a little under the
@@ -243,14 +196,6 @@ pub fn detect() -> Hardware {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn vendors_are_told_by_their_pci_id() {
-        assert_eq!(Vendor::of(0x10DE), Vendor::Nvidia);
-        assert_eq!(Vendor::of(0x1002), Vendor::Amd);
-        assert_eq!(Vendor::of(0x8086), Vendor::Intel);
-        assert_eq!(Vendor::of(0x1414), Vendor::Other);
-    }
 
     /// Windows reports a little under the installed memory; the nearest GiB is
     /// what the player calls it.

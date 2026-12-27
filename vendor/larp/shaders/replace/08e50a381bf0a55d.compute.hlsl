@@ -5760,8 +5760,7 @@ void comp_main()
                             }
                             uint _17988 = min((((_169 + 512u) >> 5u) << 2u), 2147483584u);
                             float _17992 = mad(asfloat(_17984), float(_241), float(_240));
-                            precise float _17993 = 3.0f * _17992;
-                            uint _17997 = uint((_17992 == 0.0f) ? 0.0f : _17993);
+                            uint _17997 = 3u * uint(_17992); // whole: the title multiplies floats, which rounds from 2^24 on
                             bool _17998 = 0u == _17906;
                             uint _18126;
                             uint _18127;

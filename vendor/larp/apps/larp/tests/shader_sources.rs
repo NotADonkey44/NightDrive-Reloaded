@@ -326,6 +326,38 @@ fn collect_fast_precision_hits(
     (checked, hits)
 }
 
+/// A zero factor drops an infinite or NaN one in relaxed builds too, so both macros
+/// have one definition each, outside of every condition but the include guard.
+#[test]
+fn relaxed_builds_keep_the_zero_rule() {
+    let header = include_str!("../../../shaders/replace/fast_math.hlsli");
+    let mut depth = 0i32;
+    let mut rule = Vec::new();
+    for line in header.lines().map(str::trim) {
+        if line.starts_with("#if") {
+            depth += 1;
+        } else if line.starts_with("#endif") {
+            depth -= 1;
+        } else if ["LARP_GUARDED_PRODUCT(", "LARP_LEGACY_MUL("]
+            .iter()
+            .any(|name| line.strip_prefix("#define ").is_some_and(|d| d.starts_with(name)))
+        {
+            rule.push((depth, line));
+        }
+    }
+    assert_eq!(depth, 0);
+    assert_eq!(
+        rule,
+        [
+            (1, "#define LARP_GUARDED_PRODUCT(zero, value) ((zero) ? 0.0f : (value))"),
+            (
+                1,
+                "#define LARP_LEGACY_MUL(a, b) LARP_GUARDED_PRODUCT(((a) == 0.0f) | ((b) == 0.0f), (a) * (b))",
+            ),
+        ]
+    );
+}
+
 #[test]
 fn fast_replacements_use_larp_precise() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
@@ -673,6 +705,7 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
         lds_meetings: [0; 2],
         constant_reads: vec![],
         slot_views: vec![],
+        promoted_srvs: Vec::new(),
     };
     for (lanes, amd) in [(32, false), (64, true)] {
         emit::set_host_amd(amd);
@@ -681,12 +714,18 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
         assert_eq!(emit::host_uses_wave32(), lanes == 32);
         for (limit, folder) in [(999_999, ""), (2_097_151, "heap-2097152")] {
             emit::set_view_heap_limit(limit);
-            for hash in ["8bbcbda6008eaa37", "2dc364df5d3278b8"] {
+            for (hash, wave32_only) in [
+                ("8bbcbda6008eaa37", false),
+                ("2dc364df5d3278b8", true),
+                ("940c2635dc1312f4", true),
+                ("c7feccae4e01e454", false),
+                ("df11dcd012cd7382", true),
+            ] {
                 let mut host = interface.clone();
                 host.static_samplers.resize(8, StaticSampler::from_words([0; 4]));
                 let path = shader_replace::apply(hash, "compute", &mut host, true);
-                if hash == "2dc364df5d3278b8" && lanes != 32 {
-                    assert!(path.is_none(), "first-segment gather requires wave32");
+                if wave32_only && lanes != 32 {
+                    assert!(path.is_none(), "{hash} requires wave32");
                     continue;
                 }
                 let root = if asked_fast { dir.join("fast") } else { dir.clone() };
@@ -701,6 +740,39 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
                     );
                 }
             }
+            for hash in ["6539386abadf88c7", "19acd330dacc8f32"] {
+                let mut host = HostShader {
+                    stage: HwStage::Ps,
+                    static_samplers: vec![],
+                    root_srvs: vec![SLOT_TABLES, SLOT_SHIFTS],
+                    ..interface.clone()
+                };
+                let path = shader_replace::apply(hash, "pixel", &mut host, true);
+                if emit::heap_first_lane_enabled() {
+                    assert!(path.is_none(), "{hash} must fall back under LARP_HEAP_FIRST_LANE");
+                    continue;
+                }
+                let root = if asked_fast { dir.join("fast") } else { dir.clone() };
+                let expected = root.join(folder).join(format!("{hash}.pixel.dxil"));
+                assert_eq!(path, Some(expected.as_path()));
+                assert!(host.dxil == std::fs::read(expected).unwrap(), "{hash} profile {lanes}");
+                // Both add the host's zero to their rows, from a dword only NVIDIA's translation
+                // has: the root constants reach it on every card.
+                let zero: Vec<u32> = host
+                    .user_data
+                    .iter()
+                    .filter(|u| u.root == RootType::Other(emit::USER_ZERO))
+                    .map(|u| u.index)
+                    .collect();
+                assert_eq!((zero, host.user_data_dwords()), (vec![17], 20), "{hash} profile {lanes}");
+                if asked_fast {
+                    let exact = dir.join(folder).join(format!("{hash}.pixel.dxil"));
+                    assert!(
+                        host.dxil != std::fs::read(exact).unwrap(),
+                        "{hash} fast and exact DXIL match for heap limit {limit}"
+                    );
+                }
+            }
             for (hash, source, _) in SHADOWS {
                 assert!(
                     normalized(source).contains("[WaveSize(32)] [numthreads(32, 1, 1)] void main(")
@@ -709,7 +781,7 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
                 let path = shader_replace::apply(hash, "compute", &mut host, true).unwrap_or_else(|| {
                     panic!("{hash} missing for {lanes} lanes, heap limit {limit}")
                 });
-                // With the committed guard on (on AMD only when `LARP_COMMITTED_GUARD=1` asks for
+                // With the committed guard on (here only when `LARP_COMMITTED_GUARD=1` asks for
                 // it), a replacement whose source has `LARP_COMMITTED_GUARD` forms must come from its
                 // `intel/` build: a missing one would send AMD back to the form that hangs it (#6320).
                 let name = format!("{hash}.compute.dxil");
@@ -801,6 +873,72 @@ fn guarded_replacements_match_the_sources() {
     for hash in &found {
         assert!(larp_gpu::shader_replace::needs_committed_guard(hash), "{hash}");
     }
+}
+
+/// The user-data dword `source` takes a part of a row from: 17 for `ud[2u + baseRow]` with
+/// `uint baseRow = ud[4].y;`, 10 for `ud[2 + ud[2].z]`. None where the source names every row.
+fn row_word(source: &str) -> Option<u32> {
+    let code: String = source
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or_default())
+        .flat_map(|line| line.chars().filter(|c| !c.is_whitespace()))
+        .collect();
+    let row = |from: usize| {
+        let (mut depth, start) = (1, from + "ud[".len());
+        let end = code[start..].find(|c: char| {
+            depth += i32::from(c == '[') - i32::from(c == ']');
+            depth == 0
+        });
+        &code[start..start + end.expect("a closed row")]
+    };
+    let number = |text: &str| text.trim_end_matches('u').parse::<u32>().ok();
+    let mut words = std::collections::BTreeSet::new();
+    for (at, _) in code.match_indices("ud[") {
+        let index = row(at);
+        if number(index).is_some() || code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+            continue;
+        }
+        let added = index.split_once('+').unwrap_or_else(|| panic!("a row this check cannot read: ud[{index}]")).1;
+        let made = match code.split_once(&format!("uint{added}=")) {
+            Some((_, value)) => value.split(';').next().unwrap(),
+            None => added,
+        };
+        let word = made.strip_prefix("ud[").and_then(|m| m.split_once("].")).and_then(|(row, lane)| {
+            Some(4 * number(row)? + u32::try_from("xyzw".find(lane).filter(|_| lane.len() == 1)?).ok()?)
+        });
+        words.insert(word.unwrap_or_else(|| panic!("a row this check cannot read: ud[{index}], {made}")));
+    }
+    assert!(words.len() < 2, "rows made from more than one word: {words:?}");
+    words.pop_first()
+}
+
+/// The graphics replacements that add the host's zero to their user-data rows and
+/// `larp_gpu::shader_replace::zero_words` name the same dwords: one the list lacks would read past
+/// its root constants on every card but NVIDIA's.
+#[test]
+fn replacements_that_add_the_zero_to_their_rows_match_the_sources() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    let mut found = Vec::new();
+    for path in shader_sources::source_files(&root).unwrap() {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        // A compute program's rows add nothing on any card.
+        let Some((hash, "pixel.hlsl" | "vertex.hlsl" | "mesh.hlsl")) = name.split_once('.') else { continue };
+        if let Some(word) = row_word(&std::fs::read_to_string(&path).unwrap()) {
+            found.push((hash.to_owned(), word));
+        }
+    }
+    found.sort();
+    let listed: Vec<(String, u32)> =
+        larp_gpu::shader_replace::zero_words().iter().map(|&(hash, word)| (hash.to_owned(), word)).collect();
+    assert!(!found.is_empty(), "no source adds the zero to its rows");
+    assert_eq!(listed, found);
+}
+
+#[test]
+fn a_row_with_a_word_added_is_told_from_a_named_one() {
+    assert_eq!(row_word("cbuffer U : register(b0) { uint4 ud[5]; }\nuint a = ud[2u].x; // ud[3 + b]\n"), None);
+    assert_eq!(row_word("uint baseRow = ud[4].y;\nuint4 a = ud[2u + baseRow];\nuint b = ud[3u + baseRow].z;"), Some(17));
+    assert_eq!(row_word("uint2 roots = ud[2 + ud[2].z].xy;"), Some(10));
 }
 
 #[test]
@@ -1437,6 +1575,90 @@ fn output_publisher_serializes_concurrent_publishers() {
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"shared-sentinel");
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+// CPU-side algebra model only; this does not execute HLSL. Shader compilation and
+// replacement selection are covered separately by the source/variant tests above.
+#[test]
+fn fast_replace_cpu_model_preserves_finiteness_and_tolerance() {
+    let legacy_mul = |a: f32, b: f32| if a == 0.0 || b == 0.0 { 0.0 } else { a * b };
+    let exact_pow = |base: f32, exp: f32| legacy_mul(exp, base.log2()).exp2();
+    let fast_pow = |base: f32, exp: f32| if exp == 0.0 { 1.0 } else { (exp * base.log2()).exp2() };
+
+    // Zero-base, zero-exponent must stay finite (1.0) instead of producing NaN from 0 * -inf.
+    assert_eq!(exact_pow(0.0, 0.0), 1.0);
+    assert_eq!(fast_pow(0.0, 0.0), 1.0);
+    for (base, exp) in [(0.0_f32, 2.0_f32), (0.25, 0.0), (0.5, 1.5), (0.85, 3.0), (1.0, 4.0)] {
+        let e = exact_pow(base, exp);
+        let f = fast_pow(base, exp);
+        assert!(f.is_finite() == e.is_finite(), "base={base} exp={exp}");
+        assert!((f - e).abs() <= 1e-6, "base={base} exp={exp}: exact={e} fast={f}");
+    }
+
+    // Zero-length bent-normal mean must return zero vector and magnitude instead of NaN.
+    let exact_bent = |mean: [f32; 3], sum_w: f32, inv: f32| -> [f32; 4] {
+        let m2 = mean[0] * mean[0] + mean[1] * mean[1] + mean[2] * mean[2];
+        let r = 1.0 / m2.sqrt();
+        let s = legacy_mul(sum_w, inv);
+        let b = [
+            legacy_mul(legacy_mul(s, mean[0]), r),
+            legacy_mul(legacy_mul(s, mean[1]), r),
+            legacy_mul(legacy_mul(s, mean[2]), r),
+        ];
+        [b[0], b[1], b[2], (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]).sqrt()]
+    };
+    let fast_bent = |mean: [f32; 3], sum_w: f32, inv: f32| -> [f32; 4] {
+        let m2 = mean[0] * mean[0] + mean[1] * mean[1] + mean[2] * mean[2];
+        let b = if m2 > 0.0 {
+            let scale = (sum_w * inv) * (1.0 / m2.sqrt());
+            [mean[0] * scale, mean[1] * scale, mean[2] * scale]
+        } else {
+            [0.0; 3]
+        };
+        [b[0], b[1], b[2], (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]).sqrt()]
+    };
+    let zero_e = exact_bent([0.0, 0.0, 0.0], 0.5, 0.25);
+    let zero_f = fast_bent([0.0, 0.0, 0.0], 0.5, 0.25);
+    assert_eq!(zero_e, [0.0; 4]);
+    assert_eq!(zero_f, [0.0; 4]);
+    for mean in [[0.3_f32, -0.4, 0.5], [1e-4, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+        let e = exact_bent(mean, 2.2, 0.25);
+        let f = fast_bent(mean, 2.2, 0.25);
+        for c in 0..4 {
+            assert!(f[c].is_finite() && (f[c] - e[c]).abs() <= 1e-6);
+        }
+    }
+
+    // Cone axis with zero bent normal, positive exponent, and strengthScale = 0.5 must stay finite (n).
+    let n = [0.0_f32, 0.0, 1.0];
+    let bent_zero = [0.0_f32; 4];
+    let vis = fast_pow(bent_zero[3], 2.0);
+    assert_eq!(vis, 0.0);
+    let strength = 0.5_f32.mul_add(vis - 1.0, 1.0);
+    assert_eq!(strength, 0.5);
+    let mut axis = n;
+    if strength > 0.0 && vis > 0.0 {
+        let inv = 1.0 / vis;
+        axis = [
+            (inv * -bent_zero[0] + n[0]) * strength + bent_zero[0] * inv,
+            (inv * -bent_zero[1] + n[1]) * strength + bent_zero[1] * inv,
+            (inv * -bent_zero[2] + n[2]) * strength + bent_zero[2] * inv,
+        ];
+    }
+    let aperture = (1.0 - strength).clamp(0.0, 1.0);
+    assert_eq!(axis, n);
+    assert_eq!(aperture, 0.5);
+
+    // Normalized tanh attenuation identity for nonnegative depths.
+    for z in [0.0_f32, 0.5, 10.0, 100.0, 500.0, 1000.0] {
+        let d = (0.02 * z).min(10.0);
+        let a = (1.4426950216_f32 * d).exp2();
+        let b = (-1.4426950216_f32 * d).exp2();
+        let exact_t = ((a - b) * (1.0 / (a + b))).clamp(0.0, 1.0);
+        let b2 = (-2.8853900432_f32 * d).exp2();
+        let fast_t = ((1.0 - b2) / (1.0 + b2)).clamp(0.0, 1.0);
+        assert!(fast_t.is_finite() && (fast_t - exact_t).abs() <= 1e-6, "z={z}");
+    }
 }
 
 #[test]

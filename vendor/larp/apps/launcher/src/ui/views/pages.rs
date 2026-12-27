@@ -415,7 +415,7 @@ pub fn console(ui: &mut Ui, app: &mut App, p: &Palette) {
         }
     });
     ui.add_space(8.0);
-    let lines = app.console.snapshot();
+    let line_count = app.console.len();
     egui::Frame::new()
         .fill(ui.visuals().extreme_bg_color)
         .stroke(Stroke::new(1.0_f32, p.border))
@@ -430,11 +430,13 @@ pub fn console(ui: &mut Ui, app: &mut App, p: &Palette) {
                 .auto_shrink([false, false])
                 .max_height(height)
                 .stick_to_bottom(true)
-                .show_rows(ui, row, lines.len().max(1), |ui, range| {
-                    if lines.is_empty() {
+                .show_rows(ui, row, line_count.max(1), |ui, range| {
+                    if line_count == 0 {
                         ui.monospace("(nothing yet)");
+                        return;
                     }
-                    for line in lines.iter().skip(range.start).take(range.len()) {
+                    // Release the console mutex before creating egui widgets.
+                    for line in app.console.snapshot_range(range) {
                         ui.add(egui::Label::new(RichText::new(line).monospace()).selectable(true));
                     }
                 });
@@ -620,11 +622,9 @@ pub fn about(ui: &mut Ui, app: &mut App, art: &Art, p: &Palette) {
         if ui.button("🌐 Website").clicked() {
             app.open_url(crate::WEBSITE_URL);
         }
-        if !app.cfg.fluxer_invite.is_empty() && ui.button("💬 Join Fluxer").clicked() {
-            let url = app.cfg.fluxer_invite.clone();
-            app.open_url(&url);
-        }
-        if ui.button("Check for launcher updates").clicked() {
+        if !app.cfg.update_url.trim().is_empty()
+            && ui.button("Check for launcher updates").clicked()
+        {
             app.check_update();
         }
     });

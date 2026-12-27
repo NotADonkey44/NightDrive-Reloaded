@@ -27,11 +27,12 @@ mod font;
 #[cfg(windows)]
 pub mod hook;
 mod mouse_icons;
+pub mod native;
 mod nintendo;
 mod playstation;
 mod actions;
 
-pub use actions::{aircraft_prompts, wheel_heal_prompt, vehicle_registration_prompt, radar_location_prompt, minigame_trigger_prompt, gym_space_prompt, meditation_prompt, pool_placement_prompt, grapple_counter_prompt, fishing_actions, browse_mouse_prompt, camera_view_prompt, timed_mouse_prompt, inspect_rotation_actions, nightclub_keys, nightclub_prompt, NightclubKeys, phone_button_actions, phone_call_answer_allowed, phone_call_context, phone_call_hangup_ready, photo_button_actions, update_action_keys, use_action_keys, vehicle_audio_actions};
+pub use actions::{puzzle_stick_prompt, view_menu_prompt, menu_scroll_prompt, computer_move_prompt, vehicle_arm_prompt, ai_scan_prompts, shower_prompts, context_interaction_prompts, binocular_mouse_prompt, shop_extra_prompts, buddy_menu_bindings, contextual_ad_prompt, destination_bindings_active, paint_shop_prompts, vehicle_shop_controls, frontend_menu_controls, gallery_entry_active, gallery_view_prompt, foot_radio_menu_prompt, vehicle_audio_transition_prompt, dress_key_prompt, vehicle_rev_observer, paper_inspect_zoom_prompt, phone_amount_prompt, atm_prompt, withdraw_prompt, shop_unload_prompt, shop_return_prompt, map_menu_prompt, phone_qe_prompt, third_video_game_prompt, fourth_video_game_prompt, couch_television_prompt, arcade_selection_prompt, video_game_cards_prompt, video_game_move_prompt, video_game_twin_prompt, video_game_mouse_prompt, aircraft_prompts, wheel_heal_prompt, vehicle_registration_prompt, radar_location_prompt, minigame_trigger_prompt, gym_space_prompt, meditation_prompt, pool_placement_prompt, grapple_counter_prompt, fishing_actions, browse_mouse_prompt, camera_view_prompt, timed_mouse_prompt, inspect_rotation_actions, wardrobe_prompt, focus_mouse_prompt, television_view_prompt, television_prompt, alarm_prompt, bomb_placement_prompt, nightclub_keys, nightclub_prompt, NightclubKeys, phone_button_actions, phone_call_answer_allowed, phone_call_context, phone_call_hangup_ready, photo_button_actions, update_action_keys, use_action_keys, vehicle_audio_actions};
 
 /// What the icon movie's button pictures become.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +262,7 @@ pub fn parameter_label(parameter: u32) -> Option<String> {
         0x100b => "Mouse Y",
         0x00..=0xff => {
             let vk = u8::try_from(parameter).ok()?;
+            if let Some(sign) = printed_sign(vk) { return Some(sign.to_string()); }
             let specific = match vk {
                 0xa0 => Some("L Shift"),
                 0xa1 => Some("R Shift"),
@@ -317,6 +319,40 @@ static PRINTED: OnceLock<[u8; 26]> = OnceLock::new();
 /// Called before the hook is placed; `false` when given already.
 pub fn use_printed_letters(printed: [u8; 26]) -> bool {
     PRINTED.set(printed).is_ok()
+}
+
+/// What the player's keyboard prints on its sign keys, by virtual key: a
+/// sign of the US layout can be a letter on another (`Ö`, `É`). Unset: the
+/// US signs.
+static PRINTED_SIGNS: OnceLock<Vec<(u8, char)>> = OnceLock::new();
+
+/// The virtual keys whose print depends on the layout, letters and digits
+/// aside.
+pub const SIGN_KEYS: [u8; 13] = [0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF, 0xE2];
+
+/// Has the prompts name the keys of [`SIGN_KEYS`] as `printed` gives them,
+/// by virtual key; other keys are ignored. Called before the hook is
+/// placed; `false` when given already.
+pub fn use_printed_signs(printed: Vec<(u8, char)>) -> bool {
+    PRINTED_SIGNS.set(usable_signs(printed)).is_ok()
+}
+
+/// The signs as key caps print them: letters as capitals, except one whose
+/// capital is two letters.
+fn usable_signs(printed: Vec<(u8, char)>) -> Vec<(u8, char)> {
+    printed
+        .into_iter()
+        .filter(|(key, sign)| SIGN_KEYS.contains(key) && !sign.is_control() && !sign.is_whitespace())
+        .map(|(key, sign)| {
+            let mut upper = sign.to_uppercase();
+            let one = if upper.len() == 1 { upper.next() } else { None };
+            (key, one.unwrap_or(sign))
+        })
+        .collect()
+}
+
+fn printed_sign(virtual_key: u8) -> Option<char> {
+    PRINTED_SIGNS.get()?.iter().find(|(key, _)| *key == virtual_key).map(|&(_, sign)| sign)
 }
 
 /// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
@@ -1165,6 +1201,10 @@ pub(crate) const LIVE_PLATFORM: &[u8] = b"platform_live";
 pub(crate) const LOOK_PROBE: &[u8] = b"larp_look.Current";
 pub(crate) const TRIGGER_LOOK_PROBE: &[u8] = b"larp_look.MinigameTrigger";
 pub(crate) const GYM_SPACE_LOOK_PROBE: &[u8] = b"larp_look.GymSpace";
+pub(crate) const VEHICLE_REV_LOOK_PROBE: &[u8] = b"larp_look.VehicleRev";
+/// Looked up when an icon is made that shows the key of the timed vehicle interaction: the lookup
+/// hook answers it with the icon class of the key bound then.
+pub(crate) const VEHICLE_REV_KEY_PROBE: &[u8] = b"larp_look.VehicleRevKey";
 
 /// One empty class per look of [`LOOKS`], for the probe to answer with.
 pub(crate) const LOOK_MARKERS: [&[u8]; LOOKS.len()] = [
@@ -1174,10 +1214,15 @@ pub(crate) const LOOK_MARKERS: [&[u8]; LOOKS.len()] = [
     b"larp_look.L3",
 ];
 
+/// The probe's answer while the timed vehicle interaction wants its key and not the trigger.
+pub(crate) const REV_MARKER: &[u8] = b"larp_look.RevKey";
 /// The base of the live icon classes.
 const LIVE_BASE: &[u8] = b"larp_live.LiveIcon";
 const TRIGGER_LIVE_BASE: &[u8] = b"larp_live.LiveTrigger";
 const GYM_SPACE_LIVE_BASE: &[u8] = b"larp_live.LiveGymSpace";
+const VEHICLE_REV_LIVE_BASE: &[u8] = b"larp_live.LiveVehicleRev";
+/// The icon of the timed vehicle interaction: the trigger, or the key bound to accelerate.
+const VEHICLE_REV_ICON: u32 = 10017;
 
 /// The class name of icon `number` under `platform`.
 pub(crate) fn icon_class(platform: &[u8], number: u32) -> Vec<u8> {
@@ -1208,7 +1253,7 @@ fn live_classes(
     let object = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..1]);
     let sprite = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..6]);
     let markers: Vec<u32> = LOOK_MARKERS
-        .iter()
+        .iter().chain(std::iter::once(&REV_MARKER))
         .map(|marker| abc.class_name(marker))
         .collect::<Option<_>>()?;
     for &marker in &markers {
@@ -1220,7 +1265,7 @@ fn live_classes(
         };
         abc.class(marker, &object, constructor, &[], Vec::new())?;
     }
-    let slots = std::array::from_fn::<_, { LOOKS.len() }, _>(|i| abc.qname(b"", format!("larpLook{i}").as_bytes()));
+    let slots = std::array::from_fn::<_, { LOOKS.len() + 1 }, _>(|i| abc.qname(b"", format!("larpLook{i}").as_bytes()));
     let frame = abc.qname(b"", b"larpFrame");
     let add_child = abc.qname(b"", b"addChild");
     let remove_children = abc.qname(b"", b"removeChildren");
@@ -1231,10 +1276,15 @@ fn live_classes(
     let get_definition = abc.qname(b"", b"getDefinition");
     let visible = abc.qname(b"", b"visible");
 
-    let mut bases = [0; 3];
-    for (index, (base_name, probe_name)) in [(LIVE_BASE, LOOK_PROBE), (TRIGGER_LIVE_BASE, TRIGGER_LOOK_PROBE), (GYM_SPACE_LIVE_BASE, GYM_SPACE_LOOK_PROBE)].into_iter().enumerate() {
+    let rev_key_probe = abc.string(VEHICLE_REV_KEY_PROBE);
+    let rev = numbers.iter().any(|(number, _)| *number == VEHICLE_REV_ICON);
+    let mut bases = [0; 4];
+    for (index, (base_name, probe_name)) in [(LIVE_BASE, LOOK_PROBE), (TRIGGER_LIVE_BASE, TRIGGER_LOOK_PROBE), (GYM_SPACE_LIVE_BASE, GYM_SPACE_LOOK_PROBE), (VEHICLE_REV_LIVE_BASE, VEHICLE_REV_LOOK_PROBE)].into_iter().enumerate() {
         let base = abc.class_name(base_name)?;
         let probe = abc.string(probe_name);
+        let count = LOOKS.len() + usize::from(index == 1 && rev);
+        let slots = &slots[..count];
+        let markers = &markers[..count];
         // constructor(xbox, keys, playstation): an instance of each, added as
         // children; the frame handler run now and on every frame (a weak
         // listener, so the icon is not kept alive by it).
@@ -1251,7 +1301,7 @@ fn live_classes(
         for (index, &slot) in slots.iter().enumerate() {
             code = code.getlocal(0).getlocal(index as u8 + 1).construct(0).setproperty(slot);
         }
-        for &slot in &slots {
+        for &slot in slots {
             code = code.getlocal(0).getlocal(0).getproperty(slot).callpropvoid(add_child, 1);
         }
         code = code
@@ -1268,9 +1318,9 @@ fn live_classes(
             .callpropvoid(frame, 1)
             .returnvoid();
         let constructor = Body {
-            parameters: LOOKS.len() as u32,
+            parameters: count as u32,
             max_stack: 8,
-            locals: LOOKS.len() as u32 + 1,
+            locals: count as u32 + 1,
             code,
         };
         // larpFrame(event): the look picked now is the marker the probe gives;
@@ -1284,7 +1334,7 @@ fn live_classes(
             .pushstring(probe)
             .callproperty(get_definition, 1)
             .setlocal(2);
-        for look in 1..LOOKS.len() {
+        for look in 1..count {
             code = code
                 .getlocal(0)
                 .getproperty(slots[look])
@@ -1304,7 +1354,7 @@ fn live_classes(
             locals: 3,
             code,
         };
-        abc.class(base, &sprite, constructor, &slots, vec![(frame, on_frame)])?;
+        abc.class(base, &sprite, constructor, slots, vec![(frame, on_frame)])?;
         bases[index] = base;
     }
 
@@ -1312,7 +1362,7 @@ fn live_classes(
     let space = icon_class(b"platform_xbsx", actions::FIRST_ICON + 0x20);
     for (number, classes) in numbers {
         let mut live_ancestry = sprite.clone();
-        let base = if *number == 37 && classes[1] == mouse { 1 } else if *number == 30 && classes[1] == space { 2 } else { 0 };
+        let base = if *number == 37 && classes[1] == mouse { 1 } else if *number == 30 && classes[1] == space { 2 } else if *number == VEHICLE_REV_ICON { 3 } else { 0 };
         live_ancestry.push(bases[base]);
         let live_name = icon_class(LIVE_PLATFORM, *number);
         for full in std::iter::once(live_name.as_slice()).chain(
@@ -1323,14 +1373,22 @@ fn live_classes(
         ) {
             let name = abc.class_name(full)?;
             let mut code = Code::new().getlocal(0).pushscope().getlocal(0);
-            for class in classes {
-                let class = abc.class_name(class)?;
-                code = code.getlex(class);
+            let rev_key = |code: Code| {
+                code.getlex(domain).getproperty(current_domain).pushstring(rev_key_probe).callproperty(get_definition, 1)
+            };
+            for (look, class) in classes.iter().enumerate() {
+                code = if base == 3 && look == 1 { rev_key(code) } else { code.getlex(abc.class_name(class)?) };
             }
-            code = code.constructsuper(LOOKS.len() as u32).returnvoid();
+            let mut count = LOOKS.len() as u32;
+            if base == 1 && rev {
+                code = rev_key(code);
+                count += 1;
+            }
+            code = code.constructsuper(count).returnvoid();
             let constructor = Body {
                 parameters: 0,
-                max_stack: LOOKS.len() as u32 + 1,
+                // The icon and the classes before the last, and then the domain and the name.
+                max_stack: count + 2,
                 locals: 1,
                 code,
             };
@@ -1434,7 +1492,7 @@ pub(crate) fn with_alternates(
     } else {
         Vec::new()
     };
-    for (number, native, key) in [(10000, 31, 0x08), (10001, 34, u32::from(b'Q')), (10002, 36, u32::from(b'E')), (10003, 30, 0x20), (10004, 16, actions::MOVE_CLUSTER), (10005, 17, actions::MOVE_CLUSTER), (10006, 20, actions::MOVE_CLUSTER), (10007, 58, actions::MOVE_CLUSTER), (10008, 32, actions::MOUSE_LEFT), (10009, 35, 0x1000), (10010, 37, 0x1001), (10011, 16, actions::MOVE_CLUSTER), (10012, 25, 0x2001), (10013, 17, actions::MOVE_CLUSTER), (10014, 26, 0x2001), (10015, 26, 0x2004), (10016, 25, 0x2004)] {
+    for (number, native, key) in [(10000, 31, 0x08), (10001, 34, u32::from(b'Q')), (10002, 36, u32::from(b'E')), (10003, 30, 0x20), (10004, 16, actions::MOVE_CLUSTER), (10005, 17, actions::MOVE_CLUSTER), (10006, 20, actions::MOVE_CLUSTER), (10007, 58, actions::MOVE_CLUSTER), (10008, 32, actions::MOUSE_LEFT), (10009, 35, 0x1000), (10010, 37, 0x1001), (10011, 16, actions::MOVE_CLUSTER), (10012, 25, 0x2001), (10013, 17, actions::MOVE_CLUSTER), (10014, 26, 0x2001), (10015, 26, 0x2004), (10016, 25, 0x2004), (VEHICLE_REV_ICON, 37, u32::from(b'W'))] {
         let key_class = icon_class(b"platform_xbsx", actions::FIRST_ICON + key);
         let has_key = movie.classes().ok_or(Refusal::Unreadable)?.iter().any(|(_, name)| *name == key_class);
         if !has_key || any & (1 << native) == 0 { continue; }
@@ -2081,6 +2139,12 @@ mod tests {
     }
 
     #[test]
+    fn sign_keys_take_the_print_of_the_players_keyboard() {
+        let printed = vec![(0xBA, 'ü'), (0xC0, 'ö'), (0xDB, 'ß'), (0xBC, ','), (0x41, 'q'), (0xBD, '\u{8}'), (0xBF, ' ')];
+        assert_eq!(super::usable_signs(printed), [(0xBA, 'Ü'), (0xC0, 'Ö'), (0xDB, 'ß'), (0xBC, ',')]);
+    }
+
+    #[test]
     fn a_label_with_a_character_without_a_glyph_is_not_drawn() {
         assert_eq!(label(&["A", "B"], &squares("A")), None);
         assert_eq!(label(&[], &squares("A")), None);
@@ -2175,6 +2239,28 @@ mod tests {
                 String::from_utf8_lossy(word)
             );
         }
+    }
+
+    #[test]
+    fn the_icons_of_the_timed_vehicle_interaction_name_no_key_of_their_own() {
+        use super::{Abc, VEHICLE_REV_ICON, VEHICLE_REV_KEY_PROBE, actions, icon_class, live_classes};
+        let key = |parameter| icon_class(b"platform_xbsx", actions::FIRST_ICON + parameter);
+        let classes = |parameter| {
+            let mut classes = super::LOOKS.map(|style| icon_class(super::alternate_platform(style), 37));
+            classes[1] = key(parameter);
+            classes
+        };
+        let (mouse, w) = (actions::MOUSE_LEFT, u32::from(b'W'));
+        let names = |numbers: &[(u32, [Vec<u8>; 4])], name: &[u8]| {
+            let mut abc = Abc::new();
+            live_classes(&mut abc, numbers, &[]).unwrap();
+            abc.do_abc().unwrap().windows(name.len()).any(|window| window == name)
+        };
+        let both = [(37, classes(mouse)), (VEHICLE_REV_ICON, classes(w))];
+        let number = |parameter: u32| format!("Main_Button_{}", actions::FIRST_ICON + parameter).into_bytes();
+        assert!(names(&both, VEHICLE_REV_KEY_PROBE));
+        assert!(names(&both, &number(mouse)));
+        assert!(!names(&both, &number(w)), "the key is looked up when the icon is made");
     }
 
     #[test]

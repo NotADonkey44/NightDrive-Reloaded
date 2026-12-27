@@ -8,12 +8,13 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use larp_game::settings::{Page, When};
+use larp_game::settings::{Page, Target, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use crate::modules::gameinput::mouse;
 
 use super::{Pick, QUEUED, State, file, save, share, state};
+use crate::modules::xgamesave::conflicts::{self, Choice, Chosen, Conflict};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -109,6 +110,14 @@ const PAGE_COUNT: usize = 3;
 const TAB_PICTURE: usize = 0;
 const TAB_CONTROLS: usize = 1;
 const TAB_UNTESTED: usize = 2;
+/// The page after the settings' pages: save slots holding more than one
+/// version (`crate::modules::xgamesave::conflicts`), there only while some do.
+const SAVES: usize = PAGE_COUNT;
+
+/// Pages shown: the settings' pages, and Saves when there are conflicts.
+fn page_count() -> usize {
+    PAGE_COUNT + usize::from(!conflicts::list().is_empty())
+}
 
 /// Look sensitivity multiplier presets offered in `F10 -> Controls`.
 const SENS_STEPS: &[f32] = &[
@@ -158,15 +167,15 @@ struct Rebind {
 
 #[derive(Default)]
 pub(super) struct Menu {
-    open: bool,
+    pub(super) open: bool,
     /// Earliest instant a debounced `When::Reset` block change may be handed
     /// over while F10 remains open (`None` when idle or flushed on menu close).
     pub(super) reset_hold_until: Option<Instant>,
     playtime: Option<crate::playtime::Minutes>,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; PAGE_COUNT],
-    top: [usize; PAGE_COUNT],
+    cursor: [usize; PAGE_COUNT + 1],
+    top: [usize; PAGE_COUNT + 1],
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default on settings pages).
     edit: Option<usize>,
@@ -174,6 +183,10 @@ pub(super) struct Menu {
     rebind: Option<Rebind>,
     /// Ignore navigation keys until the bound key is released after a rebind finishes.
     rebind_swallow: Option<Swallow>,
+    /// While a cell of the native key page (`super::keys`) waits for its key.
+    pub(super) key_wait: Option<super::keys::Waiting>,
+    /// The key it got is another action's: Enter takes it, back leaves it.
+    pub(super) key_question: Option<super::keys::Question>,
     /// After the import's file dialog closed: `(started, until)` — the menu and
     /// title get no input until every key has been up for `DIALOG_RELEASE`,
     /// bounded by `started + SWALLOW_MAX` so a stuck key cannot wedge input.
@@ -257,6 +270,9 @@ pub(super) fn classic(s: &State) -> bool {
 
 /// The console chosen for the next start (true: Series S).
 pub(super) fn series_s(s: &State) -> bool {
+    if super::small_card::on() {
+        return true;
+    }
     match value(s, "console").as_deref() {
         Some("series-s") => true,
         Some("series-x") => false,
@@ -264,9 +280,14 @@ pub(super) fn series_s(s: &State) -> bool {
     }
 }
 
-/// Whether the command line fixed the console.
+/// Whether the command line or the profile for small cards fixed the console.
 pub(super) fn console_fixed() -> bool {
-    super::CONSOLE_FROM_COMMAND_LINE.load(std::sync::atomic::Ordering::Relaxed)
+    super::small_card::on() || super::CONSOLE_FROM_COMMAND_LINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What fixed it, for a player who tries to change it.
+pub(super) fn console_note() -> &'static str {
+    larp_core::i18n::text(if super::small_card::on() { "menu.note.fixed_by_small_card" } else { "look.console.cli" })
 }
 
 /// The see-through choices of the new look's background, in percent.
@@ -439,6 +460,23 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         s.menu.held = held;
         return true;
     }
+    if s.menu.open
+        && let Some(mut wait) = s.menu.key_wait.take()
+    {
+        s.menu.held = held;
+        s.menu.repeat = None;
+        // The keyboard's own way back, Esc, is a key the wait looks at itself.
+        let back = held & BACK != 0 && !raw_vks.contains(&0x1b);
+        match wait.poll(raw_vks, held & CONFIRM != 0, back, now) {
+            None => s.menu.key_wait = Some(wait),
+            Some(ended) => {
+                s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
+                key_change_ended(s, ended);
+                show(s);
+            }
+        }
+        return true;
+    }
     // While listening for a keybind press, capture the next keyboard key.
     if s.menu.open
         && let Some(mut rb) = s.menu.rebind
@@ -575,6 +613,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if !s.menu.open {
             s.menu.open = true;
             super::set_menu_open(true);
+            crate::menuhover::on_settings_opened();
             #[cfg(windows)]
             mouse::on_settings_opened();
             s.menu.swallow = None;
@@ -628,6 +667,8 @@ pub(super) fn close(s: &mut State) {
     s.menu.edit = None;
     s.menu.rebind = None;
     s.menu.rebind_swallow = None;
+    s.menu.key_wait = None;
+    s.menu.key_question = None;
     s.menu.dialog_release = None;
     mouse::set_capturing_rebind(false);
     s.menu.repeat = None;
@@ -645,6 +686,20 @@ pub(super) fn begin_binding(s: &mut State, row: usize, slot: Option<usize>) {
     mouse::set_capturing_action_rebind();
     s.menu.repeat = None;
     s.menu.rebind = Some(Rebind { control_idx: row, grouped: true, slot, wait_release: true });
+}
+
+/// The native key page's cell `slot` of `row` waits for its key.
+pub(super) fn begin_key(s: &mut State, row: usize, slot: usize) {
+    s.menu.repeat = None;
+    s.menu.key_wait = Some(super::keys::Waiting::new(row, slot));
+}
+
+/// Shows what a change of a row's keys came to: a line, or the question.
+pub(super) fn key_change_ended(s: &mut State, ended: super::keys::Ended) {
+    match ended {
+        super::keys::Ended::Note(note) => s.menu.note = Some(note),
+        super::keys::Ended::Ask(question) => s.menu.key_question = Some(question),
+    }
 }
 
 pub(super) fn capturing_binding(s: &State, row: usize) -> bool {
@@ -678,6 +733,10 @@ fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
     if page == TAB_CONTROLS {
         act_on_controls(s, act);
+        return;
+    }
+    if page == SAVES {
+        act_on_saves(s, act);
         return;
     }
     let list = on_page(s, page);
@@ -719,13 +778,13 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
+        s.menu.page = (page + page_count() - 1) % page_count();
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % PAGE_COUNT;
+        s.menu.page = (page + 1) % page_count();
     } else if act & CONFIRM != 0 && !special(o) {
-        match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
-            Some(var) => {
-                s.menu.note = Some(super::fixed_note(var));
+        match s.opts[o].fixed() {
+            Some(fixed) => {
+                s.menu.note = Some(fixed.note());
             }
             None => s.menu.edit = Some(index(s.opts[o].wanted)),
         }
@@ -970,9 +1029,9 @@ fn act_on_controls(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[TAB_CONTROLS] = (at + 1) % rows.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (TAB_CONTROLS + PAGE_COUNT - 1) % PAGE_COUNT;
+        s.menu.page = (TAB_CONTROLS + page_count() - 1) % page_count();
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (TAB_CONTROLS + 1) % PAGE_COUNT;
+        s.menu.page = (TAB_CONTROLS + 1) % page_count();
     } else if act & CONFIRM != 0 {
         match cur {
             ControlRow::Enabled if mouse::controls_mode() == mouse::ControlsMode::Pad => {
@@ -999,6 +1058,71 @@ fn act_on_controls(s: &mut State, act: u32) {
     keep_cursor_in_view(s);
 }
 
+/// What a conflict's row can be set to: no choice yet, then its choices.
+pub(super) fn saves_options(c: &Conflict) -> Vec<Option<Choice>> {
+    std::iter::once(None).chain(c.choices().into_iter().map(Some)).collect()
+}
+
+pub(super) fn choice_text(choice: Option<Choice>) -> String {
+    match choice {
+        None => larp_core::i18n::text("menu.saves.later").to_owned(),
+        Some(Choice::Keep(n)) => larp_core::i18n::format("menu.saves.keep", &[&n]),
+        Some(Choice::Use(n)) => larp_core::i18n::format("menu.saves.use", &[&n]),
+    }
+}
+
+/// Makes `choice` for conflict `at` of `conflicts::list()` (`c`): the
+/// menu's note says what became of it, and it is printed.
+pub(super) fn choose_save(s: &mut State, at: usize, c: &Conflict, choice: Option<Choice>) {
+    let note = match conflicts::choose(at, choice) {
+        Ok(Chosen::Now(n)) => larp_core::i18n::format("menu.saves.effect.done", &[&n]),
+        Ok(Chosen::NextStart(path)) => larp_core::i18n::format("menu.saves.written", &[&path.display()]),
+        Ok(Chosen::Partly { kept, why }) => larp_core::i18n::format("menu.saves.partly", &[&kept, &why]),
+        Err(why) => larp_core::i18n::format("menu.saves.not_written", &[&why]),
+    };
+    println!("settings       menu: save slot {} -> {}; {note}", c.label(), choice_text(choice));
+    s.menu.note = Some(note);
+}
+
+/// The Saves page's share of `act_on`.
+fn act_on_saves(s: &mut State, act: u32) {
+    let list = conflicts::list();
+    let at = s.menu.cursor[SAVES].min(list.len().saturating_sub(1));
+    let Some(c) = list.get(at) else { return };
+    s.menu.note = None;
+    let options = saves_options(c);
+    if let Some(e) = s.menu.edit {
+        let n = options.len();
+        if act & (UP | LEFT) != 0 {
+            s.menu.edit = Some((e + n - 1) % n);
+        } else if act & (DOWN | RIGHT) != 0 {
+            s.menu.edit = Some((e + 1) % n);
+        } else if act & CONFIRM != 0 {
+            s.menu.edit = None;
+            choose_save(s, at, c, options[e.min(n - 1)]);
+        } else if act & BACK != 0 {
+            s.menu.edit = None;
+        }
+        return;
+    }
+    let pages = page_count();
+    if act & UP != 0 {
+        s.menu.cursor[SAVES] = (at + list.len() - 1) % list.len();
+    } else if act & DOWN != 0 {
+        s.menu.cursor[SAVES] = (at + 1) % list.len();
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.page = (SAVES + pages - 1) % pages;
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.page = (SAVES + 1) % pages;
+    } else if act & CONFIRM != 0 && c.done.is_none() {
+        s.menu.edit = Some(options.iter().position(|o| *o == c.choice).unwrap_or(0));
+    } else if act & BACK != 0 {
+        close(s);
+        return;
+    }
+    keep_cursor_in_view(s);
+}
+
 fn stage_opt_change(
     opt: &mut super::Opt,
     file: &mut super::file::File,
@@ -1011,6 +1135,9 @@ fn stage_opt_change(
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
     file.set(def.key, text, def.page);
+    if opt.held.is_some() {
+        return "once the profile for small cards is off".to_owned();
+    }
     match opt.when(live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
@@ -1132,6 +1259,9 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         &mut s.menu.reset_hold_until,
         to,
     );
+    if s.opts[o].def.target == Target::Upscaler && live && super::queue_taa_for_switch(&mut s.opts) {
+        super::QUEUED.store(true, std::sync::atomic::Ordering::Release);
+    }
     let saved = match save(&s.path, &s.file.text()) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
@@ -1252,7 +1382,10 @@ const PAGE_NAMES: [&str; 3] = [
 
 fn title_row(page: usize) -> Row {
     let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
-    let page_names = PAGE_NAMES.map(larp_core::i18n::text);
+    let mut page_names = PAGE_NAMES.map(larp_core::i18n::text).to_vec();
+    if page_count() > SAVES {
+        page_names.push(larp_core::i18n::text("menu.page.saves"));
+    }
     let tabs_width: u16 = page_names
         .iter()
         .map(|name| larp_core::i18n::display_width(name) as u16 + 4)
@@ -1534,9 +1667,25 @@ fn show_rows(mut rows: Vec<Row>, s: &State) {
     overlay::show(Panel { columns: COLUMNS, rows });
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often the menu was shown, for the tests.
+    pub(super) static SHOW_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Shows an open menu again after something else than its own input changed
+/// what is in it: it is painted only when told to.
+pub(super) fn refresh(s: &mut State) {
+    if s.menu.open {
+        show(s);
+    }
+}
+
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
 fn show(s: &mut State) {
+    #[cfg(test)]
+    SHOW_COUNT.set(SHOW_COUNT.get() + 1);
     s.menu.playtime = crate::playtime::minutes(Instant::now());
     if s.menu.review.is_some() {
         super::recommend::show(s);
@@ -1548,11 +1697,25 @@ fn show(s: &mut State) {
     show_classic(s);
 }
 
+/// Borrow list rows for long descriptions so the panel still fits at 720p.
+/// Keep the selection in view without changing the saved scroll position.
+fn option_window(top: usize, at: usize, about: &mut Vec<String>) -> std::ops::Range<usize> {
+    let budget = VISIBLE + ABOUT_ROWS;
+    about.resize_with(about.len().clamp(ABOUT_ROWS, budget - 1), String::new);
+    let visible = budget - about.len();
+    let first = top.min(at).max(at.saturating_sub(visible - 1));
+    first..first + visible
+}
+
 /// The classic panel for the menu as it stands.
 fn show_classic(s: &State) {
     let page = s.menu.page;
     if page == TAB_CONTROLS {
         show_controls(s);
+        return;
+    }
+    if page == SAVES {
+        show_saves(s);
         return;
     }
     let list = on_page(s, page);
@@ -1572,12 +1735,22 @@ fn show_classic(s: &State) {
         ],
     ));
     rows.push(rule());
-    for slot in 0..VISIBLE {
-        let Some(&o) = list.get(top + slot) else {
+    let special_row = list.get(at).copied().filter(|&o| special(o));
+    let selected = list.get(at).filter(|&&o| !special(o)).map(|&o| &s.opts[o]);
+    let mut about = match (selected, special_row) {
+        (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
+        (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
+        (None, Some(EXPORT_ROW)) => wrap(&larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
+        (None, Some(RECOMMEND_ROW)) => wrap(larp_core::i18n::text("recommend.row.about"), (COLUMNS - 2) as usize),
+        (None, Some(_)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
+        (None, None) => Vec::new(),
+    };
+    for index in option_window(top, at, &mut about) {
+        let Some(&o) = list.get(index) else {
             rows.push(row(Band::Plain, Vec::new()));
             continue;
         };
-        let selected = top + slot == at;
+        let selected = index == at;
         if special(o) {
             let tone = if selected { Tone::Heading } else { Tone::Text };
             let (label, value, when) = match o {
@@ -1599,14 +1772,11 @@ fn show_classic(s: &State) {
         let opt = &s.opts[o];
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
-        match (&opt.env, s.menu.edit.filter(|_| selected)) {
-            (Some((text, _)), _) => {
-                spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
-                spans.push(span(
-                    WHEN_AT,
-                    larp_core::i18n::text("menu.when.env"),
-                    Tone::Fixed,
-                ));
+        match (opt.fixed(), s.menu.edit.filter(|_| selected)) {
+            (Some(fixed), _) => {
+                let tag = fixed.tag();
+                spans.push(span(VALUE_AT, fixed.text, Tone::Fixed));
+                spans.push(span(WHEN_AT, tag, Tone::Fixed));
             }
             (None, Some(e)) => {
                 spans.push(span(
@@ -1637,28 +1807,13 @@ fn show_classic(s: &State) {
         ));
     }
     rows.push(rule());
-    let special_row = list.get(at).copied().filter(|&o| special(o));
-    let selected = list.get(at).filter(|&&o| !special(o)).map(|&o| &s.opts[o]);
-    let mut about = match (selected, special_row) {
-        (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
-        (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
-        (None, Some(EXPORT_ROW)) => wrap(&larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
-        (None, Some(RECOMMEND_ROW)) => wrap(larp_core::i18n::text("recommend.row.about"), (COLUMNS - 2) as usize),
-        (None, Some(_)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
-        (None, None) => Vec::new(),
-    };
-    about.resize(ABOUT_ROWS, String::new());
-    for line in about.into_iter().take(ABOUT_ROWS) {
+    for line in about {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
     let (effect, effect_tone, state_line) = match selected {
-        Some(o) => match (&o.env, o.def.env) {
-            (Some((text, _)), Some(var)) => (
-                larp_core::i18n::format("menu.effect.env", &[&var, text]),
-                Tone::Fixed,
-                super::fixed_note(var),
-            ),
-            _ => {
+        Some(o) => match o.fixed() {
+            Some(fixed) => (fixed.effect(), Tone::Fixed, fixed.note()),
+            None => {
                 let when = o.when(s.live);
                 let tone = if matches!(when, When::Now | When::Reset) {
                     Tone::Now
@@ -1704,8 +1859,29 @@ fn show_classic(s: &State) {
 }
 
 #[cfg(test)]
-mod page_name_tests {
-    use super::PAGE_NAMES;
+mod classic_page_tests {
+    use super::*;
+
+    #[test]
+    fn classic_help_keeps_every_line_and_the_selected_option() {
+        let mut longest = 0;
+        for (tag, _) in larp_core::i18n::languages() {
+            for def in larp_game::settings::SETTINGS {
+                let key = format!("setting.{}.about", def.key);
+                let text = larp_core::i18n::lookup_for(tag, &key).unwrap_or(def.about);
+                let lines = wrap(text, (COLUMNS - 2) as usize);
+                longest = longest.max(lines.len());
+                for at in [4, 4 + VISIBLE - 1] {
+                    let mut shown = lines.clone();
+                    let window = option_window(4, at, &mut shown);
+                    assert!(shown.starts_with(&lines), "{tag} {key} needs {} lines", lines.len());
+                    assert!(window.contains(&at), "{tag} {key} hides the selection");
+                    assert_eq!(window.len() + shown.len(), VISIBLE + ABOUT_ROWS);
+                }
+            }
+        }
+        assert!(longest > ABOUT_ROWS);
+    }
 
     #[test]
     fn every_tab_name_is_a_message_the_locales_have() {
@@ -1716,6 +1892,125 @@ mod page_name_tests {
             );
         }
     }
+}
+
+/// One line on each version of a conflict: its state, size and date.
+pub(super) fn versions_text(c: &Conflict) -> String {
+    use larp_core::i18n::{format, text};
+    c.versions
+        .iter()
+        .map(|v| {
+            let state = if Some(v.number) == c.in_use {
+                text("menu.saves.state.in_use").to_owned()
+            } else {
+                match &v.owner {
+                    None => text("menu.saves.state.unreadable").to_owned(),
+                    Some(_) if !v.complete => text("menu.saves.state.incomplete").to_owned(),
+                    Some(o) if Some(o) == c.slot.as_ref() => text("menu.saves.state.this_slot").to_owned(),
+                    Some(o) => format("menu.saves.state.other", &[o]),
+                }
+            };
+            let size = format!("{} KB", v.bytes.div_ceil(1024));
+            let date = v.modified.map(conflicts::local_time).unwrap_or_default();
+            let line = format("menu.saves.version", &[&v.number, &state, &size, &date]);
+            // No date (a version folder with no files): no empty field after the size.
+            if date.is_empty() { line.trim_end().trim_end_matches(',').to_owned() } else { line }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// What `choice` does for `c`: at once if the title has not read or written
+/// the slot in this run, else at the next start.
+pub(super) fn effect_text(c: &Conflict, choice: Option<Choice>) -> String {
+    use larp_core::i18n::{format, text};
+    match (choice, c.done, c.in_game) {
+        (_, Some(n), _) => format("menu.saves.effect.done", &[&n]),
+        (None, ..) => text("menu.saves.effect.later").to_owned(),
+        (Some(Choice::Keep(n)), _, true) => format("menu.saves.effect.keep", &[&n]),
+        (Some(Choice::Use(n)), _, true) => format("menu.saves.effect.use", &[&n]),
+        (Some(Choice::Keep(n)), _, false) => format("menu.saves.effect.keep_now", &[&n]),
+        (Some(Choice::Use(n)), _, false) => format("menu.saves.effect.use_now", &[&n]),
+    }
+}
+
+/// Under the effect: when the slot's choice takes effect, and why.
+pub(super) fn caveat_text(c: Option<&Conflict>) -> String {
+    match c {
+        Some(c) if c.done.is_some() => String::new(),
+        Some(c) if !c.in_game => larp_core::i18n::text("menu.saves.caveat_now").to_owned(),
+        _ => larp_core::i18n::text("menu.saves.caveat").to_owned(),
+    }
+}
+
+/// The Saves page: a row a slot with more than one version, the choice made
+/// for it, and under the list the versions of the slot the cursor is on.
+fn show_saves(s: &State) {
+    let list = conflicts::list();
+    let at = s.menu.cursor[SAVES].min(list.len().saturating_sub(1));
+    let top = s.menu.top[SAVES];
+    let width = (COLUMNS - 2) as usize;
+    let mut rows = vec![title_row(SAVES)];
+    rows.push(row(
+        Band::Plain,
+        vec![
+            span(1, larp_core::i18n::text("menu.page_about.saves"), Tone::Dim),
+            span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
+        ],
+    ));
+    rows.push(rule());
+    for slot in 0..VISIBLE {
+        let Some(c) = list.get(top + slot) else {
+            rows.push(row(Band::Plain, Vec::new()));
+            continue;
+        };
+        let selected = top + slot == at;
+        let label_tone = if selected { Tone::Heading } else { Tone::Text };
+        let mut spans = vec![span(LABEL_AT, c.label(), label_tone)];
+        match s.menu.edit.filter(|_| selected) {
+            Some(e) => {
+                let options = saves_options(c);
+                let shown = options[e.min(options.len() - 1)];
+                spans.push(span(VALUE_AT, format!("< {} >", choice_text(shown)), Tone::Value));
+            }
+            None => spans.push(span(VALUE_AT, choice_text(c.choice), Tone::Value)),
+        }
+        if c.done.is_some() {
+            spans.push(span(WHEN_AT, larp_core::i18n::text("menu.when.now"), Tone::Now));
+        } else if c.choice.is_some() {
+            spans.push(span(WHEN_AT, larp_core::i18n::text("menu.when.start"), Tone::Later));
+        }
+        rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
+    }
+    rows.push(rule());
+    let selected = list.get(at);
+    let mut details = selected.map_or_else(Vec::new, |c| wrap(&versions_text(c), width));
+    details.resize(ABOUT_ROWS, String::new());
+    for line in details.into_iter().take(ABOUT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    let shown = selected.and_then(|c| match s.menu.edit {
+        Some(e) => {
+            let options = saves_options(c);
+            options[e.min(options.len() - 1)]
+        }
+        None => c.choice,
+    });
+    let mut effect = selected.map_or_else(Vec::new, |c| wrap(&effect_text(c, shown), width));
+    effect.resize(EFFECT_ROWS, String::new());
+    for line in effect.into_iter().take(EFFECT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
+    }
+    let line = s.menu.note.clone().unwrap_or_else(|| caveat_text(selected));
+    rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
+    rows.push(rule());
+    let hints = if s.menu.edit.is_some() {
+        larp_core::i18n::text("menu.hints.edit")
+    } else {
+        larp_core::i18n::text("menu.hints.browse")
+    };
+    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    overlay::show(Panel { columns: COLUMNS, rows });
 }
 
 #[cfg(test)]
@@ -1917,6 +2212,27 @@ mod dialog_cap_tests {
         s
     }
 
+    /// F10 over a title menu: the input poll that would see the change does
+    /// not run while the overlay is open, so opening it must drop the move
+    /// and wheel notch the pointer queued for that menu.
+    #[test]
+    fn opening_the_overlay_drops_what_the_pointer_queued_for_the_title_menu() {
+        // The mouse lock before the settings one, as mapmouse's tests take them.
+        let _mouse = crate::modules::gameinput::mouse::test_lock();
+        let _held = super::super::test_globals();
+        let _queued = crate::menuhover::queue_move_on_menu_for_test();
+        assert_eq!(crate::menuhover::pending_for_test(), (true, true, true));
+        install(Menu::default());
+        assert!(input_with_state(TOGGLE, 0, &[0x79]), "F10 is the overlay's");
+        let s = take_state();
+        assert!(s.menu.open, "F10 opened the overlay");
+        assert_eq!(
+            crate::menuhover::pending_for_test(),
+            (false, false, false),
+            "the move and the wheel notch are dropped, and the next poll starts a new menu"
+        );
+    }
+
     /// The wait after the dialog ends at its cap while a key is still down:
     /// that key was never released, so the polls after it must not read it as
     /// a new press.
@@ -1941,6 +2257,59 @@ mod dialog_cap_tests {
     }
 }
 
+#[cfg(test)]
+mod saves_tests {
+    use super::*;
+    use crate::modules::xgamesave::conflicts::Candidate;
+
+    fn version(number: u64, owner: Option<&str>, complete: bool) -> Candidate {
+        Candidate { number, owner: owner.map(str::to_owned), complete, bytes: 2048, modified: None }
+    }
+
+    /// A slot whose v1 is in use, beside versions that cannot be read (v2,
+    /// v3), one with parts missing (v4) and one of another slot (v5).
+    fn slot(in_use: Option<u64>) -> Conflict {
+        Conflict {
+            slot: Some("SARC0000".into()),
+            folder: "SARC0000~0123456789abcdef".into(),
+            dir: std::path::PathBuf::from("SARC0000~0123456789abcdef"),
+            in_use,
+            versions: vec![
+                version(5, Some("SARC0015"), true),
+                version(4, Some("SARC0000"), false),
+                version(3, None, false),
+                version(2, None, false),
+                version(1, Some("SARC0000"), true),
+            ],
+            choice: None,
+            done: None,
+            in_game: false,
+        }
+    }
+
+    #[test]
+    fn unreadable_versions_are_shown_as_such_and_not_offered() {
+        let c = slot(Some(1));
+        assert_eq!(
+            versions_text(&c),
+            "v5 names SARC0015, 2 KB; v4 parts missing, 2 KB; v3 unreadable, 2 KB; v2 unreadable, 2 KB; v1 in use, 2 KB"
+        );
+        // Decide later, keep v1, or use the other slot's complete v5: never v2, v3 or v4.
+        let options = saves_options(&c);
+        assert_eq!(options, [None, Some(Choice::Keep(1)), Some(Choice::Use(5))]);
+        let texts: Vec<_> = options.into_iter().map(choice_text).collect();
+        assert_eq!(texts, ["decide later", "keep v1", "use v5"]);
+    }
+
+    #[test]
+    fn a_slot_with_nothing_readable_offers_only_to_decide_later() {
+        let mut c = slot(None);
+        c.versions.retain(|v| v.owner.is_none());
+        assert_eq!(versions_text(&c), "v3 unreadable, 2 KB; v2 unreadable, 2 KB");
+        assert_eq!(saves_options(&c), [None]);
+        assert_eq!(effect_text(&c, None), "Nothing changes; the slot is offered again at the next start.");
+    }
+}
 
 #[cfg(test)]
 mod batch_tests {
@@ -1959,6 +2328,7 @@ mod batch_tests {
                 running: None,
                 queued: None,
                 title: None,
+                held: None,
                 env: None,
             })
             .collect();
@@ -2026,6 +2396,48 @@ mod batch_tests {
         assert_eq!(change_many(&mut s, [(index, pick)]).expect("save settings"), 0);
         assert_eq!(super::super::save_count(), 0);
         std::fs::remove_dir_all(&dir).expect("remove settings batch test directory");
+    }
+
+    /// Down from ultra the title loses the light in shade until it starts
+    /// again (#109), so that step alone waits for the next start.
+    #[test]
+    fn global_illumination_goes_down_from_ultra_at_the_next_start() {
+        let dir = std::env::temp_dir().join(format!("larp-settings-gi-{}", std::process::id()));
+        let mut s = test_state(&dir);
+        s.live = true;
+        let gi = s.opts.iter().position(|o| o.def.key == "global_illumination_quality").unwrap();
+        let [medium, high, ultra] =
+            ["medium", "high", "ultra"].map(|v| super::super::parse(s.opts[gi].def, v).unwrap());
+
+        // Any other step goes the way of the title's frame reset.
+        s.opts[gi].running = high;
+        for to in [medium, ultra] {
+            change(&mut s, gi, to);
+            assert_eq!(s.opts[gi].queued.take(), Some(to));
+            s.opts[gi].running = to;
+        }
+        // From ultra down: written to the file, not given to the title.
+        for to in [high, medium, None] {
+            change(&mut s, gi, to);
+            assert_eq!((s.opts[gi].queued, s.opts[gi].running, s.opts[gi].wanted), (None, ultra, to));
+        }
+        assert!(matches!(s.opts[gi].when(true), When::Start(_)));
+        // Back to what runs: nothing left to do.
+        change(&mut s, gi, ultra);
+        assert_eq!((s.opts[gi].queued, s.opts[gi].wanted), (None, ultra));
+        assert!(std::fs::read_to_string(&s.path).unwrap().contains("global_illumination_quality = ultra"));
+
+        // The title's own ultra counts as well, while the option is at default.
+        s.opts[gi].running = None;
+        s.opts[gi].wanted = None;
+        s.opts[gi].title = Some(3.0);
+        change_many(&mut s, [(gi, high)]).unwrap();
+        assert_eq!((s.opts[gi].queued, s.opts[gi].wanted), (None, high));
+        // No other option is held back.
+        let other = s.opts.iter().position(|o| o.def.key == "reflection_quality").unwrap();
+        s.opts[other].running = ultra;
+        assert_eq!(s.opts[other].when(true), When::Reset);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

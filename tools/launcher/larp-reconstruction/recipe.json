@@ -1,10 +1,10 @@
 {
-  "upstream": "de284c54f1d9c73efc40250a410a84bd5ff0bb35",
-  "upstream_tree": "8e3e874248a038ea7bbcaf90ad72b4166e314667",
+  "upstream": "507b0b8bec00c530f9ae593af10f60ef3d424d2b",
+  "upstream_tree": "7b65ad3f8137006683bcc4f9b1ac2ab0b3230ea0",
   "layers": [
     {
-      "patch": "18-cumulative-de284c54.patch.txt",
-      "tree": "0d3de170e4efd28c682042309b6886168425420b"
+      "patch": "19-cumulative-507b0b8b.patch.txt",
+      "tree": "7594d5549edd04e7cb32ba6ba46e5f3165ce8b6b"
     }
   ]
 }

@@ -160,6 +160,10 @@ const RESOLUTIONS: &[(&str, &str)] = &[
     ("5120x1440", "5120 x 1440 (ultrawide 32:9)"),
     ("3440x1440", "3440 x 1440 (ultrawide 21:9)"),
     ("3840x1200", "3840 x 1200 (ultrawide 32:10)"),
+    ("2880x1800", "2880 x 1800 (16:10)"),
+    ("2560x1600", "2560 x 1600 (16:10)"),
+    ("1920x1200", "1920 x 1200 (16:10)"),
+    ("1280x800", "1280 x 800 (16:10)"),
 ];
 /// LARP's short names for some of those sizes, as a line written by hand or by the
 /// first version of this launcher may have them.
@@ -275,6 +279,50 @@ pub const SETTINGS: &[Setting] = &[
         "Brightness of the HUD and menus when HDR10 is on.",
     ),
     s(
+        "LARP_PERF_OVERLAY",
+        "Performance panel",
+        GROUP_DISPLAY,
+        Target::Env,
+        Kind::Choice(&[("mini", "Small"), ("1", "Medium"), ("full", "Large"), ("0", "Off")]),
+        "off",
+        "Frame rate and frame times in a corner of the picture. F9 changes it while playing.",
+    ),
+    s(
+        "LARP_PANEL_OPACITY",
+        "Performance panel: background",
+        GROUP_DISPLAY,
+        Target::Env,
+        Kind::Choice(&[
+            ("0", "0% (none)"),
+            ("25", "25%"),
+            ("50", "50%"),
+            ("75", "75%"),
+            ("100", "100% (solid)"),
+        ]),
+        "50%",
+        "How solid the background behind the performance panel is.",
+    ),
+    s(
+        "LARP_PANEL_COLOR",
+        "Performance panel: colour",
+        GROUP_DISPLAY,
+        Target::Env,
+        Kind::Choice(&[
+            ("black", "Black"),
+            ("plum", "Plum"),
+            ("graphite", "Graphite"),
+            ("navy", "Navy"),
+            ("petrol", "Petrol"),
+            ("forest", "Forest"),
+            ("wine", "Wine"),
+            ("violet", "Violet"),
+            ("brown", "Brown"),
+            ("midnight", "Midnight"),
+        ]),
+        "black",
+        "The colour of the background behind the performance panel.",
+    ),
+    s(
         "LARP_UPSCALER",
         "Upscaler",
         GROUP_UPSCALING,
@@ -363,6 +411,15 @@ pub const SETTINGS: &[Setting] = &[
         Kind::Choice(ON_OFF),
         "off",
         "LARP's built-in unlocker for 2x to 6x on supported NVIDIA cards.",
+    ),
+    s(
+        super::gamesettings::SMALL_CARD,
+        "Small graphics card profile",
+        GROUP_PERFORMANCE,
+        Target::Env,
+        Kind::Choice(ON_OFF),
+        "off",
+        "For cards with 6 GB of memory or less: Series S at 1280x720 with lower textures, a shorter draw distance and half the cars. Your own settings are kept and come back when it is off. Needs LARP v1.4-rc.4 or newer.",
     ),
     s(
         "stream_budget",
@@ -736,7 +793,7 @@ mod tests {
             }
         }
         assert_eq!(groups().len(), 7);
-        assert_eq!(SETTINGS.len(), 37);
+        assert_eq!(SETTINGS.len(), 41);
         for key in [
             "LARP_UPSCALER",
             "LARP_FRAME_GENERATION",
@@ -776,8 +833,11 @@ mod tests {
             [
                 "LARP_HDR_MAX_NITS",
                 "LARP_HDR_PAPER_WHITE",
+                "LARP_PANEL_OPACITY",
+                "LARP_PANEL_COLOR",
                 "LARP_FG_BACKEND",
                 "LARP_MFG_UNLOCKER",
+                "LARP_SMALL_CARD",
                 "LARP_VRAM_RESERVE",
                 "LARP_CONTROLS",
                 "LARP_MOUSE_SENS",
@@ -822,7 +882,7 @@ mod tests {
     fn values_larp_would_reject_are_not_written() {
         let mut f = KeyValueFile::parse("", Dialect::Env);
         let res = Setting::by_key("LARP_RESOLUTION").unwrap();
-        for ok in ["3840x2160", "2560x1440", "3440x1440"] {
+        for ok in ["3840x2160", "2560x1440", "3440x1440", "2560x1600", "1280x800"] {
             assert!(res.accepts(ok), "{ok}");
         }
         for bad in [

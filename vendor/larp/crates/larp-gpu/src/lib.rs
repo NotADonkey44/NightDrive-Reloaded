@@ -37,6 +37,7 @@ macro_rules! eprintln {
 
 mod submitzones;
 mod ahead;
+mod submitahead;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -44,12 +45,14 @@ mod aftermath;
 mod affinity;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use affinity::set_preload_cores;
+pub use driverthreads::set_driver_thread_cpus;
 mod allocators;
 mod askwhy;
 mod async_residency;
 mod texheap;
 mod barrier_compiler;
 mod barriers;
+mod direct_stream_ops;
 mod byteviews;
 /// A hardware/capability report for `larp gpu-report`: adapter, D3D12 tiers,
 /// Agility SDK runtime and upscaler library files.
@@ -63,6 +66,7 @@ mod admission;
 pub mod cardmem;
 mod commit_pressure;
 mod drivercache;
+mod driverthreads;
 mod hostmem;
 mod vkqueue;
 mod poolheap;
@@ -94,8 +98,11 @@ pub mod mfg;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;
+mod fgcar;
 mod fsrfg;
 mod mvfg;
+#[cfg(test)]
+mod fg_scene;
 pub mod capture;
 pub mod console;
 pub mod antilag;
@@ -112,12 +119,15 @@ mod copystat;
 pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
+mod dirty_upload;
 mod draw;
+mod ab;
 mod perf_flags;
 pub use perf_flags::opt_fence_wait;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+pub mod framereset;
 mod finals;
 pub mod cardzones;
 mod fillclose;
@@ -130,18 +140,22 @@ mod host;
 pub mod nvapi;
 mod indirect;
 mod mesh_rest;
+pub mod laps;
 pub mod list;
+pub mod lod_governor;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
 pub mod overlay;
 mod output_mode;
+pub mod overlap;
 mod cullfirst;
 pub mod pipeline;
 mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+mod ray_counters;
 mod record_stats;
 pub mod reflex;
 pub mod regions;
@@ -161,6 +175,7 @@ pub mod stabilise;
 mod memory;
 mod memdiag;
 mod shadow;
+pub use shadow::set_shadow_frame_cpus;
 mod safecopy;
 mod staging;
 #[cfg(feature = "diagnostics")]
@@ -176,11 +191,14 @@ mod texlevels;
 pub mod nvheap;
 pub mod tdr;
 mod texture;
+mod timeleft;
 mod titleviews;
+mod twinsides;
 pub mod planes;
 mod stall;
 pub mod streamed;
 pub mod tablefill;
+mod unwritten;
 mod vmcalls;
 mod watch;
 pub mod wcheap;
@@ -194,12 +212,12 @@ pub use host::{
     apply_host_native16, device_removed, dispatch_presenter_message, erase_background, forget_title_window,
     is_noted_title_window, is_title_window, log_removal_context, native16_env_override, note_title_window,
     on_allocator_commit, on_alt_enter, on_every_report, on_failure, on_frame_thread, on_presenter_message,
-    on_report, on_title_memory, on_wine, presentation_hwnd, probe_device_f32tof16, probe_device_native16,
-    set_borderless, window_destroyed,
+    on_report, on_title_memory, on_wine, presentation_hwnd, probe_device_f16_conversion, probe_device_f32tof16,
+    probe_device_native16, set_borderless, window_destroyed,
 };
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use hostmem::title_wc_heap;
-pub use drivercache::shutdown as shutdown_driver_cache_trim;
+pub use drivercache::{feed_watchdog_at as feed_watchdog_in_driver_at, shutdown as shutdown_driver_cache_trim};
 pub use titleviews::title_memory_view;
 
 /// Starts the periodic memory diagnostics worker before title/present threads begin.

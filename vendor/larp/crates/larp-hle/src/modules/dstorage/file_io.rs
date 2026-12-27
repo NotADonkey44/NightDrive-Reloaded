@@ -1,7 +1,24 @@
 //! Per-open source metadata and independently reopened reader handles.
 //! No cache spans different archive opens or volume identities.
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
+
+/// `file` opened again for reading, as a file object of its own, with `share`
+/// (`FILE_SHARE_*`) and `flags` (`FILE_FLAG_*`).
+pub(super) fn reopen(file: &std::fs::File, share: u32, flags: u32) -> std::io::Result<std::fs::File> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    // SAFETY: `file` is an open handle; the new one is ours alone.
+    let handle = unsafe {
+        windows_sys::Win32::Storage::FileSystem::ReOpenFile(file.as_raw_handle(), GENERIC_READ, share, flags)
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a handle we just opened and nobody else owns.
+    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+}
 
 /// A successful identity query already includes the immutable length of the
 /// read-only open archive. Errors are not cached; the first read can retry.
@@ -18,7 +35,7 @@ pub(super) fn length<E>(cached: &OnceLock<u64>, query: impl FnOnce() -> Result<u
 }
 
 /// Exists only on a drive known not to pay a seek penalty. Once a reopen
-/// fails, existing idle/in-flight readers are still usable but no more
+/// fails for good, existing idle/in-flight readers are still usable but no more
 /// readers are opened. The mutex only protects the idle list, never IO.
 pub(super) struct ReaderPool<T> {
     idle: Mutex<Vec<T>>,
@@ -33,7 +50,9 @@ impl<T> ReaderPool<T> {
         })
     }
 
-    pub fn take<E>(&self, reopen: impl FnOnce() -> Result<T, E>, failed: impl FnOnce(E)) -> Option<T> {
+    /// A reader put back, else a new one. `failed` says of a failed reopen
+    /// whether it is for good: the next take tries again where it is not.
+    pub fn take<E>(&self, reopen: impl FnOnce() -> Result<T, E>, failed: impl FnOnce(E) -> bool) -> Option<T> {
         if let Some(reader) = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop() {
             return Some(reader);
         }
@@ -43,8 +62,8 @@ impl<T> ReaderPool<T> {
         match reopen() {
             Ok(reader) => Some(reader),
             Err(error) => {
-                if !self.no_reopen.swap(true, Relaxed) {
-                    failed(error);
+                if failed(error) {
+                    self.no_reopen.store(true, Relaxed);
                 }
                 None
             }
@@ -110,6 +129,7 @@ mod tests {
         assert_eq!(pool.take(|| Err("reopen failed"), |e| {
             assert_eq!(e, "reopen failed");
             failures.set(failures.get() + 1);
+            true
         }), None);
         assert!(pool.reopen_disabled());
         pool.put(a);

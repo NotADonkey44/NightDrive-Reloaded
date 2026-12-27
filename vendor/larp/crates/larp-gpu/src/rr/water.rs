@@ -396,7 +396,7 @@ fn record(list: &HostList, Tables([scene, colour, z]): Tables, frame: u64) -> Op
             std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
             Some(pair)
         } else {
-            if full || !convert::water_fits(device, size) {
+            if full || !convert::water_fits(device, size, frame) {
                 return None;
             }
             let make = |fmt, label| hit::create_snapshot_texture(device, size, fmt, label);
@@ -492,7 +492,9 @@ pub(crate) fn apply(
     let pair = w.ready.take();
     drop(w);
     drop(retired);
-    if !valid {
+    // Guides of a frame next to this one hold that frame's water, and other
+    // lists may count on what they hold.
+    if !valid || !guides.own {
         return None;
     }
     let (
@@ -664,6 +666,22 @@ mod tests {
         assert!(producer.superseded.get().is_some());
         assert!(!list.water_noted.load(Relaxed));
         assert!(list.own_gbuffer(SIZE).is_some());
+    }
+
+    /// The capture is a copy in textures of the layer's own, made ahead of the barrier.
+    #[test]
+    fn an_aliasing_barrier_behind_the_capture_leaves_it_its_water() {
+        let alone = super::super::Alone::new();
+        alone.active();
+        let list = super::super::OnList::default();
+        list.records_for(0);
+        let producer = Arc::new(Producer::default());
+        *list.water_producer.lock().unwrap() = Some(producer.clone());
+        list.water_noted.store(true, Relaxed);
+        list.note_aliasing_barrier(None, None, true);
+        assert!(list.gbuffer_events().is_some(), "the barrier is kept");
+        assert!(producer.superseded.get().is_none());
+        assert!(list.water_noted.load(Relaxed));
     }
 
     #[test]

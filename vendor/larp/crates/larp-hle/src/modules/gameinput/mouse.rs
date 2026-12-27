@@ -34,7 +34,11 @@ use super::{
 use crate::vehicle::Seat;
 
 #[cfg(windows)]
+mod menu_pointer;
+#[cfg(windows)]
 mod pad_cursor;
+#[cfg(windows)]
+mod raw_thread;
 mod vodka_ini;
 
 #[cfg(windows)]
@@ -65,8 +69,10 @@ pub fn controls_mode() -> ControlsMode {
     })
 }
 
+/// The direct mode serves the keyboard and mouse. The native mode takes its
+/// place when both were asked for.
 pub fn direct_actions_active() -> bool {
-    direct_actions_for(controls_mode())
+    direct_actions_for(controls_mode()) && !crate::nativekbm::on()
 }
 
 fn direct_actions_for(mode: ControlsMode) -> bool {
@@ -345,6 +351,14 @@ static MENU_CAPTURE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::
 /// True while the player holds `right_stick_mouse` (default Alt) under
 /// `LARP_MOUSE_CAMERA=direct` to steer the 360-degree Right Stick with the mouse.
 static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The capture was let go because a menu of the title reads the mouse (native
+/// keyboard and mouse, `crate::nativekbm::ui`); taken back when it closes.
+static TITLE_MENU_RELEASED: AtomicBool = AtomicBool::new(false);
+/// A [`WM_LARP_MOUSE_SYNC`] is on its way.
+static SYNC_POSTED: AtomicBool = AtomicBool::new(false);
+/// Posted to the title's window: let the mouse go or take it back as the
+/// title's menus want it ([`request_sync`]).
+const WM_LARP_MOUSE_SYNC: u32 = 0x8000 + 0x5c;
 /// Cached map-open flag updated every 8 ms poll so high-rate `WM_INPUT` packets
 /// avoid calling `mapmouse::is_map_active()` during live captured gameplay (with
 /// a 50 ms staleness guard for hybrid `HOST_PAD_USED` sessions).
@@ -358,7 +372,7 @@ pub(super) fn pool_motion() -> (i32, i32) {
 
 pub fn right_stick_mouse_active() -> bool {
     RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed)
-        || (mouse_captured() && (super::actions::pool_aiming() || super::actions::puzzle_mode() != PuzzleMode::None || (direct_actions_active() && super::actions::radar_active())))
+        || (mouse_captured() && (super::actions::pool_aiming() || super::actions::puzzle_mode() != PuzzleMode::None || (direct_actions_active() && (super::actions::radar_active() || super::actions::new_video_game_active()))))
 }
 
 /// Analog trigger keys, `F11` (off at each start), for minigames that want
@@ -461,7 +475,22 @@ fn apply_analog_trigger_override(
     *right_trigger = right;
 }
 
-/// `F11`: the analog trigger keys on or off; both levels start again from zero.
+/// Whether the analog trigger keys are on.
+pub(crate) fn analog_triggers() -> bool {
+    ANALOG_TRIGGERS.load(Ordering::Relaxed)
+}
+
+/// The analog trigger keys turned on or off from F10, for this run. Both
+/// levels start again from zero, as with `F11`.
+pub(crate) fn set_analog_triggers(on: bool) {
+    let mut s = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+    if analog_triggers() != on {
+        toggle_analog_trigger_state(&mut s, &ANALOG_TRIGGERS);
+    }
+}
+
+/// `F11`: the analog trigger keys on or off; both levels start again from
+/// zero. A note on the screen and a sound say which.
 fn toggle_analog_triggers() -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_OK};
@@ -469,7 +498,12 @@ fn toggle_analog_triggers() -> bool {
         let mut s = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
         toggle_analog_trigger_state(&mut s, &ANALOG_TRIGGERS)
     };
-    // A sound tells on from off: nothing on screen does.
+    use larp_core::i18n::text;
+    larp_gpu::overlay::note(
+        text("look.start.analog_triggers.label"),
+        text(if on { "menu.choice.on" } else { "menu.choice.off" }),
+        on.then(|| text("overlay.analog_triggers.keys")),
+    );
     // SAFETY: plays a system sound asynchronously; no pointers.
     unsafe {
         MessageBeep(if on { MB_ICONASTERISK } else { MB_OK });
@@ -1265,7 +1299,7 @@ fn key_label(vk: u8, layout_char: Option<char>) -> String {
 /// punctuation key, if it has one. Layouts are per thread, and the one the
 /// player switches is the game window's, not this thread's.
 #[cfg(windows)]
-fn layout_char(vk: u8) -> Option<char> {
+pub(crate) fn layout_char(vk: u8) -> Option<char> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyboardLayout, MAPVK_VK_TO_CHAR, MapVirtualKeyExW,
     };
@@ -1286,7 +1320,7 @@ fn layout_char(vk: u8) -> Option<char> {
 }
 
 #[cfg(not(windows))]
-fn layout_char(_vk: u8) -> Option<char> {
+pub(crate) fn layout_char(_vk: u8) -> Option<char> {
     None
 }
 
@@ -1766,8 +1800,65 @@ fn parse_soft_trigger_scale(entries: &HashMap<String, String>) -> f32 {
         .clamp(0.05, 0.95)
 }
 
+/// Radians per mouse count for the direct camera from `controls.ini`
+/// (`aim_sensitivity`, or VODKA's `AimSensitivity`): `None` when unset or
+/// out of `0.00005..=0.05`, so `LARP_MOUSE_CAMERA_SENS` or the default
+/// (0.0015) applies.
+fn parse_aim_sensitivity(entries: &HashMap<String, String>) -> Option<f32> {
+    entries
+        .get("aim_sensitivity")
+        .or_else(|| entries.get("aimsensitivity"))
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && (0.00005..=0.05).contains(v))
+}
+
+/// The direct camera from `controls.ini` (`native_aim`, or VODKA's
+/// `NativeAim`): `Some(true)` on, `Some(false)` the stick camera, `None`
+/// unset (`LARP_MOUSE_CAMERA` decides).
+fn parse_native_aim(entries: &HashMap<String, String>) -> Option<bool> {
+    let v = entries.get("native_aim").or_else(|| entries.get("nativeaim"))?;
+    Some(switch_on("controls.ini (native_aim)", v))
+}
+
+/// `aim_sensitivity` (bits; 0: unset).
+static AIM_SENS_BITS: AtomicU32 = AtomicU32::new(0);
+/// `native_aim`: 0 unset, 1 off, 2 on.
+static NATIVE_AIM: AtomicU8 = AtomicU8::new(0);
+
+/// The direct camera's radians per count from `controls.ini`, if set.
+/// Read on every look from the atomic updated by `sync_atomics`, so a live edit
+/// (F10, or a reloaded file) applies without loading or locking the config here.
+pub fn aim_sensitivity() -> Option<f32> {
+    // `mousehook::WANTED` reads `native_aim()` before installing the hook, so
+    // the store is initialized; keep this per-look getter atomic-only.
+    match AIM_SENS_BITS.load(Ordering::Relaxed) {
+        0 => None,
+        bits => Some(f32::from_bits(bits)),
+    }
+}
+
+/// Whether `controls.ini` turns the direct camera on or off (`None`: unset).
+/// Read once, when the camera hook is placed.
+pub fn native_aim() -> Option<bool> {
+    let _ = load_config();
+    match NATIVE_AIM.load(Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
 fn sync_atomics(s: &LiveStore) {
     SENS_BITS.store(s.sens.to_bits(), Ordering::Relaxed);
+    AIM_SENS_BITS.store(parse_aim_sensitivity(&s.entries).map_or(0, f32::to_bits), Ordering::Relaxed);
+    NATIVE_AIM.store(
+        match parse_native_aim(&s.entries) {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
     INVERT_Y.store(s.invert_y, Ordering::Relaxed);
     WHEEL_INVERT.store(s.wheel_invert, Ordering::Relaxed);
     VEHICLE_AUTO_CENTER_MODE.store(s.vehicle_auto_center as u8, Ordering::Relaxed);
@@ -1816,6 +1907,12 @@ fn env_switch_on_values(
     } else {
         false
     }
+}
+
+/// The value of `name` in `controls.ini` as last read, for a part outside
+/// this module that takes a setting of its own from the file.
+pub(crate) fn controls_entry(name: &str) -> Option<String> {
+    store().lock().unwrap_or_else(|e| e.into_inner()).entries.get(name).cloned()
 }
 
 fn store() -> &'static Mutex<LiveStore> {
@@ -1952,6 +2049,16 @@ fn store() -> &'static Mutex<LiveStore> {
             .get("flight_mouse")
             .map(|v| switch_on("controls.ini (flight_mouse)", v))
             .unwrap_or_else(|| larp_core::switch::on("LARP_FLIGHT_MOUSE"));
+        let raw_thread = custom
+            .get("mouse_raw_thread")
+            .map(|v| switch_on("controls.ini (mouse_raw_thread)", v))
+            .unwrap_or_else(|| larp_core::switch::on("LARP_MOUSE_RAW_THREAD"));
+        MOUSE_RAW_THREAD.store(raw_thread, Ordering::Relaxed);
+        let live_reload = custom
+            .get("live_reload")
+            .map(|v| switch_on("controls.ini (live_reload)", v))
+            .unwrap_or(false);
+        LIVE_RELOAD.store(live_reload, Ordering::Relaxed);
         let wheel_radial_panels = radial_panels_enabled(
             custom.get("wheel_radial_panels").map(String::as_str),
             std::env::var_os("LARP_WHEEL_RADIAL_PANELS").as_deref(),
@@ -2066,6 +2173,15 @@ fn load_config() -> Arc<Bindings> {
     })
 }
 
+/// The wheel's second signal goes by the names of action 74, in the order of
+/// the catalog: a line for the action itself is before the pad binding's.
+fn extra_action_aliases(name: &str) -> &'static [&'static str] {
+    match name {
+        "action_hash_c294bf44" => &["input_open_wheel_menu", "action_74", "weapon_wheel", "lb"],
+        _ => &[],
+    }
+}
+
 fn build_action_bindings(custom: &HashMap<String, String>) -> Result<Vec<super::actions::Binding>, String> {
     let mut entries = HashMap::new();
     for &(name, _, default, _, aliases) in super::actions::CATALOG {
@@ -2073,7 +2189,12 @@ fn build_action_bindings(custom: &HashMap<String, String>) -> Result<Vec<super::
         entries.insert(name.to_owned(), value.map_or(default, String::as_str).to_owned());
     }
     for &(name, default) in super::actions::EXTRA_CATALOG {
-        entries.insert(name.to_owned(), custom.get(name).map_or(default, String::as_str).to_owned());
+        let value = custom.get(name).or_else(|| {
+            extra_action_aliases(name)
+                .iter()
+                .find_map(|alias| custom.get(*alias))
+        });
+        entries.insert(name.to_owned(), value.map_or(default, String::as_str).to_owned());
     }
     for (name, value) in custom {
         if (name.starts_with("input_") || name.starts_with("action_hash_")) && !entries.contains_key(name) {
@@ -2097,12 +2218,103 @@ fn direct_action_alias_overrides_the_default_without_changing_gamepad_bindings()
 fn additional_actions_accept_user_overrides_and_numeric_aliases() {
     let custom = HashMap::from([
         ("action_535".to_owned(), "E".to_owned()),
+        ("weapon_wheel".to_owned(), "J".to_owned()),
         ("action_hash_c294bf44".to_owned(), "G".to_owned()),
     ]);
     let bindings = build_action_bindings(&custom).unwrap();
-    for (name, vk) in [("input_interact_lockon_pos_alternate", b'E'), ("action_hash_c294bf44", b'G')] {
+    for (name, vk) in [
+        ("input_interact_lockon_pos_alternate", b'E'),
+        ("input_open_wheel_menu", b'J'),
+        ("action_hash_c294bf44", b'G'),
+    ] {
         let binding = bindings.iter().find(|binding| binding.name == name).unwrap();
         assert_eq!(binding.sources, vec![(1.0, super::actions::Source::Key(vk))]);
+    }
+}
+
+#[test]
+fn weapon_wheel_rebinding_updates_both_open_signals_but_not_quick_equip() {
+    let custom = HashMap::from([("weapon_wheel".to_owned(), "J".to_owned())]);
+    let bindings = build_action_bindings(&custom).unwrap();
+    for name in ["input_open_wheel_menu", "action_hash_c294bf44"] {
+        let wheel = bindings.iter().find(|binding| binding.name == name).unwrap();
+        assert_eq!(wheel.sources, vec![(1.0, super::actions::Source::Key(b'J'))]);
+    }
+    let quick_equip = bindings
+        .iter()
+        .find(|binding| binding.name == "input_quick_equip_item")
+        .unwrap();
+    assert_eq!(quick_equip.sources, vec![(1.0, super::actions::Source::Key(0x09))]);
+
+    // The numeric action_74 alias must update the native hash signal too;
+    // otherwise the old default key would continue to open the wheel.
+    let numeric = HashMap::from([("action_74".to_owned(), "M".to_owned())]);
+    let numeric_bindings = build_action_bindings(&numeric).unwrap();
+    for name in ["input_open_wheel_menu", "action_hash_c294bf44"] {
+        let wheel = numeric_bindings.iter().find(|binding| binding.name == name).unwrap();
+        assert_eq!(wheel.sources, vec![(1.0, super::actions::Source::Key(b'M'))]);
+    }
+
+    let legacy = HashMap::from([("lb".to_owned(), "K".to_owned())]);
+    let legacy_bindings = build_action_bindings(&legacy).unwrap();
+    for name in ["input_open_wheel_menu", "action_hash_c294bf44"] {
+        let wheel = legacy_bindings.iter().find(|binding| binding.name == name).unwrap();
+        assert_eq!(wheel.sources, vec![(1.0, super::actions::Source::Key(b'K'))]);
+    }
+}
+
+#[test]
+fn the_settings_row_of_the_weapon_wheel_moves_both_open_signals() {
+    let mut entries = HashMap::from([("weapon_wheel".to_owned(), "K".to_owned())]);
+    let mut text = "weapon_wheel = K\n".to_owned();
+    edit_action_values(&mut entries, &mut text, &[(74, "J".to_owned())]);
+    let bindings = build_action_bindings(&entries).unwrap();
+    for name in ["input_open_wheel_menu", "action_hash_c294bf44"] {
+        let wheel = bindings.iter().find(|binding| binding.name == name).unwrap();
+        assert_eq!(wheel.sources, vec![(1.0, super::actions::Source::Key(b'J'))], "{name}");
+    }
+    // The second key of the row reaches both too.
+    edit_action_values(&mut entries, &mut text, &[(74, "J, M".to_owned())]);
+    let bindings = build_action_bindings(&entries).unwrap();
+    for name in ["input_open_wheel_menu", "action_hash_c294bf44"] {
+        let wheel = bindings.iter().find(|binding| binding.name == name).unwrap();
+        let keys = [b'J', b'M'].map(|vk| (1.0, super::actions::Source::Key(vk)));
+        assert_eq!(wheel.sources, keys, "{name}");
+    }
+}
+
+/// `controls.example.ini` has a line for `weapon_wheel`, so many files do: a line
+/// for the action itself, which counted before that one did, still counts.
+#[test]
+fn a_line_for_the_wheel_action_is_before_the_pad_bindings() {
+    for name in ["action_74", "input_open_wheel_menu"] {
+        let custom = parse_ini_text(&format!("weapon_wheel = TAB\n{name} = J\n"));
+        let bindings = build_action_bindings(&custom).unwrap();
+        for signal in ["input_open_wheel_menu", "action_hash_c294bf44"] {
+            let wheel = bindings.iter().find(|binding| binding.name == signal).unwrap();
+            assert_eq!(wheel.sources, vec![(1.0, super::actions::Source::Key(b'J'))], "{name}: {signal}");
+        }
+    }
+}
+
+/// The row of the direct mode moves the direct mode's key; the wheel of the
+/// pad modes stays where the player has it.
+#[test]
+fn the_settings_row_of_the_weapon_wheel_leaves_the_pad_binding() {
+    for pad_name in ["weapon_wheel", "lb"] {
+        let mut text = format!("{pad_name} = K\naction_74 = G\n");
+        let mut entries = parse_ini_text(&text);
+        edit_action_values(&mut entries, &mut text, &[(74, "J".to_owned())]);
+        for entries in [&entries, &parse_ini_text(&text)] {
+            let pad = build_bindings(entries);
+            assert!(pad.buttons.contains(&(b'K', LEFT_SHOULDER)), "{pad_name}: {text}");
+            assert!(!entries.contains_key("action_74"), "{text}");
+            let direct = build_action_bindings(entries).unwrap();
+            for signal in ["input_open_wheel_menu", "action_hash_c294bf44"] {
+                let wheel = direct.iter().find(|binding| binding.name == signal).unwrap();
+                assert_eq!(wheel.sources, vec![(1.0, super::actions::Source::Key(b'J'))], "{signal}");
+            }
+        }
     }
 }
 
@@ -2219,6 +2431,146 @@ fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
     save_atomic(&path, &text, loaded || *saved).map_err(|e| e.to_string())?;
     *saved = true;
     Ok(path)
+}
+
+/// Takes a re-read `controls.ini` (`text`) into `s`: the bindings, the
+/// profile, and the options that already apply live from F10 (sensitivity,
+/// invert Y, wheel direction, vehicle auto-center, keyboard driving; the
+/// direct camera's `aim_sensitivity` follows through [`sync_atomics`]). An
+/// option the new text leaves out keeps its value; the rest of the file's
+/// options (`enabled`, the extras read at start) wait for the next start.
+/// The caller rebuilds the bindings and syncs.
+fn apply_reloaded(s: &mut LiveStore, text: String) {
+    let mut raw = text;
+    let mut entries = parse_ini_text(&raw);
+    s.profile = load_profile(&mut raw, &mut entries);
+    if let Some(v) = entries
+        .get("sensitivity")
+        .or_else(|| entries.get("mouse_sensitivity"))
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.01)
+    {
+        s.sens = v;
+    }
+    if let Some(v) = entries.get("invert_y") {
+        s.invert_y = switch_on("controls.ini (invert_y)", v);
+    }
+    if let Some(v) = entries.get("wheel_invert") {
+        s.wheel_invert = switch_on("controls.ini (wheel_invert)", v);
+    }
+    if let Some(mode) = entries.get("vehicle_auto_center").and_then(|v| AutoCenterMode::parse(v)) {
+        s.vehicle_auto_center = mode;
+    }
+    if let Some(v) = entries.get("keyboard_driving") {
+        s.keyboard_driving = switch_on("controls.ini (keyboard_driving)", v);
+    }
+    s.raw_text = raw;
+    s.entries = entries;
+    s.loaded_from_disk = true;
+}
+
+/// Whether `controls.ini` is read again when it changes on disk
+/// (`live_reload = 1`; off by default, read at start).
+static LIVE_RELOAD: AtomicBool = AtomicBool::new(false);
+/// How often the file's time and size are looked at while it is on.
+const RELOAD_CHECK_US: u64 = 1_000_000;
+
+/// What tells a changed file: its modification time and length.
+fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// What one reload check did ([`reload_step`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Reload {
+    /// The file is as last applied, the first look only recorded its stamp,
+    /// or it has no stamp now (missing, unreadable metadata).
+    Unchanged,
+    /// Another poll is in a reload check; this one leaves it to that one.
+    Busy,
+    /// The file changed but was not read whole: the read failed (the file
+    /// is being saved, or held by the editor), or it changed again while it
+    /// was read. Its stamp is not taken, so the next check tries again.
+    Retry,
+    /// The new text was applied, and then its stamp taken.
+    Applied,
+}
+
+/// One reload check. `last` is the stamp of the text last applied; it is
+/// held for the whole check, so no other poll checks, reads or applies
+/// meanwhile, and an older text can never be applied after a newer one.
+/// The stamp is taken only once the text read under it has been applied,
+/// and only if the file still has that stamp after the read: a failed or
+/// torn read leaves `last` as it was, and the next check reads the file
+/// again even if it does not change any more.
+fn reload_step<T: PartialEq>(
+    last: &Mutex<Option<T>>,
+    stamp: impl Fn() -> Option<T>,
+    read: impl FnOnce() -> Option<String>,
+    apply: impl FnOnce(String),
+) -> Reload {
+    let mut last = match last.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Reload::Busy,
+    };
+    let Some(before) = stamp() else { return Reload::Unchanged };
+    match last.as_ref() {
+        None => {
+            *last = Some(before);
+            return Reload::Unchanged;
+        }
+        Some(seen) if *seen == before => return Reload::Unchanged,
+        Some(_) => {}
+    }
+    let Some(text) = read() else { return Reload::Retry };
+    if stamp().as_ref() != Some(&before) {
+        return Reload::Retry;
+    }
+    apply(text);
+    *last = Some(before);
+    Reload::Applied
+}
+
+/// With `live_reload = 1`, about once a second: reads `controls.ini` again
+/// when it was saved since (by an editor, or by F10: re-reading what F10
+/// wrote changes nothing), so a binding edited in the file applies without
+/// a restart. Called from the input poll.
+fn reload_if_saved() {
+    if !LIVE_RELOAD.load(Ordering::Relaxed) {
+        return;
+    }
+    static CHECKED_AT: AtomicU64 = AtomicU64::new(0);
+    static STAMP: Mutex<Option<(std::time::SystemTime, u64)>> = Mutex::new(None);
+    let now = super::now();
+    let last = CHECKED_AT.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < RELOAD_CHECK_US {
+        return;
+    }
+    CHECKED_AT.store(now, Ordering::Relaxed);
+    let path = controls_path();
+    let outcome = reload_step(
+        &STAMP,
+        || file_stamp(&path),
+        || read_controls(&path),
+        |text| {
+            let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+            apply_reloaded(&mut guard, text);
+            guard.bindings = Arc::new(build_bindings(&guard.entries));
+            sync_atomics(&guard);
+        },
+    );
+    // Logged with no lock held.
+    match outcome {
+        Reload::Applied => {
+            tracing::info!(path = %path.display(), "controls.ini changed on disk: bindings and live options reloaded");
+        }
+        Reload::Retry => {
+            tracing::debug!(path = %path.display(), "controls.ini changed on disk but was not read whole; trying again");
+        }
+        Reload::Unchanged | Reload::Busy => {}
+    }
 }
 
 pub(crate) fn controls_path() -> PathBuf {
@@ -2379,7 +2731,7 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn action_binding(index: usize) -> String {
-    let (key, default, aliases) = if index == super::actions::VEHICLE_MENU_INDEX { ("input_veh_open_vehicle_menu", "Left", &[][..]) } else { let (key, _, default, _, aliases) = super::actions::CATALOG[index]; (key, default, aliases) };
+    let (key, default, aliases) = if index == super::actions::VEHICLE_MENU_INDEX { ("input_veh_open_vehicle_menu", super::actions::binding_default(index), &[][..]) } else { let (key, _, default, _, aliases) = super::actions::CATALOG[index]; (key, default, aliases) };
     let guard = store().lock().unwrap_or_else(|e| e.into_inner());
     guard.entries.get(key).or_else(|| aliases.iter().find_map(|alias| guard.entries.get(*alias)))
         .cloned().unwrap_or_else(|| default.to_owned())
@@ -2400,9 +2752,14 @@ pub(crate) fn set_action_values(values: &[(usize, String)]) -> Result<PathBuf, S
 fn edit_action_values(entries: &mut HashMap<String, String>, text: &mut String, values: &[(usize, String)]) {
     for (index, value) in values {
         let (key, aliases) = if *index == super::actions::VEHICLE_MENU_INDEX { ("input_veh_open_vehicle_menu", &[][..]) } else { let (key, _, _, _, aliases) = super::actions::CATALOG[*index]; (key, aliases) };
-        for alias in aliases { entries.remove(*alias); }
+        // A name of a pad binding stays: the other modes read that line, and here
+        // the action's own name is before it.
+        let aliases: Vec<&str> = aliases.iter().copied()
+            .filter(|alias| !CONTROLS.iter().any(|m| m.key == *alias || m.aliases.contains(alias)))
+            .collect();
+        for alias in &aliases { entries.remove(*alias); }
         entries.insert(key.to_owned(), value.clone());
-        *text = upsert_ini_key(text, key, aliases, value);
+        *text = upsert_ini_key(text, key, &aliases, value);
     }
 }
 
@@ -3309,6 +3666,21 @@ fn capture_hwnd() -> usize {
     CAPTURE_HWND.load(Ordering::Acquire)
 }
 
+pub(super) fn captured_aspect() -> f32 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+        let hwnd = capture_hwnd() as windows_sys::Win32::Foundation::HWND;
+        let mut rect = RECT::default();
+        // SAFETY: the captured window is owned by this process and `rect` is writable.
+        if !hwnd.is_null() && unsafe { GetClientRect(hwnd, &mut rect) } != 0 && rect.right > rect.left && rect.bottom > rect.top {
+            return (rect.right - rect.left) as f32 / (rect.bottom - rect.top) as f32;
+        }
+    }
+    16.0 / 9.0
+}
+
 #[cfg(windows)]
 fn raw_input_hwnd() -> usize {
     *RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner())
@@ -3358,6 +3730,7 @@ enum MockOsOp {
     ShowCursor,
     Unclip,
     PostCursorSync(usize),
+    PostMenuSync(usize),
     RestoreSettingsCursor(usize),
 }
 
@@ -3385,6 +3758,12 @@ fn with_mock_os<R>(f: impl FnOnce(&mut MockOsState) -> R) -> Option<R> {
 
 #[cfg(windows)]
 fn os_register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    // The raw-input thread holds the process's one mouse registration;
+    // taking it for this window would stop that thread's input. The window
+    // counts as registered: its capture works as before.
+    if raw_thread::active() {
+        return true;
+    }
     #[cfg(test)]
     if let Some((default_ok, hook)) = with_mock_os(|mock| {
         mock.ops.push(MockOsOp::RegisterRaw(hwnd as usize));
@@ -3506,17 +3885,38 @@ fn os_post_cursor_sync(hwnd: usize) {
     }
 }
 
+/// Posts [`WM_LARP_MOUSE_SYNC`]; false when the window is gone.
+fn os_post_menu_sync(hwnd: usize) -> bool {
+    #[cfg(all(windows, test))]
+    if with_mock_os(|mock| mock.ops.push(MockOsOp::PostMenuSync(hwnd))).is_some() {
+        return true;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+    // SAFETY: a plain post; a window that is gone makes it fail.
+    unsafe { PostMessageW(hwnd as _, WM_LARP_MOUSE_SYNC, 0, 0) != 0 }
+}
+
 #[cfg(windows)]
 fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
     #[cfg(test)]
     if let Some(delta) = with_mock_os(|mock| mock.raw_mouse_delta) {
         return delta;
     }
+    const MOUSE_MOVE_ABSOLUTE: u16 = 1;
+    let m = os_raw_mouse(lparam)?;
+    (m.usFlags & MOUSE_MOVE_ABSOLUTE == 0).then_some((m.lLastX, m.lLastY))
+}
+
+/// The mouse's data of a `WM_INPUT` message, `None` for another device's.
+#[cfg(windows)]
+fn os_raw_mouse(lparam: isize) -> Option<windows_sys::Win32::UI::Input::RAWMOUSE> {
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
     };
     let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
     let mut size = size_of::<RAWINPUT>() as u32;
+    // SAFETY: the buffer is a whole `RAWINPUT` of `size` bytes; a handle that
+    // is not a packet's makes the call fail.
     let got = unsafe {
         GetRawInputData(
             lparam as HRAWINPUT,
@@ -3529,15 +3929,10 @@ fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
     if got == u32::MAX {
         return None;
     }
+    // SAFETY: plain integers, zeroed and then filled by the call.
     let raw = unsafe { raw.assume_init() };
-    if raw.header.dwType != RIM_TYPEMOUSE {
-        return None;
-    }
-    let m = unsafe { raw.data.mouse };
-    if (m.usFlags & 1) != 0 {
-        return None;
-    }
-    Some((m.lLastX, m.lLastY))
+    // SAFETY: the packet's type says that the union holds the mouse's data.
+    (raw.header.dwType == RIM_TYPEMOUSE).then(|| unsafe { raw.data.mouse })
 }
 
 #[cfg(windows)]
@@ -3854,12 +4249,29 @@ pub(super) fn retake_after_release() {
         );
         return;
     }
+    // A title menu that closed while the map or our menu was up: nobody asked
+    // for the mouse again. Taken since by a click: nothing is owed any more.
+    if TITLE_MENU_RELEASED.load(Ordering::Relaxed) {
+        if is_captured() {
+            TITLE_MENU_RELEASED.store(false, Ordering::Relaxed);
+        } else if crate::nativekbm::ui::free_reason().is_none()
+            && os_is_foreground(hwnd)
+            && super::maps_keys()
+            && !crate::mapmouse::is_map_active()
+        {
+            request_sync();
+        }
+    }
     let pending = MAP_RELEASED.load(Ordering::Relaxed)
         || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN
         || FOCUS_RELEASED.load(Ordering::Relaxed);
     // Only while the window is in front: the handler's take-back needs it, so a
     // window behind another is not nudged once a poll until it comes back.
-    if pending && os_is_foreground(hwnd) && !crate::mapmouse::is_map_active() {
+    if pending
+        && os_is_foreground(hwnd)
+        && !crate::mapmouse::is_map_active()
+        && !crate::menuhover::active()
+    {
         os_post_cursor_sync(hwnd);
     }
 }
@@ -3893,6 +4305,151 @@ fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool
     message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
 }
 
+/// Asks the window's thread to let the mouse go or take it back as the title's
+/// menus want it now. Any thread: the cursor's calls belong to the window's.
+pub(crate) fn request_sync() {
+    let hwnd = raw_input_hwnd();
+    if hwnd == 0 || SYNC_POSTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if !os_post_menu_sync(hwnd) {
+        SYNC_POSTED.store(false, Ordering::Release);
+    }
+}
+
+/// What the title's menus change about the capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuCapture {
+    LetGo,
+    TakeBack,
+    Keep,
+}
+
+/// `wanted`: a title menu reads the mouse. `released`: it was let go for one.
+/// The world map and our own menu have their own rules and come first.
+fn menu_capture(wanted: bool, captured: bool, released: bool, elsewhere: bool, usable: bool) -> MenuCapture {
+    match (wanted, captured) {
+        _ if elsewhere => MenuCapture::Keep,
+        (true, true) => MenuCapture::LetGo,
+        (false, false) if released && usable => MenuCapture::TakeBack,
+        _ => MenuCapture::Keep,
+    }
+}
+
+/// On the window's thread: does what [`request_sync`] asked for.
+#[cfg(windows)]
+fn sync_menu_capture(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use crate::nativekbm::ui;
+    SYNC_POSTED.store(false, Ordering::Release);
+    let target = hwnd as usize;
+    let wanted = ui::free_reason().is_some();
+    let elsewhere = crate::settings::is_open() || crate::mapmouse::is_map_active();
+    let usable = os_is_foreground(target) && super::maps_keys();
+    match menu_capture(wanted, owns_capture(target), TITLE_MENU_RELEASED.load(Ordering::Relaxed), elsewhere, usable) {
+        MenuCapture::LetGo => {
+            set_capture(hwnd, false);
+            TITLE_MENU_RELEASED.store(true, Ordering::Relaxed);
+        }
+        MenuCapture::TakeBack => {
+            if set_capture(hwnd, true) {
+                TITLE_MENU_RELEASED.store(false, Ordering::Relaxed);
+            }
+        }
+        MenuCapture::Keep => {}
+    }
+    if let Some(cursor) = ui::CURSOR.get() {
+        (cursor.refresh_arrow)(target);
+        (cursor.apply_pad_cursor)();
+    }
+}
+
+/// Loss notifications can arrive in different orders; all use the same release path.
+#[cfg(windows)]
+fn window_loses_input(message: u32, wparam: usize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    match message {
+        wm::WM_KILLFOCUS => true,
+        wm::WM_ACTIVATE => wparam & 0xffff == wm::WA_INACTIVE as usize || wparam >> 16 != 0,
+        wm::WM_ACTIVATEAPP => wparam == 0,
+        wm::WM_SIZE => wparam == wm::SIZE_MINIMIZED as usize,
+        _ => false,
+    }
+}
+
+/// The native keyboard and mouse's share of a window message, before any
+/// other handling; `true`: the message is done.
+#[cfg(windows)]
+fn native_message(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if message == WM_LARP_MOUSE_SYNC {
+        sync_menu_capture(hwnd);
+        return true;
+    }
+    // Every way the window can lose the keyboard: what is held is let go.
+    if match message {
+        wm::WM_KILLFOCUS | wm::WM_DESTROY => true,
+        wm::WM_ACTIVATE => wparam & 0xFFFF == 0,
+        wm::WM_ACTIVATEAPP => wparam == 0,
+        _ => false,
+    } {
+        crate::nativekbm::focus_lost();
+    }
+    if crate::input_state::activation_click(message, wparam, lparam) {
+        // The click that brought the window back presses nothing, but in play
+        // it takes the mouse like a click into the game.
+        if message == wm::WM_LBUTTONDOWN
+            && mnk_enabled()
+            && !is_captured()
+            && !crate::settings::is_open()
+            && !crate::mapmouse::is_map_active()
+            && super::maps_keys()
+            && !crate::nativekbm::ui::wants_clicks()
+            && set_capture(hwnd, true)
+        {
+            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+        }
+        return true;
+    }
+    // The menus' pointer first: a press waits for it before the title's
+    // mapper can see that the button is down.
+    let done = crate::nativekbm::ui::CURSOR
+        .get()
+        .is_some_and(|cursor| (cursor.on_message)(hwnd as usize, message, wparam, lparam));
+    crate::input_state::note_message(hwnd, message, wparam, lparam);
+    done
+}
+
+/// The wheel's turn in a raw mouse packet: 120 a notch, forward positive.
+#[cfg(windows)]
+fn os_raw_mouse_wheel(lparam: isize) -> Option<i32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::RI_MOUSE_WHEEL;
+    #[cfg(test)]
+    if with_mock_os(|_| ()).is_some() {
+        return None;
+    }
+    let mouse = os_raw_mouse(lparam)?;
+    // SAFETY: both views of the union are plain integers.
+    let buttons = unsafe { mouse.Anonymous.Anonymous };
+    (u32::from(buttons.usButtonFlags) & RI_MOUSE_WHEEL != 0).then(|| i32::from(buttons.usButtonData as i16))
+}
+
+/// The window's hotkeys that still act: with the keys in the title's own table
+/// F6, `[` and `]` are title keys, and F5 and F11 only steer the stand-in pad.
+fn hotkey_on(vk: usize, native_keys: bool) -> bool {
+    !(native_keys && matches!(vk, 0x74 /* F5 */ | 0x75 /* F6 */ | 0x7A /* F11 */ | 0xDB /* [ */ | 0xDD /* ] */))
+}
+
+#[cfg(windows)]
+pub fn handle_keyboard_message(message: u32, wparam: usize, lparam: isize) {
+    super::host::keyboard_message(message, wparam, lparam);
+    super::keyboard_state::handle_window_message(message, wparam, lparam);
+}
+
 #[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -3902,7 +4459,7 @@ pub fn handle_window_message(
 ) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-    super::host::keyboard_message(message, wparam, lparam);
+    handle_keyboard_message(message, wparam, lparam);
     reconcile_thread_cursor();
 
     let target = hwnd as usize;
@@ -3911,6 +4468,9 @@ pub fn handle_window_message(
     } else {
         false
     };
+    if crate::nativekbm::on() && native_message(hwnd, message, wparam, lparam) {
+        return true;
+    }
     if pad_cursor::handle(hwnd, message, wparam, lparam) {
         return true;
     }
@@ -3918,8 +4478,7 @@ pub fn handle_window_message(
     // Clear analog levels for the owning window even when KB+M was disabled
     // before its focus or teardown message arrived.
     let loses_owning_focus = match message {
-        wm::WM_KILLFOCUS => owns_window_focus(capture_hwnd(), raw_input_hwnd(), target),
-        wm::WM_ACTIVATE if (wparam & 0xFFFF) == 0 => {
+        _ if window_loses_input(message, wparam) => {
             owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
         }
         wm::WM_DESTROY | wm::WM_NCDESTROY => {
@@ -3946,6 +4505,18 @@ pub fn handle_window_message(
         }
         return message == pad_cursor::SETTINGS_OPENED
             || pad_cursor::hide_client_cursor(hwnd, message, lparam);
+    }
+    if window_loses_input(message, wparam) {
+        if loses_owning_focus {
+            if direct_actions_active() { super::actions::reset_gestures(); }
+            note_focus_release(target);
+            MAP_RELEASED.store(false, Ordering::Relaxed);
+            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+            crate::mapmouse::on_focus_lost();
+            crate::menuhover::on_focus_lost();
+            set_capture(hwnd, false);
+        }
+        return false;
     }
     if target != 0
         && !matches!(message, wm::WM_INPUT | wm::WM_DESTROY | wm::WM_NCDESTROY)
@@ -4048,11 +4619,17 @@ pub fn handle_window_message(
             unsafe { wm::SetCursor(std::ptr::null_mut()) };
             return true;
         }
+    } else if crate::menuhover::active() {
+        // `menu_hover`: the mouse is the title's menus' while one is up.
+        if let Some(answer) = menu_pointer::handle(hwnd, message, wparam, lparam) {
+            return answer;
+        }
     } else if (MAP_RELEASED.load(Ordering::Relaxed)
         || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN
-        || (FOCUS_RELEASED.load(Ordering::Relaxed) && os_is_foreground(target)))
+        || FOCUS_RELEASED.load(Ordering::Relaxed))
         && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT | wm::WM_NULL)
         && !menu_open
+        && os_is_foreground(target)
         && (message == wm::WM_NULL
             || !pad_last_active()
             || (message == wm::WM_MOUSEMOVE && uncaptured_mouse_moved(lparam) && {
@@ -4060,11 +4637,18 @@ pub fn handle_window_message(
                 true
             }))
         && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
-        && set_capture(hwnd, true)
     {
-        MAP_RELEASED.store(false, Ordering::Relaxed);
-        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
-        FOCUS_RELEASED.store(false, Ordering::Relaxed);
+        // Back in a menu of the title that reads the mouse: it stays let go
+        // until that menu closes too (`sync_menu_capture`).
+        let title_menu = crate::nativekbm::ui::free_reason().is_some();
+        if title_menu {
+            TITLE_MENU_RELEASED.store(true, Ordering::Relaxed);
+        }
+        if title_menu || set_capture(hwnd, true) {
+            MAP_RELEASED.store(false, Ordering::Relaxed);
+            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+            FOCUS_RELEASED.store(false, Ordering::Relaxed);
+        }
     }
 
     if !menu_open
@@ -4097,34 +4681,12 @@ pub fn handle_window_message(
             }
             false
         }
-        wm::WM_KILLFOCUS => {
-            if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
-                if direct_actions_active() { super::actions::reset_gestures(); }
-                note_focus_release(target);
-                MAP_RELEASED.store(false, Ordering::Relaxed);
-                MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
-                crate::mapmouse::on_focus_lost();
-                set_capture(hwnd, false);
-            }
-            false
-        }
         wm::WM_ACTIVATE => {
-            if (wparam & 0xFFFF) == 0 {
-                if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
-                    if direct_actions_active() { super::actions::reset_gestures(); }
-                    note_focus_release(target);
-                    MAP_RELEASED.store(false, Ordering::Relaxed);
-                    MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
-                    crate::mapmouse::on_focus_lost();
-                    set_capture(hwnd, false);
-                }
-            } else {
-                if target != 0 {
-                    let _ = register_raw_mouse_for(target);
-                }
-                if owns_capture(target) {
-                    os_clip_center(hwnd);
-                }
+            if target != 0 {
+                let _ = register_raw_mouse_for(target);
+            }
+            if owns_capture(target) {
+                os_clip_center(hwnd);
             }
             false
         }
@@ -4154,7 +4716,7 @@ pub fn handle_window_message(
                 return false;
             }
             if !owns_capture(target) {
-                if super::maps_keys() && set_capture(hwnd, true) {
+                if super::maps_keys() && !crate::nativekbm::ui::wants_clicks() && set_capture(hwnd, true) {
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     return true;
                 }
@@ -4293,6 +4855,7 @@ pub fn handle_window_message(
             } else if !is_repeat
                 && !menu_open
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
+                && hotkey_on(wparam, crate::keymap::pad_keys_off())
             {
                 if wparam == 0x74 /* VK_F5 */ {
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
@@ -4337,7 +4900,14 @@ pub fn handle_window_message(
                 return false;
             }
             keep_clipped(hwnd, false);
+            let native = crate::nativekbm::on();
+            if native && let Some(turn) = os_raw_mouse_wheel(lparam) {
+                crate::input_state::note_raw_wheel(turn);
+            }
             if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
+                if native {
+                    crate::nativekbm::add_motion(dx, dy);
+                }
                 accumulate_mouse_motion(dx, dy);
             }
             false
@@ -4797,6 +5367,36 @@ const DEFAULT_DRAG_RANGE: f32 = 400.0;
 /// `stick_drag_range` / `LARP_STICK_DRAG_RANGE`: mouse counts from the center
 /// to a full stick (400 by default: about half an inch at 800 DPI).
 static DRAG_RANGE_BITS: AtomicU32 = AtomicU32::new(0);
+/// `mouse_raw_thread` / `LARP_MOUSE_RAW_THREAD` (off by default): read the
+/// mouse's raw input on a thread of its own ([`raw_thread`]) instead of in
+/// the title's window, whose messages the title takes once a frame.
+static MOUSE_RAW_THREAD: AtomicBool = AtomicBool::new(false);
+
+/// Whether `controls.ini` or the environment asks for the raw-input thread.
+pub fn raw_thread_wanted() -> bool {
+    let _ = load_config();
+    MOUSE_RAW_THREAD.load(Ordering::Relaxed)
+}
+
+/// Starts the raw-input thread (once; the direct camera calls it when its
+/// hook is in and [`raw_thread_wanted`]).
+pub fn start_raw_thread() {
+    #[cfg(windows)]
+    raw_thread::start();
+}
+
+/// Whether the raw-input thread holds the mouse's raw input now.
+pub fn raw_thread_active() -> bool {
+    #[cfg(windows)]
+    {
+        raw_thread::active()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// `flight_mouse` / `LARP_FLIGHT_MOUSE` (off by default): in the pilot's seat
 /// (with flight keys bound) the mouse flies (pitch / roll on the left stick)
 /// instead of turning the camera, like the classic PC "mouse control for flying".
@@ -5404,8 +6004,10 @@ impl Wheel {
 
     fn push(&mut self, mut delta: i32) {
         const NOTCH: i32 = 120;
-        // Smooth scrolling can fill a partial notch. A reversal starts a new
-        // press instead of cancelling one the poll has not delivered yet.
+        // A reversal drops stale, undelivered presses but keeps any release gap.
+        if delta != 0 && self.len != 0 && self.presses[0].signum() != delta.signum() {
+            self.len = 0;
+        }
         if let Some(last) = self.presses[..self.len].last_mut()
             && last.signum() == delta.signum()
         {
@@ -5529,8 +6131,50 @@ fn is_armed_aiming(on_foot: bool, wheel_open: bool, unarmed: Option<bool>, left_
     on_foot && !wheel_open && unarmed == Some(false) && left_trigger > 0.5
 }
 
+/// The stand-in pad while the title's own keyboard and mouse device has the
+/// keys, buttons, wheel and movement: only the world map's presses, so that no
+/// key acts twice and the title does not take the stand-in for a pad in use.
+fn native_pad() -> PadState {
+    MAP_OPEN_HINT.store(crate::mapmouse::is_map_active(), Ordering::Relaxed);
+    LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
+    crate::mousehook::refresh_hud_state_cache();
+    // What came in meanwhile must not act once the stand-in has it again.
+    discard_motion();
+    MOUSE_BUTTONS.fetch_and(HELD, Ordering::Relaxed);
+    let mut pad = PadState::default();
+    apply_map_presses(&mut pad.buttons, &mut pad.left_trigger, &mut pad.right_trigger);
+    pad
+}
+
+/// The world map's clicks (`crate::mapmouse`): short presses of A, B, X, LB,
+/// RB and the triggers.
+fn apply_map_presses(buttons: &mut u32, left_trigger: &mut f32, right_trigger: &mut f32) {
+    let map = crate::mapmouse::pad();
+    for (pressed, bit) in [
+        (map.a, A),
+        (map.b, B),
+        (map.x, X),
+        (map.left_shoulder, LEFT_SHOULDER),
+        (map.right_shoulder, RIGHT_SHOULDER),
+    ] {
+        if pressed {
+            *buttons |= bit;
+        }
+    }
+    if map.left_trigger {
+        *left_trigger = 1.0;
+    }
+    if map.right_trigger {
+        *right_trigger = 1.0;
+    }
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
+    reload_if_saved();
+    if crate::keymap::pad_keys_off() {
+        return native_pad();
+    }
     let cfg = load_config();
 
     // Snapshot the clear generation before reading `CAPTURED` / `wheel_open`:
@@ -5544,6 +6188,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let (wheel_open, hud_menu) = crate::mousehook::refresh_hud_state_cache();
+    crate::menuhover::note_poll(hud_menu, map_open);
 
     // Night Drive #3527: release buttons whose up message went to another
     // window, before the poll below reads what is held.
@@ -5702,26 +6347,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let pedals = driving && !wheel_open && !map_open && !ANALOG_TRIGGERS.load(Ordering::Relaxed);
     [left_trigger, right_trigger] = super::pedals::poll([left_trigger, right_trigger], pedals, super::now);
 
-    // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
-    // LB, RB and the triggers.
-    let map = crate::mapmouse::pad();
-    for (pressed, bit) in [
-        (map.a, A),
-        (map.b, B),
-        (map.x, X),
-        (map.left_shoulder, LEFT_SHOULDER),
-        (map.right_shoulder, RIGHT_SHOULDER),
-    ] {
-        if pressed {
-            buttons |= bit;
-        }
-    }
-    if map.left_trigger {
-        left_trigger = 1.0;
-    }
-    if map.right_trigger {
-        right_trigger = 1.0;
-    }
+    apply_map_presses(&mut buttons, &mut left_trigger, &mut right_trigger);
+    // The title's menus' clicks (`menu_hover`; nothing while it is off).
+    #[cfg(windows)]
+    menu_pointer::press(&mut buttons);
 
     // Weapon-aware extras (off unless asked): unarmed LMB melee, and the
     // aiming sensitivity. The weapon is read only when one of them is on.
@@ -5833,6 +6462,230 @@ pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A title menu lets the mouse go and gives back only what it took; the
+    /// world map and our own menu keep their own rules.
+    #[test]
+    fn a_title_menu_gives_back_only_the_mouse_it_took() {
+        use MenuCapture::{Keep, LetGo, TakeBack};
+        // (wanted, captured, released, elsewhere, usable)
+        for (state, want) in [
+            ((true, true, false, false, true), LetGo),
+            ((true, false, true, false, true), Keep),
+            ((false, false, true, false, true), TakeBack),
+            ((false, false, true, false, false), Keep),
+            ((false, false, false, false, true), Keep),
+            ((false, true, false, false, true), Keep),
+            ((true, true, false, true, true), Keep),
+            ((false, false, true, true, true), Keep),
+        ] {
+            let (wanted, captured, released, elsewhere, usable) = state;
+            assert_eq!(menu_capture(wanted, captured, released, elsewhere, usable), want, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn the_stand_ins_hotkeys_are_title_keys_in_the_native_mode() {
+        for vk in [0x74, 0x75, 0x7A, 0xDB, 0xDD] {
+            assert!(hotkey_on(vk, false) && !hotkey_on(vk, true), "{vk:#x}");
+        }
+        for vk in [0x79 /* F10 */, 0x1B] {
+            assert!(hotkey_on(vk, true), "{vk:#x}");
+        }
+    }
+
+    /// With the title's own device attached the stand-in pad stays at rest
+    /// whatever is held, and keeps nothing for later.
+    #[test]
+    fn the_stand_in_pad_rests_while_the_title_has_the_device() {
+        let _guard = test_lock();
+        let before = MOUSE_BUTTONS.swap(0b11 | 0b11 << PRESSED_SHIFT, Ordering::Relaxed);
+        wheel_queue().push(120);
+        let pad = native_pad();
+        assert!(!pad.pressed(), "{:#x}", pad.buttons);
+        assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed), 0b11, "held stays, the short presses go");
+        assert_eq!(wheel_queue().len, 0);
+        MOUSE_BUTTONS.store(before, Ordering::Relaxed);
+    }
+
+    fn ini(text: &str) -> HashMap<String, String> {
+        parse_ini_text(text)
+    }
+
+    /// `aim_sensitivity` (or VODKA's `AimSensitivity`) is radians per count,
+    /// taken only inside the direct camera's range.
+    #[test]
+    fn aim_sensitivity_reads_both_spellings_within_range() {
+        assert_eq!(parse_aim_sensitivity(&ini("")), None);
+        assert_eq!(parse_aim_sensitivity(&ini("aim_sensitivity = 0.002")), Some(0.002));
+        assert_eq!(parse_aim_sensitivity(&ini("AimSensitivity = 0.0015")), Some(0.0015));
+        assert_eq!(parse_aim_sensitivity(&ini("aim_sensitivity = 0.5")), None, "too fast");
+        assert_eq!(parse_aim_sensitivity(&ini("aim_sensitivity = 0.00001")), None, "too slow");
+        assert_eq!(parse_aim_sensitivity(&ini("aim_sensitivity = fast")), None);
+        assert_eq!(
+            parse_aim_sensitivity(&ini("AimSensitivity = 0.001\naim_sensitivity = 0.003")),
+            Some(0.003),
+            "our own name wins"
+        );
+    }
+
+    #[test]
+    fn native_aim_reads_both_spellings_and_unset_defers() {
+        assert_eq!(parse_native_aim(&ini("")), None);
+        assert_eq!(parse_native_aim(&ini("native_aim = 0")), Some(false));
+        assert_eq!(parse_native_aim(&ini("NativeAim = 1")), Some(true));
+        assert_eq!(parse_native_aim(&ini("native_aim = off")), Some(false));
+    }
+
+    /// The direct camera turns `counts * aim_sensitivity * sensitivity` radians
+    /// (times the title's zoom scale): one count is exactly that, nothing is
+    /// smoothed or accelerated, and a hundred counts are a hundred times one.
+    #[test]
+    fn camera_turn_is_linear_in_counts() {
+        let rad = |counts: f32, aim: f32, sens: f32, zoom: f32| -counts * aim * sens * zoom;
+        assert_eq!(rad(1.0, 0.0015, 1.0, 1.0), -0.0015);
+        assert!((rad(100.0, 0.0015, 1.0, 1.0) - 100.0 * rad(1.0, 0.0015, 1.0, 1.0)).abs() < 1e-6);
+        assert!((effective_look_sensitivity(1.0, 0.5, true) - 0.5).abs() < 1e-6, "aiming scales by ads_sensitivity");
+        assert!((effective_look_sensitivity(1.0, 0.5, false) - 1.0).abs() < 1e-6);
+    }
+
+    /// One reload check against a file whose stamp is `stamp` and whose
+    /// read gives `text`; applied texts go to `applied`.
+    fn reload_once(
+        last: &Mutex<Option<(u64, u64)>>,
+        stamp: Option<(u64, u64)>,
+        text: Option<&str>,
+        applied: &mut Vec<String>,
+    ) -> Reload {
+        reload_step(last, || stamp, || text.map(str::to_owned), |t| applied.push(t))
+    }
+
+    #[test]
+    fn a_file_stamp_reloads_only_when_it_changes() {
+        let last = Mutex::new(None);
+        let mut applied = Vec::new();
+        assert_eq!(reload_once(&last, Some((1, 10)), Some("a"), &mut applied), Reload::Unchanged, "the first look records");
+        assert_eq!(reload_once(&last, Some((1, 10)), Some("a"), &mut applied), Reload::Unchanged);
+        assert_eq!(reload_once(&last, Some((2, 10)), Some("b"), &mut applied), Reload::Applied, "saved again");
+        assert_eq!(reload_once(&last, Some((2, 11)), Some("c"), &mut applied), Reload::Applied, "same second, longer");
+        assert_eq!(reload_once(&last, None, Some("d"), &mut applied), Reload::Unchanged, "no stamp: wait");
+        assert_eq!(applied, ["b", "c"]);
+        assert_eq!(*last.lock().unwrap(), Some((2, 11)));
+    }
+
+    /// A read that fails while the file is being saved does not use up the
+    /// change: the next check, with the same stamp, reads and applies it.
+    #[test]
+    fn a_failed_read_is_tried_again_with_the_same_stamp() {
+        let last = Mutex::new(Some((1, 10)));
+        let mut applied = Vec::new();
+        assert_eq!(reload_once(&last, Some((2, 12)), None, &mut applied), Reload::Retry);
+        assert_eq!(*last.lock().unwrap(), Some((1, 10)), "the stamp is not taken");
+        assert!(applied.is_empty());
+        assert_eq!(reload_once(&last, Some((2, 12)), Some("saved"), &mut applied), Reload::Applied);
+        assert_eq!(applied, ["saved"]);
+        assert_eq!(*last.lock().unwrap(), Some((2, 12)));
+        assert_eq!(reload_once(&last, Some((2, 12)), Some("saved"), &mut applied), Reload::Unchanged);
+    }
+
+    /// A file saved again while it is read is not applied from that read;
+    /// the next check reads the newer text.
+    #[test]
+    fn a_file_changed_while_read_is_read_again() {
+        let last = Mutex::new(Some(1u32));
+        let stamp = std::cell::Cell::new(2u32);
+        let mut applied = Vec::new();
+        let outcome = reload_step(
+            &last,
+            || Some(stamp.get()),
+            || {
+                stamp.set(3);
+                Some("half written".to_owned())
+            },
+            |t| applied.push(t),
+        );
+        assert_eq!(outcome, Reload::Retry);
+        assert!(applied.is_empty());
+        let outcome = reload_step(&last, || Some(stamp.get()), || Some("whole".to_owned()), |t| applied.push(t));
+        assert_eq!(outcome, Reload::Applied);
+        assert_eq!(applied, ["whole"]);
+        assert_eq!(*last.lock().unwrap(), Some(3));
+    }
+
+    /// Two polls: while one is reading, the other stays out, so an older
+    /// text can never be applied after a newer one. The slow poll's text is
+    /// dropped because the file changed under it, and the next check
+    /// applies the newest text, once.
+    #[test]
+    fn a_reload_under_way_keeps_other_polls_out() {
+        use std::sync::mpsc::channel;
+        let last = Arc::new(Mutex::new(Some(1u32)));
+        let file = Arc::new(AtomicU32::new(2));
+        let applied = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (reading_tx, reading_rx) = channel();
+        let (go_tx, go_rx) = channel::<()>();
+        let slow = {
+            let (last, file, applied) = (Arc::clone(&last), Arc::clone(&file), Arc::clone(&applied));
+            std::thread::spawn(move || {
+                reload_step(
+                    &*last,
+                    || Some(file.load(Ordering::SeqCst)),
+                    || {
+                        reading_tx.send(()).unwrap();
+                        go_rx.recv().unwrap();
+                        Some("text 2".to_owned())
+                    },
+                    |t| applied.lock().unwrap().push(t),
+                )
+            })
+        };
+        reading_rx.recv().unwrap();
+        file.store(3, Ordering::SeqCst);
+        let fast = |text: &str| {
+            reload_step(
+                &*last,
+                || Some(file.load(Ordering::SeqCst)),
+                || Some(text.to_owned()),
+                |t| applied.lock().unwrap().push(t),
+            )
+        };
+        assert_eq!(fast("text 3"), Reload::Busy, "the first poll is still reading");
+        go_tx.send(()).unwrap();
+        assert_eq!(slow.join().unwrap(), Reload::Retry, "the file changed while it was read");
+        assert!(applied.lock().unwrap().is_empty());
+        assert_eq!(fast("text 3"), Reload::Applied);
+        assert_eq!(fast("text 3"), Reload::Unchanged);
+        assert_eq!(*applied.lock().unwrap(), ["text 3"]);
+        assert_eq!(*last.lock().unwrap(), Some(3));
+    }
+
+    /// A reloaded file replaces the bindings and the live options it sets,
+    /// and keeps the ones it leaves out.
+    #[test]
+    fn a_reloaded_file_applies_its_bindings_and_keeps_unset_options() {
+        let mut s = LiveStore {
+            path: PathBuf::from("controls.ini"),
+            loaded_from_disk: false,
+            raw_text: String::new(),
+            entries: HashMap::new(),
+            bindings: Arc::new(build_bindings(&HashMap::new())),
+            sens: 1.5,
+            invert_y: true,
+            wheel_invert: false,
+            vehicle_auto_center: AutoCenterMode::On,
+            keyboard_driving: false,
+            enabled: true,
+            profile: Profile::Modern,
+        };
+        apply_reloaded(&mut s, "profile = custom\nmove_up = UP\nsensitivity = 2.5\nkeyboard_driving = 1\n".to_owned());
+        assert_eq!(s.sens, 2.5);
+        assert!(s.invert_y, "not in the file: kept");
+        assert!(s.keyboard_driving);
+        assert!(s.loaded_from_disk);
+        assert_eq!(s.entries.get("move_up").map(String::as_str), Some("UP"));
+        let b = build_bindings(&s.entries);
+        assert_eq!(b.move_up, vec![0x26]);
+    }
 
     /// A VODKA file is looked for where `controls.ini` was, after the one
     /// `LARP_BINDINGS_INI` names, each folder once.
@@ -7013,6 +7866,20 @@ mod tests {
         ));
         assert_released();
 
+        for (message, param) in [
+            (wm::WM_ACTIVATEAPP, 0),
+            (wm::WM_SIZE, wm::SIZE_MINIMIZED as usize),
+            (wm::WM_ACTIVATE, (1 << 16) | wm::WA_ACTIVE as usize),
+        ] {
+            assert!(set_capture(owner, true));
+            seed_levels();
+            assert!(!handle_window_message(other, message, param, 0));
+            assert!(owns_capture(OWNER));
+            assert!(!handle_window_message(owner, message, param, 0));
+            assert!(!owns_capture(OWNER));
+            assert_released();
+        }
+
         // The disabled-KB+M fast path must not bypass the trigger reset.
         assert!(set_capture(owner, true));
         seed_levels();
@@ -7025,6 +7892,29 @@ mod tests {
         seed_levels();
         assert!(!handle_window_message(owner, wm::WM_DESTROY, 0, 0));
         assert_released();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn f10_sets_the_analog_trigger_keys_and_starts_their_levels_again() {
+        let _guard = INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = CaptureStateReset::save_and_reset(false);
+        set_analog_triggers(false);
+        for on in [true, false] {
+            TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).left = 0.5;
+            set_analog_triggers(on);
+            assert_eq!(analog_triggers(), on);
+            assert_eq!(TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).left, 0.0);
+        }
+        // Choosing the value it has already must not let a held trigger go.
+        set_analog_triggers(true);
+        TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).left = 0.5;
+        set_analog_triggers(true);
+        assert!(analog_triggers());
+        assert_eq!(TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).left, 0.5);
+        set_analog_triggers(false);
     }
 
     #[test]
@@ -7208,36 +8098,38 @@ mod tests {
     }
 
     #[test]
-    fn wheel_reversal_keeps_the_notch_waiting_during_the_release_poll() {
+    fn wheel_reversal_drops_undelivered_presses_but_keeps_the_release_poll() {
         let mut wheel = Wheel::EMPTY;
         wheel.push(240);
         assert_eq!(wheel.poll(), 120);
         wheel.push(-120);
-        assert_eq!([(); 6].map(|_| wheel.poll()), [0, 120, 0, -120, 0, 0]);
+        assert_eq!([(); 4].map(|_| wheel.poll()), [0, -120, 0, 0]);
 
         // Also cover a partial tail: after +180 has delivered +120, its
-        // remaining +60 must not absorb a later -60 during the release gap.
+        // remaining +60 must be dropped when direction reverses.
         let mut partial = Wheel::EMPTY;
         partial.push(180);
         assert_eq!(partial.poll(), 120);
         partial.push(-60);
-        assert_eq!([(); 5].map(|_| partial.poll()), [0, 60, 0, -60, 0]);
+        assert_eq!([(); 4].map(|_| partial.poll()), [0, -60, 0, 0]);
     }
 
     #[test]
     fn smooth_wheel_combines_only_adjacent_deltas_in_the_same_direction() {
         let mut wheel = Wheel::EMPTY;
-        for delta in [30, 90, -60, 30] {
+        for delta in [30, 90] {
             wheel.push(delta);
         }
-        assert_eq!([(); 6].map(|_| wheel.poll()), [120, 0, -60, 0, 30, 0]);
+        assert_eq!([(); 2].map(|_| wheel.poll()), [120, 0]);
+        wheel.push(-60);
+        wheel.push(30);
+        assert_eq!([(); 4].map(|_| wheel.poll()), [30, 0, 0, 0]);
     }
 
     #[test]
     fn wheel_overflow_keeps_the_oldest_bounded_backlog() {
         let mut wheel = Wheel::EMPTY;
         wheel.push(20 * 120);
-        wheel.push(-120);
 
         assert_eq!(wheel.len, 1 + WHEEL_BACKLOG);
         let mut delivered = Vec::new();
@@ -7263,7 +8155,7 @@ mod tests {
         assert_eq!(wheel_press(), 120);
         assert!(wheel_queue().gap);
         wheel_queue().push(-120);
-        assert_eq!(wheel_queue().len, 2);
+        assert_eq!(wheel_queue().len, 1);
 
         discard_motion();
         {
@@ -8420,6 +9312,8 @@ mod tests {
         rebind_action_capture: bool,
         rebind_mouse_vk: u8,
         map_released: bool,
+        title_menu_released: bool,
+        sync_posted: bool,
         map_active_for_test: bool,
         map_open_hint: bool,
         last_map_poll_us: u64,
@@ -8467,6 +9361,8 @@ mod tests {
                 rebind_action_capture: REBIND_ACTION_CAPTURE.load(Ordering::Relaxed),
                 rebind_mouse_vk: REBIND_MOUSE_VK.load(Ordering::Relaxed),
                 map_released: MAP_RELEASED.load(Ordering::Relaxed),
+                title_menu_released: TITLE_MENU_RELEASED.load(Ordering::Relaxed),
+                sync_posted: SYNC_POSTED.load(Ordering::Relaxed),
                 map_active_for_test: crate::mapmouse::map_active_for_test(),
                 map_open_hint: MAP_OPEN_HINT.load(Ordering::Relaxed),
                 last_map_poll_us: LAST_MAP_POLL_US.load(Ordering::Relaxed),
@@ -8490,11 +9386,15 @@ mod tests {
             REBIND_ACTION_CAPTURE.store(false, Ordering::Relaxed);
             REBIND_MOUSE_VK.store(0, Ordering::Relaxed);
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            TITLE_MENU_RELEASED.store(false, Ordering::Relaxed);
+            SYNC_POSTED.store(false, Ordering::Relaxed);
             crate::mapmouse::set_map_active_for_test(false);
             MAP_OPEN_HINT.store(false, Ordering::Relaxed);
             LAST_MAP_POLL_US.store(0, Ordering::Relaxed);
             FOCUS_RELEASED.store(false, Ordering::Relaxed);
             PAD_LAST_ACTIVE.store(false, Ordering::Relaxed);
+            // A pad test that ended less than 0.3 s ago would still hold the keyboard back.
+            (0..super::super::PADS).for_each(|slot| super::super::ACTIVITY.gone(slot));
             UNCAPTURED_MOUSE_XY_VALID.store(false, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(false);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
@@ -8529,6 +9429,8 @@ mod tests {
             REBIND_ACTION_CAPTURE.store(self.rebind_action_capture, Ordering::Relaxed);
             REBIND_MOUSE_VK.store(self.rebind_mouse_vk, Ordering::Relaxed);
             MAP_RELEASED.store(self.map_released, Ordering::Relaxed);
+            TITLE_MENU_RELEASED.store(self.title_menu_released, Ordering::Relaxed);
+            SYNC_POSTED.store(self.sync_posted, Ordering::Relaxed);
             crate::mapmouse::set_map_active_for_test(self.map_active_for_test);
             MAP_OPEN_HINT.store(self.map_open_hint, Ordering::Relaxed);
             LAST_MAP_POLL_US.store(self.last_map_poll_us, Ordering::Relaxed);
@@ -8712,6 +9614,7 @@ mod tests {
 
         const TEST_RAW: usize = 0x1001;
         let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
         assert!(set_capture(hwnd, true));
 
         // Non-F10 system key (VK_MENU / Alt) must leave capture intact.
@@ -8754,6 +9657,7 @@ mod tests {
         assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
         crate::settings::set_menu_open_for_test(true);
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        MockOsGuard::set_foreground(0x2222);
         assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
         crate::settings::set_menu_open_for_test(false);
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
@@ -8771,6 +9675,7 @@ mod tests {
         let _mock = MockOsGuard::install();
         let _reset = CaptureStateReset::save_and_reset(false);
         let hwnd = 0x1001usize as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(hwnd as usize);
         assert!(set_capture(hwnd, true));
         PAD_LAST_ACTIVE.store(true, Ordering::Relaxed);
         assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
@@ -8878,6 +9783,82 @@ mod tests {
         assert!(!mouse_captured());
         assert!(!pad_last_active());
         assert!(MAP_RELEASED.load(Ordering::Relaxed));
+    }
+
+    /// `menu_hover`: whichever message says that the window lost the keyboard, a move or
+    /// wheel notch still waiting for the title's menu is dropped; another window's is not ours.
+    #[cfg(windows)]
+    #[test]
+    fn a_lost_focus_drops_what_the_pointer_queued_for_the_title_menu() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let _guard = INPUT_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x1005;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        let other = (TEST_RAW + 1) as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+        assert!(set_capture(hwnd, true));
+        set_capture(hwnd, false);
+        for (message, wparam) in [
+            (wm::WM_KILLFOCUS, 0),
+            (wm::WM_ACTIVATE, wm::WA_INACTIVE as usize),
+            (wm::WM_ACTIVATEAPP, 0),
+            (wm::WM_SIZE, wm::SIZE_MINIMIZED as usize),
+        ] {
+            let _queued = crate::menuhover::queue_move_on_menu_for_test();
+            assert!(!handle_window_message(other, message, wparam, 0));
+            assert_eq!(crate::menuhover::pending_for_test(), (true, true, true), "{message:#x}");
+            assert!(!handle_window_message(hwnd, message, wparam, 0));
+            let (moved, wheel, _) = crate::menuhover::pending_for_test();
+            assert!(!moved && !wheel, "{message:#x}");
+        }
+    }
+
+    /// A menu of the title let the mouse go and closed while the map or F10
+    /// was up. The poll asks once the way is free; the window takes it back.
+    #[cfg(windows)]
+    #[test]
+    fn a_title_menu_that_closed_behind_the_map_gives_the_mouse_back() {
+        let _guard = INPUT_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x1004;
+        const ASKED: [MockOsOp; 1] = [MockOsOp::PostMenuSync(TEST_RAW)];
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+        let polled = || {
+            let _ = MockOsGuard::take_ops();
+            retake_after_release();
+            MockOsGuard::take_ops()
+        };
+        assert!(set_capture(hwnd, true));
+        set_capture(hwnd, false);
+        assert_eq!(polled(), [], "let go for nothing the poll looks after");
+        TITLE_MENU_RELEASED.store(true, Ordering::Relaxed);
+
+        crate::mapmouse::set_map_active_for_test(true);
+        assert_eq!(polled(), [], "the map is up");
+        crate::mapmouse::set_map_active_for_test(false);
+        crate::settings::set_menu_open_for_test(true);
+        assert_eq!(polled(), [], "F10 is up");
+        crate::settings::set_menu_open_for_test(false);
+        MockOsGuard::set_foreground(TEST_RAW + 1);
+        assert_eq!(polled(), [], "another window is in front");
+        MockOsGuard::set_foreground(TEST_RAW);
+
+        assert_eq!(polled(), ASKED);
+        assert_eq!(polled(), [], "one message at a time");
+        sync_menu_capture(hwnd);
+        assert!(mouse_captured() && !TITLE_MENU_RELEASED.load(Ordering::Relaxed));
+        assert_eq!(polled(), []);
+
+        // A click took it back before the poll looked: nothing is owed.
+        TITLE_MENU_RELEASED.store(true, Ordering::Relaxed);
+        assert_eq!(polled(), []);
+        assert!(mouse_captured() && !TITLE_MENU_RELEASED.load(Ordering::Relaxed));
     }
 
     #[cfg(windows)]
@@ -9109,6 +10090,19 @@ mod tests {
         MockOsGuard::set_foreground(TEST_RAW);
         FOCUS_RELEASED.store(false, Ordering::Relaxed);
 
+        // A queued map/F10 nudge can also arrive before focus loss was delivered.
+        for (map, menu) in [(true, MENU_CAP_IDLE), (false, MENU_CAP_OPEN)] {
+            MAP_RELEASED.store(map, Ordering::Relaxed);
+            MENU_CAPTURE.store(menu, Ordering::Relaxed);
+            MockOsGuard::set_foreground(0x2222);
+            assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+            assert!(!mouse_captured());
+            MockOsGuard::set_foreground(TEST_RAW);
+            assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+            assert!(owns_capture(TEST_RAW));
+            set_capture(hwnd, false);
+        }
+
         // F10 opens between the nudge and its arrival: no capture, and the let-go
         // waits for the menu to close.
         nudged_after_map_let_go();
@@ -9333,6 +10327,16 @@ mod tests {
         assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_OPEN);
         assert!(MockOsGuard::take_ops().is_empty());
 
+        // Nor can the presenter while another program is in front.
+        assert!(!larp_gpu::dispatch_presenter_message(
+            presenter_hwnd,
+            wm::WM_MOUSEMOVE,
+            0,
+            0,
+        ));
+        assert!(!mouse_captured());
+
+        MockOsGuard::set_foreground(PRESENTER_RAW);
         assert!(!larp_gpu::dispatch_presenter_message(
             presenter_hwnd,
             wm::WM_MOUSEMOVE,
@@ -9353,7 +10357,7 @@ mod tests {
         wheel_queue().push(240);
         assert_eq!(wheel_press(), 120);
         wheel_queue().push(-120);
-        assert_eq!(wheel_queue().len, 2);
+        assert_eq!(wheel_queue().len, 1);
 
         // (e) WM_KILLFOCUS on PRESENTER_HWND releases capture.
         assert!(!larp_gpu::dispatch_presenter_message(
@@ -9459,6 +10463,20 @@ mod tests {
             0,
         ));
         assert_eq!(raw_input_hwnd(), 0);
+    }
+
+    /// A pad test just before a mouse test must not make its clicks fail.
+    #[cfg(windows)]
+    #[test]
+    fn the_reset_forgets_a_pad_that_was_just_used() {
+        use super::super::{ACTIVITY, maps_keys, now};
+        let _guard = test_lock();
+        ACTIVITY.observe(0, now().saturating_add(60_000_000));
+        if controls_mode() == ControlsMode::Auto {
+            assert!(!maps_keys(), "an active pad holds the keyboard back");
+        }
+        let _reset = CaptureStateReset::save_and_reset(false);
+        assert!(maps_keys());
     }
 
     #[cfg(windows)]
@@ -9815,6 +10833,103 @@ mod tests {
         assert_eq!(capture_hwnd(), 0);
         assert_eq!(thread_hidden_by_hwnd(), 0);
         assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::RegisterRaw(HWND_B)]);
+    }
+
+    /// The raw-input thread and the game window pass the mouse between them
+    /// with each packet counted once: the thread's packets go to the window
+    /// holding the capture and to none while the focus is lost, the game
+    /// window does not take the registration from a thread that holds it,
+    /// and it registers again once the thread has stopped. The system's
+    /// calls are stand-ins here; what Windows then delivers is not tested.
+    #[cfg(windows)]
+    #[test]
+    fn the_raw_thread_and_the_game_window_hand_the_mouse_over_with_each_packet_counted_once() {
+        use std::cell::Cell;
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = test_lock();
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const GAME: usize = 0x6101;
+        const SECOND: usize = 0x6202;
+        const THREAD: usize = 0x6303;
+        const MOD: usize = 0x6404;
+        let game = GAME as windows_sys::Win32::Foundation::HWND;
+        let second = SECOND as windows_sys::Win32::Foundation::HWND;
+        let registrations = || {
+            MockOsGuard::take_ops()
+                .into_iter()
+                .filter(|op| matches!(op, MockOsOp::RegisterRaw(_)))
+                .collect::<Vec<_>>()
+        };
+        MockOsGuard::set_raw_mouse_delta(Some((18, -11)));
+
+        // Before the thread: the game window registers and holds the capture.
+        assert!(handle_window_message(game, wm::WM_LBUTTONDOWN, 1, 0));
+        assert!(owns_capture(GAME));
+        assert_eq!(registrations(), vec![MockOsOp::RegisterRaw(GAME)]);
+
+        // A thread that cannot register leaves the game window as it was.
+        assert!(raw_thread::take_with(|| Err("RegisterRawInputDevices: denied".into())).is_err());
+        assert!(!raw_thread::active());
+        assert_eq!(raw_input_hwnd(), GAME);
+        assert!(!handle_window_message(game, wm::WM_INPUT, 0, 0xCAFE));
+        assert_eq!(take_raw_motion(), (18, -11), "the game window still reads the mouse");
+
+        // The thread takes the mouse: its packet counts once, for the
+        // window holding the capture.
+        assert_eq!(raw_thread::take_with(|| Ok(())), Ok(()));
+        assert!(raw_thread::active());
+        assert!(raw_thread::forward_input(0, 0xCAFE));
+        assert_eq!(take_raw_motion(), (18, -11));
+        assert_eq!(take_raw_motion(), (0, 0));
+
+        // Focus lost: the thread still gets packets (it is an input sink),
+        // and they turn nothing.
+        assert!(!handle_window_message(game, wm::WM_KILLFOCUS, 0, 0));
+        assert!(!mouse_captured());
+        assert!(!raw_thread::forward_input(0, 0xCAFE));
+        assert_eq!(take_raw_motion(), (0, 0));
+
+        // Captured again: the thread's packets count once again, and the
+        // game window did not register over the thread.
+        assert!(handle_window_message(game, wm::WM_LBUTTONDOWN, 1, 0));
+        assert!(owns_capture(GAME));
+        assert!(raw_thread::forward_input(0, 0xCAFE));
+        assert_eq!(take_raw_motion(), (18, -11));
+
+        // Another window of the game takes the capture: it counts as
+        // registered without taking the mouse from the thread, and the
+        // thread's packets follow the capture to it.
+        let _ = MockOsGuard::take_ops();
+        assert!(set_capture(second, true));
+        assert_eq!(registrations(), vec![], "the thread keeps the process's one registration");
+        assert_eq!(raw_input_hwnd(), SECOND);
+        assert!(raw_thread::forward_input(0, 0xCAFE));
+        assert_eq!(take_raw_motion(), (18, -11));
+
+        // The thread stops because another part of the process took the
+        // mouse: it removes nothing, and the game window registers again
+        // on its next message and reads the mouse itself.
+        let removed = Cell::new(0);
+        raw_thread::hand_back_with(THREAD, || Some(vec![(0x01, 0x02, MOD)]), || removed.set(removed.get() + 1));
+        assert_eq!(removed.get(), 0, "not the thread's registration to remove");
+        assert!(!raw_thread::active());
+        assert_eq!(raw_input_hwnd(), 0);
+        assert!(owns_capture(SECOND), "stopping the thread does not let the mouse go");
+        assert!(!handle_window_message(second, wm::WM_NULL, 0, 0));
+        assert_eq!(registrations(), vec![MockOsOp::RegisterRaw(SECOND)]);
+        assert!(!handle_window_message(second, wm::WM_INPUT, 0, 0xCAFE));
+        assert_eq!(take_raw_motion(), (18, -11));
+
+        // A thread that stops while the registration is still its own
+        // removes it, once.
+        assert_eq!(raw_thread::take_with(|| Ok(())), Ok(()));
+        raw_thread::hand_back_with(THREAD, || Some(vec![(0x01, 0x02, THREAD)]), || removed.set(removed.get() + 1));
+        assert_eq!(removed.get(), 1);
+        assert!(!raw_thread::active());
+        assert_eq!(raw_input_hwnd(), 0);
     }
 
     #[test]

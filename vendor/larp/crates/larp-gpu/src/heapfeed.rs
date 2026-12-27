@@ -24,6 +24,15 @@
 //! was made for is worked out again under the lock before it is cut
 //! (`Feed`).
 //!
+//! The direct feed (`LARP_FEED_DIRECT`; with `auto`, on large cards with
+//! D3D12 GPU upload heaps; with an explicit on word, also over NVAPI CVV when
+//! `LARP_CVV=1` or the F10 `nvapi_cvv` setting has enabled it and BAR1 has
+//! room): the card buffer lies in memory the CPU maps and stays mapped, and
+//! announced bytes are written from title memory straight into it, by a
+//! thread of ours or by the submission that needs them ([`feeder`]). No
+//! upload memory is cut, nothing is queued and no submission waits for the
+//! copy queue on the heap's account.
+//!
 //! Diagnostics builds, `LARP_HEAP_CHECK=1`: the feed keeps a model in
 //! the PC's memory of every byte it queued, the first fill's included, and
 //! at each flip ([`flipped`]) compares title memory with it over the heap's
@@ -51,14 +60,17 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::host::{CopyClass, CopyRef};
+use crate::host::{CardMapping, CopyClass, CopyRef};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, RingHeap, Staging, Want};
+
+mod feeder;
 
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,6 +232,16 @@ const SMALL_MAX: usize = 4096;
 /// sequential staging write and `CopyBufferRegion`. Above the ~670 bytes between
 /// the title's small writes into consecutive draw records.
 const COALESCE_GAP: u64 = 1024;
+/// Default gap when `LARP_ASYNC_UNBLOCK_S0=1` and `LARP_HEAPFEED_GAP` is unset.
+/// Matches `COALESCE_GAP` so consecutive draw records (~670 B apart) coalesce
+/// into sequential staging spans instead of fragmenting Copy Queue batches.
+const ASYNC_GAP: u64 = COALESCE_GAP;
+
+/// Enables range-aware queue dependencies.
+pub fn async_unblock_s0() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_ASYNC_UNBLOCK_S0").unwrap_or(false))
+}
 /// Maximum cached-RAM scratch buffered before forcing a flush to upload staging.
 const SCRATCH_CAP: usize = 4 << 20;
 /// Maximum buffered small writes. `SCRATCH_CAP` bounds the snapshotted payload
@@ -253,11 +275,17 @@ impl BridgeLimits {
         }
     }
 
+    fn for_async(gap: Option<u64>, cap: Option<u64>, enabled: bool) -> Self {
+        let default_gap = if enabled { ASYNC_GAP } else { COALESCE_GAP };
+        Self::bounded(Some(gap.unwrap_or(default_gap)), cap)
+    }
+
     fn configured() -> Self {
         static LIMITS: OnceLock<BridgeLimits> = OnceLock::new();
-        *LIMITS.get_or_init(|| Self::bounded(
+        *LIMITS.get_or_init(|| Self::for_async(
             larp_core::switch::number("LARP_HEAPFEED_GAP"),
             larp_core::switch::number("LARP_HEAPFEED_BRIDGE_CAP"),
+            async_unblock_s0(),
         ))
     }
 }
@@ -703,9 +731,19 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// The bytes of the copies queued since they last went to the copy queue.
 static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(test)]
 pub(crate) fn queued_bytes() -> u64 {
     QUEUED_BYTES.load(Ordering::Relaxed)
+}
+
+/// Copy-queue submission coalescing (`LARP_COALESCE_COPY_SUBMIT`, default on;
+/// set `LARP_COALESCE_COPY_SUBMIT=0` to disable): raises the speculative
+/// early-feed threshold from `512 KiB` to `2 MiB`, gates pre-translation
+/// `flush_copy_queue()` on that threshold and pending deferred-translation
+/// worker waits, and backs off speculative `heap_early` retries when
+/// `Host::submitted` is busy.
+pub(crate) fn coalesce_copy_submit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_COALESCE_COPY_SUBMIT").unwrap_or(true))
 }
 
 /// Queued bytes from which an announcement sends them to the copy queue
@@ -718,9 +756,27 @@ pub(crate) fn queued_bytes() -> u64 {
 /// still runs the frame before.
 pub(crate) const EARLY_BYTES: u64 = 512 << 10;
 
-/// Whether the queued copies are [`EARLY_BYTES`] or more.
+/// Raised speculative early-feed threshold when `LARP_COALESCE_COPY_SUBMIT`
+/// is enabled (default on) so `ASYNC_GAP=1024` bridging does not trigger
+/// mid-frame copy submits too early.
+pub(crate) const COALESCE_EARLY_BYTES: u64 = 2 << 20;
+
+/// Returns the speculative early-feed byte threshold for `coalesce`.
+#[inline]
+pub(crate) const fn early_bytes_for(coalesce: bool) -> u64 {
+    if coalesce { COALESCE_EARLY_BYTES } else { EARLY_BYTES }
+}
+
+/// Active speculative early-feed byte threshold (`2 MiB` when
+/// `LARP_COALESCE_COPY_SUBMIT` is enabled (default on), `512 KiB` when set to `0`).
+#[inline]
+pub(crate) fn early_bytes() -> u64 {
+    early_bytes_for(coalesce_copy_submit())
+}
+
+/// Whether the queued copies have reached the active early-feed threshold.
 fn early_due(queued: u64) -> bool {
-    queued >= EARLY_BYTES
+    queued >= early_bytes()
 }
 
 pub(crate) fn try_early(bytes: u64, send: impl FnOnce()) {
@@ -785,8 +841,10 @@ fn take(src: usize, dst: *mut u8, len: usize) {
         return;
     }
     count(FAULTED, 1);
-    // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
-    // by this thread under the feed's lock.
+    // SAFETY: `dst` is mapped memory of `len` bytes that only this thread
+    // writes now: upload memory, under the feed's lock, or the range's place
+    // in the mapped card buffer, under its region's lock ([`feeder`]) or
+    // under the feed's lock before the direct feed begins ([`fill_direct`]).
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
@@ -1099,6 +1157,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
+        #[cfg(test)]
+        moment::reached(moment::Moment::FillReadTheHeap);
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
@@ -1114,6 +1174,178 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     }
 }
 
+/// What `LARP_FEED_DIRECT` asks of the direct feed ([`feeder`],
+/// [`direct_over`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectAsked {
+    /// An off word, unset, empty, or (with a warning) any other value: the
+    /// copy queue. The default until the direct feed has been run in the
+    /// game on a card of [`DIRECT_CARD`] or more; `auto` is to take its
+    /// place then.
+    Off,
+    /// An on word: on a card of any size, using GPU_UPLOAD or an explicitly
+    /// enabled NVAPI CVV mapping (`LARP_CVV=1` or F10 `nvapi_cvv`) when the
+    /// host can make one.
+    On,
+    /// `auto`: the card decides.
+    Auto,
+}
+
+impl DirectAsked {
+    /// The words `LARP_FEED_DIRECT` takes.
+    const WORDS: [&'static str; 9] = ["0", "off", "false", "no", "1", "on", "true", "yes", "auto"];
+
+    /// What the word `word` of [`Self::WORDS`] asks for (none: unset, empty
+    /// or another value).
+    fn of(word: Option<&str>) -> Self {
+        match word.map(str::to_ascii_lowercase).as_deref() {
+            Some("1" | "on" | "true" | "yes") => DirectAsked::On,
+            Some("auto") => DirectAsked::Auto,
+            _ => DirectAsked::Off,
+        }
+    }
+}
+
+/// What `LARP_FEED_DIRECT` asks of the direct feed. Read once, when the fed
+/// heap's card buffer is made (`crate::shadow`).
+pub(crate) fn direct_asked() -> DirectAsked {
+    static ASKED: OnceLock<DirectAsked> = OnceLock::new();
+    *ASKED.get_or_init(|| DirectAsked::of(larp_core::switch::word("LARP_FEED_DIRECT", &DirectAsked::WORDS)))
+}
+
+/// The card memory of its own from which `LARP_FEED_DIRECT=auto` takes the
+/// direct feed ([`direct_over`]): 12 GB cards and larger. The card buffer of the direct
+/// feed is memory the CPU maps, which the system cannot move off the card
+/// when the card is full, and the cards that run full are the small ones
+/// (`crate::cardmem::SMALL_CARD`): there mapped card memory cost frame rate
+/// where it was tried (an RX 6650 XT, 8 GB), and gave it on an RX 7800 XT
+/// (16 GB).
+pub(crate) const DIRECT_CARD: u64 = crate::cardmem::SMALL_CARD;
+
+/// How the fed heap's card buffer is made ([`direct_over`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Direct {
+    /// Not wanted (an off word, or nothing asked), or left to the card when
+    /// `auto` has no GPU_UPLOAD heap: a buffer no CPU maps, fed through the
+    /// copy queue. `auto` never selects NVAPI CVV.
+    Unasked,
+    /// Left to the card, which has GPU upload heaps and under [`DIRECT_CARD`]
+    /// of memory, or an unknown amount: as [`Direct::Unasked`], and a line
+    /// says so ([`direct_left`]).
+    SmallCard,
+    /// In CPU-visible card memory (GPU_UPLOAD or opt-in NVAPI CVV), mapped,
+    /// written straight from title memory
+    /// ([`fill_direct`]).
+    Mapped(CardMapping),
+    /// Asked for and refused, for the reason given: fed through the copy
+    /// queue.
+    Refused(&'static str),
+}
+
+/// How the fed heap's card buffer is made, by what `LARP_FEED_DIRECT` asks
+/// (`asked`, [`direct_asked`]), how the host gives card memory the CPU maps
+/// (`kind`, not asked of the host where the feed is off) and the card's memory in
+/// bytes (`memory`, `crate::cardmem::known_card_memory`; 0: not known; asked
+/// only where the card decides).
+///
+/// `auto` uses only D3D12 GPU_UPLOAD heaps on cards with at least
+/// [`DIRECT_CARD`] of memory; it never selects NVAPI CVV because BAR1 is
+/// limited and shared with other CPU-visible mappings. An explicit on word
+/// may also use NVAPI CVV, but only when the host has already enabled it
+/// (`LARP_CVV=1` or the F10 `nvapi_cvv` setting), verified a BAR1 size over
+/// 256 MiB and reserved enough free BAR1 for the whole heap. Both switches
+/// are opt-in; if neither mapping is available, the copy queue stays in use.
+pub(crate) fn direct_over(
+    asked: DirectAsked,
+    kind: impl FnOnce() -> Option<CardMapping>,
+    memory: impl FnOnce() -> u64,
+) -> Direct {
+    if asked == DirectAsked::Off {
+        return Direct::Unasked;
+    }
+    let by_card = asked == DirectAsked::Auto;
+    #[cfg(feature = "diagnostics")]
+    if check_on() {
+        const CHECK: &str = "LARP_HEAP_CHECK=1 compares title memory with the copies queued";
+        return if by_card { Direct::Unasked } else { Direct::Refused(CHECK) };
+    }
+    let kind = match kind() {
+        Some(kind) if !by_card || kind == CardMapping::GpuUpload => kind,
+        _ if by_card => return Direct::Unasked,
+        _ => return Direct::Refused("the host has no CPU-visible card mapping"),
+    };
+    if by_card && memory() < DIRECT_CARD { Direct::SmallCard } else { Direct::Mapped(kind) }
+}
+
+/// The direct feed was wanted (asked for, or by the card under `auto`) and its card
+/// buffer cannot be had, for `why`: the heap is fed through the copy queue
+/// (said once).
+pub(crate) fn not_direct(why: &str) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(
+            "the title's graphics heap is not written straight into the card's memory (LARP_FEED_DIRECT): {why}; fed \
+             through the copy queue (said once)"
+        );
+    });
+}
+
+/// The direct feed could be had and is left out by the card's size
+/// ([`Direct::SmallCard`]), a card of `memory` bytes (0: not known): one line.
+pub(crate) fn direct_left(memory: u64) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            card_mb = memory >> 20,
+            "the title's graphics heap: fed through the copy queue, as the card has under {} MB of its own or of \
+             --card-budget, or the amount is not known; LARP_FEED_DIRECT=1 writes it straight into the card's memory \
+             all the same",
+            DIRECT_CARD >> 20
+        );
+    });
+}
+
+/// [`fill`] for the direct feed: the heap's whole range is written from title
+/// memory into its card buffer, which the CPU writes at `mapped`, and the
+/// direct feed begins ([`feeder::start`]). All under the feed's lock: an
+/// announcement that had the lock before is in this fill; one that gets it
+/// after finds the direct feed ([`written`]). So none is ever queued. False
+/// if another fill came first.
+///
+/// # Safety
+///
+/// `mapped` is where the CPU writes `shadow`'s card buffer, whole
+/// (`Shadow::fed_copy`), and it stays mapped while that buffer lives.
+pub(crate) unsafe fn fill_direct(shadow: &Arc<Shadow>, mapped: NonNull<u8>) -> bool {
+    let (start, len) = shadow.span();
+    let (start, end) = (start as usize, (start + len) as usize);
+    let mut feed = feed();
+    if feed.heap.is_some() {
+        return false;
+    }
+    take(start, mapped.as_ptr(), end - start);
+    feeder::store_fence();
+    #[cfg(test)]
+    moment::reached(moment::Moment::FillReadTheHeap);
+    feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+    // (Before the range: a caller that finds the range finds the copy and the
+    // direct feed; an announcement that finds neither waits for the lock held
+    // here.)
+    let _ = FED.set(shadow.clone());
+    // SAFETY: the caller's contract; `FED` now holds the copy, and so its
+    // buffer and the mapping, for the run.
+    unsafe { feeder::start(start, end, mapped, feed.cards_own.clone()) };
+    RANGE[0].store(start as u64, Ordering::Release);
+    RANGE[1].store(end as u64, Ordering::Release);
+    drop(feed);
+    tracing::info!(
+        "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, mapped for the CPU in CPU-visible card memory \
+         (D3D12 GPU_UPLOAD or opt-in NVAPI CVV) and written straight from title memory at the title's announcements \
+         (LARP_FEED_DIRECT); nothing queued, nothing copied on the card"
+    );
+    true
+}
+
 /// The fed heap, if it holds title memory `[start, start + len)`: another
 /// title buffer inside the heap's shares its copy. Lock-free via [`FED`] and
 /// [`RANGE`] (set once in [`fill`] before [`RANGE`] is published).
@@ -1125,6 +1357,15 @@ pub(crate) fn holding(start: u64, len: u64) -> Option<Arc<Shadow>> {
 pub(crate) fn holds(at: u64, len: u64) -> bool {
     let (start, end) = watch_range();
     end != 0 && at >= start && at.saturating_add(len) <= end
+}
+
+/// Whether title memory `[from, to)` intersects the fed graphics heap's range.
+pub(crate) fn overlaps_heap(from: usize, to: usize) -> bool {
+    if from >= to {
+        return false;
+    }
+    let (start, end) = watch_range();
+    end != 0 && (from as u64) < end && (to as u64) > start
 }
 
 /// The fed heap's copy once its card buffer is made, with no lock: it is
@@ -1152,106 +1393,47 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
     Some((fed.buffer.clone(), start, end - start))
 }
 
-const OUTSIDE_INLINE: usize = 4;
-
-/// Stack-first storage for the disjoint pieces returned by [`outside`].
-/// `cards_own` holds only frame heaps 4 and 5 (typically 2–4 ranges), so
-/// announcements never heap-allocate under `FEED`.
-struct OutsidePieces {
-    inline: [(usize, usize); OUTSIDE_INLINE],
-    inline_len: usize,
-    spilled: Vec<(usize, usize)>,
+/// Walk the gaps between sorted, disjoint card ranges. Borrow the ranges
+/// only for one step so the caller can queue each gap on the same feed.
+#[derive(Clone)]
+struct Outside {
+    at: usize,
+    end: usize,
+    index: usize,
 }
 
-impl OutsidePieces {
-    #[inline]
-    fn new() -> Self {
-        Self { inline: [(0, 0); OUTSIDE_INLINE], inline_len: 0, spilled: Vec::new() }
+impl Outside {
+    fn new(from: usize, to: usize) -> Self {
+        Self { at: from, end: to, index: 0 }
     }
 
     #[inline]
-    fn push(&mut self, piece: (usize, usize)) {
-        if self.inline_len < OUTSIDE_INLINE {
-            self.inline[self.inline_len] = piece;
-            self.inline_len += 1;
-        } else {
-            self.spilled.push(piece);
+    fn next(&mut self, skip: &[(usize, usize)]) -> Option<(usize, usize)> {
+        if self.at >= self.end {
+            return None;
         }
-    }
-
-    #[cfg(any(feature = "diagnostics", test))]
-    fn iter(&self) -> impl Iterator<Item = &(usize, usize)> {
-        self.inline[..self.inline_len].iter().chain(self.spilled.iter())
-    }
-}
-
-struct OutsideIntoIter {
-    inline: [(usize, usize); OUTSIDE_INLINE],
-    inline_idx: usize,
-    inline_len: usize,
-    spilled: std::vec::IntoIter<(usize, usize)>,
-}
-
-impl Iterator for OutsideIntoIter {
-    type Item = (usize, usize);
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.inline_idx < self.inline_len {
-            let item = self.inline[self.inline_idx];
-            self.inline_idx += 1;
-            Some(item)
-        } else {
-            self.spilled.next()
+        while let Some(&(a, b)) = skip.get(self.index) {
+            if a >= self.end {
+                break;
+            }
+            self.index += 1;
+            let start = self.at;
+            self.at = start.max(b);
+            if start < a {
+                return Some((start, a));
+            }
+            if self.at >= self.end {
+                return None;
+            }
         }
-    }
-}
-
-impl IntoIterator for OutsidePieces {
-    type Item = (usize, usize);
-    type IntoIter = OutsideIntoIter;
-
-    #[inline]
-    fn into_iter(self) -> Self::IntoIter {
-        OutsideIntoIter {
-            inline: self.inline,
-            inline_idx: 0,
-            inline_len: self.inline_len,
-            spilled: self.spilled.into_iter(),
-        }
+        Some((std::mem::replace(&mut self.at, self.end), self.end))
     }
 }
 
 /// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
-fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
-    let mut out = OutsidePieces::new();
-    if from >= to {
-        return out;
-    }
-    if skip.is_empty() || to <= skip[0].0 || from >= skip[skip.len() - 1].1 {
-        out.push((from, to));
-        return out;
-    }
-    let mut at = from;
-    for &(a, b) in skip {
-        if b <= at {
-            continue;
-        }
-        if a >= to {
-            break;
-        }
-        if a > at {
-            out.push((at, a));
-        }
-        at = at.max(b);
-        if at >= to {
-            break;
-        }
-    }
-    if at < to {
-        out.push((at, to));
-    }
-    out
+fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> impl Iterator<Item = (usize, usize)> + Clone + '_ {
+    let mut gaps = Outside::new(from, to);
+    std::iter::from_fn(move || gaps.next(skip))
 }
 
 /// These bytes of title memory, `[address, address + len)`, are final now
@@ -1268,16 +1450,208 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
 /// card's own ranges as they are then. Each range's bytes are taken and
 /// its copy queued in one section of the lock, so a later copy of the same
 /// bytes holds later bytes.
+///
+/// With the direct feed the range is marked, with no lock and no upload
+/// memory, and its bytes are read and written before the next submission's
+/// lists ([`feeder`]).
 pub fn written(address: usize, len: usize, event: Event) {
+    queue_written(address, len, event);
+}
+
+/// Memory ordering for [`RetirementWord`], keeping the protocol's orderings
+/// in one place across production `std` atomics and `loom` model tests.
+#[derive(Clone, Copy)]
+enum TokenOrdering {
+    Relaxed,
+    Acquire,
+    Release,
+    AcqRel,
+}
+
+impl TokenOrdering {
+    #[inline]
+    const fn to_std(self) -> Ordering {
+        match self {
+            Self::Relaxed => Ordering::Relaxed,
+            Self::Acquire => Ordering::Acquire,
+            Self::Release => Ordering::Release,
+            Self::AcqRel => Ordering::AcqRel,
+        }
+    }
+}
+
+/// Atomic word backing [`RetirementToken`], abstracted so `loom` tests
+/// execute the exact same generation/bit protocol and memory orderings as
+/// production code.
+trait RetirementWord {
+    fn load(&self, order: TokenOrdering) -> u64;
+    fn compare_exchange(
+        &self,
+        current: u64,
+        new: u64,
+        success: TokenOrdering,
+        failure: TokenOrdering,
+    ) -> Result<u64, u64>;
+    fn fetch_update(
+        &self,
+        set_order: TokenOrdering,
+        fetch_order: TokenOrdering,
+        f: impl FnMut(u64) -> Option<u64>,
+    ) -> Result<u64, u64>;
+}
+
+impl RetirementWord for AtomicU64 {
+    #[inline]
+    fn load(&self, order: TokenOrdering) -> u64 {
+        self.load(order.to_std())
+    }
+
+    #[inline]
+    fn compare_exchange(
+        &self,
+        current: u64,
+        new: u64,
+        success: TokenOrdering,
+        failure: TokenOrdering,
+    ) -> Result<u64, u64> {
+        self.compare_exchange(current, new, success.to_std(), failure.to_std())
+    }
+
+    #[inline]
+    fn fetch_update(
+        &self,
+        set_order: TokenOrdering,
+        fetch_order: TokenOrdering,
+        f: impl FnMut(u64) -> Option<u64>,
+    ) -> Result<u64, u64> {
+        self.fetch_update(set_order.to_std(), fetch_order.to_std(), f)
+    }
+}
+
+/// Lock-free retirement-generation state machine parameterized over its atomic
+/// word. Even values identify page lifetimes; bit 0 publishes a complete
+/// retired prefix for the matching even lifetime only.
+#[derive(Debug, Default)]
+struct RetirementState<W>(W);
+
+impl<W: RetirementWord> RetirementState<W> {
+    #[inline]
+    fn begin(&self) -> u64 {
+        // Acquire: pairs with the Release half of `release()` so a reused page
+        // observes the lifetime transition from the previous release/discard.
+        self.0.load(TokenOrdering::Acquire)
+    }
+
+    #[inline]
+    fn publish(&self, expected: u64) -> bool {
+        if expected & 1 != 0 {
+            return false;
+        }
+        // Release: pairs with the Acquire half of `release()`, publishing the
+        // completed `transient_retired` prefix snapshot before setting bit 0.
+        self.0
+            .compare_exchange(
+                expected,
+                expected | 1,
+                TokenOrdering::Release,
+                TokenOrdering::Relaxed,
+            )
+            .is_ok()
+    }
+
+    #[inline]
+    fn release(&self) -> bool {
+        // AcqRel/Acquire: acquires a snapshot published by `publish()` when
+        // bit 0 is set, and releases the next even lifetime to `begin()`.
+        self.0
+            .fetch_update(TokenOrdering::AcqRel, TokenOrdering::Acquire, |n| {
+                Some((n & !1).wrapping_add(2))
+            })
+            .is_ok_and(|n| n & 1 != 0)
+    }
+}
+
+/// Per-page lock-free retirement token pairing a retired transient prefix
+/// snapshot ([`transient_retired`]) with the page's release or discard.
+///
+/// Even values identify distinct page lifetimes; bit 0 publishes a complete
+/// retired prefix for the matching even lifetime only.
+#[derive(Debug, Default)]
+pub struct RetirementToken(RetirementState<AtomicU64>);
+
+impl RetirementToken {
+    /// Creates a token at lifetime `0` with no published retired prefix.
+    pub const fn new() -> Self {
+        Self(RetirementState(AtomicU64::new(0)))
+    }
+
+    /// Captures the page's current generation token.
+    ///
+    /// Pairs with [`Self::release`] (`Acquire` vs `Release`) so a reused page
+    /// observes the next even lifetime after a prior release or discard.
+    pub fn begin(&self) -> u64 {
+        self.0.begin()
+    }
+
+    /// Publishes a complete retired prefix snapshot for even lifetime `expected`.
+    ///
+    /// Returns `true` only when `expected` is even and still matches the
+    /// token's current value, setting bit 0 with `Release` ordering so a
+    /// subsequent [`Self::release`] observes the snapshot.
+    pub fn publish(&self, expected: u64) -> bool {
+        self.0.publish(expected)
+    }
+
+    /// Consumes any retired prefix published for the current lifetime and
+    /// advances the token to the next even lifetime.
+    ///
+    /// Returns `true` if and only if [`Self::publish`] succeeded for this
+    /// lifetime before this call, acquiring the published snapshot.
+    pub fn release(&self) -> bool {
+        self.0.release()
+    }
+}
+
+/// Snapshots the remaining prefix of a retired, still referenced page.
+/// Only a complete snapshot can replace its subsequent release upload.
+pub fn transient_retired(memory: usize, len: usize) -> bool {
+    queue_written(memory, len, Event::TransientRetired)
+}
+
+/// Releases a downward-growing page. A kick already sent the suffix
+/// above its cursor. Without a valid mark no bytes may be omitted.
+pub fn transient_release(memory: usize, page: usize, mark: usize, retired: bool) {
+    let len = release_len(memory, page, mark, retired, async_unblock_s0());
+    #[cfg(feature = "diagnostics")]
+    if retired && async_unblock_s0() {
+        // Count only the extra reduction over the existing kick cursor.
+        crate::host::transient_saved(release_len(memory, page, mark, false, false) - len);
+    }
+    if len != 0 {
+        written(memory, len, Event::TransientRelease);
+    }
+}
+
+fn release_len(memory: usize, page: usize, mark: usize, retired: bool, enabled: bool) -> usize {
+    match mark.checked_sub(memory) {
+        Some(n) if mark != 0 && n <= page => if enabled && retired { 0 } else { n },
+        _ => page,
+    }
+}
+
+fn queue_written(address: usize, len: usize, event: Event) -> bool {
     if len == 0 || !on() {
-        return;
+        return false;
     }
     let end = address.saturating_add(len);
     // Outside the heap, once its range is known: no lock.
     let (start, stop) = watch_range();
     let (start, stop) = (start as usize, stop as usize);
     if stop != 0 && (address >= stop || end <= start) {
-        return;
+        return false;
+    }
+    if let Some(feeder) = feeder::get() {
+        return announced(feeder, address, end, event);
     }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
@@ -1286,22 +1660,31 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     loop {
+        #[cfg(test)]
+        moment::reached(moment::Moment::AnnouncementBeforeLock);
         let mut feed = feed();
+        // The direct feed began while this waited for the lock
+        // ([`fill_direct`]): nothing is queued beside it.
+        if let Some(feeder) = feeder::get() {
+            drop(feed);
+            drop(made);
+            return announced(feeder, at, end, event);
+        }
         let held = HeldTimer::start();
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
             count(DROPPED, 1);
             count(DROPPED + 1, len as u64);
-            return;
+            return false;
         };
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
+            let mut gaps = Outside::new(from, to);
             let mut kept = 0;
-            for (a, b) in pieces {
+            while let Some((a, b)) = gaps.next(&feed.cards_own) {
                 match feed.queue(start, a, b, &mut made) {
                     Ok(()) => {
                         kept += b - a;
@@ -1336,16 +1719,41 @@ pub fn written(address: usize, len: usize, event: Event) {
         let Some((want, a)) = wanted else {
             let bytes = QUEUED_BYTES.load(Ordering::Relaxed);
             try_early(bytes, || crate::host::heap_early(bytes));
-            return;
+            return !refused && address >= start && end <= to && address.checked_add(len).is_some();
         };
         match want.make() {
             Some(m) => made = Some(m),
             None => {
                 no_upload_memory();
-                return;
+                return false;
             }
         }
         at = a;
+    }
+}
+
+/// [`written`] with the direct feed: title bytes `[from, to)`, counted by
+/// `event` as the copies queued are.
+///
+/// Never true, which would say that the bytes are held whole as they are
+/// now ([`transient_retired`]): they are marked, and the writing thread
+/// takes them as they are when it writes. So a retired page's bytes are
+/// announced again at its release, as without `LARP_ASYNC_UNBLOCK_S0`.
+fn announced(feeder: &feeder::Feeder, from: usize, to: usize, event: Event) -> bool {
+    let bytes = feeder.announce(from, to);
+    if bytes > 0 {
+        count(2 * event as usize, 1);
+        count(2 * event as usize + 1, bytes as u64);
+    }
+    false
+}
+
+/// Ahead of a host submission's lists, with the direct feed: returns once every
+/// byte announced so far is in the card buffer ([`feeder::Feeder::flush`]).
+/// Nothing without it: the copies go by [`send`] and [`take_for_send`].
+pub(crate) fn flush_direct() {
+    if let Some(feeder) = feeder::get() {
+        feeder.flush();
     }
 }
 
@@ -1356,8 +1764,31 @@ pub fn written(address: usize, len: usize, event: Event) {
 /// `crate::watch::kernel_wrote`, `crate::queue::Written`): what of it lies
 /// in the fed heap goes up to the card buffer as an announcement does, since
 /// title memory is the truth of every byte the CPU writes there.
+///
+/// Before the card buffer is made there is no range to look in, and the first
+/// fill carries the bytes. A fill under way may have read them already, before
+/// they were stored: the feed's lock is taken once, so that the fill either
+/// comes after this and reads them, or is over and its range is known. Only
+/// for a write in the title's graphics heap, which what is fed lies in
+/// (`crate::shadow`'s plan for a title buffer) and whose place is known since
+/// the title reserved it: the many writes elsewhere until then take no lock.
+///
+/// The caller may hold locks of its own, but none that is taken under the
+/// feed's.
 pub(crate) fn layer_wrote(at: usize, len: usize) {
-    let (start, end) = watch_range();
+    if len == 0 || !on() {
+        return;
+    }
+    let (mut start, mut end) = watch_range();
+    if end == 0 {
+        if !crate::regions::meets_graphics_heap(at, at.saturating_add(len)) {
+            return;
+        }
+        #[cfg(test)]
+        moment::reached(moment::Moment::LayerBeforeLock);
+        drop(feed());
+        (start, end) = watch_range();
+    }
     let (start, end) = (start as usize, end as usize);
     if end != 0 && at < end && at.saturating_add(len) > start {
         written(at, len, Event::Layer);
@@ -1377,7 +1808,14 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    // Under the feed's lock for both, so that a direct feed that begins
+    // meanwhile begins with the set as it is now ([`fill_direct`]). Then a
+    // region's lock and the feeder's set, in that order ([`feeder`]).
+    let mut feed = feed();
+    if let Some(feeder) = feeder::get() {
+        feeder.own(&joined);
+    }
+    feed.cards_own = joined;
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -2083,7 +2521,7 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
             continue;
         }
         let pieces = outside(from, to, cards_own.as_slice());
-        if pieces.iter().map(|&(a, b)| b - a).sum::<usize>() < to - from {
+        if pieces.clone().map(|(a, b)| b - a).sum::<usize>() < to - from {
             add(reads::OWN, 1);
         }
         for (a, b) in pieces {
@@ -2287,8 +2725,10 @@ pub(crate) fn line(frames: f64) {
         Event::Layer,
     ]
     .map(e);
+    let direct = feeder::get();
+    let what = if direct.is_some() { "ranges announced" } else { "copies queued" };
     tracing::debug!(
-        "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
+        "the fed graphics heap per frame: {what} (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
@@ -2323,6 +2763,9 @@ pub(crate) fn line(frames: f64) {
         "the fed graphics heap per frame: the feed's lock held {:.0} microseconds",
         n(c[HELD_US])
     );
+    if let Some(feeder) = direct {
+        feeder.line(frames);
+    }
     lie_line(frames);
 }
 
@@ -2677,6 +3120,44 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     }
 }
 
+/// Places in the feed where a test has something else happen, on the thread
+/// that comes by: what another thread may do there, without the chance.
+#[cfg(test)]
+mod moment {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Moment {
+        /// An announcement found no range and no direct feed, and takes the
+        /// feed's lock next (`super::queue_written`).
+        AnnouncementBeforeLock,
+        /// The first fill has read the heap, and its range is not said yet
+        /// (`super::fill`, `super::fill_direct`).
+        FillReadTheHeap,
+        /// A write of the layer's own found no range, and takes the feed's
+        /// lock next (`super::layer_wrote`).
+        LayerBeforeLock,
+    }
+
+    type Then = Box<dyn FnOnce()>;
+
+    std::thread_local! {
+        static THEN: RefCell<Option<(Moment, Then)>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `then` once, when this thread next comes by `at`.
+    pub(super) fn at(at: Moment, then: impl FnOnce() + 'static) {
+        THEN.set(Some((at, Box::new(then))));
+    }
+
+    pub(super) fn reached(here: Moment) {
+        let then = THEN.with_borrow_mut(|then| then.take_if(|(at, _)| *at == here));
+        if let Some((_, then)) = then {
+            then();
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) struct TestRangeGuard {
     prev: Option<TestWatchState>,
@@ -2718,7 +3199,46 @@ pub(crate) fn test_dropped_counts() -> (u64, u64) {
 
 #[cfg(test)]
 mod coalesce_tests {
+    #[test]
+    fn transient_release_needs_a_current_cursor_and_a_complete_prefix() {
+        let span = |cursor, retired, on| release_len(1000, 256, cursor, retired, on);
+        assert_eq!(span(1100, true, false), 100);
+        assert_eq!(span(1100, false, true), 100);
+        assert_eq!(span(1100, true, true), 0);
+        assert_eq!(span(1000, false, true), 0);
+        for unknown in [0, 999, 1257, usize::MAX] {
+            assert_eq!(span(unknown, true, true), 256);
+        }
+    }
+
+    #[test]
+    fn async_gap_defaults_to_coalesce_gap_and_respects_override() {
+        assert_eq!(BridgeLimits::for_async(None, None, false).gap, 1024);
+        assert_eq!(BridgeLimits::for_async(None, None, true).gap, 1024);
+        assert_eq!(BridgeLimits::for_async(Some(64), None, true).gap, 64);
+        assert_eq!(BridgeLimits::for_async(Some(256), None, true).gap, 256);
+        assert_eq!(BridgeLimits::for_async(Some(2048), None, true).gap, 2048);
+        assert_eq!(BridgeLimits::for_async(Some(0), Some(0), true), BridgeLimits { gap: 0, cap: 0 });
+        assert_eq!(
+            BridgeLimits::for_async(Some(u64::MAX), Some(u64::MAX), true),
+            BridgeLimits { gap: 65536, cap: 16 << 20 },
+        );
+    }
+
     use super::*;
+
+    #[test]
+    fn overlaps_heap_checks_half_open_intersection() {
+        let _guard = test_watch_range(0x1000, 0x2000);
+        assert!(!overlaps_heap(0x0000, 0x1000));
+        assert!(!overlaps_heap(0x2000, 0x3000));
+        assert!(!overlaps_heap(0x1500, 0x1500));
+        assert!(!overlaps_heap(0x1600, 0x1500));
+        assert!(overlaps_heap(0x0f00, 0x1001));
+        assert!(overlaps_heap(0x1fff, 0x2100));
+        assert!(overlaps_heap(0x1200, 0x1400));
+        assert!(overlaps_heap(0x0800, 0x3000));
+    }
 
     #[test]
     fn bridge_limits_bound_both_budgets_and_preserve_zero() {
@@ -3246,6 +3766,341 @@ mod tests {
         assert_eq!(heap.target(true, false), crate::staging::UploadTarget::CardMapped, "under Wine the arenas stay in the card's memory");
     }
 
+    /// Bytes stored before a change of the card's ranges and announced after it
+    /// go by the ranges as they are at the announcement, with the copies and with
+    /// the direct feed alike: what is the card's by then stays out, since the
+    /// card may have written there meanwhile.
+    #[test]
+    fn a_store_announced_after_the_cards_ranges_changed_stays_out_of_them_in_both_feeds() {
+        const NAME: &str = "a_store_announced_after_the_cards_ranges_changed_stays_out_of_them_in_both_feeds";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[], || {
+            use std::sync::atomic::AtomicU8;
+            const LEN: usize = 1 << 16;
+            const CARD: u8 = 9;
+            let bytes = |value: u8| -> &'static [AtomicU8] { (0..LEN).map(|_| AtomicU8::new(value)).collect::<Vec<_>>().leak() };
+            let (title, card) = (bytes(1), bytes(0));
+            let store = |of: &[AtomicU8], value: u8| of.iter().for_each(|b| b.store(value, Ordering::Relaxed));
+            let start = title.as_ptr() as usize;
+            let shadow = Shadow::test_owned(start as u64, LEN as u64, true);
+            hooked();
+            let late = |value: u8| {
+                cards_own(&[]);
+                store(&title[..512], value);
+                cards_own(&[(start, start + 100)]);
+                store(&card[..100], CARD);
+                written(start, 512, Event::WriteBack);
+            };
+
+            // The copies.
+            feed().heap = Some(Heap { start, end: start + LEN, shadow: shadow.clone() });
+            late(2);
+            {
+                let mut feed = feed();
+                let queued: Vec<(u64, u32)> = feed.pending_small.iter().map(|w| (w.at, w.len)).collect();
+                assert_eq!(queued, [(100, 412)]);
+                feed.pending_small.clear();
+                feed.heap = None;
+            }
+
+            // The direct feed.
+            let mapped = NonNull::new(card.as_ptr().cast_mut().cast::<u8>()).expect("a buffer");
+            // SAFETY: `mapped` is `LEN` writable bytes that live for the run.
+            assert!(unsafe { fill_direct(&shadow, mapped) });
+            late(3);
+            flush_direct();
+            let on_card = |at: usize| card[at].load(Ordering::Relaxed);
+            assert_eq!([0, 99, 100, 511, 512].map(on_card), [CARD, CARD, 3, 3, 1]);
+        });
+    }
+
+    /// The direct feed from its first fill on, through the functions the
+    /// hooks and the submissions call: the fill puts the whole heap on the
+    /// card, an announcement is there after the flush, nothing is queued, the
+    /// card's own ranges stay the card's, and a second fill does nothing.
+    #[test]
+    fn the_direct_feed_writes_what_is_announced_and_queues_nothing() {
+        const NAME: &str = "the_direct_feed_writes_what_is_announced_and_queues_nothing";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[], || {
+            use std::sync::atomic::AtomicU8;
+            const LEN: usize = 4 << 16;
+            let bytes = |value: u8| -> &'static [AtomicU8] { (0..LEN).map(|_| AtomicU8::new(value)).collect::<Vec<_>>().leak() };
+            let (title, card) = (bytes(1), bytes(0));
+            let start = title.as_ptr() as usize;
+            let store = |from: usize, to: usize, value: u8| title[from..to].iter().for_each(|b| b.store(value, Ordering::Relaxed));
+            let on_card = |at: usize| card[at].load(Ordering::Relaxed);
+            let shadow = Shadow::test_owned(start as u64, LEN as u64, true);
+            let mapped = NonNull::new(card.as_ptr().cast_mut().cast::<u8>()).expect("a buffer");
+
+            hooked();
+            cards_own(&[(start + 100, start + 200)]);
+            // Before the fill: dropped, as the fill carries it.
+            written(start, 64, Event::WriteBack);
+            flush_direct();
+            assert_eq!(on_card(0), 0);
+            // SAFETY: `mapped` is `LEN` writable bytes that live for the run.
+            assert!(unsafe { fill_direct(&shadow, mapped) });
+            assert!(card.iter().all(|b| b.load(Ordering::Relaxed) == 1), "the first fill is the whole heap");
+            assert!(holds(start as u64, LEN as u64));
+
+            store(0, 512, 2);
+            written(start, 512, Event::WriteBack);
+            flush_direct();
+            assert_eq!([0, 99, 100, 199, 200, 511, 512].map(on_card), [2, 2, 1, 1, 2, 2, 1]);
+            // The set changes: the same announcement goes by the new one.
+            cards_own(&[(start, start + 100)]);
+            store(0, 512, 3);
+            layer_wrote(start, 512);
+            flush_direct();
+            assert_eq!([0, 99, 100, 199, 200, 511, 512].map(on_card), [2, 2, 3, 3, 3, 3, 1]);
+
+            assert!(!queued(), "a copy was queued beside the direct feed");
+            // SAFETY: as above.
+            assert!(!unsafe { fill_direct(&shadow, mapped) }, "a second fill");
+            assert_eq!(on_card(0), 2);
+        });
+    }
+
+    /// An announcement that found no direct feed, and gets the feed's lock only
+    /// when the first fill has begun one, goes to the direct feed: a copy
+    /// queued then would run beside the feed's own writes of the same bytes,
+    /// and the older of the two could land last.
+    #[test]
+    fn an_announcement_that_waited_out_the_first_fill_goes_to_the_direct_feed() {
+        const NAME: &str = "an_announcement_that_waited_out_the_first_fill_goes_to_the_direct_feed";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[], || {
+            use std::sync::atomic::AtomicU8;
+            const LEN: usize = 1 << 16;
+            let bytes = |value: u8| -> &'static [AtomicU8] { (0..LEN).map(|_| AtomicU8::new(value)).collect::<Vec<_>>().leak() };
+            let (title, card) = (bytes(1), bytes(0));
+            let start = title.as_ptr() as usize;
+            let store = |value: u8| title[..512].iter().for_each(|b| b.store(value, Ordering::Relaxed));
+            let shadow = Shadow::test_owned(start as u64, LEN as u64, true);
+            let mapped = NonNull::new(card.as_ptr().cast_mut().cast::<u8>()).expect("a buffer");
+
+            hooked();
+            store(2);
+            moment::at(moment::Moment::AnnouncementBeforeLock, move || {
+                // SAFETY: `mapped` is `LEN` writable bytes that live for the run.
+                assert!(unsafe { fill_direct(&shadow, mapped) });
+                // Newer bytes, for the announcement to bring.
+                store(3);
+            });
+            written(start, 512, Event::WriteBack);
+            assert!(made(), "the fill did not come between");
+
+            assert!(!queued(), "a copy was queued beside the direct feed");
+            assert_eq!(feed().pending_small.len(), 0, "a copy was kept to be queued beside the direct feed");
+            flush_direct();
+            let on_card = |at: usize| card[at].load(Ordering::Relaxed);
+            assert_eq!([0, 511, 512].map(on_card), [3, 3, 1]);
+        });
+    }
+
+    /// Has another thread write the first 512 bytes of `title` as the layer does
+    /// (a file read into title memory: `crate::watch::kernel_wrote`) when the
+    /// first fill that follows on this thread has read the heap and its range
+    /// is not known yet. That thread, to be joined after the fill. `title` is
+    /// the title's graphics heap from here on.
+    fn layer_writes_while_the_fill_is_under_way(
+        title: &'static [std::sync::atomic::AtomicU8],
+        value: u8,
+    ) -> std::sync::mpsc::Receiver<std::thread::JoinHandle<()>> {
+        use std::sync::mpsc::channel;
+        crate::regions::reserved(title.as_ptr() as usize, title.len(), 0x2000, 0x27, 0x2004, false);
+        let (give, thread) = channel();
+        moment::at(moment::Moment::FillReadTheHeap, move || {
+            title[..512].iter().for_each(|b| b.store(value, Ordering::Relaxed));
+            let (tell, told) = channel();
+            let writer = std::thread::spawn(move || {
+                let before_lock = tell.clone();
+                moment::at(moment::Moment::LayerBeforeLock, move || before_lock.send(()).unwrap());
+                layer_wrote(title.as_ptr() as usize, 512);
+                let _ = tell.send(());
+            });
+            // It is about to take the lock this fill holds. A writer that does
+            // not wait there is through before the fill goes on: it says so.
+            told.recv().unwrap();
+            let _ = told.recv_timeout(std::time::Duration::from_millis(300));
+            give.send(writer).unwrap();
+        });
+        thread
+    }
+
+    /// Bytes the layer writes into the heap while the first fill of the direct
+    /// feed is under way, behind the fill's read of them, are on the card after
+    /// the next flush.
+    #[test]
+    fn the_layers_write_during_the_direct_feeds_first_fill_is_not_lost() {
+        const NAME: &str = "the_layers_write_during_the_direct_feeds_first_fill_is_not_lost";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[], || {
+            use std::sync::atomic::AtomicU8;
+            const LEN: usize = 1 << 16;
+            let bytes = |value: u8| -> &'static [AtomicU8] { (0..LEN).map(|_| AtomicU8::new(value)).collect::<Vec<_>>().leak() };
+            let (title, card) = (bytes(1), bytes(0));
+            let shadow = Shadow::test_owned(title.as_ptr() as u64, LEN as u64, true);
+            let mapped = NonNull::new(card.as_ptr().cast_mut().cast::<u8>()).expect("a buffer");
+            hooked();
+            let writer = layer_writes_while_the_fill_is_under_way(title, 2);
+            // SAFETY: `mapped` is `LEN` writable bytes that live for the run.
+            assert!(unsafe { fill_direct(&shadow, mapped) });
+            writer.recv().unwrap().join().unwrap();
+            flush_direct();
+            let on_card = |at: usize| card[at].load(Ordering::Relaxed);
+            assert_eq!([0, 511, 512].map(on_card), [2, 2, 1]);
+        });
+    }
+
+    /// Until the heap's range is known, a write of the layer's takes the feed's
+    /// lock where it meets the title's graphics heap, and nowhere else.
+    #[test]
+    fn a_write_outside_the_graphics_heap_takes_no_lock_before_the_fill() {
+        const NAME: &str = "a_write_outside_the_graphics_heap_takes_no_lock_before_the_fill";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[], || {
+            use std::{cell::Cell, rc::Rc};
+            const HEAP: usize = 0x10_0000_0000;
+            const LEN: usize = 1 << 20;
+            let locks = |at: usize, len: usize| {
+                let seen = Rc::new(Cell::new(false));
+                let set = seen.clone();
+                moment::at(moment::Moment::LayerBeforeLock, move || set.set(true));
+                layer_wrote(at, len);
+                seen.get()
+            };
+            assert!(!locks(HEAP, 512), "the feed is not on");
+            hooked();
+            crate::regions::reserved(HEAP, LEN, 0x2000, 0x27, 0x2004, false);
+            for (at, len) in [(HEAP - 512, 512), (HEAP + LEN, 512), (HEAP + 512, 0)] {
+                assert!(!locks(at, len), "{at:#x}+{len:#x}");
+            }
+            for (at, len) in [(HEAP - 511, 512), (HEAP, 512), (HEAP + LEN - 1, 512)] {
+                assert!(locks(at, len), "{at:#x}+{len:#x}");
+            }
+        });
+    }
+
+    /// The same during the first fill with the copy queue: the bytes the layer
+    /// wrote are queued behind the fill's.
+    #[test]
+    #[ignore = "requires a D3D12 adapter and a fresh process for the global fed heap"]
+    fn the_layers_write_during_the_copies_first_fill_is_not_lost() {
+        const NAME: &str = "the_layers_write_during_the_copies_first_fill_is_not_lost";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[], || {
+            use std::sync::atomic::AtomicU8;
+            if crate::host::host().is_none() {
+                eprintln!("skipped: no host GPU here");
+                return;
+            }
+            const LEN: usize = 1 << 16;
+            let title: &'static [AtomicU8] = (0..LEN).map(|_| AtomicU8::new(1)).collect::<Vec<_>>().leak();
+            let shadow = Shadow::test_owned(title.as_ptr() as u64, LEN as u64, true);
+            hooked();
+            let writer = layer_writes_while_the_fill_is_under_way(title, 2);
+            assert!(fill(&shadow));
+            writer.recv().unwrap().join().unwrap();
+            let feed = feed();
+            let after: Vec<(u64, u32)> = feed.pending_small.iter().map(|w| (w.at, w.len)).collect();
+            assert_eq!(after, [(0, 512)], "the bytes written behind the fill's read");
+            assert_eq!(feed.scratch[..512], [2; 512]);
+        });
+    }
+
+    /// With `LARP_FEED_DIRECT=0`, the card buffer is made as without the
+    /// direct feed whatever the host has, and the host is not asked how it
+    /// maps card memory nor how large the card is.
+    #[test]
+    fn turned_off_the_fed_heap_is_fed_through_the_copy_queue_and_the_host_is_not_asked() {
+        let off = direct_over(
+            DirectAsked::Off,
+            || panic!("the host was asked how it maps card memory"),
+            || panic!("the host was asked for the card's size"),
+        );
+        assert_eq!(off, Direct::Unasked);
+    }
+
+    /// Unset, the direct feed is off on every card: `auto` asks for the
+    /// card's own choice, an on word for the feed on a card of any size.
+    #[test]
+    fn nothing_asked_keeps_the_copy_queue_and_auto_leaves_it_to_the_card() {
+        use DirectAsked::{Auto, Off, On};
+        for (word, asked) in [
+            (None, Off),
+            (Some("0"), Off),
+            (Some("off"), Off),
+            (Some("false"), Off),
+            (Some("no"), Off),
+            (Some("1"), On),
+            (Some("on"), On),
+            (Some("true"), On),
+            (Some("yes"), On),
+            (Some("auto"), Auto),
+            (Some("AUTO"), Auto),
+        ] {
+            assert_eq!(DirectAsked::of(word), asked, "{word:?}");
+            assert!(word.is_none_or(|w| DirectAsked::WORDS.contains(&w.to_ascii_lowercase().as_str())), "{word:?}");
+        }
+        // A 16 GB card with GPU upload heaps: the copy queue unless asked.
+        let large = |asked| direct_over(asked, || Some(CardMapping::GpuUpload), || 16 << 30);
+        assert_eq!(large(DirectAsked::of(None)), Direct::Unasked);
+        assert_eq!(large(Auto), Direct::Mapped(CardMapping::GpuUpload));
+        assert_eq!(large(On), Direct::Mapped(CardMapping::GpuUpload));
+    }
+
+    /// Explicit direct feed can use NVAPI CVV; auto never selects the limited
+    /// and shared BAR1 mapping.
+    #[test]
+    fn the_direct_feed_uses_cvv_only_when_explicitly_enabled() {
+        const NONE: Direct = Direct::Refused("the host has no CPU-visible card mapping");
+        let size = || -> u64 { panic!("the card's size was asked for though the switch decides") };
+        assert_eq!(
+            direct_over(DirectAsked::On, || Some(CardMapping::GpuUpload), size),
+            Direct::Mapped(CardMapping::GpuUpload)
+        );
+        assert_eq!(
+            direct_over(DirectAsked::On, || Some(CardMapping::Cvv), size),
+            Direct::Mapped(CardMapping::Cvv)
+        );
+        assert_eq!(direct_over(DirectAsked::On, || None, size), NONE);
+        assert_eq!(
+            direct_over(
+                DirectAsked::Auto,
+                || Some(CardMapping::Cvv),
+                || panic!("auto must not ask the card's size for CVV")
+            ),
+            Direct::Unasked
+        );
+    }
+
+    /// With `auto` the card decides: GPU upload heaps and 12 GB or more
+    /// of its own. A smaller card, one of unknown size and a launch with a
+    /// smaller `--card-budget` keep the copy queue; a host with no GPU upload
+    /// heaps does so with no line, as its card's size plays no part.
+    #[test]
+    fn left_to_the_card_the_direct_feed_is_for_large_cards() {
+        const GB: u64 = 1 << 30;
+        const MB: u64 = 1 << 20;
+        let by_card = |kind, memory: u64| direct_over(DirectAsked::Auto, || kind, || memory);
+        let upload = Some(CardMapping::GpuUpload);
+        for large in [DIRECT_CARD, 12 * GB, 12_282 * MB, 16 * GB, 24 * GB] {
+            assert_eq!(by_card(upload, large), Direct::Mapped(CardMapping::GpuUpload), "{large}");
+        }
+        for small in [0, 4 * GB, 6 * GB, 8 * GB, 8176 * MB, 10_067 * MB, DIRECT_CARD - 1] {
+            assert_eq!(by_card(upload, small), Direct::SmallCard, "{small}");
+        }
+        // (`--card-budget 7178` on a 16 GB card: the lower of the two is the card's size here.)
+        let known = |card, budget| by_card(upload, crate::cardmem::known_card_memory_of(card, budget));
+        assert_eq!(known(16 * GB, 7178 * MB), Direct::SmallCard);
+        assert_eq!(known(16 * GB, 0), Direct::Mapped(CardMapping::GpuUpload));
+        // A card that does not say its memory: no budget makes it a large one.
+        for budget in [0, 7178 * MB, DIRECT_CARD, 24 * GB] {
+            assert_eq!(known(0, budget), Direct::SmallCard, "{budget}");
+        }
+        for none in [Some(CardMapping::Cvv), None] {
+            let quiet =
+                direct_over(DirectAsked::Auto, || none, || panic!("the card's size was asked for with no GPU upload heap"));
+            assert_eq!(quiet, Direct::Unasked);
+        }
+    }
+
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         let mut at = from;
@@ -3265,28 +4120,77 @@ mod tests {
     fn queued_copies_go_early_from_the_threshold_on_and_not_before() {
         // Small batches wait for the next submission; a frame's 22-25 MB
         // goes in many early sends.
+        let threshold = early_bytes();
         assert!(!early_due(0));
-        assert!(!early_due(EARLY_BYTES - 1));
-        assert!(early_due(EARLY_BYTES));
-        assert!(EARLY_BYTES >= 64 << 10 && EARLY_BYTES <= 4 << 20);
-        assert!(25_000_000 / EARLY_BYTES >= 8);
+        assert!(!early_due(threshold - 1));
+        assert!(early_due(threshold));
+        assert!(threshold >= 64 << 10 && threshold <= 4 << 20);
+        assert!(25_000_000 / threshold >= 8);
     }
 
     #[test]
-    fn outside_stack_first_matches_reference_and_avoids_heap_alloc() {
+    fn early_bytes_threshold_follows_coalesce_copy_submit() {
+        assert_eq!(early_bytes_for(false), 512 << 10);
+        assert_eq!(early_bytes_for(true), 2 << 20);
+        assert_eq!(early_bytes_for(false), EARLY_BYTES);
+        assert_eq!(early_bytes_for(true), COALESCE_EARLY_BYTES);
+    }
+
+    #[test]
+    fn coalesce_copy_submit_defaults_to_2_mib_threshold() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "coalesce_copy_submit_defaults_to_2_mib_threshold",
+            &[],
+            || {
+                assert!(coalesce_copy_submit());
+                assert_eq!(early_bytes(), 2 << 20);
+                assert!(!early_due((2 << 20) - 1));
+                assert!(early_due(2 << 20));
+            },
+        );
+    }
+
+    #[test]
+    fn coalesce_copy_submit_off_selects_512_kib_threshold() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "coalesce_copy_submit_off_selects_512_kib_threshold",
+            &[("LARP_COALESCE_COPY_SUBMIT", "0")],
+            || {
+                assert!(!coalesce_copy_submit());
+                assert_eq!(early_bytes(), 512 << 10);
+                assert!(!early_due((512 << 10) - 1));
+                assert!(early_due(512 << 10));
+            },
+        );
+    }
+
+    #[test]
+    fn outside_resumes_after_a_gap_and_stops_inside_card_memory() {
+        let skip = [(10, 20), (30, 40), (50, 60)];
+        let mut gaps = Outside::new(15, 55);
+        assert_eq!(gaps.next(&skip), Some((20, 30)));
+        assert_eq!(gaps.next(&skip), Some((40, 50)));
+        assert_eq!(gaps.next(&skip), None);
+        assert_eq!(gaps.next(&skip), None);
+        assert_eq!(outside(40, 50, &skip).collect::<Vec<_>>(), [(40, 50)]);
+    }
+
+    #[test]
+    fn outside_matches_reference_across_card_boundaries() {
         // Common no-overlap fast path: 0 heap allocation.
         let skip = [(0x1000, 0x2000), (0x5000, 0x6000)];
         let pieces = outside(0x2000, 0x5000, &skip);
-        assert_eq!(pieces.spilled.capacity(), 0);
-        assert_eq!(pieces.into_iter().collect::<Vec<_>>(), vec![(0x2000, 0x5000)]);
+        assert_eq!(pieces.collect::<Vec<_>>(), vec![(0x2000, 0x5000)]);
 
         // Empty range or fully skipped range.
-        assert!(outside(0x1200, 0x1800, &skip).into_iter().collect::<Vec<_>>().is_empty());
-        assert!(outside(0x3000, 0x3000, &skip).into_iter().collect::<Vec<_>>().is_empty());
+        assert!(outside(0x1200, 0x1800, &skip).collect::<Vec<_>>().is_empty());
+        assert!(outside(0x3000, 0x3000, &skip).collect::<Vec<_>>().is_empty());
 
-        // Spill past OUTSIDE_INLINE (7 disjoint pieces).
+        // Seven disjoint pieces.
         let many_skip: Vec<(usize, usize)> = (0..6).map(|i| (100 + i * 20, 110 + i * 20)).collect();
-        let got: Vec<_> = outside(90, 230, &many_skip).into_iter().collect();
+        let got: Vec<_> = outside(90, 230, &many_skip).collect();
         let expected = old_outside(90, 230, &many_skip);
         assert_eq!(got, expected);
         assert_eq!(got.len(), 7);
@@ -3311,11 +4215,9 @@ mod tests {
             let from = (next() % 250) as usize;
             let to = from + (next() % 200) as usize;
             let pieces = outside(from, to, &skip);
-            let got: Vec<_> = pieces.iter().copied().collect();
-            let got_into: Vec<_> = pieces.into_iter().collect();
+            let got: Vec<_> = pieces.collect();
             let expected = old_outside(from, to, &skip);
             assert_eq!(got, expected, "from={from} to={to} skip={skip:?}");
-            assert_eq!(got_into, expected);
         }
     }
 
@@ -3586,5 +4488,356 @@ mod tests {
             "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
             old_outside_ms / new_outside_ms
         );
+    }
+}
+
+#[cfg(test)]
+mod retirement_loom_tests {
+    use std::sync::atomic::{AtomicBool as StdAtomicBool, AtomicU64 as StdAtomicU64, Ordering as StdOrdering};
+
+    use loom::cell::UnsafeCell;
+    use loom::sync::Arc;
+    use loom::sync::atomic::{AtomicU64 as LoomAtomicU64, Ordering as LoomOrdering};
+    use loom::thread;
+
+    use super::{RetirementState, RetirementToken, RetirementWord, TokenOrdering};
+
+    fn to_loom(order: TokenOrdering) -> LoomOrdering {
+        match order {
+            TokenOrdering::Relaxed => LoomOrdering::Relaxed,
+            TokenOrdering::Acquire => LoomOrdering::Acquire,
+            TokenOrdering::Release => LoomOrdering::Release,
+            TokenOrdering::AcqRel => LoomOrdering::AcqRel,
+        }
+    }
+
+    impl RetirementWord for LoomAtomicU64 {
+        fn load(&self, order: TokenOrdering) -> u64 {
+            self.load(to_loom(order))
+        }
+
+        fn compare_exchange(
+            &self,
+            current: u64,
+            new: u64,
+            success: TokenOrdering,
+            failure: TokenOrdering,
+        ) -> Result<u64, u64> {
+            self.compare_exchange(current, new, to_loom(success), to_loom(failure))
+        }
+
+        fn fetch_update(
+            &self,
+            set_order: TokenOrdering,
+            fetch_order: TokenOrdering,
+            f: impl FnMut(u64) -> Option<u64>,
+        ) -> Result<u64, u64> {
+            self.fetch_update(to_loom(set_order), to_loom(fetch_order), f)
+        }
+    }
+
+    /// Test-only weakened word that downgrades every ordering to `Relaxed` so
+    /// the negative control proves the Loom harness catches broken causality.
+    struct RelaxedWord(LoomAtomicU64);
+
+    impl RetirementWord for RelaxedWord {
+        fn load(&self, _order: TokenOrdering) -> u64 {
+            self.0.load(LoomOrdering::Relaxed)
+        }
+
+        fn compare_exchange(
+            &self,
+            current: u64,
+            new: u64,
+            _success: TokenOrdering,
+            _failure: TokenOrdering,
+        ) -> Result<u64, u64> {
+            self.0
+                .compare_exchange(current, new, LoomOrdering::Relaxed, LoomOrdering::Relaxed)
+        }
+
+        fn fetch_update(
+            &self,
+            _set_order: TokenOrdering,
+            _fetch_order: TokenOrdering,
+            f: impl FnMut(u64) -> Option<u64>,
+        ) -> Result<u64, u64> {
+            self.0
+                .fetch_update(LoomOrdering::Relaxed, LoomOrdering::Relaxed, f)
+        }
+    }
+
+    #[test]
+    fn retirement_token_rejects_odd_expected_and_wraps_even_generations() {
+        let token = RetirementToken::new();
+        assert_eq!(token.begin(), 0);
+        assert_eq!(RetirementToken::default().begin(), 0);
+
+        // Odd expected values are never valid lifetimes to publish against.
+        assert!(!token.publish(1));
+        assert!(token.publish(0));
+        assert_eq!(token.begin(), 1);
+        // Must still reject odd expected even when the token itself is odd.
+        assert!(!token.publish(1));
+        assert!(!token.publish(0));
+        assert!(token.release());
+        assert_eq!(token.begin(), 2);
+        assert!(!token.release());
+        assert_eq!(token.begin(), 4);
+
+        // Wrapping across u64::MAX - 1 -> u64::MAX -> 0 preserves even lifetimes.
+        let near_wrap = RetirementState(StdAtomicU64::new(u64::MAX - 1));
+        let last_even = near_wrap.begin();
+        assert_eq!(last_even, u64::MAX - 1);
+        assert!(near_wrap.publish(last_even));
+        assert!(!near_wrap.publish(u64::MAX));
+        assert!(near_wrap.release());
+        assert_eq!(near_wrap.begin(), 0);
+        assert!(!near_wrap.release());
+        assert_eq!(near_wrap.begin(), 2);
+    }
+
+    fn run_publish_vs_release<W: RetirementWord + Send + Sync + 'static>(
+        make_word: fn() -> W,
+    ) {
+        struct Shared<W> {
+            token: RetirementState<W>,
+            snapshot_complete: UnsafeCell<bool>,
+        }
+
+        let saw_published = std::sync::Arc::new(StdAtomicBool::new(false));
+        let saw_rejected = std::sync::Arc::new(StdAtomicBool::new(false));
+        let saw_published_m = std::sync::Arc::clone(&saw_published);
+        let saw_rejected_m = std::sync::Arc::clone(&saw_rejected);
+
+        loom::model(move || {
+            let shared = Arc::new(Shared {
+                token: RetirementState(make_word()),
+                snapshot_complete: UnsafeCell::new(false),
+            });
+            let gen0 = shared.token.begin();
+            assert_eq!(gen0, 0);
+
+            let c_shared = Arc::clone(&shared);
+            let consumer = thread::spawn(move || {
+                let first = c_shared.token.release();
+                if first {
+                    // SAFETY: AcqRel `release()` returning true synchronizes
+                    // with `publish()`'s Release CAS after the snapshot write.
+                    let observed = c_shared.snapshot_complete.with(|ptr| unsafe { *ptr });
+                    assert!(observed, "release returned true before snapshot completion was visible");
+                }
+                let second = c_shared.token.release();
+                (first, second)
+            });
+
+            // SAFETY: exclusive write before Release publish; consumer only
+            // reads `snapshot_complete` after observing bit 0 via AcqRel.
+            shared.snapshot_complete.with_mut(|ptr| unsafe {
+                *ptr = true;
+            });
+            let published = shared.token.publish(gen0);
+
+            let (first, second) = consumer.join().unwrap();
+            assert!(!second, "release must return true at most once per published snapshot");
+            assert_eq!(
+                published, first,
+                "first release observes true iff publish won before release"
+            );
+
+            if published {
+                saw_published_m.store(true, StdOrdering::Relaxed);
+            } else {
+                saw_rejected_m.store(true, StdOrdering::Relaxed);
+            }
+        });
+
+        assert!(saw_published.load(StdOrdering::Relaxed));
+        assert!(saw_rejected.load(StdOrdering::Relaxed));
+    }
+
+    #[test]
+    fn loom_publish_vs_release_establishes_happens_before() {
+        run_publish_vs_release(|| LoomAtomicU64::new(0));
+    }
+
+    #[test]
+    #[should_panic]
+    fn loom_weakened_publish_release_orderings_fail() {
+        run_publish_vs_release(|| RelaxedWord(LoomAtomicU64::new(0)));
+    }
+
+    #[test]
+    fn loom_release_to_begin_handoff_establishes_happens_before() {
+        struct Shared {
+            token: RetirementState<LoomAtomicU64>,
+            freed_for_reuse: UnsafeCell<bool>,
+        }
+
+        let saw_before = std::sync::Arc::new(StdAtomicBool::new(false));
+        let saw_after = std::sync::Arc::new(StdAtomicBool::new(false));
+        let saw_before_m = std::sync::Arc::clone(&saw_before);
+        let saw_after_m = std::sync::Arc::clone(&saw_after);
+
+        loom::model(move || {
+            let shared = Arc::new(Shared {
+                token: RetirementState(LoomAtomicU64::new(0)),
+                freed_for_reuse: UnsafeCell::new(false),
+            });
+
+            let r_shared = Arc::clone(&shared);
+            let reuser = thread::spawn(move || {
+                let gen2 = r_shared.token.begin();
+                if gen2 >= 2 {
+                    assert_eq!(gen2, 2);
+                    // SAFETY: Acquire `begin()` observing lifetime 2 synchronizes
+                    // with `release()`'s Release advance after `freed_for_reuse` write.
+                    assert!(r_shared.freed_for_reuse.with(|ptr| unsafe { *ptr }));
+                }
+                gen2
+            });
+
+            // SAFETY: exclusive write before Release advance in `release()`.
+            shared.freed_for_reuse.with_mut(|ptr| unsafe {
+                *ptr = true;
+            });
+            assert!(!shared.token.release());
+
+            let observed_gen = reuser.join().unwrap();
+            if observed_gen == 0 {
+                saw_before_m.store(true, StdOrdering::Relaxed);
+            } else {
+                saw_after_m.store(true, StdOrdering::Relaxed);
+            }
+        });
+
+        assert!(saw_before.load(StdOrdering::Relaxed));
+        assert!(saw_after.load(StdOrdering::Relaxed));
+    }
+
+    #[test]
+    fn loom_stale_publish_cannot_retire_reused_lifetime_without_new_snapshot() {
+        struct Shared {
+            token: RetirementState<LoomAtomicU64>,
+            snap0: UnsafeCell<bool>,
+        }
+
+        let saw_stale_fail = std::sync::Arc::new(StdAtomicBool::new(false));
+        let saw_pre_discard_win = std::sync::Arc::new(StdAtomicBool::new(false));
+        let saw_stale_fail_m = std::sync::Arc::clone(&saw_stale_fail);
+        let saw_pre_discard_win_m = std::sync::Arc::clone(&saw_pre_discard_win);
+
+        loom::model(move || {
+            let shared = Arc::new(Shared {
+                token: RetirementState(LoomAtomicU64::new(0)),
+                snap0: UnsafeCell::new(false),
+            });
+            let gen0 = shared.token.begin();
+            assert_eq!(gen0, 0);
+
+            let a_shared = Arc::clone(&shared);
+            let thread_a = thread::spawn(move || {
+                // SAFETY: exclusive write before Release publish for lifetime 0.
+                a_shared.snap0.with_mut(|ptr| unsafe {
+                    *ptr = true;
+                });
+                a_shared.token.publish(gen0)
+            });
+
+            // Thread B: discard/release lifetime 0 -> advances token to lifetime 2.
+            let d0 = shared.token.release();
+            if d0 {
+                // SAFETY: AcqRel release saw bit 0 published by thread_a.
+                assert!(shared.snap0.with(|ptr| unsafe { *ptr }));
+            }
+            // Reuse the page for lifetime 2 without publishing a lifetime-2 snapshot.
+            let gen2 = shared.token.begin();
+            assert_eq!(gen2, 2);
+            let r2 = shared.token.release();
+
+            let pub0 = thread_a.join().unwrap();
+
+            assert!(
+                !r2,
+                "stale publish(gen0) must never mark reused lifetime 2 as retired"
+            );
+            assert_eq!(pub0, d0, "stale publish(gen0) must fail once lifetime 0 was discarded");
+
+            if d0 {
+                saw_pre_discard_win_m.store(true, StdOrdering::Relaxed);
+            } else {
+                saw_stale_fail_m.store(true, StdOrdering::Relaxed);
+            }
+        });
+
+        assert!(saw_stale_fail.load(StdOrdering::Relaxed));
+        assert!(saw_pre_discard_win.load(StdOrdering::Relaxed));
+    }
+
+    #[test]
+    fn loom_stale_publish_vs_reused_lifetime_with_new_snapshot() {
+        struct Shared {
+            token: RetirementState<LoomAtomicU64>,
+            snap0: UnsafeCell<bool>,
+            snap2: UnsafeCell<bool>,
+        }
+
+        let saw_stale_fail = std::sync::Arc::new(StdAtomicBool::new(false));
+        let saw_pre_discard_win = std::sync::Arc::new(StdAtomicBool::new(false));
+        let saw_stale_fail_m = std::sync::Arc::clone(&saw_stale_fail);
+        let saw_pre_discard_win_m = std::sync::Arc::clone(&saw_pre_discard_win);
+
+        loom::model(move || {
+            let shared = Arc::new(Shared {
+                token: RetirementState(LoomAtomicU64::new(0)),
+                snap0: UnsafeCell::new(false),
+                snap2: UnsafeCell::new(false),
+            });
+            let gen0 = shared.token.begin();
+            assert_eq!(gen0, 0);
+
+            // Thread A: delayed lifetime-0 snapshot publish racing with discard + reuse.
+            let a_shared = Arc::clone(&shared);
+            let thread_a = thread::spawn(move || {
+                // SAFETY: exclusive write before Release publish for lifetime 0.
+                a_shared.snap0.with_mut(|ptr| unsafe {
+                    *ptr = true;
+                });
+                a_shared.token.publish(gen0)
+            });
+
+            // Thread B: discards/releases lifetime 0, reuses the page for
+            // lifetime 2, publishes lifetime 2's complete snapshot, and releases.
+            let d0 = shared.token.release();
+            if d0 {
+                // SAFETY: AcqRel release saw bit 0 published by thread_a.
+                assert!(shared.snap0.with(|ptr| unsafe { *ptr }));
+            }
+            let gen2 = shared.token.begin();
+            assert_eq!(gen2, 2);
+            // SAFETY: exclusive write for lifetime 2 before `publish(gen2)`.
+            shared.snap2.with_mut(|ptr| unsafe {
+                *ptr = true;
+            });
+            let pub2 = shared.token.publish(gen2);
+            assert!(pub2, "stale publish(gen0) must not interfere with lifetime 2 publish");
+            let r2 = shared.token.release();
+            assert!(r2, "lifetime 2 release must observe its own published snapshot");
+            // SAFETY: synchronized after lifetime 2 release.
+            assert!(shared.snap2.with(|ptr| unsafe { *ptr }));
+            assert!(!shared.token.release(), "second release on empty lifetime 4 must be false");
+
+            let pub0 = thread_a.join().unwrap();
+
+            assert_eq!(pub0, d0);
+            if d0 {
+                saw_pre_discard_win_m.store(true, StdOrdering::Relaxed);
+            } else {
+                saw_stale_fail_m.store(true, StdOrdering::Relaxed);
+            }
+        });
+
+        assert!(saw_stale_fail.load(StdOrdering::Relaxed));
+        assert!(saw_pre_discard_win.load(StdOrdering::Relaxed));
     }
 }

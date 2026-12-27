@@ -304,6 +304,7 @@ export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
 # Discover libraries without pinning the upscaler or its mode over settings.ini/F10.
 dlss_symlinks=()
 fsr_symlinks=()
+MESA_VERSION=""
 case "$GPU_VENDOR" in
   nvidia)
     export PROTON_FORCE_NVAPI="${PROTON_FORCE_NVAPI:-1}"
@@ -341,6 +342,17 @@ case "$GPU_VENDOR" in
     ;;
   amd)
     export AMD_VULKAN_ICD="${AMD_VULKAN_ICD:-RADV}"
+    if larp_using_radv amd; then
+      MESA_VERSION="$(larp_radv_mesa_version || true)"
+      if larp_wants_bvh4 "$MESA_VERSION"; then
+        case ",${RADV_DEBUG:-}," in
+          *,bvh4,*) ;;
+          *) export RADV_DEBUG="${RADV_DEBUG:+$RADV_DEBUG,}bvh4" ;;
+        esac
+        printf 'note: RADV_DEBUG=%s: ray-tracing structures in the BVH4 layout%s (LARP_RADV_BVH4=0: off).\n' \
+          "$RADV_DEBUG" "${MESA_VERSION:+, Mesa $MESA_VERSION}" >&2
+      fi
+    fi
     # The glass prepass is left out for AMD's Windows compiler (amdxc64), which
     # RADV is not: keep it.
     export LARP_AMD_GLASS_PREPASS="${LARP_AMD_GLASS_PREPASS:-1}"
@@ -371,6 +383,21 @@ case "$GPU_VENDOR" in
     ;;
 esac
 
+# Mesa (RADV, ANV) keeps 1 GB of compiled shaders for all programs together
+# unless told otherwise, and throws out the oldest past that: less than this
+# title's tens of thousands of pipelines take. A folder of its own, since every
+# other program would trim a shared one back to 1 GB.
+if [[ "$GPU_VENDOR" != "nvidia" ]]; then
+  if [[ -z "${MESA_SHADER_CACHE_DIR:-}" ]]; then
+    export MESA_SHADER_CACHE_DIR="$LARP_LINUX_CACHE/mesa-shader-cache"
+    export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-16G}"
+    [[ "$PRINT_ENV" -eq 1 ]] || mkdir -p "$MESA_SHADER_CACHE_DIR"
+  elif [[ "$PRINT_ENV" -ne 1 ]]; then
+    # Inside the container only a folder that is there can be mounted.
+    mkdir -p "$MESA_SHADER_CACHE_DIR" 2>/dev/null || true
+  fi
+fi
+
 PV_RW="$(larp_collect_pv_paths \
   "$REPO_ROOT" \
   "$GAME_DIR" \
@@ -379,6 +406,7 @@ PV_RW="$(larp_collect_pv_paths \
   "$WINEPREFIX" \
   "$LARP_LINUX_DLSS_DIR" \
   "$LARP_LINUX_FSR_DIR" \
+  "${MESA_SHADER_CACHE_DIR:-}" \
   "${dlss_symlinks[@]}" \
   "${fsr_symlinks[@]}")"
 if [[ -n "$PV_RW" ]]; then
@@ -409,6 +437,8 @@ LARP_LINUX_DATA:              $LARP_LINUX_DATA
 LARP_LINUX_CACHE:             $LARP_LINUX_CACHE
 PRESSURE_VESSEL_FILESYSTEMS_RW=${PRESSURE_VESSEL_FILESYSTEMS_RW:-}
 LARP_CACHE_DIR:               $LARP_CACHE_DIR
+MESA_SHADER_CACHE_DIR:        ${MESA_SHADER_CACHE_DIR-(unset)}
+MESA_SHADER_CACHE_MAX_SIZE:   ${MESA_SHADER_CACHE_MAX_SIZE-(unset)}
 LARP_DATA_DIR:                $LARP_DATA_DIR
 LARP_SHADER_REPLACE:          ${LARP_SHADER_REPLACE:-}
 LARP_DLSS_PATH:               ${LARP_DLSS_PATH:-}
@@ -417,6 +447,8 @@ LARP_UPSCALER_SCALE:          ${LARP_UPSCALER_SCALE-(unset)}
 LARP_FRAME_GENERATION:        ${LARP_FRAME_GENERATION-(unset)}
 LARP_FRAME_GENERATOR:         ${LARP_FRAME_GENERATOR-(unset)}
 LARP_REFLEX:                  ${LARP_REFLEX-(unset)}
+Mesa version (RADV):          ${MESA_VERSION:-(unknown)}
+RADV_DEBUG:                   ${RADV_DEBUG-(unset)}
 LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE-(unset)}
 LARP_PRELOAD_THREADS:         ${LARP_PRELOAD_THREADS-(unset)}
 LARP_DSTORAGE_WORKERS:        ${LARP_DSTORAGE_WORKERS:-}
@@ -515,6 +547,10 @@ LARP_RC="$(sed -n 's/^\[larp exited with code \([0-9-]*\)\].*/\1/p' "$LARP_LINUX
 larp_no_first_frame_hint "$LARP_LINUX_LOG" "$PROTON_DIR"
 # A run the driver's shader compiler ended, under a Proton known for it.
 larp_old_translator_hint "$LARP_LINUX_LOG" "$PROTON_DIR"
+# A run that lost the card on RADV.
+if [[ "$GPU_VENDOR" == "amd" ]] && larp_using_radv amd; then
+  larp_radv_device_lost_hint "$LARP_LINUX_LOG" "$MESA_VERSION"
+fi
 
 if [[ "$UMU_RC" -ne 0 ]]; then
   exit "$UMU_RC"

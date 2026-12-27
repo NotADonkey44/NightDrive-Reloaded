@@ -43,7 +43,8 @@
 //! thread waits; one found only at the second runs while the update thread
 //! builds the next frame, which is then recorded with pointers the reset
 //! freed (the cascade shadows' shader instance, for one). Raised on the
-//! render thread at its frame's begin, the request is there at the first test.
+//! render thread at its frame's begin, the request is there at the first test,
+//! and not before the reset can run to its end ([`crate::framereset`]).
 //!
 //! NGX is called by function pointer from the driver's core library
 //! (`_nvngx.dll`), not linked: nothing of NVIDIA's is part of this program.
@@ -74,6 +75,22 @@ fn wanted_for(value: Option<&str>) -> bool {
         let v = v.trim();
         !(v.eq_ignore_ascii_case("off") || v == "0")
     })
+}
+
+#[cfg(test)]
+mod waits_for_start_tests {
+    use super::waits_for_start_on;
+
+    #[test]
+    fn a_change_waits_on_amd_cards_under_windows_unless_asked() {
+        assert!(waits_for_start_on(None, true, false));
+        assert!(!waits_for_start_on(None, true, true), "Wine's driver is another");
+        assert!(!waits_for_start_on(None, false, false));
+        for (amd, wine) in [(true, false), (true, true), (false, false)] {
+            assert!(!waits_for_start_on(Some(true), amd, wine));
+            assert!(waits_for_start_on(Some(false), amd, wine));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -114,6 +131,13 @@ const UPSCALER_SHIFT: u32 = 32;
 /// Why DLSS and FSR, by their number less one, cannot answer in this run.
 static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
 
+/// NGX refused to make super resolution's feature ([`refused_for_run`]):
+/// DLSS answers no more in this run, and [`MISSING`] has why.
+static DLSS_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// NGX made super resolution's feature at least once in this run.
+static SR_MADE: AtomicBool = AtomicBool::new(false);
+
 /// The title's request for its frame reset (`g_frame_reset_request`, a
 /// byte), as an address; 0 where the reset is not hooked, and what is asked
 /// later than the start is then for the next start.
@@ -129,7 +153,7 @@ static NOT_USED: OnceLock<String> = OnceLock::new();
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
-        DLSS => NGX.get().is_some(),
+        DLSS => NGX.get().is_some() && !DLSS_REFUSED.load(Relaxed),
         FSR => crate::fsr::ready(crate::ffx::Library::Amd),
         DITTO => crate::fsr::ready(crate::ffx::Library::Ditto),
         _ => true,
@@ -154,7 +178,11 @@ fn upscaler_of(taken: u64) -> u32 {
 /// is ready, else FSR where it is, else the title's own; one asked that is
 /// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
+    answering(ASKED_UPSCALER.load(Relaxed), ready)
+}
+
+fn answering(asked: u32, ready: impl Fn(u32) -> bool) -> u32 {
+    match asked {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u if ready(u) => u,
         _ => OWN,
@@ -179,6 +207,48 @@ pub fn ask_upscaler(which: Option<u32>) {
 pub fn missing(upscaler: u32, why: &str) {
     if let Some(slot) = upscaler.checked_sub(1).and_then(|i| MISSING.get(i as usize)) {
         let _ = slot.set(why.to_owned());
+    }
+}
+
+/// Whether NGX's `result` for the making of a feature of `kind` ends DLSS for
+/// this run: the picture of a dispatch it refuses is not written at all, so
+/// the upscaler asked for next takes over ([`answering`]) at the title's frame
+/// reset, which [`render_frame_begins`] raises.
+///
+/// Only the results whose meaning ([`result_name`]) is the system, the driver or
+/// the feature library, which no other request changes. Any other may be of this
+/// request alone (its sizes, its mode, the card memory of the moment): the slot
+/// keeps that shape as refused ([`find_or_make`]) and the next shape asks NGX
+/// again. `made`: super resolution was made in this run, so its library is there
+/// and a failed initialisation is of the request too. Super resolution answers
+/// where ray reconstruction is refused.
+fn refused_for_run(kind: FeatureKind, result: u32, made: bool) -> bool {
+    const FEATURE_NOT_SUPPORTED: u32 = 0xBAD0_0001;
+    const UNABLE_TO_INITIALIZE_FEATURE: u32 = 0xBAD0_000B;
+    const OUT_OF_DATE: u32 = 0xBAD0_000C;
+    const DENIED: u32 = 0xBAD0_0011;
+    const NOT_IMPLEMENTED: u32 = 0xBAD0_0012;
+    kind == FeatureKind::SuperResolution
+        && match result {
+            FEATURE_NOT_SUPPORTED | OUT_OF_DATE | DENIED | NOT_IMPLEMENTED => true,
+            UNABLE_TO_INITIALIZE_FEATURE => !made,
+            _ => false,
+        }
+}
+
+/// NGX refused super resolution with `result`: [`ready`] says so from here
+/// on.
+fn dlss_refused(result: u32) {
+    // (The reason first: `status` reads it once the other is set.)
+    missing(DLSS, &result_text(result));
+    if !DLSS_REFUSED.swap(true, Relaxed) {
+        tracing::warn!(
+            result = %result_text(result),
+            instead = name(asked_upscaler()),
+            live = live(),
+            "DLSS: NGX refuses the feature; another upscaler answers from the title's next frame reset \
+             (not live: DLSS stays until the end of this run)"
+        );
     }
 }
 
@@ -216,6 +286,21 @@ pub fn live() -> bool {
     NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
 }
 
+/// Whether an upscaler or render size chosen while playing waits for the next
+/// start (`LARP_UPSCALER_LIVE`): unless said otherwise on AMD cards under
+/// Windows, where every run on record that changed one lost the device two to
+/// five seconds after the title's frame reset.
+pub fn waits_for_start() -> bool {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| larp_core::switch::asked("LARP_UPSCALER_LIVE"));
+    let amd = crate::host::host_if_initialized().is_some_and(|h| h.is_amd());
+    waits_for_start_on(asked, amd, crate::host::on_wine())
+}
+
+fn waits_for_start_on(live: Option<bool>, amd: bool, wine: bool) -> bool {
+    !live.unwrap_or(!amd || wine)
+}
+
 /// For the settings menu: how the upscaler stands against what was asked
 /// for: which answers (and FSR's version), why one asked is not there, or
 /// when what is asked is taken; empty with nothing to say.
@@ -224,7 +309,12 @@ pub fn status() -> String {
         return larp_core::i18n::format("status.not_there", &[why]);
     }
     let mut said = Vec::new();
-    let asked = ASKED_UPSCALER.load(Relaxed);
+    let refused = DLSS_REFUSED.load(Relaxed);
+    let asked = match ASKED_UPSCALER.load(Relaxed) {
+        // (The default is DLSS until it is refused.)
+        DEFAULT if refused => DLSS,
+        asked => asked,
+    };
     if matches!(asked, DLSS | FSR | DITTO) && !ready(asked) {
         let why = MISSING[asked as usize - 1]
             .get()
@@ -233,6 +323,8 @@ pub fn status() -> String {
         said.push(larp_core::i18n::format("status.upscaler_missing", &[&name(asked), &why]));
     }
     match TAKEN.load(Relaxed) {
+        // (The next start asks NGX again, so nothing is taken there.)
+        taken if refused && !live() && taken != NOT_TAKEN && upscaler_of(taken) == DLSS => {}
         taken if taken != NOT_TAKEN && taken != asked_for() => {
             let key = if live() { "status.waits_frame_reset" } else { "status.taken_next_start" };
             said.push(larp_core::i18n::text(key).to_owned());
@@ -267,11 +359,14 @@ fn taken() -> u64 {
 /// what the title was answered with, its request for the frame reset is
 /// raised, here and on this thread so that the frame's end finds it at its
 /// first test (module comment), and at every frame until the reset has
-/// taken it.
+/// taken it. A change of the title's own settings that waits for the reset is
+/// asked for here too ([`crate::framereset`]).
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && (taken != asked_for() || own_scale_pending(upscaler_of(taken))) {
+    let asked =
+        request != 0 && taken != NOT_TAKEN && (taken != asked_for() || own_scale_pending(upscaler_of(taken)));
+    if !crate::framereset::frame_begins(asked) && asked {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -332,6 +427,16 @@ pub fn resetting() {
 /// detour of its pick): the layer answers the title's FidelityFX path.
 pub fn answers() -> bool {
     wanted() && NOT_USED.get().is_none() && upscaler_of(taken()) != OWN
+}
+
+/// Whether DLSS, FSR or DittoSR is requested for the title, before its next reset.
+pub fn external_requested() -> bool {
+    external_requested_if(ready)
+}
+
+/// [`external_requested`], with `ready` saying which upscalers can answer: a test has none loaded.
+pub fn external_requested_if(ready: impl Fn(u32) -> bool) -> bool {
+    wanted() && answering(ASKED_UPSCALER.load(Relaxed), ready) != OWN
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
@@ -420,6 +525,37 @@ fn own_sizes_at(packed: u64, width: i32, height: i32) -> Option<((i32, i32), (i3
     let (n, d) = (i64::from((packed >> 32) as u32), i64::from(packed as u32));
     let side = |output: i32| ((n * i64::from(output)) / d).clamp(1, i64::from(output)) as i32;
     Some(((side(width), side(height)), (width, height)))
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::Viewed;
+
+    fn run(frames: impl IntoIterator<Item = u64>) -> Viewed {
+        frames.into_iter().fold(None, |run, frame| Some(Viewed::after(run, frame))).expect("a frame")
+    }
+
+    #[test]
+    fn a_view_is_settled_after_a_second_or_two_of_frames() {
+        assert!(!run([100]).settled(100));
+        assert!(!run(100..160).settled(160), "the first frames behind a loading screen");
+        assert!(run(100..=160).settled(161));
+        // Lists of a frame are recorded beside the next one's.
+        assert!(run(100..=160).settled(160 + Viewed::BREAK));
+        assert!(run((100..=160).step_by(2)).settled(161));
+        assert!(run((100..=160).chain([159, 160])).settled(161), "a frame older than the last");
+    }
+
+    #[test]
+    fn a_break_starts_over() {
+        let played = run(100..=1000);
+        assert!(!played.settled(1001 + Viewed::BREAK), "nothing upscaled for some frames");
+        // A loading screen or a map, then the view again.
+        let again = Viewed::after(Some(played), 1100);
+        assert_eq!(again, Viewed { first: 1100, last: 1100 });
+        assert!(!again.settled(1100));
+        assert_eq!(Viewed::after(Some(played), 1000 + Viewed::BREAK).first, 100, "no break yet");
+    }
 }
 
 #[cfg(test)]
@@ -1617,6 +1753,54 @@ static SANITIZED_SCALARS: AtomicU64 = AtomicU64::new(0);
 static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The last dispatch's render and output size.
 static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// The frames the title has upscaled its view in without a break.
+static VIEWED: Mutex<Option<Viewed>> = Mutex::new(None);
+
+/// A run of frames with a dispatch in each: its first and its last frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Viewed {
+    first: u64,
+    last: u64,
+}
+
+impl Viewed {
+    /// More frames than this without a dispatch end the run: the title shows something else (a
+    /// loading screen, its map) and draws its view anew after it. A list is recorded a frame or
+    /// two apart from the frame counted now.
+    const BREAK: u64 = 4;
+    /// The frames after which a run is the title's view as it is played, and no longer the first
+    /// frames behind a loading screen.
+    const SETTLED: u64 = 60;
+
+    /// The run after a dispatch in `frame`.
+    fn after(run: Option<Self>, frame: u64) -> Self {
+        match run {
+            Some(run) if frame.saturating_sub(run.last) <= Self::BREAK => Self { last: run.last.max(frame), ..run },
+            _ => Self { first: frame, last: frame },
+        }
+    }
+
+    /// Whether `frame` is one of a settled run.
+    fn settled(self, frame: u64) -> bool {
+        frame.saturating_sub(self.last) <= Self::BREAK && self.last - self.first >= Self::SETTLED
+    }
+}
+
+/// The render size of the view the title upscales in every frame, while it does so for some time
+/// already ([`Viewed`]). The upscaler puts each frame together from a new one of that size, with a
+/// new jitter, so whatever the title draws into targets of that size it draws again in the next
+/// frame. `None` without a dispatch, as with the title's own upscaler.
+pub(crate) fn settled_view(frame: u64) -> Option<[u32; 2]> {
+    let run = (*VIEWED.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let size = [SIZES[0].load(Relaxed), SIZES[1].load(Relaxed)];
+    (run.settled(frame) && !size.contains(&0)).then_some(size)
+}
+
+/// Upscaled frames so far, super resolution's and ray reconstruction's (a diagnostics build's
+/// reports begin the count anew).
+pub(crate) fn evaluated() -> u64 {
+    EVALUATED.load(Relaxed)
+}
 /// The jitter passed since the last report: x and y, least and most.
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 /// Diagnostics: the pre-exposures since the last report.
@@ -1827,10 +2011,12 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
     }
     // SAFETY: the title's slot, holding what `create_context` wrote.
     let ctx = if context.is_null() { std::ptr::null_mut() } else { unsafe { context.read() } };
+    let mut dlss = upscaler() == DLSS;
     if !ctx.is_null() {
         // SAFETY: made by `create_context`, alive until the title destroys
         // it.
         let ctx = unsafe { &*ctx.cast::<Context>() };
+        dlss = ctx.fsr.is_none();
         if let Some(fsr) = &ctx.fsr
             && let Some(code) = crate::fsr::query(fsr, desc)
         {
@@ -1853,7 +2039,7 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            let count = jitter_phase_count(render, display);
+            let count = jitter_phase_count(render, display).max(least_phases(dlss, crate::rr::active()));
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1904,6 +2090,19 @@ fn jitter_phase_count(render: u32, display: u32) -> i32 {
     }
     let ratio = f64::from(display) / f64::from(render);
     (8.0 * ratio * ratio).ceil().clamp(1.0, f64::from(i32::MAX)) as i32
+}
+
+/// The fewest jitter positions the upscaler is to get, whatever the ratio:
+/// NVIDIA asks for "at least 16 jitter phases" (DLSS Programming Guide
+/// 310.6.0, section 2.2) and, for ray reconstruction, for "many more jitter
+/// positions (at least 32)" (DLSS-RR Integration Guide, section 3.6). FSR
+/// names none.
+fn least_phases(dlss: bool, ray_reconstruction: bool) -> i32 {
+    match (dlss, ray_reconstruction) {
+        (false, _) => 1,
+        (true, false) => 16,
+        (true, true) => 32,
+    }
 }
 
 fn once_unknown(call: &str, kind: u64) {
@@ -2047,9 +2246,15 @@ fn make_feature(ngx: &Ngx, ctx: &Context, list: *mut c_void, shape: Shape) -> Op
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
         failed("creating the feature", result);
+        if refused_for_run(kind, result, SR_MADE.load(Relaxed)) {
+            dlss_refused(result);
+        }
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
+    if kind == FeatureKind::SuperResolution {
+        SR_MADE.store(true, Relaxed);
+    }
     tracing::info!(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
@@ -2378,7 +2583,10 @@ struct RrInputs {
     scene: usize,
     /// The title's type of the list the dispatch is in (`crate::list::kind_of`).
     list_kind: Option<u32>,
+    // G-buffer draws publish the command list's frame; the water capture guard
+    // owns the present-frame token from dispatch entry, even on an early return.
     frame: u64,
+    water_frame: Option<u64>,
     /// The card's free bytes, if known (`crate::cardmem::headroom`).
     headroom: Option<u64>,
     /// The camera's two planes, field of view and depth direction.
@@ -2387,16 +2595,29 @@ struct RrInputs {
     depth_inverted: bool,
 }
 
+/// Where a frame's guides come from, as far as known before NGX is asked.
+enum GuidesFrom {
+    /// Its own G-buffer: converted once the feature is there.
+    Own(crate::rr::Sources),
+    /// Those of a frame next to it, its own not readable for this reason
+    /// (`crate::rr::earlier_guides`).
+    Earlier(crate::rr::Guides, crate::rr::Fallback),
+}
+
 /// Upscales `pass` with ray reconstruction, fed the guides of the title's
-/// G-buffer and the dispatch's camera. A frame that goes without it is
-/// counted (`crate::rr::fell_back`) and left to [`super_resolve`].
+/// G-buffer and the dispatch's camera. A frame whose G-buffer was drawn but
+/// cannot be read is fed those of a frame next to it where there are any,
+/// so that neither feature starts its history again for it. A frame that
+/// goes without it is counted (`crate::rr::fell_back`) and left to
+/// [`super_resolve`].
 ///
-/// In this order: whether the frame can be given guides, before NGX is asked
-/// for anything (a menu without a G-buffer makes no feature); the feature,
-/// which the list holds from its making on; the guides; the evaluation. A
-/// feature NGX refused is known first of all, so it keeps no guides. The
-/// title's reactive `mask` is given as super resolution is given it: ray
-/// reconstruction takes the same bias of the current frame.
+/// In this order: whether the frame can be given guides, its own or those of
+/// a frame next to it, before NGX is asked for anything (a menu without a
+/// G-buffer makes no feature); the feature, which the list holds from its
+/// making on; the guides; the evaluation. A feature NGX refused is known
+/// first of all, so it keeps no guides. The title's reactive `mask` is given
+/// as super resolution is given it: ray reconstruction takes the same bias of
+/// the current frame.
 fn ray_reconstruct(pass: &Pass, state: &mut crate::draw::State, rr: &RrInputs, mask: &Mask) -> Upscaled {
     let Pass { ngx, ctx, list, ref inputs, .. } = *pass;
     let without = |why, recorded| {
@@ -2407,9 +2628,16 @@ fn ray_reconstruct(pass: &Pass, state: &mut crate::draw::State, rr: &RrInputs, m
     if refused(&ctx.rr, asked) && !refusal_over(ctx) {
         return without(crate::rr::Fallback::Refused, false);
     }
-    let sources = match crate::rr::preflight(list, rr.list_kind, inputs.render, rr.frame, rr.headroom) {
-        Ok(sources) => sources,
-        Err(why) => return without(why, false),
+    // Where the frame's G-buffer cannot be read, the guides of a frame next
+    // to it, if there are any (`crate::rr::earlier_guides`): asked for here
+    // too, before NGX is.
+    let earlier = |why| crate::rr::earlier_guides(list, rr.list_kind, why, inputs.render, rr.frame, pass.title_reset);
+    let found = match crate::rr::preflight(list, rr.list_kind, inputs.render, rr.frame, rr.headroom) {
+        Ok(sources) => GuidesFrom::Own(sources),
+        Err(why) => match earlier(why) {
+            Ok(guides) => GuidesFrom::Earlier(guides, why),
+            Err(why) => return without(why, false),
+        },
     };
     hold_ray_reconstruction(ctx, &RR_HOLDERS);
     let (feature, made_here) = ensure_feature(ngx, ctx, &ctx.rr, list, state, asked);
@@ -2422,13 +2650,28 @@ fn ray_reconstruct(pass: &Pass, state: &mut crate::draw::State, rr: &RrInputs, m
     // record the matrices are made from, so a value not usable matches no
     // record rather than a sanitized stand-in matching one.
     let view = crate::dlssfg::dispatch_view(rr.planes, rr.fov, rr.depth_inverted);
-    let guides = match crate::rr::gather(list, state, &sources, view, &feature.rr_history) {
-        Ok(guides) => guides,
-        Err(why) => return without(why, made_here),
+    let guides = match found {
+        GuidesFrom::Own(sources) => {
+            match crate::rr::gather(list, state, &sources, view, &feature.rr_history) {
+                Ok(guides) => guides,
+                Err(why) => match earlier(why) {
+                    Ok(guides) => {
+                        crate::rr::stood_in(why);
+                        guides
+                    }
+                    Err(why) => return without(why, made_here),
+                },
+            }
+        }
+        // Counted only here: a feature NGX refused leaves the frame without them.
+        GuidesFrom::Earlier(guides, why) => {
+            crate::rr::stood_in(why);
+            guides
+        }
     };
-    let water = crate::rr::water::enabled().then(|| {
+    let water = rr.water_frame.map(|frame| {
         rr.depth_inverted && !pass.title_reset && crate::rr::water::apply(
-            list, state, &guides, view.as_ref(), rr.scene, inputs.depth, inputs.render, rr.frame,
+            list, state, &guides, view.as_ref(), rr.scene, inputs.depth, inputs.render, frame,
         ).is_some()
     });
     let outcome = evaluate_guided(pass, state, &feature, &guides, view, mask);
@@ -2446,13 +2689,11 @@ fn ray_reconstruct(pass: &Pass, state: &mut crate::draw::State, rr: &RrInputs, m
 /// Always queries `token.take_dirty()` even when `title_reset` is already
 /// true so a camera cut satisfies the pending reset as well.
 ///
-/// Limitation: if a title records two consecutive RR evaluations on the same
-/// feature before submitting the first and the first prelude skips at
-/// submission, the second list's `Reset` parameter is already baked into the
-/// recorded NGX command; the next newly recorded evaluation consumes the
-/// dirty token.
-fn guided_reset(token: &crate::rr::HistoryToken, title_reset: bool) -> bool {
-    token.take_dirty() || title_reset
+/// `own_prelude`: the evaluation's own conversion waits for its submission.
+/// One of another evaluation that waits resets this one too, as it may skip
+/// (`crate::rr::HistoryToken::evaluates`).
+fn guided_reset(token: &crate::rr::HistoryToken, own_prelude: bool, title_reset: bool) -> bool {
+    token.evaluates(own_prelude, title_reset)
 }
 
 /// Evaluates ray reconstruction's `feature` for `pass` with the frame's
@@ -2470,7 +2711,7 @@ fn evaluate_guided(
     // Read by NGX at the evaluation: alive on this stack until it returns.
     let matrices = view.map(|v| (v.world_to_view, v.view_to_clip));
     crate::cardzones::own(list, CARD_UPSCALING);
-    let reset = guided_reset(&feature.rr_history, title_reset);
+    let reset = guided_reset(&feature.rr_history, guides.own && list.rr.prelude().is_some(), title_reset);
     let (result, reset) = mask.around(list, |mask_given| {
         evaluate(ngx, feature, list.list.as_raw(), dispatch, reset, inputs, |map| {
             let guide = |r: &ID3D12Resource| r.as_raw();
@@ -2857,6 +3098,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         SIZES[i].store(*v, Relaxed);
     }
     {
+        let mut viewed = VIEWED.lock().unwrap_or_else(|e| e.into_inner());
+        *viewed = Some(Viewed::after(*viewed, crate::frame::current()));
+    }
+    {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
         let j = j.get_or_insert([f32::MAX, f32::MIN, f32::MAX, f32::MIN]);
         *j = [j[0].min(jitter[0]), j[1].max(jitter[0]), j[2].min(jitter[1]), j[3].max(jitter[1])];
@@ -2943,7 +3188,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let rr = crate::rr::active().then(|| RrInputs {
         scene: depth as usize,
         list_kind: crate::list::kind_of(title_list),
-        frame: water.as_ref().map_or_else(crate::frame::current, |w| w.0),
+        frame: crate::list::frame_of(title_list).unwrap_or_else(crate::frame::current),
+        water_frame: water.as_ref().map(|w| w.0),
         headroom: crate::cardmem::headroom(),
         planes,
         fov,
@@ -2962,7 +3208,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut ran = false;
     let (title_depth, title_vectors, title_out) = (depth, vectors, out);
     let title_inputs = [color, depth, vectors, exposure];
-    crate::list::with_state(title_list, |list, state| {
+    crate::list::with_state_for_upscaler(title_list, |list, state| {
         ran = true;
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
@@ -3524,6 +3770,7 @@ mod tests {
             static CREATED: RefCell<Vec<i32>> = RefCell::default();
             static EVALUATED: Cell<u32> = const { Cell::new(0) };
             static REFUSES: Cell<bool> = const { Cell::new(false) };
+            static REFUSED_WIDTH: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
         }
 
         fn set(name: *const u8, value: u64) {
@@ -3561,6 +3808,11 @@ mod tests {
             CREATED.with_borrow_mut(|c| c.push(feature));
             if REFUSES.get() {
                 return 0xBAD0_0001;
+            }
+            if let Some((width, result)) = REFUSED_WIDTH.get()
+                && given("Width") == Some(u64::from(width))
+            {
+                return result;
             }
             // SAFETY: the caller's slot for the handle.
             unsafe { handle.write(std::ptr::without_provenance_mut(0x10)) };
@@ -3616,6 +3868,10 @@ mod tests {
         pub(super) fn refuse(yes: bool) {
             REFUSES.set(yes);
         }
+        /// Refuses features of this render width with this result.
+        pub(super) fn refuse_width(what: Option<(u32, u32)>) {
+            REFUSED_WIDTH.set(what);
+        }
     }
 
     const SR: i32 = super::NGX_FEATURE_SUPER_SAMPLING;
@@ -3667,7 +3923,7 @@ mod tests {
     }
 
     fn rr_inputs(list_kind: Option<u32>) -> super::RrInputs {
-        super::RrInputs { scene: 0, list_kind, frame: 10, headroom: None, planes: [0.1, 0.0], fov: 1.0, depth_inverted: true }
+        super::RrInputs { scene: 0, list_kind, frame: 10, water_frame: crate::rr::water::enabled().then_some(10), headroom: None, planes: [0.1, 0.0], fov: 1.0, depth_inverted: true }
     }
 
     const NO_MASK: super::Mask =
@@ -3835,6 +4091,7 @@ mod tests {
         let guide = crate::resource::copyback_tests::resource_interface;
         let guides =
             crate::rr::Guides {
+                own: true,
                 diffuse_albedo: guide(),
                 specular_albedo: guide(),
                 normals_roughness: guide(),
@@ -3865,6 +4122,151 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_gbuffer_frame_takes_the_guides_of_the_frame_before_and_keeps_the_history() {
+        use crate::rr::Fallback::{Queue, Stale};
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        let (ngx, ctx) = (fake::ngx(), context());
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let mut state = crate::draw::State::default();
+        // Ray reconstruction answered dispatch 1, of frame 9, with its own guides.
+        let asked = pass(&ngx, &ctx, &list, 1).asked(FeatureKind::RayReconstruction);
+        let feature = ensure_feature(&ngx, &ctx, &ctx.rr, &list, &mut state, asked).0.expect("feature");
+        let guide = crate::resource::copyback_tests::resource_interface;
+        let own = crate::rr::Guides { own: true, diffuse_albedo: guide(), specular_albedo: guide(), normals_roughness: guide(), specular_hit_distance: None };
+        assert_eq!(
+            super::evaluate_guided(&pass(&ngx, &ctx, &list, 1), &mut state, &feature, &own, None, &NO_MASK).reset,
+            Some(true)
+        );
+        let before = crate::rr::keep_converted_guides(RENDER, 9);
+        // Dispatch 2, of frame 10 (`rr_inputs`): the latest G-buffer pass is of frame 5.
+        crate::rr::gbuffer::submit_for_test(RENDER, 5);
+        let (stale, evaluated) = (alone.fell_back(Stale), fake::evaluated());
+        let done = super::ray_reconstruct(&pass(&ngx, &ctx, &list, 2), &mut state, &rr_inputs(Some(0)), &NO_MASK);
+        assert_eq!(done, super::Upscaled { reset: Some(false), recorded: true }, "answered, its history kept");
+        assert_eq!(fake::evaluated(), evaluated + 1);
+        assert_eq!(fake::given("Reset"), Some(0));
+        assert_eq!(
+            fake::given("DLSS.Input.DiffuseAlbedo"),
+            Some(windows::core::Interface::as_raw(&before[0]) as u64),
+            "frame 9's guides"
+        );
+        assert_eq!(fake::given("GBuffer.Normals"), Some(windows::core::Interface::as_raw(&before[2]) as u64));
+        assert_eq!(alone.fell_back(Stale), stale, "not a frame without it");
+        assert!(list.rr.uses_guides(), "a conversion behind it waits for the next ExecuteCommandLists");
+        assert!(fake::created() == [RR], "super resolution is not asked for");
+
+        let nothing = super::Upscaled { reset: None, recorded: false };
+        let (other, _other_log) = crate::host::pix_test_support::mock_host_list();
+        // A compute queue's list (type 2): the guides are written on the graphics queue only.
+        let queue = alone.fell_back(Queue);
+        assert_eq!(super::ray_reconstruct(&pass(&ngx, &ctx, &other, 3), &mut state, &rr_inputs(Some(2)), &NO_MASK), nothing);
+        assert_eq!(alone.fell_back(Queue), queue + 1);
+        // Guides converted four frames before frame 10: too far.
+        drop(crate::rr::keep_converted_guides(RENDER, 6));
+        assert_eq!(super::ray_reconstruct(&pass(&ngx, &ctx, &other, 3), &mut state, &rr_inputs(Some(0)), &NO_MASK), nothing);
+        assert_eq!(alone.fell_back(Stale), stale + 1);
+        assert!(!other.rr.uses_guides());
+    }
+
+    #[test]
+    fn a_frame_whose_feature_is_refused_is_not_counted_as_given_other_guides() {
+        use crate::rr::Fallback::{Refused, Stale};
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        let (ngx, mut state) = (fake::ngx(), crate::draw::State::default());
+        let counts = || [alone.stood_in(Stale), alone.fell_back(Refused)];
+        let mut counted = |refuse| {
+            let ctx = context();
+            let (list, _log) = crate::host::pix_test_support::mock_host_list();
+            drop(crate::rr::keep_converted_guides(RENDER, 9));
+            crate::rr::gbuffer::submit_for_test(RENDER, 5);
+            let before = counts();
+            fake::refuse(refuse);
+            super::ray_reconstruct(&pass(&ngx, &ctx, &list, 1), &mut state, &rr_inputs(Some(0)), &NO_MASK);
+            fake::refuse(false);
+            let after = counts();
+            [after[0] - before[0], after[1] - before[1]]
+        };
+        assert_eq!(counted(true), [0, 1], "refused: one fallback");
+        assert_eq!(counted(false), [1, 0], "answered with frame 9's guides");
+    }
+
+    #[test]
+    fn guides_stand_in_only_once_the_list_that_converts_them_is_submitted() {
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        let (ngx, ctx) = (fake::ngx(), context());
+        let mut state = crate::draw::State::default();
+        // Ray reconstruction answered a frame before: its history goes on.
+        let (first, _log) = crate::host::pix_test_support::mock_host_list();
+        let asked = pass(&ngx, &ctx, &first, 1).asked(FeatureKind::RayReconstruction);
+        let feature = ensure_feature(&ngx, &ctx, &ctx.rr, &first, &mut state, asked).0.expect("feature");
+        let guide = crate::resource::copyback_tests::resource_interface;
+        let own = crate::rr::Guides { own: true, diffuse_albedo: guide(), specular_albedo: guide(), normals_roughness: guide(), specular_hit_distance: None };
+        let done = super::evaluate_guided(&pass(&ngx, &ctx, &first, 1), &mut state, &feature, &own, None, &NO_MASK);
+        assert_eq!(done.reset, Some(true));
+        // The next dispatch, of frame 10 (`rr_inputs`), whose latest G-buffer pass is of
+        // frame 5: asked again until it is answered, as one missed starts the history again.
+        let mut dispatch = || {
+            let (list, _log) = crate::host::pix_test_support::mock_host_list();
+            crate::rr::gbuffer::submit_for_test(RENDER, 5);
+            super::ray_reconstruct(&pass(&ngx, &ctx, &list, 2), &mut state, &rr_inputs(Some(0)), &NO_MASK)
+        };
+        let nothing = super::Upscaled { reset: None, recorded: false };
+        drop(crate::rr::keep_new_guides(RENDER));
+
+        // Recorded, and let go without running.
+        let (converts, _converts_log) = crate::host::pix_test_support::mock_host_list();
+        crate::rr::convert_in_for_test(&converts, 9);
+        converts.rr.clear();
+        converts.rr.guides_submitted();
+        assert_eq!(dispatch(), nothing, "let go");
+
+        // Recorded, but the reading list comes first.
+        crate::rr::convert_in_for_test(&converts, 9);
+        assert_eq!(dispatch(), nothing, "not submitted yet");
+
+        // Submitted, as the host's submission says it (`rr::hardware_test` has that).
+        converts.rr.guides_submitted();
+        let answered = super::Upscaled { reset: Some(false), recorded: true };
+        assert_eq!(dispatch(), answered, "frame 9's guides, its history kept");
+    }
+
+    #[test]
+    fn no_guides_of_before_a_reset_stand_in() {
+        use crate::rr::Fallback::Stale;
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        let (ngx, ctx) = (fake::ngx(), context());
+        let mut state = crate::draw::State::default();
+        let nothing = super::Upscaled { reset: None, recorded: false };
+        // Dispatch of frame 10 (`rr_inputs`) whose latest G-buffer pass is of
+        // frame 5: its own guides are stale, frame 9's could stand in.
+        let mut stood_in = |title_reset: bool| {
+            let (list, _log) = crate::host::pix_test_support::mock_host_list();
+            crate::rr::gbuffer::submit_for_test(RENDER, 5);
+            let pass = super::Pass { title_reset, ..pass(&ngx, &ctx, &list, 4) };
+            let done = super::ray_reconstruct(&pass, &mut state, &rr_inputs(Some(0)), &NO_MASK);
+            (done != nothing, list.rr.uses_guides())
+        };
+        drop(crate::rr::keep_converted_guides(RENDER, 9));
+        assert_eq!(stood_in(false), (true, true), "positive control");
+
+        // The title asks for a reset at this dispatch: no stand-in.
+        drop(crate::rr::keep_converted_guides(RENDER, 9));
+        let stale = alone.fell_back(Stale);
+        assert_eq!(stood_in(true), (false, false), "the title's reset");
+        assert_eq!(alone.fell_back(Stale), stale + 1);
+
+        // A camera cut at frame 10, then frame 10 without its own guides.
+        drop(crate::rr::keep_converted_guides(RENDER, 9));
+        crate::rr::reset_guides(Some(10));
+        assert_eq!(stood_in(false), (false, false), "converted before the cut");
+        assert_eq!(alone.fell_back(Stale), stale + 2);
+    }
+
+    #[test]
     fn ray_reconstructions_parameters_never_keep_a_mask_or_a_camera_of_before() {
         let map = super::Map { params: fake::params(), layout: super::LAYOUTS[0] };
         let at = |n: usize| std::ptr::without_provenance_mut(n);
@@ -3891,6 +4293,27 @@ mod tests {
         }
     }
 
+    /// The names and values are those of NVIDIA's public headers.
+    #[test]
+    fn frame_generation_is_told_all_that_nvidias_own_call_tells() {
+        let map = super::Map { params: fake::params(), layout: super::LAYOUTS[0] };
+        crate::dlssfg::same_for_all_frames(&map);
+        let number = |name| fake::given(name).map(|bits| f32::from_bits(bits as u32));
+        assert_eq!(number("DLSSG.MinRelativeLinearDepthObjectSeparation"), Some(40.0));
+        // No vector counts as missing, a pixel that stands still least of all.
+        assert_eq!(number("DLSSG.MvecInvalidValue"), Some(f32::MAX));
+        for (name, value) in [
+            ("DLSSG.AutomodeOverrideReset", 0),
+            ("DLSSG.CameraMotionIncluded", 1),
+            ("DLSSG.NotRenderingGameFrames", 0),
+            ("DLSSG.OrthoProjection", 0),
+            ("DLSSG.MvecDilated", 0),
+            ("DLSSG.MenuDetectionEnabled", 0),
+        ] {
+            assert_eq!(fake::given(name), Some(value), "{name}");
+        }
+    }
+
     #[test]
     fn ray_reconstruction_is_given_the_reactive_mask_super_resolution_is_given() {
         let (ngx, ctx) = (fake::ngx(), context());
@@ -3901,6 +4324,7 @@ mod tests {
         let feature = ensure_feature(&ngx, &ctx, &ctx.rr, &list, &mut state, asked).0.expect("a feature");
         let guide = crate::resource::copyback_tests::resource_interface;
         let guides = crate::rr::Guides {
+            own: true,
             diffuse_albedo: guide(),
             specular_albedo: guide(),
             normals_roughness: guide(),
@@ -3923,6 +4347,62 @@ mod tests {
         // Super resolution, positive control: the same mask, the same parameter.
         assert!(super::super_resolve(&pass, &mut state, &readable).reset.is_some());
         assert_eq!(mask(), Some(0x77), "super resolution is given the mask");
+    }
+
+    /// A result that names the system, the driver or the feature library ends
+    /// DLSS for the run; one that may be of the request does not, nor anything
+    /// of ray reconstruction's.
+    #[test]
+    fn only_a_refusal_no_other_request_changes_ends_dlss_for_the_run() {
+        use super::{FeatureKind::*, refused_for_run, result_name};
+        let lasting = ["FeatureNotSupported", "OutOfDate", "Denied", "NotImplemented"];
+        for code in 0xBAD0_0000..=0xBAD0_0012 {
+            let name = result_name(code).expect("a named failure").name;
+            let ends = lasting.contains(&name);
+            assert_eq!(refused_for_run(SuperResolution, code, true), ends, "{name}, made before");
+            let first = ends || name == "UnableToInitializeFeature";
+            assert_eq!(refused_for_run(SuperResolution, code, false), first, "{name}, never made");
+            assert!(!refused_for_run(RayReconstruction, code, false), "{name}");
+        }
+        assert!(!refused_for_run(SuperResolution, 1, false), "Success with no handle");
+    }
+
+    /// One size NGX does not take leaves DLSS as it is: that size is not asked
+    /// again, and the next one is made.
+    #[test]
+    fn a_size_refused_as_an_invalid_parameter_leaves_the_next_size_to_dlss() {
+        let (ngx, ctx) = (fake::ngx(), context());
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let mut state = crate::draw::State::default();
+        let mut ask = |render| {
+            let asked = shape(render, MAX_PERF, true);
+            let (feature, made_here) = ensure_feature(&ngx, &ctx, &ctx.sr, &list, &mut state, asked);
+            (feature.is_some(), made_here)
+        };
+        const ODD: [u32; 2] = [1281, 721];
+        fake::refuse_width(Some((ODD[0], 0xBAD0_0005)));
+        assert_eq!(ask([1280, 720]), (true, true));
+        assert_eq!(ask(ODD), (false, true));
+        assert_eq!(ask(ODD), (false, false), "asked again for the size it refused");
+        assert_eq!(ask([1280, 720]), (true, true));
+        assert_eq!(fake::created(), [SR, SR, SR]);
+        assert!(!super::DLSS_REFUSED.load(Relaxed), "one size ended DLSS for the run");
+        fake::refuse_width(None);
+    }
+
+    #[test]
+    fn the_default_goes_on_to_fsr_and_dlss_asked_by_name_to_the_titles_own() {
+        use super::{DEFAULT, DITTO, DLSS, FSR, OWN, answering};
+        let all = |_| true;
+        let refused = |u| u != DLSS;
+        assert_eq!(answering(DEFAULT, all), DLSS);
+        assert_eq!(answering(DEFAULT, refused), FSR);
+        assert_eq!(answering(DEFAULT, |u| !matches!(u, DLSS | FSR)), OWN);
+        assert_eq!(answering(DLSS, all), DLSS);
+        assert_eq!(answering(DLSS, refused), OWN);
+        for other in [OWN, FSR, DITTO] {
+            assert_eq!(answering(other, refused), other);
+        }
     }
 
     #[test]
@@ -4095,6 +4575,35 @@ mod tests {
         assert_eq!(super::jitter_phase_count(0, 2560), 1);
     }
 
+    /// What the title is told, from its query to the answer: NVIDIA's least
+    /// counts where the ratio gives fewer, for DLSS alone.
+    #[test]
+    fn dlss_gets_at_least_the_jitter_positions_nvidia_asks_for() {
+        for (render, display, [fsr, sr, rr]) in [
+            // DLAA, Ultra Quality, Quality, Performance, Ultra Performance.
+            (2560, 2560, [8, 16, 32]),
+            (1972, 2560, [14, 16, 32]),
+            (1707, 2560, [18, 18, 32]),
+            (1280, 2560, [32, 32, 32]),
+            (1280, 3840, [72, 72, 72]),
+        ] {
+            let told = |dlss, on| super::jitter_phase_count(render, display).max(super::least_phases(dlss, on));
+            assert_eq!([told(false, false), told(true, false), told(true, true)], [fsr, sr, rr], "{render} to {display}");
+            assert_eq!(told(false, true), fsr, "ray reconstruction left on beside FSR");
+        }
+        // Through the title's call, with a DLSS context.
+        let context = Context::new(0, [2560, 1440], [2560, 1440], None);
+        let mut context = std::ptr::from_ref(&context).cast_mut().cast::<c_void>();
+        let mut told = 0i32;
+        let mut desc = [0u64; 4];
+        desc[0] = super::QUERY_PHASE_COUNT;
+        desc[2] = 2560 | 2560 << 32;
+        desc[3] = std::ptr::from_mut(&mut told) as u64;
+        assert_eq!(super::query(&mut context, desc.as_mut_ptr().cast()), super::FFX_OK);
+        // (Another test may have ray reconstruction on meanwhile.)
+        assert!(matches!(told, 16 | 32), "{told}");
+    }
+
     #[test]
     fn no_mask_or_one_without_a_host_texture_is_left_out() {
         assert_eq!(mask(title(5), WRITTEN, Placed::No, false), MaskUse::Left);
@@ -4215,6 +4724,56 @@ mod tests {
         assert_eq!(seen.to_string(), "pre-exposure in the title's dispatches -2..4, 2 not finite, given to DLSS 0.5..4");
     }
 
+    /// Evaluations A and B are recorded before A is submitted, and A's
+    /// conversion then skips: B's `Reset`, recorded long since, is set.
+    #[test]
+    fn an_evaluation_recorded_beside_a_waiting_conversion_starts_the_history_again() {
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        let (ngx, ctx) = (fake::ngx(), context());
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let mut state = crate::draw::State::default();
+        let asked = pass(&ngx, &ctx, &list, 1).asked(FeatureKind::RayReconstruction);
+        let feature = ensure_feature(&ngx, &ctx, &ctx.rr, &list, &mut state, asked).0.expect("feature");
+        let guide = crate::resource::copyback_tests::resource_interface;
+        let own = crate::rr::Guides { own: true, diffuse_albedo: guide(), specular_albedo: guide(), normals_roughness: guide(), specular_hit_distance: None };
+        let mut evaluate = |dispatch| {
+            let done = super::evaluate_guided(&pass(&ngx, &ctx, &list, dispatch), &mut state, &feature, &own, None, &NO_MASK);
+            assert_eq!(fake::given("Reset"), done.reset.map(u64::from));
+            done.reset
+        };
+        assert_eq!(evaluate(1), Some(true), "the first");
+        assert_eq!(evaluate(2), Some(false), "positive control");
+
+        // A is dispatch 2, and its conversion waits; B is dispatch 3.
+        let waits = feature.rr_history.wait();
+        assert_eq!(evaluate(3), Some(true), "A may still skip");
+        crate::rr::prelude_skipped(&feature.rr_history, format_args!("a test"));
+        waits.submitted();
+        assert_eq!(evaluate(4), Some(true), "told of the skip");
+        assert_eq!(evaluate(5), Some(false), "once");
+
+        // Submitted ahead of the next recording, or let go: the history goes on.
+        let waits = feature.rr_history.wait();
+        waits.submitted();
+        drop(waits);
+        assert_eq!(evaluate(6), Some(false), "submitted");
+        drop(feature.rr_history.wait());
+        assert_eq!(evaluate(7), Some(false), "let go");
+
+        // A successful prelude that was still pending when this evaluation
+        // was recorded requires one conservative reset, but leaves no dirty
+        // token for the following evaluation.
+        let waits = feature.rr_history.wait();
+        assert_eq!(evaluate(8), Some(true), "another prelude may still skip");
+        waits.submitted();
+        assert_eq!(
+            evaluate(9),
+            Some(false),
+            "successful submission leaves history clean"
+        );
+    }
+
     #[test]
     fn interleaved_rr_contexts_keep_history_resets_isolated() {
         let _alone = crate::rr::Alone::new();
@@ -4235,23 +4794,23 @@ mod tests {
 
         // Context B records dispatch 2 before context A records again: B must
         // neither reset nor consume A's pending invalidation.
-        let reset_b = history_b.needs_reset(2, super::guided_reset(&token_b, false));
+        let reset_b = history_b.needs_reset(2, super::guided_reset(&token_b, false, false));
         assert!(!reset_b, "context B must not inherit or consume context A's reset");
         history_b.evaluated(2, true);
 
         // Context A now records dispatch 2: A sees its pending reset once and
         // clears it for dispatch 3.
-        let reset_a2 = history_a.needs_reset(2, super::guided_reset(&token_a, false));
+        let reset_a2 = history_a.needs_reset(2, super::guided_reset(&token_a, false, false));
         assert!(reset_a2, "context A must still reset after interleaved context B");
         history_a.evaluated(2, true);
 
-        let reset_a3 = history_a.needs_reset(3, super::guided_reset(&token_a, false));
+        let reset_a3 = history_a.needs_reset(3, super::guided_reset(&token_a, false, false));
         assert!(!reset_a3, "context A's pending reset must be consumed once");
 
         // A title-requested reset (camera cut) also clears a pending dirty token.
         crate::rr::prelude_skipped(&prelude_a_token, format_args!("context A skipped again"));
-        assert!(super::guided_reset(&token_a, true));
-        assert!(!super::guided_reset(&token_a, false), "camera cut must clear pending dirty token");
+        assert!(super::guided_reset(&token_a, false, true));
+        assert!(!super::guided_reset(&token_a, false, false), "camera cut must clear pending dirty token");
     }
 }
 

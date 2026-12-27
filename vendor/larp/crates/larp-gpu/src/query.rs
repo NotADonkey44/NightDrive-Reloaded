@@ -58,7 +58,7 @@ pub(crate) struct Answers {
 }
 
 impl Answers {
-    fn answer(&self, index: u32) -> usize {
+    pub(crate) fn answer(&self, index: u32) -> usize {
         std::ptr::from_ref(&self.words[index as usize][0]) as usize
     }
     #[cfg(feature = "diagnostics")]
@@ -142,18 +142,27 @@ static FUNCTIONS: Table<24> = {
 /// queries answered: the heap's answers (to be held by the resolving list)
 /// and the address of each answer of `first..first + n` that is in the heap
 /// (the rest are not resolved, counted). `None`: not one the layer answers.
-pub(crate) fn resolved(this: This, kind: u32, first: u32, n: u32) -> Option<(Arc<Answers>, Vec<usize>)> {
+pub(crate) fn resolved(
+    this: This,
+    kind: u32,
+    first: u32,
+    n: u32,
+) -> Option<(Arc<Answers>, std::ops::Range<u32>)> {
     count(C_RESOLVES + type_place(kind), 1);
     count(C_RESOLVED + type_place(kind), u64::from(n));
     if kind != OCCLUSION {
         return None;
     }
     let heap = heap(this).filter(|h| h.desc.kind == HEAP_OCCLUSION)?;
-    let end = first.saturating_add(n);
-    let inside = end.min(heap.desc.count);
-    count(C_RESOLVED_BEYOND, u64::from(end - inside.max(first)));
-    let at = (first..inside).map(|i| heap.answers.answer(i)).collect();
+    let (at, beyond) = resolved_range(heap.desc.count, first, n);
+    count(C_RESOLVED_BEYOND, u64::from(beyond));
     Some((heap.answers.clone(), at))
+}
+
+fn resolved_range(count: u32, first: u32, n: u32) -> (std::ops::Range<u32>, u32) {
+    let end = first.saturating_add(n);
+    let inside = end.min(count);
+    (first..inside, end - inside.max(first))
 }
 
 /// The answer at `at` (one of [`Answers`]), as the resolving list's landing
@@ -211,8 +220,14 @@ impl OnList {
         self.touched.store(true, Ordering::Relaxed);
     }
     /// The list's steps name `answers` (a resolve's): held until its reset.
-    pub(crate) fn hold(&self, answers: Arc<Answers>) {
-        self.state().hold(&answers);
+    pub(crate) fn hold(&self, answers: &Arc<Answers>) {
+        self.state().hold(answers);
+    }
+    /// The answers the list's steps name ([`OnList::hold`]): for a list that is
+    /// given back with the values it stores alone, which name them still, to hold
+    /// again (`crate::host::HostList::keep_writes_only`).
+    pub(crate) fn held(&self) -> Vec<Arc<Answers>> {
+        self.state().held.clone()
     }
     fn state(&self) -> std::sync::MutexGuard<'_, Queries> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -221,8 +236,8 @@ impl OnList {
 
 #[derive(Default)]
 struct Queries {
-    /// Host query heaps and their mapped read-back buffers, kept over
-    /// resets.
+    /// Host query heaps and their mapped read-back buffers, taken from
+    /// [`SPARES`] as the list's slots need them and given back at its reset.
     chunks: Vec<Chunk>,
     /// Slots taken since the reset, from the first chunk's first on.
     used: u32,
@@ -243,6 +258,62 @@ struct Chunk {
 // SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping
 // read once the list has run.
 unsafe impl Send for Chunk {}
+
+/// The host query heaps no list uses now. Kept by each list instead, every
+/// list that had ever counted a query held its own to the end of the run: an
+/// RX 7700 XT had 672 of them in 171 MB of its memory (found and shared out by
+/// missionaryj of larp-amd). As many are made as lists use at one time; that
+/// number is the bound, so none is freed and made again from frame to frame.
+struct Spares<T> {
+    free: Vec<T>,
+    made: u32,
+    /// The frame in which the first one was made.
+    since: Option<u64>,
+    said: bool,
+}
+
+impl<T> Spares<T> {
+    /// Frames after the first one was made until the log says how many there
+    /// are: past the menu and the first loading.
+    const SAY_AFTER: u64 = 3600;
+
+    const fn new() -> Self {
+        Spares { free: Vec::new(), made: 0, since: None, said: false }
+    }
+
+    /// How many were made and how many of them no list uses, once, when
+    /// `frame` is [`Self::SAY_AFTER`] past the first.
+    fn to_say(&mut self, frame: u64) -> Option<(u32, usize)> {
+        let due = self.since.is_some_and(|since| frame >= since.saturating_add(Self::SAY_AFTER));
+        (due && !std::mem::replace(&mut self.said, true)).then_some((self.made, self.free.len()))
+    }
+}
+
+static SPARES: std::sync::Mutex<Spares<Chunk>> = std::sync::Mutex::new(Spares::new());
+
+/// One no list uses, else a new one by `make`, made without the lock.
+fn take_spare<T>(spares: &std::sync::Mutex<Spares<T>>, frame: u64, make: impl FnOnce() -> Option<T>) -> Option<T> {
+    let (spare, say) = {
+        let mut spares = spares.lock().unwrap_or_else(|e| e.into_inner());
+        (spares.free.pop(), spares.to_say(frame))
+    };
+    if let Some((made, free)) = say {
+        tracing::info!(
+            made,
+            free,
+            slots = CHUNK,
+            "occlusion queries: host query heaps made for all command lists together (said once)"
+        );
+    }
+    if spare.is_some() {
+        return spare;
+    }
+    let new = make()?;
+    let mut spares = spares.lock().unwrap_or_else(|e| e.into_inner());
+    spares.made += 1;
+    spares.since.get_or_insert(frame);
+    Some(new)
+}
 
 /// A title query open on a host list.
 pub(crate) struct Open {
@@ -312,7 +383,7 @@ impl Queries {
         }
         let slot = self.used;
         if (slot / CHUNK) as usize >= self.chunks.len() {
-            match chunk() {
+            match take_spare(&SPARES, crate::frame::current(), chunk) {
                 Some(c) => self.chunks.push(c),
                 None => {
                     for q in &mut self.open {
@@ -569,6 +640,30 @@ fn drain_open<T>(open: &mut Vec<T>, mut finish: impl FnMut(T)) {
     }
 }
 
+/// End any queries left open by a guest at a merged guest boundary without
+/// resolving the list's accumulated occlusion chunks yet (`close` resolves all
+/// chunks once at the end of the native list).
+pub(crate) fn close_open(list: &crate::host::HostList) {
+    if !list.queries().open() {
+        return;
+    }
+    let mut q = list.queries().state();
+    if q.open.is_empty() {
+        list.queries().open.store(false, Ordering::Relaxed);
+        return;
+    }
+    q.end_segment(list);
+    list.queries().open.store(false, Ordering::Relaxed);
+    drain_open(&mut q.open, |o| {
+        count(C_OPEN_AT_CLOSE, 1);
+        list.defer_write(
+            o.answers.answer(o.index) as *mut u8,
+            crate::queue::Written::Own(OLD),
+            8,
+        );
+    });
+}
+
 /// Before `list` closes: its open segment ends, queries still open get the
 /// old answer, and the counts are resolved into the chunks' buffers.
 pub(crate) fn close(list: &crate::host::HostList) {
@@ -577,6 +672,7 @@ pub(crate) fn close(list: &crate::host::HostList) {
     if q.used == 0 && q.open.is_empty() {
         return;
     }
+    crate::barriers::flush_lazy(list);
     q.end_segment(list);
     list.queries().open.store(false, Ordering::Relaxed);
     drain_open(&mut q.open, |o| {
@@ -602,13 +698,28 @@ pub(crate) fn close(list: &crate::host::HostList) {
     }
 }
 
-/// `list` is reset: its slots are free, the answers it held let go.
+/// `list` is reset: its query heaps go to the next list that needs one, the
+/// answers it held are let go.
+///
+/// A host list is cleared only once its last submission has finished and its
+/// steps are done (`HostList::clear`; a flight's lists are given to the lander
+/// behind its writes), or if it was never sent. So the card uses none of the
+/// heaps any more, and each count in their buffers has been added to its
+/// answer: the next list may write them at once.
 pub(crate) fn reset(list: &crate::host::HostList) {
+    reset_into(list, &SPARES);
+}
+
+fn reset_into(list: &crate::host::HostList, spares: &std::sync::Mutex<Spares<Chunk>>) {
     let mut q = list.queries().state();
     q.used = 0;
     q.segment = None;
     q.open.clear();
     q.held.clear();
+    if !q.chunks.is_empty() {
+        // Order: the list's queries, then the spares (a leaf lock).
+        spares.lock().unwrap_or_else(|e| e.into_inner()).free.append(&mut q.chunks);
+    }
     list.queries().touched.store(false, Ordering::Relaxed);
     list.queries().open.store(false, Ordering::Relaxed);
 }
@@ -741,6 +852,66 @@ pub(crate) fn report(frames: f64) {
 }
 
 #[cfg(test)]
+mod spare_tests {
+    use super::{Chunk, Spares, reset_into, take_spare};
+    use std::sync::Mutex;
+
+    /// A chunk of no device: its objects are only ever released. `data` tells
+    /// one from another.
+    fn chunk(data: &'static u64) -> Chunk {
+        use windows::Win32::Graphics::Direct3D12::{ID3D12QueryHeap, ID3D12Resource};
+        use windows::core::Interface;
+        let object = || crate::host::pix_test_support::mock_host_list().0.list.clone().into_raw();
+        // SAFETY: a counted reference each to a COM object, of which only the
+        // release every COM interface has is called.
+        let (heap, back) = unsafe { (ID3D12QueryHeap::from_raw(object()), ID3D12Resource::from_raw(object())) };
+        Chunk { heap, back, data }
+    }
+
+    #[test]
+    fn a_reset_lists_query_heaps_serve_the_next_list() {
+        static DATA: [u64; 2] = [0; 2];
+        let spares = Mutex::new(Spares::new());
+        let (first, _) = crate::host::pix_test_support::mock_host_list();
+        {
+            let mut q = first.queries().state();
+            q.chunks.extend(DATA.iter().map(chunk));
+            q.used = super::CHUNK + 1;
+        }
+        reset_into(&first, &spares);
+        assert!(first.queries().state().chunks.is_empty(), "a reset list holds no query heap");
+        assert_eq!(first.queries().state().used, 0);
+
+        // Another list takes those, in any order, and none is made for it.
+        let mut taken: Vec<_> = (0..2)
+            .map(|_| take_spare(&spares, 0, || panic!("a query heap made beside a free one")).expect("a spare").data)
+            .collect();
+        taken.sort_unstable();
+        assert_eq!(taken, [&raw const DATA[0], &raw const DATA[1]]);
+        // With none free, one is made.
+        let made = take_spare(&spares, 0, || Some(chunk(&DATA[1]))).expect("a new one");
+        assert_eq!(made.data, &raw const DATA[1]);
+        assert_eq!(spares.lock().unwrap().made, 1);
+    }
+
+    #[test]
+    fn how_many_were_made_is_said_once_and_not_at_the_start() {
+        let late = 7 + Spares::<u32>::SAY_AFTER;
+        let mut none = Spares::<u32>::new();
+        assert_eq!(none.to_say(u64::MAX), None, "none made: nothing to say");
+        let spares = Mutex::new(Spares::new());
+        assert_eq!(take_spare(&spares, 7, || Some(1u32)), Some(1));
+        assert_eq!(take_spare(&spares, 8, || Some(2)), Some(2));
+        assert_eq!(take_spare(&spares, 9, || None), None, "one that could not be made is not counted");
+        let mut spares = spares.lock().unwrap();
+        spares.free.push(1);
+        assert_eq!(spares.to_say(late - 1), None);
+        assert_eq!(spares.to_say(late), Some((2, 1)));
+        assert_eq!(spares.to_say(late + 1), None);
+    }
+}
+
+#[cfg(test)]
 mod close_tests {
     use super::drain_open;
 
@@ -758,5 +929,195 @@ mod close_tests {
         assert!(open.is_empty());
         assert_eq!(open.as_ptr(), allocation);
         assert_eq!(open.capacity(), capacity);
+    }
+}
+
+#[cfg(test)]
+mod resolved_range_tests {
+    use super::{Answers, resolved_range};
+    use std::hint::black_box;
+    use std::sync::atomic::AtomicU64;
+    use std::time::Instant;
+
+    #[test]
+    fn resolved_range_preserves_bounds_and_saturation() {
+        let cases = [
+            (10, 2, 3, 2..5, 0),
+            (10, 8, 5, 8..10, 3),
+            (10, 12, 4, 12..10, 4),
+            (u32::MAX, u32::MAX - 1, 8, (u32::MAX - 1)..u32::MAX, 0),
+        ];
+        for (count, first, n, expected, beyond) in cases {
+            let (range, actual_beyond) = resolved_range(count, first, n);
+            assert_eq!(range, expected);
+            assert_eq!(actual_beyond, beyond);
+        }
+    }
+
+    #[test]
+    fn range_iteration_matches_materialized_answer_addresses() {
+        let answers = Answers {
+            words: (0..8)
+                .map(|_| [AtomicU64::new(0), AtomicU64::new(0)])
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        };
+        let expected = (2..7).map(|i| answers.answer(i)).collect::<Vec<_>>();
+        let (range, beyond) = resolved_range(8, 2, 5);
+        assert_eq!(beyond, 0);
+        assert_eq!(
+            range.map(|i| answers.answer(i)).collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    /// Run with `cargo test -p larp-gpu --lib query::resolved_range_tests::resolved_addresses_range_benchmark -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual hot-path allocation/throughput benchmark"]
+    fn resolved_addresses_range_benchmark() {
+        let answers = Answers {
+            words: (0..512)
+                .map(|_| [AtomicU64::new(0), AtomicU64::new(0)])
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        };
+        const ITERATIONS: u32 = 10_000;
+        for count in [1u32, 4, 16, 64, 256, 512] {
+            let mut vec_ns = [0u128; 5];
+            let mut range_ns = [0u128; 5];
+            for sample in 0..5 {
+                let started = Instant::now();
+                let mut checksum = 0usize;
+                for _ in 0..ITERATIONS {
+                    let addresses = (0..count)
+                        .map(|i| black_box(answers.answer(black_box(i))))
+                        .collect::<Vec<_>>();
+                    checksum = checksum.wrapping_add(
+                        black_box(&addresses)
+                            .iter()
+                            .copied()
+                            .fold(0usize, usize::wrapping_add),
+                    );
+                }
+                black_box(checksum);
+                vec_ns[sample] = started.elapsed().as_nanos() / u128::from(ITERATIONS);
+
+                let started = Instant::now();
+                let mut checksum = 0usize;
+                for _ in 0..ITERATIONS {
+                    checksum = checksum.wrapping_add(
+                        (0..count)
+                            .map(|i| black_box(answers.answer(black_box(i))))
+                            .fold(0usize, usize::wrapping_add),
+                    );
+                }
+                black_box(checksum);
+                range_ns[sample] = started.elapsed().as_nanos() / u128::from(ITERATIONS);
+            }
+            vec_ns.sort_unstable();
+            range_ns.sort_unstable();
+            eprintln!(
+                "count={count}: Vec={} ns/resolve, Range={} ns/resolve, Vec payload={} bytes",
+                vec_ns[2],
+                range_ns[2],
+                count as usize * std::mem::size_of::<usize>(),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod left_out_tests {
+    use super::{Answers, OLD};
+    use crate::queue::Written;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// What the title's memory gets from a list left out: a query's answer where
+    /// it was resolved, a compacted size, a plain value.
+    #[derive(Default)]
+    struct Stored {
+        resolved: AtomicU64,
+        size: AtomicU64,
+        plain: AtomicU64,
+    }
+
+    /// A list given up and submitted after all, given back with the values it
+    /// stores alone (`HostList::keep_writes_only`): one that counted query 1 of
+    /// `answers` and resolved it, copied a compacted size and wrote a value. The
+    /// count and the size were in buffers that go with the list: `gone`.
+    fn left_out(answers: &Arc<Answers>, gone: &[AtomicU64; 2], stored: &Stored) -> crate::host::HostList {
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        list.queries().hold(answers);
+        let answer = answers.answer(1);
+        list.defer_write(answer as *mut u8, Written::Own(0), 8);
+        list.defer_write(answer as *mut u8, Written::Add(gone[0].as_ptr() as usize), 8);
+        list.defer_write(stored.resolved.as_ptr().cast(), Written::Answer(answer), 8);
+        list.defer_write(stored.size.as_ptr().cast(), Written::Mapped(gone[1].as_ptr() as usize), 8);
+        list.defer_write(stored.plain.as_ptr().cast(), Written::Value(7), 8);
+        let mut evicted = crate::host::RecycledBindBuffers::default();
+        list.keep_writes_only(&mut evicted);
+        drop(evicted);
+        list
+    }
+
+    fn answers() -> Arc<Answers> {
+        Arc::new(Answers { words: (0..2).map(|_| [AtomicU64::new(3), AtomicU64::new(0)]).collect() })
+    }
+
+    /// As the submission makes them.
+    fn store(list: &crate::host::HostList) {
+        for (at, what, bytes) in list.deferred_writes() {
+            what.write(at as *mut u8, bytes);
+        }
+    }
+
+    /// The stores name the answers of the title's queries, which the list alone
+    /// may hold by then: the title has released the heap.
+    #[test]
+    fn a_list_left_out_holds_the_answers_it_stores_into() {
+        let (answers, gone, stored) = (answers(), [AtomicU64::new(5), AtomicU64::new(9)], Stored::default());
+        let list = left_out(&answers, &gone, &stored);
+        assert_eq!(Arc::strong_count(&answers), 2, "held until the list is cleared");
+        store(&list);
+        assert_eq!(stored.plain.load(Relaxed), 7);
+        list.release();
+        assert_eq!(Arc::strong_count(&answers), 1);
+    }
+
+    /// Its query heap serves another list from then on: what is counted there is
+    /// not this query's. The query is one the host could not count.
+    #[test]
+    fn a_list_left_out_reads_no_count_of_a_query_heap() {
+        let (answers, gone, stored) = (answers(), [AtomicU64::new(5), AtomicU64::new(9)], Stored::default());
+        let list = left_out(&answers, &gone, &stored);
+        let writes = list.deferred_writes();
+        assert!(writes.iter().all(|(_, what, _)| !matches!(what, Written::Add(_))), "{writes:?}");
+        store(&list);
+        assert_eq!(answers.words[1][0].load(Relaxed), OLD, "seen, not hidden and not what another list counted");
+        assert_eq!(stored.resolved.load(Relaxed), OLD);
+        assert_eq!(answers.words[0][0].load(Relaxed), 3, "no other query is touched");
+    }
+
+    /// A size in a mapped buffer the list held is not read once the buffer is
+    /// let go of. (A list that stores one is not given up at all.)
+    #[test]
+    fn a_list_left_out_stores_no_size_from_a_buffer_let_go_of() {
+        let (answers, gone, stored) = (answers(), [AtomicU64::new(5), AtomicU64::new(9)], Stored::default());
+        let list = left_out(&answers, &gone, &stored);
+        let writes = list.deferred_writes();
+        assert!(writes.iter().all(|(_, what, _)| !matches!(what, Written::Mapped(_))), "{writes:?}");
+        store(&list);
+        assert_eq!((stored.size.load(Relaxed), stored.plain.load(Relaxed)), (0, 7));
+    }
+
+    /// The values are stored once: the list's next reset clears it, although
+    /// nothing was recorded on it since it was given back.
+    #[test]
+    fn a_list_left_out_is_cleared_at_its_next_reset() {
+        let (answers, gone, stored) = (answers(), [AtomicU64::new(5), AtomicU64::new(9)], Stored::default());
+        let list = left_out(&answers, &gone, &stored);
+        assert_eq!(list.deferred_writes().len(), 4);
+        assert!(list.dirty());
     }
 }

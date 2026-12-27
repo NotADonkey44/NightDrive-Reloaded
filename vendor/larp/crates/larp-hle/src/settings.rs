@@ -16,16 +16,20 @@
 //! field of the title's restart list, as restart-pending with a frame
 //! reset asked for, which the render thread commits at its next frame
 //! boundary before it makes the renderer's resources again
-//! (`larp_game::settings::When::Reset`).
+//! (`larp_game::settings::When::Reset`). Such a change waits until the reset
+//! can run to its end, and the render thread asks for it
+//! (`larp_gpu::framereset`).
 
 mod extra;
 mod bindings;
+mod keys;
 mod file;
 mod look;
 mod menu;
 pub mod pause;
 pub mod recommend;
 mod share;
+pub mod small_card;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -33,7 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, SHADOW_TEXTURE_KEYS, Setting, Target, When, size, size_of};
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
@@ -45,6 +49,49 @@ pub(crate) use menu::{SWALLOW_MAX, Swallow};
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
 type Pick = Option<usize>;
+
+fn jitter_required(external: bool, allow_off: Option<&str>) -> bool {
+    external && !allow_off.is_some_and(|v| v.trim() == "1")
+}
+
+#[cfg(not(test))]
+use larp_gpu::dlss::external_requested;
+
+#[cfg(test)]
+thread_local! {
+    /// Whether the upscalers count as loaded in the test of this thread.
+    static UPSCALERS_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn external_requested() -> bool {
+    larp_gpu::dlss::external_requested_if(|_| UPSCALERS_READY.get())
+}
+
+fn protect_jitter() -> bool {
+    static ALLOW_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let allow_off = ALLOW_OFF.get_or_init(|| larp_core::switch::exact_on("LARP_ALLOW_TAA_OFF", "1"));
+    jitter_required(external_requested(), allow_off.then_some("1"))
+}
+
+fn queue_taa_for_switch(opts: &mut [Opt]) -> bool {
+    if let Some(o) = opts.iter_mut().find(|o| o.def.key == "taa")
+        && o.queued.is_none() && o.written() == Some(0.0)
+    {
+        o.queued = Some(o.running);
+        return true;
+    }
+    false
+}
+
+/// Why global illumination goes down from ultra at the next start only.
+///
+/// The row is one of those the title's frame reset takes up, and every other
+/// step does. Down from ultra the light in shade is gone after the reset and
+/// stays gone until ultra is chosen again or the title starts anew (#109,
+/// four of four times). What the reset leaves behind there is not known.
+const GI_DOWN: &str = "the title does not make all of its indirect light again when it goes down from ultra";
+const GI_KEY: &str = "global_illumination_quality";
 
 struct Opt {
     def: &'static Setting,
@@ -60,10 +107,57 @@ struct Opt {
     /// The title's own value as its blocks carry it where ours is not in
     /// them (read at its first apply for every option).
     title: Option<f64>,
+    /// The choice the profile for small cards holds for this run
+    /// ([`small_card`]); the player's own stays in `wanted`.
+    held: Pick,
     /// The environment's value, when a variable fixes the option: its text
     /// and the number.
     env: Option<(String, f64)>,
 }
+
+/// What fixes an option for this run: the menu shows it and changes nothing.
+struct Fixed {
+    /// The value as the menu shows it.
+    text: String,
+    value: f64,
+    /// The variable that sets it; none for the profile for small cards.
+    var: Option<&'static str>,
+}
+
+impl Fixed {
+    /// Its name, for a line of the log or of the review.
+    fn by(&self) -> String {
+        match self.var {
+            Some(var) => var.to_owned(),
+            None => larp_core::i18n::text("setting.small_card.label").to_owned(),
+        }
+    }
+
+    /// The one word in the row's last column.
+    fn tag(&self) -> &'static str {
+        larp_core::i18n::text(if self.var.is_some() { "menu.when.env" } else { "menu.when.small_card" })
+    }
+
+    /// The help line: what it is fixed to, and what becomes of the file's value.
+    fn effect(&self) -> String {
+        match self.var {
+            Some(var) => larp_core::i18n::format("menu.effect.env", &[&var, &self.text]),
+            None => larp_core::i18n::format("menu.effect.small_card", &[&self.text]),
+        }
+    }
+
+    /// Where to change it.
+    fn note(&self) -> String {
+        match self.var {
+            Some(var) => fixed_note(var),
+            None => larp_core::i18n::text("menu.note.fixed_by_small_card").to_owned(),
+        }
+    }
+}
+
+/// Why an upscaler change waits for the next start on AMD cards
+/// (`larp_gpu::dlss::waits_for_start`).
+const LOSES_THE_DEVICE: &str = "changing it while playing can lose the graphics device on AMD cards";
 
 impl Opt {
     /// The number this run writes, if any.
@@ -71,13 +165,44 @@ impl Opt {
         self.env
             .as_ref()
             .map(|e| e.1)
-            .or_else(|| self.running.map(|i| self.def.choices[i].value))
+            .or_else(|| self.held.or(self.running).map(|i| self.def.choices[i].value))
+    }
+
+    /// What fixes the option for this run, if anything does.
+    fn fixed(&self) -> Option<Fixed> {
+        if let Some((text, value)) = &self.env {
+            return Some(Fixed { text: text.clone(), value: *value, var: Some(self.def.env.unwrap_or_default()) });
+        }
+        self.held.map(|i| Fixed { text: self.display_text(Some(i)), value: self.def.choices[i].value, var: None })
+    }
+
+    fn block_value(&self, protect: bool, title: Option<f64>) -> Option<f64> {
+        let value = self.written();
+        if protect && self.def.key == "taa" && value == Some(0.0) {
+            static NOTE: std::sync::Once = std::sync::Once::new();
+            NOTE.call_once(|| tracing::warn!(
+                "settings: ignoring taa = 0 to preserve temporal upscaler jitter (LARP_ALLOW_TAA_OFF=1 to override; said once)"
+            ));
+            return Some(title.filter(|&v| v > 0.0).unwrap_or(1.0));
+        }
+        value
     }
 
     /// When a change takes effect in this run. One of the layer's own
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
-        match self.def.when {
+        self.when_guarded(live, larp_gpu::framereset::wanted())
+    }
+
+    /// [`Self::when`], `guarded` being whether the title's frame reset is
+    /// (`LARP_RESET_GUARD`): off, a switch of the shadows' own texture is
+    /// taken at once.
+    fn when_guarded(&self, live: bool, guarded: bool) -> When {
+        let declared = match self.def.when {
+            When::Start(_) if !guarded && SHADOW_TEXTURE_KEYS.contains(&self.def.key) => When::Now,
+            when => when,
+        };
+        match declared {
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
                 && larp_gpu::hud_layout::virtual_hud() =>
             {
@@ -93,8 +218,33 @@ impl Opt {
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
                 When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
             }
+            When::Reset
+                if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && larp_gpu::dlss::waits_for_start() =>
+            {
+                When::Start(LOSES_THE_DEVICE)
+            }
+            When::Reset if self.def.key == GI_KEY && self.at_ultra() => When::Start(GI_DOWN),
             w => w,
         }
+    }
+
+    /// Whether the title runs at the highest of the option's levels, given by
+    /// us or its own.
+    fn at_ultra(&self) -> bool {
+        let ultra = self.ultra();
+        ultra.is_some() && self.written().or(self.title) == ultra
+    }
+
+    fn ultra(&self) -> Option<f64> {
+        self.def.choices.iter().find(|c| c.text == "ultra").map(|c| c.value)
+    }
+
+    /// Whether `pick` takes global illumination down from ultra, `now` being
+    /// the value in the title's current block. The default may do so as long
+    /// as no apply has shown the title's own value.
+    fn gi_goes_down(&self, now: Option<f64>, pick: Pick) -> bool {
+        let to = pick.map(|i| self.def.choices[i].value).or(self.title);
+        self.def.key == GI_KEY && now.is_some() && now == self.ultra() && to != now
     }
 
     /// The title's value as it takes effect: its own, but for the render
@@ -419,6 +569,7 @@ fn env_with(
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::NvapiCvv
+        | Target::SmallCard
         | Target::HdrOutput
         | Target::Vignette
         | Target::ScreenGradient
@@ -427,6 +578,9 @@ fn env_with(
         | Target::WeatherFix
         | Target::RayReconstruction
         | Target::AntiLag2 => switch_value(&text),
+        // A switch word, or the number of the type whose sky every rain
+        // type takes (on; `crate::weather` reads the number at start).
+        Target::WeatherRainSky => switch_value(&text).or_else(|| crate::weather::rain_sky_type(&text).map(|_| 1.0)),
         // Nits, any number of the variable's range (`larp_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
@@ -501,6 +655,7 @@ fn env_values(s: &Setting) -> String {
         Target::TextureDetail => format!("{}, or 0 to 2", names()),
         Target::FirstPersonOnFoot | Target::FirstPersonVehicle => format!("{}, or 0 or 1", names()),
         Target::NvapiCvv
+        | Target::SmallCard
         | Target::HdrOutput
         | Target::Vignette
         | Target::ScreenGradient
@@ -509,6 +664,7 @@ fn env_values(s: &Setting) -> String {
         | Target::WeatherFix
         | Target::RayReconstruction
         | Target::AntiLag2 => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        Target::WeatherRainSky => "on, off, 1, 0, true, false, yes, no, or a weather type from 2 to 167".to_owned(),
         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
         Target::Language => format!("auto, system, {}", names()),
@@ -560,6 +716,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
+        Target::SmallCard => small_card::set(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPersonOnFoot => crate::firstperson::set_on_foot(first_person_allowed(value)),
         Target::FirstPersonVehicle => crate::firstperson::set_vehicle(first_person_allowed(value)),
         Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
@@ -568,6 +725,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
+        Target::WeatherRainSky => crate::weather::set_rain_sky(value.map(|v| v >= 0.5)),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -630,7 +788,9 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::WeatherFix => crate::weather::status(),
+        Target::WeatherRainSky => crate::weather::rain_sky_status(),
         Target::Language
+        | Target::SmallCard
         | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
         | Target::Vignette
         | Target::ScreenGradient
@@ -661,7 +821,7 @@ pub fn set_by_safe_mode(vars: Vec<&'static str>) {
 }
 
 /// Whether this run is in Safe Mode.
-fn safe_mode() -> bool {
+pub fn safe_mode() -> bool {
     SAFE_MODE.get().is_some()
 }
 
@@ -1006,12 +1166,7 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     let s = guard.as_ref()?;
     for o in &s.opts {
         if matches!(o.def.target, Target::OutputSize { .. }) {
-            let val = o
-                .env
-                .as_ref()
-                .map(|(_, v)| *v)
-                .or_else(|| o.running.map(|i| o.def.choices[i].value));
-            if let Some(v) = val {
+            if let Some(v) = o.written() {
                 return Some(size_of(v));
             }
         }
@@ -1135,6 +1290,7 @@ pub fn load(path: PathBuf) {
             running: None,
             queued: None,
             title: None,
+            held: None,
             env: env(def, &mut rejected),
         })
         .collect();
@@ -1189,6 +1345,11 @@ pub fn load(path: PathBuf) {
     }
     for o in &mut opts {
         o.running = o.wanted;
+    }
+    if opts.iter().any(|o| o.def.target == Target::SmallCard && o.written() == Some(1.0)) {
+        small_card::hold(&mut opts);
+    }
+    for o in &opts {
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
         }
@@ -1225,6 +1386,13 @@ pub fn load(path: PathBuf) {
             format!("; fixed by the environment: {}", fixed.join(", "))
         }
     );
+    let held: Vec<String> = opts
+        .iter()
+        .filter_map(|o| o.held.filter(|_| o.env.is_none()).map(|i| format!("{}={}", o.def.key, o.def.choices[i].text)))
+        .collect();
+    if !held.is_empty() {
+        println!("settings       small_card = on holds {}; the file's own values are kept", held.join(", "));
+    }
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         // What a message may tell a player to pick (`larp_gpu`'s frame
         // generation size warning).
@@ -1234,8 +1402,8 @@ pub fn load(path: PathBuf) {
             let (width, height) = size_of(value);
             larp_gpu::set_present_size(width, height);
         }
-        let given = match (&o.env, o.running) {
-            (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+        let given = match (o.fixed(), o.running) {
+            (Some(fixed), _) => format!("{} from {}", o.number(fixed.value), fixed.var.unwrap_or("small_card")),
             (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
             (None, None) => "the title's own, its saved setting".to_owned(),
         };
@@ -1376,6 +1544,48 @@ fn lod_hold(want: u32, at: usize) -> Option<u32> {
     Some(was)
 }
 
+/// What the governor's hold knows of the title's world LOD scale, as f32 bits: the title's own last
+/// value, and the one the hold wrote last (0: none).
+#[derive(Debug, Default)]
+struct LodPut {
+    own: u32,
+    wrote: u32,
+}
+
+/// The value to write over `found` so that the title uses the player's scale (`want`, or its own
+/// where that is 0) times `factor`; `None` for no write. Anything found that the hold did not write
+/// is the title's own. A scale of 0, which the title holds between its subsystem's init and its LOD
+/// start-up, is left alone: there is nothing to multiply.
+fn lod_governed(put: &mut LodPut, want: u32, factor: f32, found: u32) -> Option<u32> {
+    if found != put.wrote {
+        *put = LodPut { own: found, wrote: 0 };
+    }
+    let base = if want != 0 { want } else { put.own };
+    let scale = f32::from_bits(base);
+    if !(scale.is_finite() && scale > 0.0) {
+        return None;
+    }
+    let to = (scale * factor).to_bits();
+    if to == found {
+        return None;
+    }
+    put.wrote = to;
+    Some(to)
+}
+
+/// [`lod_hold`] with the governor on.
+fn lod_govern(put: &mut LodPut, want: u32, factor: f32, at: usize) {
+    if at == 0 {
+        return;
+    }
+    // SAFETY: as in `lod_hold`: the global the table names, an aligned f32 of the image.
+    let found = unsafe { (at as *const u32).read_volatile() };
+    if let Some(to) = lod_governed(put, want, factor, found) {
+        // SAFETY: as above.
+        unsafe { (at as *mut u32).write_volatile(to) };
+    }
+}
+
 /// Whether a correction may be said: sixteen lines a run, then silence.
 fn lod_say(said: &AtomicU8) -> bool {
     let n = said.load(Ordering::Relaxed);
@@ -1395,8 +1605,17 @@ fn lod_say(said: &AtomicU8) -> bool {
 /// the title asks every frame in the world, so the correction lands before
 /// the next frame; from a thread's loop when that condition is not watched
 /// (no hook of it in this build).
+///
+/// With `LARP_LOD_GOVERNOR` the value held is that one, or the title's own where nothing is asked
+/// for, times the governor's factor ([`lod_governed`]).
 pub fn lod_scale_once() {
     let want = LOD_WANT.load(Ordering::Relaxed);
+    if let Some(factor) = larp_gpu::lod_governor::factor(crate::vehicle::playing()) {
+        static PUT: Mutex<LodPut> = Mutex::new(LodPut { own: 0, wrote: 0 });
+        let mut put = PUT.lock().unwrap_or_else(|e| e.into_inner());
+        lod_govern(&mut put, want, factor, LOD_SCALE_AT.load(Ordering::Relaxed));
+        return;
+    }
     let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
         return;
     };
@@ -1555,7 +1774,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::WeatherRainSky
             | Target::NvapiCvv
+            | Target::SmallCard
             | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
             | Target::Vignette
             | Target::ScreenGradient
@@ -1611,7 +1832,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::WeatherRainSky
             | Target::NvapiCvv
+            | Target::SmallCard
             | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
             | Target::Vignette
             | Target::ScreenGradient
@@ -1665,6 +1888,7 @@ fn render_scale(def: &Setting, value: Option<f64>) -> Option<(u32, u32)> {
 pub unsafe fn applying(block: *mut u8) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
+    let protect = protect_jitter();
     let first = !s.applied;
     let draw_scale = draw_scale_value(&s.opts);
     s.applied = true;
@@ -1683,7 +1907,7 @@ pub unsafe fn applying(block: *mut u8) {
         if first {
             own.push((o.def.key, o.number(was)));
         }
-        match o.written() {
+        match o.block_value(protect, o.title.or(Some(was))) {
             None => {
                 if first || o.title.is_none() || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key)) {
                     o.title = Some(was);
@@ -1770,7 +1994,9 @@ pub unsafe fn updating(manager: usize) {
 /// At the entry of `frame_settings_mgr_needs_update(manager)`: a change
 /// waiting to take effect in this run goes to the manager's set in a copy
 /// of its current block, unless the manager holds a pending or a
-/// restart-pending block of its own (then at a later frame).
+/// restart-pending block of its own (then at a later frame). A change of
+/// the restart list also waits while the frame reset it takes could not run
+/// to its end (`larp_gpu::framereset`); the others do not wait with it.
 ///
 /// The place is the title's: the manager's update is a node of a job
 /// graph the title begins every frame, and this function is the node's
@@ -1817,6 +2043,7 @@ unsafe fn hand_over(manager: usize) {
         return;
     }
     let Some(m) = s.manager else { return };
+    let protect = protect_jitter();
     // SAFETY: the manager's flag bytes (the caller; offsets of the table).
     let busy = unsafe {
         ((manager + m.pending_flag_at) as *const u8).read() != 0
@@ -1850,10 +2077,28 @@ unsafe fn hand_over(manager: usize) {
     }
     let mut given = Vec::new();
     let mut recalc_draw_scale = false;
+    let reset_ready = larp_gpu::framereset::ready();
+    let mut waiting = false;
     for o in &mut s.opts {
+        if !reset_ready && o.queued.is_some() && o.def.when == When::Reset {
+            waiting = true;
+            continue;
+        }
         let Some(pick) = o.queued.take() else {
             continue;
         };
+        // The menu decided by the value last seen in an apply, which may be
+        // none yet or an older one. The block says what the title runs at: a
+        // step down from ultra stays in the file for the next start.
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        let now = unsafe { get(block, o.def.target) };
+        if o.gi_goes_down(now, pick) {
+            if o.running.is_none() {
+                o.title = now;
+            }
+            println!("settings       {} waits for the next start ({GI_DOWN})", o.def.key);
+            continue;
+        }
         o.running = pick;
         if o.def.key == "scaling_mode" {
             // Also where the title takes no change (1/1 and the console
@@ -1873,7 +2118,7 @@ unsafe fn hand_over(manager: usize) {
                 pick.map_or("default", |i| o.def.choices[i].text)
             ));
         } else if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            && let Some(v) = o.block_value(protect, o.title).or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
@@ -1890,19 +2135,20 @@ unsafe fn hand_over(manager: usize) {
     }
     lod_want(lod_want_value(&s.opts));
     s.menu.reset_hold_until = None;
-    QUEUED.store(false, Ordering::Release);
+    QUEUED.store(waiting, Ordering::Release);
     drop(guard);
     if given.is_empty() {
         return;
     }
     // SAFETY: the manager's vtable and its set slot (the table); the set
     // reads the copy (frame_settings_copy into its pending block) and does
-    // not keep it.
+    // not keep it. The restart-pending flag is a byte of the manager, which
+    // lives as long as the title.
     let changed = unsafe {
         let vtable = *(manager as *const usize);
         let set: extern "system" fn(usize, usize) -> u8 =
             std::mem::transmute(*((vtable + m.set_slot) as *const usize));
-        set(manager, block as usize)
+        larp_gpu::framereset::handing_over(manager + m.restart_flag_at, || set(manager, block as usize))
     };
     #[cfg(feature = "diagnostics")]
     count::given(changed & 1 != 0);
@@ -1939,12 +2185,13 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 
-    use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
+    use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, When, size_of};
 
     use super::{
         LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, env,
-        env_values, env_with, file, get, hand_over, legacy_ui_size, lod_hold, lod_say, menu, parse, put,
-        apply_draw_scale, lod_want_value, render_scale, scaled_draw_value, state, test_globals,
+        LodPut, env_values, env_with, file, get, hand_over, legacy_ui_size, lod_govern, lod_hold, lod_say, menu, parse, put,
+        apply_draw_scale, jitter_required, lod_want_value, queue_taa_for_switch, render_scale,
+        scaled_draw_value, state, test_globals,
     };
 
     // The strength the layer uses where none is set is one the menu offers,
@@ -2012,7 +2259,17 @@ mod tests {
                 if attempts <= failures {
                     return Err(std::io::Error::from_raw_os_error(code));
                 }
-                std::fs::rename(temp, destination)
+                // A scanner can hold the real file for a moment. That is waited out here,
+                // as only the refusals made above are counted.
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                loop {
+                    match std::fs::rename(temp, destination) {
+                        Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) && std::time::Instant::now() < until => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        done => return done,
+                    }
+                }
             });
             assert_eq!(attempts, expected);
             assert!(!staged.unwrap().exists());
@@ -2053,11 +2310,11 @@ mod tests {
         let scale = SETTINGS.iter().find(|s| s.key == "scaling_mode").expect("render scale setting exists");
         // The title's block holds 1/1, but its own upscaler renders at 2/3,
         // and on Series X resolves at 2/3 too: not the same as picking 2/3.
-        let opt = Opt { def: scale, wanted: None, running: None, queued: None, title: Some(0.0), env: None };
+        let opt = Opt { def: scale, wanted: None, running: None, queued: None, title: Some(0.0), held: None, env: None };
         assert_eq!(opt.text(None), "title (console default)");
         assert_eq!(opt.title_in_effect(), scale.choices.iter().find(|c| c.text == "2/3").map(|c| c.value));
         let other = SETTINGS.iter().find(|s| s.key == "taa").expect("taa setting exists");
-        let opt = Opt { def: other, wanted: None, running: None, queued: None, title: Some(2.0), env: None };
+        let opt = Opt { def: other, wanted: None, running: None, queued: None, title: Some(2.0), held: None, env: None };
         assert_eq!(opt.text(None), "title (2)");
     }
 
@@ -2100,6 +2357,48 @@ mod tests {
     fn legacy_ui_size_only_uses_active_virtual_hud() {
         assert_eq!(legacy_ui_size(None), (3840, 2160));
         assert_eq!(legacy_ui_size(Some((5160, 2160))), (5160, 2160));
+    }
+
+    /// The governor multiplies the player's own scale, or the title's where the player set none, and
+    /// gives it back whole.
+    #[test]
+    fn the_governed_lod_scale_is_the_players_own_times_the_factor() {
+        let mut cell = 1.0f32;
+        let at = std::ptr::addr_of_mut!(cell) as usize;
+        let read = || unsafe { (at as *const f32).read_volatile() };
+        let store = |v: f32| unsafe { (at as *mut f32).write_volatile(v) };
+        for own in [0.5f32, 1.0, 2.0] {
+            let mut put = LodPut::default();
+            store(1.0);
+            for (factor, expected) in [(1.0, own), (0.75, own * 0.75), (0.75, own * 0.75), (1.0, own)] {
+                lod_govern(&mut put, own.to_bits(), factor, at);
+                assert_eq!(read(), expected, "own {own}, factor {factor}");
+            }
+        }
+        // Nothing asked for: the title's own, also after the title stored another.
+        let mut put = LodPut::default();
+        store(1.5);
+        for (factor, expected) in [(1.0, 1.5), (0.5, 0.75), (0.5, 0.75), (1.0, 1.5)] {
+            lod_govern(&mut put, 0, factor, at);
+            assert_eq!(read(), expected, "factor {factor}");
+        }
+        lod_govern(&mut put, 0, 0.5, at);
+        store(1.0);
+        lod_govern(&mut put, 0, 0.5, at);
+        assert_eq!(read(), 0.5);
+        // The player's option taken back while the governor is at work.
+        lod_govern(&mut put, 2.0f32.to_bits(), 0.75, at);
+        assert_eq!(read(), 1.5);
+        lod_govern(&mut put, 0, 0.75, at);
+        assert_eq!(read(), 0.75);
+        // The title's 0 is no scale: it stays until the title stores one, and none is ever written.
+        store(0.0);
+        lod_govern(&mut put, 0, 0.75, at);
+        assert_eq!(read(), 0.0);
+        lod_govern(&mut put, 2.0f32.to_bits(), 0.75, at);
+        assert_eq!(read(), 1.5, "the player's scale replaces it as without the governor");
+        // No global known: nothing.
+        lod_govern(&mut put, 0, 0.75, 0);
     }
 
     /// The hold writes only when the title's value differs from what was
@@ -2161,6 +2460,7 @@ mod tests {
             running: pick,
             queued: None,
             title: None,
+            held: None,
             env: None,
         }
     }
@@ -2176,6 +2476,7 @@ mod tests {
             running: pick,
             queued: None,
             title,
+            held: None,
             env: None,
         }
     }
@@ -2195,6 +2496,7 @@ mod tests {
             running: pick,
             queued: None,
             title: None,
+            held: None,
             env: None,
         }
     }
@@ -2345,17 +2647,11 @@ mod tests {
         0
     }
 
-    /// A live change of the option in the F10 menu, handed over at the
-    /// manager's condition ([`asking`]), moves the hold at once and in the
-    /// same frame, even when the title's set takes it as no change (no
-    /// apply follows): 0.75 to 0.5, then 1 to default with the title's own
-    /// value 1, which left the hold stuck at 1 before. A frame whose
-    /// hand-over waits (the manager busy) still holds the value it had.
-    #[test]
-    fn a_live_change_moves_the_lod_hold_in_its_own_frame() {
+    /// A settings manager whose set is [`fake_set`], and its address: the
+    /// vtable at +0, the flags at +8 and +9, the current block from +16.
+    /// Leaked, as the title's is never freed.
+    fn fake_manager() -> (&'static larp_game::hooks::SettingsManager, usize) {
         use larp_game::hooks::{Function, SettingsManager};
-        let _globals = test_globals();
-        let _saved = LodGlobals::save();
         const NONE: Function = Function {
             rva: 0,
             entry: &[],
@@ -2370,14 +2666,26 @@ mod tests {
             restart_flag_at: 9,
             set_slot: 0,
         }));
-        // The manager: its vtable at +0, its flags at +8 and +9, its current
-        // block from +16. Leaked, as the title's is never freed.
         type Set = extern "system" fn(usize, usize) -> u8;
         let vtable: &'static [usize; 1] = Box::leak(Box::new([fake_set as Set as usize]));
         let at = Box::leak(vec![0u128; 1 + BLOCK_SIZE.div_ceil(16)].into_boxed_slice()).as_mut_ptr()
             as usize;
         // SAFETY: the first word of our manager, aligned (u128s).
         unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+        (m, at)
+    }
+
+    /// A live change of the option in the F10 menu, handed over at the
+    /// manager's condition ([`asking`]), moves the hold at once and in the
+    /// same frame, even when the title's set takes it as no change (no
+    /// apply follows): 0.75 to 0.5, then 1 to default with the title's own
+    /// value 1, which left the hold stuck at 1 before. A frame whose
+    /// hand-over waits (the manager busy) still holds the value it had.
+    #[test]
+    fn a_live_change_moves_the_lod_hold_in_its_own_frame() {
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        let (m, at) = fake_manager();
         // SAFETY: the pending flag's byte of our manager.
         let busy = |on: bool| unsafe { ((at + 8) as *mut u8).write(u8::from(on)) };
         // The title's global, leaked: the hold may write it from any frame.
@@ -2438,35 +2746,203 @@ mod tests {
         assert_eq!(held(), 0.25);
     }
 
+    /// The menu may not know that the title runs at ultra: no apply was seen
+    /// yet, or the value it saw is an older one. The step down it queued then
+    /// is stopped where the block is at hand, and stays the wanted value.
+    #[test]
+    fn a_queued_step_down_from_ultra_is_not_given_to_the_title() {
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        let (m, at) = fake_manager();
+        let pick = |key: &str, text: &str| parse(setting_by_key(key), text).unwrap();
+        let (gi, other) = (super::GI_KEY, "reflection_quality");
+        let value = |key: &str, text: &str| pick(key, text).map(|i| setting_by_key(key).choices[i].value);
+        let current = |key: &str| {
+            // SAFETY: the fake manager's current block.
+            unsafe { get((at + 16) as *const u8, setting_by_key(key).target) }
+        };
+        let [medium, high, ultra] = ["medium", "high", "ultra"].map(|v| value(gi, v));
+        // (what runs, the title's value as last seen, what is chosen, what
+        // the title has behind it)
+        for (now, seen, chosen, then) in [
+            (ultra, None, "high", ultra),
+            (ultra, high, "medium", ultra),
+            (ultra, high, "default", ultra),
+            // The default is not known yet: it may be a lower one.
+            (ultra, None, "default", ultra),
+            // Every other step is given.
+            (ultra, ultra, "default", ultra),
+            (ultra, None, "ultra", ultra),
+            (high, None, "medium", medium),
+            (high, high, "ultra", ultra),
+        ] {
+            let held = now == ultra && chosen != "ultra" && (chosen, seen) != ("default", ultra);
+            // SAFETY: as above, and writable on this thread.
+            unsafe {
+                put((at + 16) as *mut u8, setting_by_key(gi).target, now.unwrap());
+                put((at + 16) as *mut u8, setting_by_key(other).target, value(other, "ultra").unwrap());
+            }
+            // Another option changed in the same frame is not held back.
+            let mut opts = vec![field_opt(gi, None, seen), field_opt(other, None, None)];
+            for (o, text) in opts.iter_mut().zip([chosen, "high"]) {
+                o.wanted = pick(o.def.key, text);
+                o.queued = Some(o.wanted);
+            }
+            install(opts, Some(m));
+            QUEUED.store(true, Ordering::Release);
+            // SAFETY: our manager, not busy.
+            unsafe { hand_over(at) };
+
+            let case = format!("{now:?} (seen {seen:?}) to {chosen}");
+            assert_eq!(current(gi), then, "{case}");
+            assert_eq!(current(other), value(other, "high"), "{case}");
+            assert!(!QUEUED.load(Ordering::Acquire));
+            let guard = state();
+            let o = &guard.as_ref().unwrap().opts[0];
+            assert_eq!((o.wanted, o.queued), (pick(gi, chosen), None), "{case}");
+            assert_eq!(o.running, if held { None } else { o.wanted }, "{case}");
+            if held {
+                assert_eq!(o.when(true), larp_game::settings::When::Start(super::GI_DOWN), "{case}");
+            }
+        }
+
+        // Ultra is ours and no apply has shown the title's own value: ultra stays given.
+        let mut ours = field_opt(gi, pick(gi, "ultra"), None);
+        ours.wanted = pick(gi, "default");
+        ours.queued = Some(ours.wanted);
+        install(vec![ours], Some(m));
+        QUEUED.store(true, Ordering::Release);
+        // SAFETY: as above, the block set to ultra first.
+        unsafe {
+            put((at + 16) as *mut u8, setting_by_key(gi).target, ultra.unwrap());
+            hand_over(at);
+        }
+        assert_eq!(current(gi), ultra);
+        {
+            let guard = state();
+            let o = &guard.as_ref().unwrap().opts[0];
+            assert_eq!((o.wanted, o.running), (pick(gi, "default"), pick(gi, "ultra")));
+            assert_eq!(o.when(true), larp_game::settings::When::Start(super::GI_DOWN));
+        }
+
+        // Alone in its frame, nothing at all goes to the title.
+        // SAFETY: as above.
+        unsafe { put((at + 16) as *mut u8, setting_by_key(gi).target, ultra.unwrap()) };
+        let mut alone = field_opt(gi, None, None);
+        alone.wanted = pick(gi, "high");
+        alone.queued = Some(alone.wanted);
+        install(vec![alone], Some(m));
+        QUEUED.store(true, Ordering::Release);
+        let sets = SETS.load(Ordering::Relaxed);
+        // SAFETY: our manager, not busy.
+        unsafe { hand_over(at) };
+        assert_eq!(SETS.load(Ordering::Relaxed), sets);
+        assert_eq!(current(gi), ultra);
+    }
+
+    /// The title's globals of its frame reset (`larp_gpu::framereset`), the
+    /// process's: tests that change them hold `test_globals()` and leave them
+    /// steady, as every hand-over reads them once they are placed.
+    fn reset_globals() -> &'static [std::sync::atomic::AtomicU64; 6] {
+        use std::sync::atomic::AtomicU64;
+        static WORDS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+        let at = |i: usize| WORDS[i].as_ptr() as usize;
+        for i in [4, 5] {
+            WORDS[i].store(1, Ordering::Relaxed);
+        }
+        // SAFETY: a static of ours, each word aligned for what is read there.
+        unsafe {
+            larp_gpu::framereset::placed(larp_gpu::framereset::Places {
+                request: at(0),
+                running: at(1),
+                forced: at(2),
+                blockers: at(3),
+                target: at(4),
+                effect: at(5),
+            });
+        }
+        &WORDS
+    }
+
+    /// While the frame reset could not run to its end, an option that takes
+    /// one stays queued and one that takes none goes; then the first goes too,
+    /// and the title's request for the reset is the render thread's to raise.
+    #[test]
+    fn a_change_that_takes_the_frame_reset_waits_until_it_can_run() {
+        const REQUEST: usize = 0;
+        const EFFECT: usize = 5;
+        /// The title's set for a change of its restart list: held back, and
+        /// the reset asked for on this thread.
+        extern "system" fn restarting_set(manager: usize, block: usize) -> u8 {
+            // SAFETY: the fake manager's restart flag.
+            unsafe { ((manager + 9) as *mut u8).write_volatile(1) };
+            reset_globals()[REQUEST].store(1, Ordering::Relaxed);
+            fake_set(manager, block);
+            1
+        }
+        type Set = extern "system" fn(usize, usize) -> u8;
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        let words = reset_globals();
+        let (m, at) = fake_manager();
+        let pick = |key: &str, text: &str| parse(setting_by_key(key), text).unwrap();
+        let (reset, now) = ("reflection_quality", "decal_quality");
+        let value = |key: &str| {
+            let def = setting_by_key(key);
+            // SAFETY: the fake manager's current block.
+            unsafe { get((at + 16) as *const u8, def.target) }.map(|v| def.choices[v as usize].text)
+        };
+        let mut opts = vec![field_opt(reset, None, None), field_opt(now, None, None)];
+        for o in &mut opts {
+            o.queued = Some(pick(o.def.key, "high"));
+        }
+        install(opts, Some(m));
+        QUEUED.store(true, Ordering::Release);
+
+        words[EFFECT].store(0, Ordering::Relaxed);
+        // SAFETY: our manager, not busy, here and below.
+        unsafe { hand_over(at) };
+        words[EFFECT].store(1, Ordering::Relaxed);
+        assert_eq!((value(reset), value(now)), (Some("low"), Some("high")));
+        assert_eq!(state().as_ref().unwrap().opts[0].queued, Some(pick(reset, "high")));
+        assert!(QUEUED.load(Ordering::Acquire), "tried again at the next frame");
+
+        let vtable: &'static [usize; 1] = Box::leak(Box::new([restarting_set as Set as usize]));
+        // SAFETY: the first word of our manager.
+        unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+        unsafe { hand_over(at) };
+        assert_eq!(value(reset), Some("high"));
+        assert!(!QUEUED.load(Ordering::Acquire));
+        assert_eq!(words[REQUEST].load(Ordering::Relaxed), 0, "not from the update thread");
+        assert!(larp_gpu::framereset::frame_begins(false), "guarded");
+        assert_eq!(words[REQUEST].load(Ordering::Relaxed) & 0xFF, 1, "from the render thread's frame");
+        // SAFETY: the fake manager's restart flag: the reset has taken the change.
+        unsafe { ((at + 9) as *mut u8).write_volatile(0) };
+        words[REQUEST].store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn the_shadow_textures_switches_are_live_only_with_the_guard_off() {
+        for key in larp_game::settings::SHADOW_TEXTURE_KEYS {
+            let o = field_opt(key, None, None);
+            let start = When::Start(larp_game::settings::MADE_AT_THE_START);
+            assert_eq!(o.when_guarded(true, true), start, "{key}");
+            assert_eq!(o.when_guarded(true, false), When::Now, "{key}");
+        }
+        // Another option of the same reason is no matter of the switch.
+        let other = field_opt("rt_local_shadows", None, None);
+        assert!(matches!(other.when_guarded(true, false), When::Start(_)));
+    }
+
     /// A live draw-scale change can arrive before the first apply hook.
     /// Capture the title's baseline from the manager's current block before
     /// scaling the copy, or the manager may accept no change and never call
     /// applying to supply that baseline later.
     #[test]
     fn draw_scale_handed_over_before_first_apply_uses_title_baseline() {
-        use larp_game::hooks::{Function, SettingsManager};
         let _globals = test_globals();
         let _saved = LodGlobals::save();
-        const NONE: Function = Function {
-            rva: 0,
-            entry: &[],
-            rip_relative: &[],
-        };
-        let m: &'static SettingsManager = Box::leak(Box::new(SettingsManager {
-            apply: NONE,
-            update: NONE,
-            needs_update: NONE,
-            current_at: 16,
-            pending_flag_at: 8,
-            restart_flag_at: 9,
-            set_slot: 0,
-        }));
-        type Set = extern "system" fn(usize, usize) -> u8;
-        let vtable: &'static [usize; 1] = Box::leak(Box::new([fake_set as Set as usize]));
-        let at = Box::leak(vec![0u128; 1 + BLOCK_SIZE.div_ceil(16)].into_boxed_slice())
-            .as_mut_ptr() as usize;
-        // SAFETY: the first word of our manager, aligned (u128s).
-        unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+        let (m, at) = fake_manager();
 
         let opts = vec![
             field_opt(LOD_KEY, None, None),
@@ -2519,7 +2995,7 @@ mod tests {
             .expect("resolution setting exists");
         let requested = |text: &str| {
             let running = parse(def, text).expect("a value of the row");
-            install(vec![Opt { def, wanted: running, running, queued: None, title: None, env: None }], None);
+            install(vec![Opt { def, wanted: running, running, queued: None, title: None, held: None, env: None }], None);
             let size = super::requested_resolution();
             state().take();
             size
@@ -2577,6 +3053,7 @@ mod tests {
                     running: pick,
                     queued: None,
                     title: None,
+                    held: None,
                     env: None,
                 }],
                 menu: menu::Menu::default(),
@@ -2599,6 +3076,103 @@ mod tests {
         for (i, c) in taa.choices.iter().enumerate() {
             assert_eq!(apply(Some(i)), (Some(c.value), Some(TITLE)), "taa {}", c.text);
         }
+    }
+
+    #[test]
+    fn external_upscaler_keeps_taa_jitter_and_preserves_pending_edits() {
+        assert!(!jitter_required(false, None));
+        assert!(jitter_required(true, None));
+        assert!(jitter_required(true, Some("0")));
+        assert!(!jitter_required(true, Some("1")));
+
+        let taa = SETTINGS.iter().find(|s| s.key == "taa").expect("TAA setting exists");
+        let off = taa.choices.iter().position(|c| c.value == 0.0).expect("off choice");
+        let mut opts = vec![Opt {
+            def: taa,
+            wanted: Some(off),
+            running: Some(off),
+            queued: None,
+            title: Some(2.0),
+            held: None,
+            env: None,
+        }];
+        assert_eq!(opts[0].block_value(true, opts[0].title), Some(2.0));
+        assert_eq!(opts[0].block_value(false, opts[0].title), Some(0.0));
+        assert!(queue_taa_for_switch(&mut opts));
+        assert_eq!(opts[0].queued, Some(Some(off)));
+        opts[0].queued = Some(None);
+        assert!(!queue_taa_for_switch(&mut opts));
+        assert_eq!(opts[0].queued, Some(None));
+    }
+
+    /// The upscaler is asked for when it is changed in the menu, so the
+    /// hand-over after that already keeps the jitter, with `taa = 0` in the file.
+    #[test]
+    fn an_upscaler_switched_on_in_the_menu_keeps_the_jitter_at_the_next_hand_over() {
+        use larp_game::hooks::{Function, SettingsManager};
+        use larp_game::settings::When;
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        struct Asked;
+        impl Drop for Asked {
+            fn drop(&mut self) {
+                larp_gpu::dlss::ask_upscaler(None);
+            }
+        }
+        let _asked = Asked;
+        super::UPSCALERS_READY.set(true);
+        larp_gpu::dlss::ask_upscaler(Some(larp_gpu::dlss::OWN));
+
+        const NONE: Function = Function { rva: 0, entry: &[], rip_relative: &[] };
+        let m: &'static SettingsManager = Box::leak(Box::new(SettingsManager {
+            apply: NONE,
+            update: NONE,
+            needs_update: NONE,
+            current_at: 16,
+            pending_flag_at: 8,
+            restart_flag_at: 9,
+            set_slot: 0,
+        }));
+        type Set = extern "system" fn(usize, usize) -> u8;
+        let vtable: &'static [usize; 1] = Box::leak(Box::new([fake_set as Set as usize]));
+        let at = Box::leak(vec![0u128; 1 + BLOCK_SIZE.div_ceil(16)].into_boxed_slice())
+            .as_mut_ptr() as usize;
+        // SAFETY: the first word of our manager, aligned (u128s).
+        unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+
+        let taa = setting_by_key("taa");
+        let choice = |def: &Setting, text: &str| def.choices.iter().position(|c| c.text == text).unwrap();
+        // The title's frame reset is not hooked here: at once instead.
+        let mut upscaler = *setting_by_key("upscaler");
+        upscaler.when = When::Now;
+        let upscaler: &'static Setting = Box::leak(Box::new(upscaler));
+        let (own, fsr) = (choice(upscaler, "off"), choice(upscaler, "fsr"));
+        let mut switch = field_opt("upscaler", Some(own), None);
+        switch.def = upscaler;
+        install(vec![field_opt("taa", Some(choice(taa, "0")), Some(2.0)), switch], Some(m));
+        QUEUED.store(false, Ordering::Release);
+
+        let dir = std::env::temp_dir().join(format!("larp-live-upscaler-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        state().as_mut().unwrap().path = dir.join("settings.ini");
+        let change = |to: usize| menu::change(state().as_mut().unwrap(), 1, Some(to));
+        // SAFETY: the fake manager's current block, laid out as `m` says.
+        let block = || unsafe { get((at + 16) as *const u8, taa.target) };
+        // SAFETY: as above; the manager is not busy.
+        let frame = || unsafe { hand_over(at) };
+
+        assert_eq!(block(), Some(0.0));
+        assert!(!super::protect_jitter());
+        change(fsr);
+        assert!(super::protect_jitter(), "asked for by the change, not by the hand-over");
+        assert_eq!(block(), Some(0.0));
+        frame();
+        assert_eq!(block(), Some(2.0), "the title's own value");
+        // Back to the title's own upscaler, the file's value counts again.
+        change(own);
+        frame();
+        assert_eq!(block(), Some(0.0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2815,21 +3389,39 @@ mod tests {
         assert_eq!(scale_from_env("junk"), None);
     }
 
-    /// `s` read from a variable of its own (`LARP_TEST_ENV_<key>`), so no
-    /// other test or the user's environment can race it.
+    /// `def` read from a variable of this call's own (`LARP_TEST_ENV_<key>_<n>`),
+    /// so neither the user's environment nor another test that reads the same
+    /// option at the same time can race it.
     fn own_env(def: &Setting, value: &str) -> Option<(String, f64)> {
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = CALLS.fetch_add(1, Ordering::Relaxed);
         let var: &'static str =
-            Box::leak(format!("LARP_TEST_ENV_{}", def.key.to_ascii_uppercase()).into_boxed_str());
+            Box::leak(format!("LARP_TEST_ENV_{}_{n}", def.key.to_ascii_uppercase()).into_boxed_str());
         let s = Setting {
             env: Some(var),
             ..*def
         };
-        // SAFETY: only this test reads or writes this variable.
+        // SAFETY: only this call reads or writes this variable.
         unsafe { std::env::set_var(var, value) };
         let got = env(&s, &mut Vec::new());
         // SAFETY: as above.
         unsafe { std::env::remove_var(var) };
         got
+    }
+
+    /// `LARP_WEATHER_RAIN_SKY` takes the switch words, and a weather type's
+    /// number as on (the type itself is read by `crate::weather` at start).
+    #[test]
+    fn the_rain_sky_variable_takes_switch_words_and_a_type() {
+        let def = SETTINGS.iter().find(|s| s.key == "weather_rain_sky").unwrap();
+        assert_eq!(own_env(def, "1"), Some(("1".to_owned(), 1.0)));
+        assert_eq!(own_env(def, "on"), Some(("on".to_owned(), 1.0)));
+        assert_eq!(own_env(def, "off"), Some(("off".to_owned(), 0.0)));
+        assert_eq!(own_env(def, "0"), Some(("0".to_owned(), 0.0)));
+        assert_eq!(own_env(def, " 36 "), Some(("36".to_owned(), 1.0)));
+        assert_eq!(own_env(def, "168"), None);
+        assert_eq!(own_env(def, "rain"), None);
+        assert_eq!(own_env(def, " "), None);
     }
 
     /// Every value a variable's warning lists by name is one the variable
@@ -2903,7 +3495,7 @@ mod tests {
 
     fn opt_with_title(key: &str, title: f64) -> Opt {
         let def = SETTINGS.iter().find(|s| s.key == key).expect("setting exists");
-        Opt { def, wanted: None, running: None, queued: None, title: Some(title), env: None }
+        Opt { def, wanted: None, running: None, queued: None, title: Some(title), held: None, env: None }
     }
 
     #[test]
@@ -3183,6 +3775,7 @@ mod screen_gradient_legacy_tests {
                 running: None,
                 queued: None,
                 title: None,
+                held: None,
                 env: None,
             })
             .collect()

@@ -124,6 +124,8 @@ def runtime(args):
         if replacements.is_dir():
             env["LARP_SHADER_REPLACE"] = windows_path(replacements, runner)
 
+    # Nobody answers the question a start asks after a run that did not end cleanly.
+    env["LARP_SAFE_MODE"] = "0"
     state.mkdir(parents=True, exist_ok=True)
     if args.capture_dir:
         capture = external_path(args.capture_dir)
@@ -146,7 +148,7 @@ def parser():
     checks.set_defaults(handler=check)
 
     build_cmd = sub.add_parser("build", help="build the Windows launcher")
-    build_cmd.add_argument("--profile", choices=("release", "diag"), default="release")
+    build_cmd.add_argument("--profile", choices=("release", "diag", "local-fast"), default="release")
     build_cmd.add_argument("--xwin", action="store_true", help="cross-build with cargo-xwin")
     build_cmd.set_defaults(handler=build)
 

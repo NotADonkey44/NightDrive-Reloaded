@@ -38,6 +38,10 @@ jobs:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # Match the required Windows job: keep DXIL assertions enabled and avoid
+      # accumulating incremental caches in the persistent per-runner target dir.
+      DXIL_CONFORMANCE_REQUIRED: "1"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
         with:

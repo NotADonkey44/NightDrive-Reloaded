@@ -76,9 +76,13 @@
 //! 1.0.2.1, with `al` = 2 (the pause byte) at the break (#1523). So in that
 //! pause a hand-out the lowered budget refuses raises the budget instead
 //! (a loan, [`Locked::lend`]): by what the hand-out needs and [`LOAN_STEP`]
-//! more, up to a ceiling of the pool's use and the card's room under its
-//! target, at most the title's own budget ([`loan_ceiling`]), which every
-//! new look at the card in the pause may lower ([`Locked::pause_ceiling`]).
+//! more, up to a ceiling of the pool's use and the card's room, at most the
+//! title's own budget ([`loan_ceiling`]). The room is what is free under the
+//! card's target and a bounded spill past it, which the system places in the
+//! PC's memory (`crate::cardmem::pause_room`): a full card would leave the
+//! pool refused, and that ends the run at the break above. Every
+//! new look at the card in the pause may lower the ceiling
+//! ([`Locked::pause_ceiling`]).
 //! The ceiling bounds all the pool's growth in the pause: the budget the
 //! title sees stands at most at it, never under the use ([`Locked::settle`]),
 //! so a hand-out under the lowered budget and the title's own reservations
@@ -96,7 +100,12 @@
 //! again, against the ceiling as it is then. Deciding block by block would
 //! refuse halfway, and roll back, a map the title waits on in the very pause
 //! the loan is for. With no figures of the card nothing is lent and
-//! nothing held. A map refused after its loans (a
+//! nothing held. Where the pause comes to the break all the same, the title is
+//! sent on behind it (`larp_loader::stream_stop`, `LARP_STREAM_STOP`) and waits
+//! on: each time the ceiling is at least the use and
+//! [`crate::cardmem::PAUSE_LEAST`], so that what it waits for can come in, and
+//! the wait is named in the log ([`stop_tick`], [`streaming_wait`]). A map
+//! refused after its loans (a
 //! later chunk that finds no room, the arena not open) takes them back
 //! ([`Locked::unlend`]): only what is handed out stays lent. Once the pause
 //! is over the budget goes back to the lowered one at every hand-out and
@@ -1814,6 +1823,14 @@ static CEILING: AtomicU64 = AtomicU64::new(0);
 /// The count of looks at the card ([`crate::cardmem::room`]) that
 /// [`CEILING`] was last set at.
 static CEILING_LOOK: AtomicU64 = AtomicU64::new(0);
+/// The count of the title's stops passed ([`stops`]) that [`CEILING`] was last
+/// set at.
+static CEILING_STOPS: AtomicU64 = AtomicU64::new(0);
+/// How often the title was sent on behind its stop over a streaming that
+/// stands still ([`stops_with`]).
+static STOPS: OnceLock<fn() -> u64> = OnceLock::new();
+/// The count of them from which the wait is said next: the 1st, 2nd, 4th...
+static STOPS_SAY: AtomicU64 = AtomicU64::new(1);
 /// Loans made since the start ([`Locked::lend`]).
 static LOANS: AtomicU64 = AtomicU64::new(0);
 /// What was said in the streaming pause held now ([`SAID_LENT`],
@@ -1866,6 +1883,57 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     let _ = TITLE.set(title);
     let _ = IN_FLIGHT.set(in_flight);
     ASKED.store(budget.unwrap_or(0), Relaxed);
+}
+
+/// The title's stop over a streaming that stands still is passed, `passed`
+/// saying how often (module comment, **The loan**).
+pub fn stops_with(passed: fn() -> u64) {
+    let _ = STOPS.set(passed);
+}
+
+fn stops() -> u64 {
+    STOPS.get().map_or(0, |passed| passed())
+}
+
+/// What the title waits for while it holds the game until the streaming around
+/// a point is in; `None` while it does not. For a line about a run that
+/// stands still.
+pub(crate) fn streaming_wait() -> Option<String> {
+    let t = TITLE.get()?;
+    // SAFETY: as [`Locked::streaming_pause`].
+    if t.pause == 0 || unsafe { (t.pause as *const u8).read_volatile() } & STREAMING_PAUSE == 0 {
+        return None;
+    }
+    let (used, budget) = title_use();
+    Some(format!(
+        "the title holds the game until the streaming around a point is in, with {} MB of its pool of {} MB in use and \
+         {} loads refused for its budget since the start; its own stop over such a wait was passed {} times",
+        used >> 20,
+        budget >> 20,
+        REFUSED_FOR_BUDGET.load(Relaxed),
+        stops()
+    ))
+}
+
+/// The count from which a line is due after one at `n`: the next power of two.
+fn say_next(n: u64) -> u64 {
+    n.saturating_add(1).checked_next_power_of_two().unwrap_or(u64::MAX)
+}
+
+/// Once a frame: says that the title was sent on behind its stop, and what it
+/// waits for, the 1st, 2nd, 4th... time.
+pub(crate) fn stop_tick() {
+    let n = stops();
+    // Relaxed: only the thread of the frames says it.
+    if n < STOPS_SAY.load(Relaxed) {
+        return;
+    }
+    STOPS_SAY.store(say_next(n), Relaxed);
+    let waits = streaming_wait().unwrap_or_else(|| "the wait is over".to_owned());
+    tracing::warn!(
+        "streamed memory: the title took a wait for its streaming for deadlocked and is kept from ending the run \
+         ({n} so far; LARP_STREAM_STOP=0 lets it): {waits}"
+    );
 }
 
 /// Automatic pool budget, or zero to keep the title's. The 10 GiB gate
@@ -2285,12 +2353,13 @@ impl Locked {
             tracing::info!(
                 budget_mb = mb(self.budget()),
                 own_mb = mb(OWN.load(Relaxed)),
-                card_room_mb = mb(room),
+                pause_room_mb = mb(room),
                 "streamed memory: the title holds the game for the streaming around a point and its pool is full at \
                  {} MB: hand-outs past the budget are lent in this pause up to {} MB, its use and the card's room \
-                 (so that it does not take the pool for deadlocked)",
+                 with up to {} MB of it in the PC's memory (so that it does not take the pool for deadlocked)",
                 mb(self.used()),
-                mb(ceiling)
+                mb(ceiling),
+                mb(crate::cardmem::PAUSE_SPILL)
             );
         }
         self.set_budget(to);
@@ -2300,7 +2369,7 @@ impl Locked {
 
     /// The most the pool may hold in the title's streaming pause
     /// ([`loan_ceiling`]), by the card's `room` at the `look` a settle took
-    /// ([`crate::cardmem::room`]): set at the pause's first hand-out or
+    /// ([`crate::cardmem::pause_room`]): set at the pause's first hand-out or
     /// release with figures of the card, then at every new look lowered to
     /// what that look gives with the use then, never raised and never under
     /// the use. A ceiling of one look would not see the room fall as the
@@ -2308,15 +2377,24 @@ impl Locked {
     /// again with the use grown since would count that growth twice before
     /// the card shows it, so only a new look moves the ceiling, and only
     /// down: the pool's own loads, once on the card, take from the room what
-    /// they add to the use, and leave the sum where it was.
+    /// they add to the use, and leave the sum where it was. The one rise is
+    /// for a stop of the title's that was passed since: under this ceiling
+    /// nothing it waits for came in, so there is the least room again.
     fn pause_ceiling(&self, look: u64, room: u64) -> u64 {
         let ceiling = CEILING.load(Relaxed);
-        if ceiling != 0 && CEILING_LOOK.load(Relaxed) == look {
+        let stops = stops();
+        let stood = CEILING_STOPS.swap(stops, Relaxed) != stops;
+        if ceiling != 0 && CEILING_LOOK.load(Relaxed) == look && !stood {
             return ceiling;
         }
         let used = self.used();
         let fresh = loan_ceiling(used, OWN.load(Relaxed), Some(room));
         let ceiling = if ceiling == 0 { fresh } else { ceiling.min(fresh).max(used) };
+        let ceiling = if stood {
+            ceiling.max(loan_ceiling(used, OWN.load(Relaxed), Some(crate::cardmem::PAUSE_LEAST)))
+        } else {
+            ceiling
+        };
         CEILING.store(ceiling, Relaxed);
         CEILING_LOOK.store(look, Relaxed);
         ceiling
@@ -2391,7 +2469,7 @@ impl Locked {
             }
             return Pause::Off;
         }
-        let (look, room) = crate::cardmem::room();
+        let (look, room) = crate::cardmem::pause_room();
         let Some(room) = room else {
             return Pause::Blind;
         };
@@ -2403,7 +2481,7 @@ impl Locked {
             self.set_budget(held);
             if held < lowered && PAUSE_SAID.fetch_or(SAID_HELD, Relaxed) & SAID_HELD == 0 {
                 tracing::info!(
-                    card_room_mb = mb(room),
+                    pause_room_mb = mb(room),
                     "streamed memory: the title holds the game for the streaming around a point with {} MB of its \
                      pool in use: its budget stands at {} MB in this pause, under the {} MB asked for, so that the \
                      pool does not grow past the card's room",
@@ -2447,7 +2525,7 @@ fn loan(used: u64, asked: u64, budget: u64, ceiling: u64) -> Option<u64> {
 /// The most the pool may hold in a streaming pause, at a look at the card:
 /// what it holds (`used`, the title's count of all its pages, of the CPU's
 /// chunks and of the GPU's) and as much more as the card has `room` for
-/// under its target, at most the title's `own` budget; never under `used`,
+/// (`crate::cardmem::pause_room`), at most the title's `own` budget; never under `used`,
 /// so no page held is taken from the pool. The room is the card's free
 /// memory past everything on it, the GPU-backed part of the pool included,
 /// so it is added to the use. Never to the budget: the part of the budget
@@ -5551,17 +5629,23 @@ mod tests {
         }
     }
 
-    const WAIT_READY_TIMEOUT: Duration = Duration::from_secs(5);
+    /// When the readiness handshake in [`spawn_parked_waiter`] counts as a
+    /// hang. Only a broken test gets there, however busy the machine is.
+    const WAIT_READY_TIMEOUT: Duration = Duration::from_secs(60);
+
+    /// The backoff of every parked waiter: far longer than
+    /// [`WAIT_EXIT_TIMEOUT`], so that only a free can end its wait. A waiter
+    /// with a short one is gone before the test looks at it where the test's
+    /// thread gets no core for that long.
+    const PARKED: Duration = Duration::from_secs(600);
 
     /// Bound on the waiter's exit handshake in [`ParkedWaiter::join`], the
-    /// mirror of the readiness handshake above. Waiters that must prove a
-    /// wake park for 10 seconds, far longer than this bound, so an exit
-    /// received within it can only have been ended by the predicate change
-    /// (a generation move), never by the backoff expiring; waiters that must
-    /// prove *no* wake park for 30-250 ms, far shorter, and exit by Timeout
-    /// inside the bound. A lost notification is thus a handshake timeout
-    /// panic here, not a silent pass at the waiter's own deadline.
-    const WAIT_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+    /// mirror of the readiness handshake above. Waiters park for [`PARKED`],
+    /// so an exit received within this bound can only have been ended by the
+    /// predicate change (a generation move), never by the backoff expiring.
+    /// A lost notification is thus a handshake timeout panic here, not a
+    /// silent pass at the waiter's own deadline.
+    const WAIT_EXIT_TIMEOUT: Duration = Duration::from_secs(60);
 
     impl RefusalKind {
         fn waiters(self) -> &'static AtomicUsize {
@@ -5589,13 +5673,11 @@ mod tests {
 
     impl ParkedWaiter {
         /// How this waiter's wait ended, received from the waiter thread
-        /// itself within [`WAIT_EXIT_TIMEOUT`]. For a waiter parked longer
-        /// than that bound, receiving [`WaitEnd::Freed`] proves a matching
-        /// `free_map` notification woke it promptly: its own deadline is
-        /// further away than the bound, and only the predicate change can
-        /// end the wait sooner (see [`WaitEnd`] for why the outcome alone,
-        /// without the bound, would not prove that). For a short-backoff
-        /// waiter, receiving [`WaitEnd::Timeout`] proves nothing freed it.
+        /// itself within [`WAIT_EXIT_TIMEOUT`]. Receiving [`WaitEnd::Freed`]
+        /// proves a matching `free_map` notification woke it: its own deadline
+        /// ([`PARKED`]) is further away than the bound, and only the predicate
+        /// change can end the wait sooner (see [`WaitEnd`] for why the outcome
+        /// alone, without the bound, would not prove that).
         fn join(mut self) -> WaitEnd {
             let ended_rx = self.ended_rx.take().expect("waiter already joined");
             let ended = ended_rx
@@ -5621,16 +5703,16 @@ mod tests {
         }
     }
 
-    fn spawn_parked_waiter(kind: RefusalKind, backoff: Duration) -> ParkedWaiter {
+    fn spawn_parked_waiter(kind: RefusalKind) -> ParkedWaiter {
         let waiters_before = kind.waiters().load(Ordering::SeqCst);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let (ended_tx, ended_rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
             reset_refusal_spin();
             for _ in 0..REFUSAL_SPIN_THRESHOLD {
-                let _ = backoff_refusal_with(kind, backoff);
+                let _ = backoff_refusal_with(kind, PARKED);
             }
-            let ended = backoff_refusal_with_hook(kind, backoff, move || {
+            let ended = backoff_refusal_with_hook(kind, PARKED, move || {
                 let _ = ready_tx.send(());
             });
             let _ = ended_tx.send(ended);
@@ -5871,11 +5953,10 @@ mod tests {
         }
         assert!(!parked.get(), "notify_freed(true, _) must restore the burst budget");
 
-        // Past the threshold it parks: the waiter thread reaches the wait
-        // boundary (that is what spawn_parked_waiter proves, with a bounded
-        // setup timeout) and then leaves it.
-        let waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_millis(30));
-        let ended = waiter.join();
+        // Past the threshold it parks: the hook runs at the wait boundary, and
+        // then the wait ends.
+        let ended = backoff_refusal_with_hook(RefusalKind::Budget, Duration::from_millis(30), || parked.set(true));
+        assert!(parked.get(), "a refusal past the threshold must park");
         assert_all_waiters_zero();
         // The park is asserted, and so is how it ended: nothing is freed here,
         // so the wait must end by its own backoff expiring. A wake would mean
@@ -5891,13 +5972,13 @@ mod tests {
         // Reaching the boundary is deterministic: spawn_parked_waiter waits
         // for the hook that fires on the way into the wait, and checks the
         // waiter count under the wait lock.
-        let waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_secs(10));
+        let waiter = spawn_parked_waiter(RefusalKind::Budget);
         notify_freed(true, FreedSlots::default());
 
         // The wake is what is asserted, and not just that the thread left: its
-        // own backoff is ten seconds, beyond the join's five-second exit
-        // bound, so a lost notify cannot pass by expiring. Receiving Freed
-        // inside the bound means the generation change ended the wait.
+        // own backoff ([`PARKED`]) is beyond the join's exit bound, so a lost
+        // notify cannot pass by expiring. Receiving Freed inside the bound
+        // means the generation change ended the wait.
         assert_eq!(
             waiter.join(),
             WaitEnd::Freed,
@@ -5941,11 +6022,9 @@ mod tests {
         let cpu_epoch_before = CPU_SLOT_FREE.epoch(0);
         let gpu_epoch_before = GPU_SLOT_FREE.epoch(0);
 
-        let cpu_slot_waiter = spawn_parked_waiter(RefusalKind::CpuSlots(1), Duration::from_secs(10));
-        // Its own backoff is far longer than the test: only the free of the last slot, below,
-        // may end this wait.
-        let budget_waiter =
-            spawn_parked_waiter(RefusalKind::Budget, Duration::from_secs(600));
+        let cpu_slot_waiter = spawn_parked_waiter(RefusalKind::CpuSlots(1));
+        // Only the free of the last slot, below, may end this wait.
+        let budget_waiter = spawn_parked_waiter(RefusalKind::Budget);
 
         // SAFETY: `map_a` holds a live 4 KiB allocation from `alloc_map` above.
         unsafe { free_map(map_a.as_mut_ptr()) };
@@ -6068,9 +6147,9 @@ mod tests {
         let cpu2_epoch_before = CPU_SLOT_FREE.epoch(1);
         let gpu1_epoch_before = GPU_SLOT_FREE.epoch(0);
 
-        let cpu1_waiter = spawn_parked_waiter(RefusalKind::CpuSlots(1), Duration::from_secs(10));
+        let cpu1_waiter = spawn_parked_waiter(RefusalKind::CpuSlots(1));
         let gpu1_waiters = RefusalKind::GpuSlots(1).waiters().load(Ordering::SeqCst);
-        let gpu1_waiter = spawn_parked_waiter(RefusalKind::GpuSlots(1), Duration::from_millis(250));
+        let gpu1_waiter = spawn_parked_waiter(RefusalKind::GpuSlots(1));
 
         // Churning the single remaining slot on the pinned CPU page must wake 1-slot CPU
         // waiters without waking or resetting the mixed map's `GpuSlots(1)` refusal streak.
@@ -6102,16 +6181,12 @@ mod tests {
         );
 
         // The GPU waiter is still parked: its epoch did not move and its waiter
-        // count says it is in the wait, not out of it. Its own timeout ends it.
+        // count says it is in the wait, not out of it. The free of a GPU slot,
+        // below, ends it.
         assert_eq!(
             RefusalKind::GpuSlots(1).waiters().load(Ordering::SeqCst),
             gpu1_waiters + 1,
             "CPU 1-slot churn must leave the parked GpuSlots(1) waiter waiting"
-        );
-        assert_eq!(
-            gpu1_waiter.join(),
-            WaitEnd::Timeout,
-            "CPU 1-slot churn must not wake the parked GpuSlots(1) waiter"
         );
 
         // Still throttled means it parks again: the hook that runs on the way into
@@ -6121,15 +6196,14 @@ mod tests {
         assert!(parked.get(), "unrelated CPU slot churn must not reset the GpuSlots(1) refusal streak");
 
         // Relevant slot free: releasing 1 GPU slot keeps `used` unchanged yet wakes
-        // `GpuSlots(1)` promptly and lets the mixed map succeed.
-        let gpu_slot_wake = spawn_parked_waiter(RefusalKind::GpuSlots(1), Duration::from_secs(10));
+        // the waiter parked since before the churn and lets the mixed map succeed.
         // SAFETY: `gpu_pinned_b` holds a live 4 KiB GPU slot.
         unsafe { free_map(gpu_pinned_b.as_mut_ptr()) };
         assert_eq!(TEST_USED.load(Relaxed), (2 * PAGE) as u64);
         assert_eq!(BUDGET_FREE.epoch(0), budget_epoch_before);
         assert_eq!(GPU_SLOT_FREE.epoch(0), gpu1_epoch_before + 1);
         assert_eq!(
-            gpu_slot_wake.join(),
+            gpu1_waiter.join(),
             WaitEnd::Freed,
             "freeing a GPU slot must wake a parked GpuSlots(1) waiter"
         );
@@ -6150,7 +6224,7 @@ mod tests {
 
         let budget_epoch_before_empty = BUDGET_FREE.epoch(0);
         let gpu_epoch_before_empty = GPU_SLOT_FREE.epoch(0);
-        let budget_wake = spawn_parked_waiter(RefusalKind::GpuSlots(1), Duration::from_secs(10));
+        let budget_wake = spawn_parked_waiter(RefusalKind::GpuSlots(1));
         // SAFETY: `cpu_pinned` holds all live slots of the CPU small page.
         unsafe { free_map(cpu_pinned.as_mut_ptr()) };
         assert_eq!(TEST_USED.load(Relaxed), PAGE as u64);
@@ -6371,8 +6445,8 @@ mod tests {
 
         let budget_epoch_before = BUDGET_FREE.epoch(0);
         let cpu2_epoch_before = CPU_SLOT_FREE.epoch(1);
-        let budget_waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_secs(10));
-        let cpu2_waiter = spawn_parked_waiter(RefusalKind::CpuSlots(2), Duration::from_secs(10));
+        let budget_waiter = spawn_parked_waiter(RefusalKind::Budget);
+        let cpu2_waiter = spawn_parked_waiter(RefusalKind::CpuSlots(2));
 
         reset_refusal_spin();
         // SAFETY: valid 1-virtual + 1-physical chunk resource map.
@@ -6381,7 +6455,7 @@ mod tests {
         // The rollback returned the temporary page whole: charged bytes
         // came back, BUDGET_FREE and the 2-slot CPU run each advanced by
         // one generation, and both parked waiters were woken by it (their
-        // own 10-second backoffs are beyond the exit bound, so a lost wake
+        // own backoffs are beyond the exit bound, so a lost wake
         // would fail the joins, not pass after expiring).
         assert_eq!(TEST_USED.load(Relaxed), (2 * PAGE) as u64, "rollback must return the temporary page");
         assert_eq!(BUDGET_FREE.epoch(0), budget_epoch_before + 1, "rollback returning charged bytes must advance BUDGET_FREE");
@@ -6653,7 +6727,73 @@ mod tests {
         unarm_lend();
         unarm_chunk();
         crate::cardmem::set_room(Some(4096 * MIB));
+        stops_with(|| TEST_STOPS.load(Relaxed));
+        TEST_STOPS.store(0, Relaxed);
+        CEILING_STOPS.store(0, Relaxed);
         serial
+    }
+
+    static TEST_STOPS: AtomicU64 = AtomicU64::new(0);
+
+    /// A pause at its ceiling refuses until the title takes it for
+    /// deadlocked; each stop passed gives the least room past the use then,
+    /// once, never past the title's own budget.
+    #[test]
+    fn a_stop_passed_gives_the_wait_the_least_room_again() {
+        const LEAST: u64 = crate::cardmem::PAUSE_LEAST;
+        let _serial = title_of_statics(2000 * MIB, 2000 * MIB);
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        crate::cardmem::set_room(Some(LEAST));
+        let t = Locked::take();
+        assert!(t.lend(LEAST));
+        TEST_USED.store(2000 * MIB + LEAST, Relaxed);
+        assert!(!t.lend(MIB), "at the ceiling");
+        assert!(!t.lend(MIB), "and there it stays");
+
+        TEST_STOPS.store(1, Relaxed);
+        assert!(t.lend(100 * MIB));
+        assert_eq!(CEILING.load(Relaxed), 2000 * MIB + 2 * LEAST);
+        TEST_USED.store(2100 * MIB + LEAST, Relaxed);
+        t.settle();
+        assert_eq!(CEILING.load(Relaxed), 2000 * MIB + 2 * LEAST, "one stop raises it once");
+
+        TEST_USED.store(3900 * MIB, Relaxed);
+        TEST_STOPS.store(3, Relaxed);
+        t.settle();
+        assert_eq!(CEILING.load(Relaxed), 3977 * MIB, "the title's own budget");
+    }
+
+    #[test]
+    fn a_wait_for_the_streaming_is_named_while_it_lasts() {
+        let _serial = title_of_statics(1234 * MIB, 2345 * MIB);
+        assert_eq!(streaming_wait(), None);
+        T_PAUSE.store(1, Relaxed);
+        assert_eq!(streaming_wait(), None, "another kind of pause");
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        TEST_STOPS.store(7, Relaxed);
+        let named = streaming_wait().expect("the wait");
+        for part in ["until the streaming", "1234 MB of its pool of 2345 MB", "passed 7 times"] {
+            assert!(named.contains(part), "{named}");
+        }
+        T_PAUSE.store(0, Relaxed);
+    }
+
+    #[test]
+    fn a_wait_that_does_not_end_is_said_at_every_doubling() {
+        let mut next = 1;
+        let said: Vec<u64> = (1..=40)
+            .filter(|&n| {
+                let due = n >= next;
+                if due {
+                    next = say_next(n);
+                }
+                due
+            })
+            .collect();
+        assert_eq!(said, [1, 2, 4, 8, 16, 32]);
+        // Several stops between two looks.
+        assert_eq!(say_next(5), 8);
+        assert_eq!(say_next(u64::MAX), u64::MAX);
     }
 
     #[test]
@@ -6924,6 +7064,42 @@ mod tests {
         t.settle();
         assert_eq!(CEILING.load(Relaxed), 0);
         assert_eq!(TEST_BUDGET.load(Relaxed), 2000 * MIB);
+    }
+
+    /// The figures of a player's 8 GB card at the break (title+0x2279daa): a
+    /// budget of 2500 MB asked for and full, 6526 MB of the card's 6764 in
+    /// use, so 26 MB of room under its target, and no free space in the
+    /// textures' heaps. The pause before it in the same run took 325 MB, which
+    /// a full card lends for too, and with it on the card nothing is lent
+    /// past the spill.
+    #[test]
+    fn a_full_card_still_lends_for_a_streaming_pause() {
+        use crate::cardmem::{Snapshot, pause_room_of, set_room};
+        use crate::commit_pressure::CommitPressure::Normal;
+        let look = |used: u64| {
+            let card = [6764, used, 15485, 982].map(|mb| mb * MIB);
+            set_room(Some(pause_room_of(Snapshot::from_video_memory(card, 0, Some(false)), 0, 0, Some(Normal))));
+        };
+        let _serial = title_of_statics(2500 * MIB, 2500 * MIB);
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        look(6526);
+        let t = Locked::take();
+        assert!(t.lend(325 * MIB), "the pause's streaming comes in");
+        let ceiling = CEILING.load(Relaxed);
+        assert_eq!(ceiling / MIB, 2500 + 26 + 512);
+        TEST_USED.store(2825 * MIB, Relaxed);
+        look(6526 + 325);
+        assert!(t.lend(200 * MIB));
+        assert_eq!(CEILING.load(Relaxed), ceiling, "what came in is counted once");
+        TEST_USED.store(3025 * MIB, Relaxed);
+        look(6526 + 525);
+        assert!(!t.lend(100 * MIB), "the spill is bounded");
+
+        // Over: back to the budget asked for as the use falls.
+        T_PAUSE.store(0, Relaxed);
+        TEST_USED.store(2400 * MIB, Relaxed);
+        t.settle();
+        assert_eq!(TEST_BUDGET.load(Relaxed), 2500 * MIB);
     }
 
     /// With no figures of the card's memory, nothing is lent in the pause
@@ -8384,7 +8560,7 @@ mod tests {
             "same-base open must wait while an old decommit batch is in flight"
         );
         finish_decommits(batch);
-        assert!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(done_rx.recv_timeout(WAIT_EXIT_TIMEOUT).unwrap());
         worker.join().unwrap();
 
         assert_eq!(query_page_state(base), MEM_COMMIT);

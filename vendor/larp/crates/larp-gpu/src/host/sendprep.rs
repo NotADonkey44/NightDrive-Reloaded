@@ -24,27 +24,35 @@ use crate::object::This;
 /// Number of target groups for a large submission (2 groups -> single cut at 50%
 /// weight, balancing CPU/GPU overlap against per-group pre-submission overhead).
 const PARTS: usize = 2;
-/// Minimum total submission weight before splitting is worthwhile on `> 16T` CPUs.
+/// Minimum total submission weight before splitting is worthwhile.
 const MIN_WEIGHT: u64 = 96;
-/// Minimum total submission weight on `<= 16T` CPUs to avoid over-splitting
-/// submissions while CPU-bound.
+/// Minimum total submission weight under the low-CPU guard
+/// (`crate::work_queue::low_cpu_guard`), to avoid over-splitting submissions
+/// on processors the title's threads fill by themselves.
 const MIN_WEIGHT_LOW_CPU: u64 = 512;
-/// Logical CPU threshold at or below which [`MIN_WEIGHT_LOW_CPU`] applies.
-const LOW_CPU_THRESHOLD: usize = 16;
 
-/// Returns the minimum submission weight required before splitting for a host
-/// with `logical_cpus` logical CPUs (`512` for `<= 16`, `96` for `> 16`).
-pub(crate) const fn min_weight_for_cpus(logical_cpus: usize) -> u64 {
-    if logical_cpus <= LOW_CPU_THRESHOLD {
-        MIN_WEIGHT_LOW_CPU
-    } else {
-        MIN_WEIGHT
-    }
+/// Returns the minimum submission weight required before splitting, with the
+/// low-CPU guard on or off. A card with enough to run is not a reason for the
+/// higher one: [`worth_planning`] already sends such a submission whole.
+const fn min_weight_for(guard: bool) -> u64 {
+    if guard { MIN_WEIGHT_LOW_CPU } else { MIN_WEIGHT }
 }
 
 fn min_weight() -> u64 {
     static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| min_weight_for_cpus(crate::work_queue::available_parallelism()))
+    *MIN.get_or_init(|| {
+        let logical_cpus = crate::work_queue::available_parallelism();
+        let low_cpu_guard = crate::work_queue::low_cpu_guard(logical_cpus);
+        let min_weight = min_weight_for(low_cpu_guard);
+        tracing::info!(
+            min_weight,
+            low_cpu_guard,
+            logical_cpus,
+            "submissions: split for a card with little to run from this weight on \
+             (LARP_LOW_CPU_GUARD=1 or 0 sets the guard)"
+        );
+        min_weight
+    })
 }
 
 /// Host lists in flight from which a submission is sent whole: the card has
@@ -442,29 +450,13 @@ fn execute_locked(
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
     }
-    let threshold = min_weight();
     // Collect each title list's host views once: the weight pre-check and
     // summary pass share them, while the in-flight fast path above allocates none.
-    let hosts: Vec<Vec<&super::HostList>> = lists
-        .iter()
-        .map(|&l| crate::list::host_lists_of(l))
-        .collect();
-    if !reaches_min_weight(&hosts, threshold) {
-        drop(hosts);
+    // They are dropped before any group is detached.
+    let Some(bounds) = bounds_of(lists.iter().map(|&l| crate::list::host_lists_of(l)).collect()) else {
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
-    }
-    let (written, by_copy) = {
-        let line = super::line();
-        (line.written.clone(), line.by_copy.clone())
     };
-    let sums: Vec<Summary> = hosts
-        .iter()
-        .map(|h| summary(h, Some((&written, &by_copy))))
-        .collect();
-    // Drop borrowed host lists before any group is detached.
-    drop(hosts);
-    let bounds = plan_bounds(&sums, threshold);
     execute_groups(
         submitted,
         &bounds,
@@ -475,6 +467,82 @@ fn execute_locked(
             host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2])
         },
     )
+}
+
+/// Where a submission of the title's lists with the host lists `hosts` is cut
+/// ([`plan_bounds`]). None where it weighs too little to be summed up. With the
+/// submission lock held, for what the flights in the line write.
+fn bounds_of(hosts: Vec<Vec<&super::HostList>>) -> Option<Vec<usize>> {
+    let threshold = min_weight();
+    if !reaches_min_weight(&hosts, threshold) {
+        return None;
+    }
+    let (written, by_copy) = {
+        let line = super::line();
+        (line.written.clone(), line.by_copy.clone())
+    };
+    let sums: Vec<Summary> = hosts
+        .iter()
+        .map(|h| summary(h, Some((&written, &by_copy))))
+        .collect();
+    Some(plan_bounds(&sums, threshold))
+}
+
+/// [`execute`] for lists already taken from the title's (`LARP_SUBMIT_AHEAD`),
+/// `order` as [`crate::list::detach`] gave it: cut where it cuts, between two
+/// of the title's lists.
+pub(crate) fn execute_detached(
+    host: &super::Host,
+    taken: Vec<crate::list::Detached>,
+    order: Vec<usize>,
+    queue: usize,
+    evicted: &mut super::RecycledBindBuffers,
+) {
+    // A list named again runs again: that goes as one group ([`repeated`]).
+    if order.len() != taken.len() || order.is_empty() {
+        host.execute_late(taken, order, queue, [0; 2], evicted);
+        return;
+    }
+    host.send_late(queue, evicted, |submitted, evicted| {
+        let starts = starts_of(taken.iter().map(crate::list::Detached::ends_list));
+        let bounds = if starts.len() <= 2
+            || starts.last() != Some(&taken.len())
+            || !worth_planning(super::in_flight_lists())
+        {
+            None
+        } else {
+            bounds_of(
+                starts
+                    .windows(2)
+                    .map(|list| taken[list[0]..list[1]].iter().map(crate::list::Detached::host).collect())
+                    .collect(),
+            )
+        };
+        let Some(bounds) = bounds else {
+            return host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
+        };
+        let mut taken = taken.into_iter();
+        execute_groups(
+            submitted,
+            &bounds,
+            super::SubmissionPrep::next_group,
+            super::SubmissionPrep::end_empty,
+            |submitted, range| {
+                let group: Vec<_> = taken.by_ref().take(starts[range.end] - starts[range.start]).collect();
+                let order = (0..group.len()).collect();
+                host.execute_late_locked(submitted, evicted, group, order, queue, [0; 2])
+            },
+        )
+    });
+}
+
+/// Where each of the title's lists begins among its host lists, and where the
+/// last one ends: `ends` says of each host list whether it is a title list's
+/// last part.
+fn starts_of(ends: impl Iterator<Item = bool>) -> Vec<usize> {
+    let mut starts = vec![0];
+    starts.extend(ends.enumerate().filter_map(|(i, ends)| ends.then_some(i + 1)));
+    starts
 }
 
 fn execute_groups(
@@ -597,7 +665,7 @@ mod preparing_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        K_COPY, K_REFRESH, MIN_WEIGHT, SPLIT_IN_FLIGHT_MAX, Summary, min_weight_for_cpus,
+        K_COPY, K_REFRESH, MIN_WEIGHT, SPLIT_IN_FLIGHT_MAX, Summary, min_weight_for,
         page_align, plan_bounds, worth_planning,
     };
 
@@ -636,6 +704,17 @@ mod tests {
         for in_flight in [0, SPLIT_IN_FLIGHT_MAX - 1] {
             assert!(worth_planning(in_flight));
         }
+    }
+
+    /// A list cut at its waits is several host lists: a submission already
+    /// taken from the title's lists is cut between two of those, never inside
+    /// one.
+    #[test]
+    fn detached_lists_are_grouped_by_the_title_list_they_end() {
+        let starts = |ends: &[bool]| super::starts_of(ends.iter().copied());
+        assert_eq!(starts(&[true, true, true]), [0, 1, 2, 3]);
+        assert_eq!(starts(&[false, false, true, true, false, true]), [0, 3, 4, 6]);
+        assert_eq!(starts(&[true]), [0, 1]);
     }
 
     /// A cut is the first safe place with half of the weight before it,
@@ -745,25 +824,27 @@ mod tests {
     }
 
     #[test]
-    fn min_weight_for_cpus_raises_threshold_on_sixteen_or_fewer_threads() {
-        for cpus in [0, 1, 4, 8, 12, 16] {
-            assert_eq!(min_weight_for_cpus(cpus), 512, "cpus={cpus}");
+    fn only_eight_or_fewer_threads_raise_the_weight_a_split_starts_at() {
+        let on = |cpus| min_weight_for(crate::work_queue::low_cpu_guard_for(None, cpus));
+        for cpus in [0, 1, 4, 8] {
+            assert_eq!(on(cpus), 512, "cpus={cpus}");
         }
-        for cpus in [17, 24, 32, 64] {
-            assert_eq!(min_weight_for_cpus(cpus), 96, "cpus={cpus}");
+        for cpus in [9, 12, 16, 17, 24, 32, 64] {
+            assert_eq!(on(cpus), 96, "cpus={cpus}");
         }
 
-        // A 160-weight submission splits on >16T CPUs (threshold 96) but stays
-        // unsplit on <=16T CPUs (threshold 512); a 512-weight submission splits on both.
+        // A 160-weight submission reaches a card without work in two parts on
+        // 12 and 16 threads and whole on 8; a 512-weight one is split on all.
         let medium: Vec<Summary> = (0..8)
             .map(|_| Summary { weight: 20, ..Default::default() })
             .collect();
-        assert_eq!(plan_bounds(&medium, min_weight_for_cpus(16)), vec![0, 8]);
-        assert_eq!(plan_bounds(&medium, min_weight_for_cpus(24)), vec![0, 4, 8]);
+        assert_eq!(plan_bounds(&medium, on(8)), vec![0, 8]);
+        assert_eq!(plan_bounds(&medium, on(12)), vec![0, 4, 8]);
+        assert_eq!(plan_bounds(&medium, on(16)), vec![0, 4, 8]);
 
         let heavy: Vec<Summary> = (0..8)
             .map(|_| Summary { weight: 64, ..Default::default() })
             .collect();
-        assert_eq!(plan_bounds(&heavy, min_weight_for_cpus(16)), vec![0, 4, 8]);
+        assert_eq!(plan_bounds(&heavy, on(8)), vec![0, 4, 8]);
     }
 }

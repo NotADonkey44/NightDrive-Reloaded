@@ -11,6 +11,7 @@
 //! case-sensitive, and a key left at the game's default says `default`.
 
 use super::Os;
+use super::replaced::KeptLine;
 use super::settings_schema::{Kind, Setting};
 use std::path::{Path, PathBuf};
 
@@ -40,7 +41,7 @@ pub struct Shared {
     pub store: Store,
     pub key: &'static str,
     /// The first LARP version whose F10 file has the key.
-    since: (u32, u32, u32),
+    since: Version,
     /// Other spellings LARP takes, with the value they stand for.
     also: &'static [(&'static str, &'static str)],
 }
@@ -55,7 +56,7 @@ const fn shared(
         var,
         store,
         key,
-        since: (0, 0, 0),
+        since: (0, 0, 0, 0),
         also,
     }
 }
@@ -69,6 +70,18 @@ const SWITCH: &[(&str, &str)] = &[
     ("no", "0"),
 ];
 
+/// The small graphics card profile, one switch for a card with 6 GB of memory or less.
+pub const SMALL_CARD: &str = "LARP_SMALL_CARD";
+
+/// The settings the small graphics card profile holds while it is on. The player's own
+/// choice stays in its file.
+pub const HELD_BY_SMALL_CARD: &[&str] = &[
+    "LARP_RESOLUTION",
+    "LARP_UPSCALER_SCALE",
+    "LARP_FRAME_GENERATION",
+    "stream_budget",
+];
+
 /// Not here: the frame rate (LARP's start script always sets `LARP_FRAME_RATE`, from
 /// `options.ini`), and the prompts and trigger switches (it sets those as well).
 pub const SHARED: &[Shared] = &[
@@ -76,11 +89,11 @@ pub const SHARED: &[Shared] = &[
     shared("LARP_DISPLAY_MODE", Store::Menu, "display_mode", &[]),
     shared("LARP_HDR", Store::Settings, "hdr", SWITCH),
     Shared {
-        since: (1, 3, 1),
+        since: (1, 3, 1, 0),
         ..shared("LARP_HDR_MAX_NITS", Store::Settings, "hdr_peak_nits", &[])
     },
     Shared {
-        since: (1, 3, 1),
+        since: (1, 3, 1, 0),
         ..shared(
             "LARP_HDR_PAPER_WHITE",
             Store::Settings,
@@ -122,23 +135,46 @@ pub const SHARED: &[Shared] = &[
         &[("larp", "ngx"), ("sl", "streamline")],
     ),
     shared("LARP_REFLEX", Store::Settings, "reflex", &[("1", "on")]),
+    Shared {
+        since: (1, 4, 0, 4),
+        ..shared(SMALL_CARD, Store::Settings, "small_card", SWITCH)
+    },
     shared("LARP_MFG_UNLOCKER", Store::Menu, "mfg_unlocker", SWITCH),
+    shared(
+        "LARP_PERF_OVERLAY",
+        Store::Menu,
+        "perf_overlay",
+        &[("small", "mini"), ("medium", "1"), ("large", "full"), ("detailed", "full"), ("off", "0")],
+    ),
+    shared("LARP_PANEL_OPACITY", Store::Menu, "panel_opacity", &[]),
+    shared("LARP_PANEL_COLOR", Store::Menu, "panel_color", &[]),
 ];
 
 /// What LARP's Linux start script gives a value of its own when nothing else names
 /// one. That value is a variable, so a line in F10's file would be passed over.
 const SET_BY_RUN_SH: &[&str] = &["LARP_FRAME_GENERATION", "LARP_REFLEX"];
 
-/// `v1.4-rc.3` as (1, 4, 0).
-fn version_number(tag: &str) -> Option<(u32, u32, u32)> {
-    let plain = tag.trim().strip_prefix('v')?.split('-').next()?;
+/// Major, minor, patch, and the release candidate: `u32::MAX` for the release itself.
+type Version = (u32, u32, u32, u32);
+
+/// `v1.4-rc.3` as (1, 4, 0, 3).
+fn version_number(tag: &str) -> Option<Version> {
+    let plain = tag.trim().strip_prefix('v')?;
+    let (plain, suffix) = plain.split_once('-').unwrap_or((plain, ""));
+    let candidate = match suffix.split_once("rc.") {
+        Some((_, n)) => {
+            let digits = n.split(|c: char| !c.is_ascii_digit()).next()?;
+            digits.parse().ok()?
+        }
+        None => u32::MAX,
+    };
     let mut parts = plain.split('.').map(|p| p.parse::<u32>().ok());
     let first = parts.next()??;
     let mut next = || match parts.next() {
         Some(n) => n,
         None => Some(0),
     };
-    Some((first, next()?, next()?))
+    Some((first, next()?, next()?, candidate))
 }
 
 impl Shared {
@@ -176,11 +212,18 @@ impl Shared {
         })
     }
 
+    /// `value` as F10's file has it, or why it cannot be written.
+    pub fn written(&self, value: &str) -> Result<String, String> {
+        self.listed(value)
+            .map(|v| self.in_file(v))
+            .ok_or_else(|| format!("{value:?} is not a value of {}.", self.key))
+    }
+
     /// `value` (one of the list) as F10 writes it into its file.
     fn in_file(&self, value: &str) -> String {
         match (self.key, value) {
-            ("hdr", "1") => "on".to_owned(),
-            ("hdr", "0") => "off".to_owned(),
+            ("hdr" | "small_card", "1") => "on".to_owned(),
+            ("hdr" | "small_card", "0") => "off".to_owned(),
             _ => value.to_owned(),
         }
     }
@@ -239,6 +282,10 @@ impl GameFile {
             bom,
             lines: text.split_inclusive('\n').map(str::to_owned).collect(),
         }
+    }
+
+    pub fn store(&self) -> Store {
+        self.store
     }
 
     /// A file that is not there is an empty one. One in another encoding is not
@@ -302,6 +349,18 @@ impl GameFile {
         (!value.is_empty() && !value.eq_ignore_ascii_case("default")).then_some(value)
     }
 
+    /// Every line for `key` as it is, with its place.
+    pub(crate) fn lines_of(&self, key: &str) -> Vec<KeptLine> {
+        KeptLine::find(&self.lines, |l| self.entry(l).is_some_and(|(k, _)| k == key))
+    }
+
+    /// Makes `kept` the lines for `key`.
+    pub(crate) fn put_lines(&mut self, key: &str, kept: &[KeptLine]) {
+        let now = self.lines_of(key);
+        let nl = self.newline();
+        KeptLine::put(&mut self.lines, &now, kept, nl);
+    }
+
     fn newline(&self) -> &'static str {
         let crlf = self.lines.iter().filter(|l| l.ends_with("\r\n")).count();
         let all = self.lines.iter().filter(|l| l.ends_with('\n')).count();
@@ -321,7 +380,7 @@ impl GameFile {
     }
 
     /// Sets `key`, or puts it back to the game's default for `None`.
-    fn set(&mut self, key: &str, value: Option<&str>) {
+    pub(crate) fn set(&mut self, key: &str, value: Option<&str>) {
         let text = match (value, self.store) {
             (Some(v), _) => v,
             (None, Store::Settings) => "default",
@@ -463,20 +522,17 @@ impl GameSettings {
         Some(entry.listed(raw).unwrap_or(raw).to_owned())
     }
 
+    /// The line for `key`, for those that have no row in the launcher.
+    pub fn line(&self, store: Store, key: &str) -> Option<String> {
+        self.file(store).as_ref().ok()?.get(key).map(str::to_owned)
+    }
+
     /// Changes one choice (`None`: the game's default). The file is read again first,
     /// so what F10 wrote since stays.
     pub fn write(&mut self, entry: &Shared, value: Option<&str>) -> Result<(), String> {
         let mut file = load(&self.dir, entry.store)?;
         let before = file.clone();
-        let text = match value {
-            Some(v) => Some(
-                entry
-                    .listed(v)
-                    .map(|v| entry.in_file(v))
-                    .ok_or_else(|| format!("{v:?} is not a value of {}.", entry.key))?,
-            ),
-            None => None,
-        };
+        let text = value.map(|v| entry.written(v)).transpose()?;
         file.set(entry.key, text.as_deref());
         if file != before {
             let path = self.dir.join(entry.store.file_name());
@@ -552,6 +608,19 @@ mod tests {
         assert_eq!(of("LARP_REFLEX", Os::Linux, None), None);
         assert_eq!(of("LARP_UPSCALER", Os::Linux, None), Some("upscaler"));
         assert_eq!(of("LARP_NO_MODS", Os::Windows, None), None);
+        // A release candidate is older than its release.
+        for (v, known) in [
+            ("v1.3.1", false),
+            ("v1.4-rc.3", false),
+            ("v1.4-rc.4", true),
+            ("v1.4-linux-rc.10", true),
+            ("v1.4", true),
+            ("v1.4.1-rc.1", true),
+        ] {
+            let key = of(SMALL_CARD, Os::Windows, Some(v));
+            assert_eq!(key.is_some(), known, "{v}");
+        }
+        assert_eq!(of(SMALL_CARD, Os::Linux, None), Some("small_card"));
         // Whatever the launcher offers for F10's own rows is in the table.
         assert_eq!(
             SETTINGS

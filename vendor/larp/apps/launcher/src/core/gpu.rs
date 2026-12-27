@@ -46,6 +46,11 @@ impl Vendor {
 /// little less. The guide's advice for 12 GB cards is less certain, so nothing is said there.
 const SERIES_S_UNDER: u64 = 10 << 30;
 
+/// Dedicated memory under which Home offers the small graphics card profile: a card sold
+/// with 6 GB or less, by the line `larp recommend` draws for it (`tier` in
+/// `crates/larp-recommend/src/lib.rs`).
+const SMALL_CARD_PROFILE_UNDER: u64 = 7_000 << 20;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Adapter {
     pub name: String,
@@ -56,12 +61,25 @@ pub struct Adapter {
 }
 
 impl Adapter {
+    /// Whether the name says which card it is; from sysfs only its number is known.
+    pub fn model_known(&self) -> bool {
+        !self.name.contains("(0x")
+    }
     /// A card of its own, as opposed to graphics built into the processor.
     pub fn is_discrete(&self) -> bool {
+        // By its memory a card such as the Radeon RX Vega 64, whose name is much like that of
+        // graphics in a processor. (Those can reserve several GiB of system memory too:
+        // `GpuInfo::from_adapters` puts a card known by its name first.)
+        self.is_card_by_name()
+            || matches!(self.vendor, Vendor::Amd | Vendor::Intel)
+                && !self.name.starts_with(AMD_BUILT_IN)
+                && self.vram >= 3 << 30
+    }
+    /// Whether the name alone says that this is a card of its own.
+    fn is_card_by_name(&self) -> bool {
         let n = self.name.to_ascii_lowercase();
         match self.vendor {
             Vendor::Nvidia => true,
-            // A Ryzen can reserve several GiB of system memory for graphics.
             Vendor::Amd if self.name.starts_with(AMD_BUILT_IN) => false,
             Vendor::Amd => {
                 let integrated_name = n.ends_with("radeon(tm) graphics")
@@ -70,7 +88,7 @@ impl Adapter {
                     || n.contains("radeon(tm) 6")
                     || n.contains("radeon(tm) 7")
                     || n.contains("radeon(tm) 8");
-                !integrated_name || self.vram >= 3 << 30
+                !integrated_name
             }
             // Arc A/B-series cards are "Arc(TM) A770", "Arc(TM) B580"; "Arc(TM) Graphics",
             // UHD, Iris and HD are built into the processor.
@@ -81,7 +99,7 @@ impl Adapter {
                     // "Arc A-series" is the name given on Linux, where only the id is known.
                     matches!(c.next(), Some('a' | 'b' | 'c'))
                         && c.next().is_some_and(|d| d.is_ascii_digit() || d == '-')
-                }) || self.vram >= 3 << 30
+                })
             }
             Vendor::Unknown => false,
         }
@@ -105,6 +123,12 @@ impl GpuInfo {
     pub fn needs_series_s(&self) -> bool {
         self.small_card().is_some()
     }
+    /// The memory in GB of a card the small graphics card profile is for.
+    pub fn small_card_profile_gb(&self) -> Option<u64> {
+        self.small_card()
+            .filter(|a| a.vram < SMALL_CARD_PROFILE_UNDER)
+            .map(|a| gigabytes(a.vram))
+    }
     /// What Home says under PLAY while Series X is chosen on a card with too little
     /// memory for it, or nothing.
     pub fn console_advice(&self, chosen: ConsoleProfile) -> Option<String> {
@@ -116,11 +140,14 @@ impl GpuInfo {
             )
         })
     }
-    /// Orders adapters: a discrete card before built-in graphics, then by memory.
+    /// Orders adapters: a discrete card before built-in graphics, then by memory. A card known
+    /// by its name comes before one that is only taken for a card for its memory: graphics in a
+    /// Ryzen that reserve 8 GB of the PC's memory would else outrank a GeForce with 8 GB.
     /// Software and remote-display adapters (unknown vendor) are dropped.
     pub fn from_adapters(mut adapters: Vec<Adapter>) -> GpuInfo {
         adapters.retain(|a| a.vendor != Vendor::Unknown);
-        adapters.sort_by(|a, b| (b.is_discrete(), b.vram).cmp(&(a.is_discrete(), a.vram)));
+        let rank = |a: &Adapter| (a.is_card_by_name(), a.is_discrete(), a.vram);
+        adapters.sort_by_key(|a| std::cmp::Reverse(rank(a)));
         adapters.dedup_by(|a, b| a.name == b.name && a.vram == b.vram);
         GpuInfo { adapters }
     }
@@ -196,19 +223,27 @@ pub fn sysfs_name(vendor: Vendor, device: &str, vram: u64) -> String {
     }
 }
 
+/// Where Windows keeps an entry for every graphics card it has a driver for.
+#[cfg(windows)]
+pub(crate) const DISPLAY_CLASS: &str =
+    r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+
 /// Detected once; later calls return the cached answer.
 pub fn detect() -> &'static GpuInfo {
     static INFO: OnceLock<GpuInfo> = OnceLock::new();
     INFO.get_or_init(|| GpuInfo::from_adapters(read_adapters()))
 }
 
+/// Read again, as a driver can be installed while the launcher is open.
+pub fn detect_now() -> GpuInfo {
+    GpuInfo::from_adapters(read_adapters())
+}
+
 #[cfg(windows)]
 fn read_adapters() -> Vec<Adapter> {
     use winreg::RegKey;
     use winreg::enums::HKEY_LOCAL_MACHINE;
-    const CLASS: &str =
-        r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
-    let Ok(class) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(CLASS) else {
+    let Ok(class) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(DISPLAY_CLASS) else {
         return Vec::new();
     };
     class
@@ -219,12 +254,10 @@ fn read_adapters() -> Vec<Adapter> {
             let key = class.open_subkey(k).ok()?;
             let name: String = key.get_value("DriverDesc").ok()?;
             let id: String = key.get_value("MatchingDeviceId").unwrap_or_default();
+            // Not `HardwareInformation.MemorySize`: its 32 bits cannot say 4 GB or more,
+            // so a large card would pass for a small one.
             let vram = key
                 .get_value::<u64, _>("HardwareInformation.qwMemorySize")
-                .or_else(|_| {
-                    key.get_value::<u32, _>("HardwareInformation.MemorySize")
-                        .map(u64::from)
-                })
                 .unwrap_or(0);
             Some(Adapter {
                 name,
@@ -357,6 +390,41 @@ mod tests {
         assert!(card(Vendor::Amd, "", 0).is_discrete());
     }
 
+    /// Built-in graphics can reserve as much of the PC's memory as a card has, or more.
+    #[test]
+    fn built_in_graphics_with_much_memory_do_not_outrank_a_card() {
+        for built_in in [
+            a("AMD Radeon(TM) Graphics", Vendor::Amd, 8),
+            a("AMD Radeon(TM) 780M", Vendor::Amd, 16),
+            a("AMD Radeon(TM) Vega 8 Graphics", Vendor::Amd, 8),
+            a("Intel(R) Arc(TM) 140V GPU (16GB)", Vendor::Intel, 16),
+            a("Intel(R) Arc(TM) Graphics", Vendor::Intel, 8),
+        ] {
+            for card in [
+                a("NVIDIA GeForce RTX 4060", Vendor::Nvidia, 8),
+                a("NVIDIA GeForce RTX 3050 Laptop GPU", Vendor::Nvidia, 4),
+                a("NVIDIA GeForce RTX 5070", Vendor::Nvidia, 0),
+                a("AMD Radeon RX 6500 XT", Vendor::Amd, 4),
+                a("Intel(R) Arc(TM) A380 Graphics", Vendor::Intel, 6),
+            ] {
+                for both in [[built_in.clone(), card.clone()], [card.clone(), built_in.clone()]] {
+                    let info = GpuInfo::from_adapters(both.to_vec());
+                    assert_eq!(info.primary(), Some(&card), "{} beside it", built_in.name);
+                }
+            }
+            // Alone it is what the PC has, with the advice for its memory as before.
+            let alone = GpuInfo::from_adapters(vec![built_in.clone()]);
+            assert_eq!(alone.needs_series_s(), built_in.vram < SERIES_S_UNDER);
+        }
+        // A card whose name is like theirs still comes before graphics with little memory.
+        let vega = a("Radeon RX Vega", Vendor::Amd, 8);
+        let info = GpuInfo::from_adapters(vec![
+            a("Intel(R) UHD Graphics 630", Vendor::Intel, 1),
+            vega.clone(),
+        ]);
+        assert_eq!(info.primary(), Some(&vega));
+    }
+
     #[test]
     fn a_laptop_with_two_adapters_uses_the_discrete_card() {
         let info = GpuInfo::from_adapters(vec![
@@ -411,6 +479,13 @@ mod tests {
         let built_in = with(Vendor::Amd, "AMD Radeon(TM) Graphics", 512 << 20);
         assert_eq!(built_in.console_advice(x), None);
         assert_eq!(GpuInfo::default().console_advice(x), None);
+        // The profile is for 6 GB and less, and never for a card that is not known.
+        for (mib, gb) in [(3_962, 4), (5_980, 6), (6_144, 6)] {
+            assert_eq!(card(mib).small_card_profile_gb(), Some(gb), "{mib} MiB");
+        }
+        for info in [card(7_956), card(24_142), card(0), built_in, GpuInfo::default()] {
+            assert_eq!(info.small_card_profile_gb(), None, "{info:?}");
+        }
     }
 
     #[test]

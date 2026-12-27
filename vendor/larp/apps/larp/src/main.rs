@@ -25,9 +25,12 @@ macro_rules! eprintln {
 
 mod advisor;
 mod agility;
+mod benchsave;
 mod census;
+mod check_files;
 mod copyback;
 mod doctor;
+mod fast_defaults;
 mod fgtools;
 mod gpu_report;
 mod header;
@@ -43,17 +46,23 @@ mod nvprofile;
 mod own_log;
 mod pieces;
 mod recommend;
+mod instance_room;
 mod record_room;
 mod run;
 mod safe_mode;
 mod saves;
 mod shader;
+mod shadow_drawing;
+mod stale_job;
 mod startup_report;
 mod subrender;
 mod sunshadow;
+mod table_locks;
 #[cfg(windows)]
 mod tdr_cmd;
+mod texture_room;
 mod translate;
+mod wait_events;
 mod ziplogs;
 
 use std::path::{Path, PathBuf};
@@ -381,6 +390,17 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Look for damaged .rpf files in the game folder: missing, cut off or
+    /// partly zeros after an interrupted copy. Changes nothing and does not
+    /// start the game. Exits 1 when a file has a problem, 2 when the folder
+    /// could not be checked.
+    CheckFiles {
+        /// The game folder (default: `LARP_GAME_DIR`, else game-dir.txt).
+        folder: Option<PathBuf>,
+        /// Read every byte instead of samples; takes minutes.
+        #[arg(long)]
+        full: bool,
+    },
     /// Check that larp.exe can resolve its replacement shader folder.
     /// Supports packaged bin/ and Cargo target/ layouts; prints PASS/WARN/FAIL with fixes.
     Doctor {
@@ -494,7 +514,7 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RelaunchState {
     Ready,
-    Unconfirmed { disabled_zone_trace: bool },
+    Abort { disabled_zone_trace: bool },
 }
 
 fn prepare_relaunch(
@@ -506,8 +526,24 @@ fn prepare_relaunch(
         return RelaunchState::Ready;
     }
     let disabled_zone_trace = disable_zone_trace();
-    RelaunchState::Unconfirmed {
+    RelaunchState::Abort {
         disabled_zone_trace,
+    }
+}
+
+fn require_relaunch_ready(state: RelaunchState) -> Result<()> {
+    match state {
+        RelaunchState::Ready => Ok(()),
+        RelaunchState::Abort {
+            disabled_zone_trace,
+        } => {
+            let message = if disabled_zone_trace {
+                "relaunch predecessor exit was not confirmed; refusing to start to protect shared caches (LARP_ZONE_TRACE disabled)"
+            } else {
+                "relaunch predecessor exit was not confirmed; refusing to start to protect shared caches"
+            };
+            Err(anyhow::anyhow!("{}", message))
+        }
     }
 }
 
@@ -523,6 +559,10 @@ fn main() -> Result<()> {
     if let Command::PrepareShaders { paths, dry_run: true, .. } = &cli.command {
         return translate::discover_preparable_shaders(paths);
     }
+    // Only reads files: no log, no Direct3D 12 choice.
+    if let Command::CheckFiles { folder, full } = cli.command {
+        std::process::exit(check_files::run(folder, full));
+    }
     // The crash dump's helper loads nothing else: no log, no Direct3D 12
     // choice, no profiler wait. The crashed process waits for its exit code.
     #[cfg(windows)]
@@ -530,6 +570,8 @@ fn main() -> Result<()> {
         std::process::exit(larp_loader::crash_dump_helper(words));
     }
     let is_run = matches!(cli.command, Command::Run { .. });
+    // Before anything can make a window or ask for a key.
+    let input_method = is_run.then(larp_hle::input_method::settle);
     // Wait for any relaunched predecessor before `own_log::keep()` or trace/log
     // startup so the child cannot race on `logs\play.log` or truncate a shared
     // `LARP_ZONE_TRACE` file; if exit is not confirmed, drop `LARP_ZONE_TRACE`.
@@ -543,6 +585,8 @@ fn main() -> Result<()> {
             had_trace
         },
     );
+    // An unconfirmed handoff must not proceed into shared cache initialization.
+    require_relaunch_ready(relaunch_state)?;
     // Read first (it loads no Direct3D 12): a run started by itself (as Steam
     // starts it), with no launcher to keep the log, keeps it in the package's
     // logs\play.log as the launchers do, from its first line on.
@@ -551,16 +595,8 @@ fn main() -> Result<()> {
     }
     agility::choose();
     larp_core::logging::init();
-    if let RelaunchState::Unconfirmed { disabled_zone_trace } = relaunch_state {
-        if disabled_zone_trace {
-            tracing::warn!(
-                "relaunch: predecessor exit was not confirmed; disabling shared LARP_ZONE_TRACE output for this run"
-            );
-        } else {
-            tracing::warn!(
-                "relaunch: predecessor exit was not confirmed; continuing launch without waiting longer"
-            );
-        }
+    if let Some(settled) = input_method {
+        settled.log();
     }
     #[cfg(feature = "diagnostics")]
     let _trace = {
@@ -607,6 +643,7 @@ fn main() -> Result<()> {
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
         Command::PrepareShaders { paths, title, console, .. } => {
+            fast_defaults::apply(fast_defaults::Part::All);
             let title = title.context("pass --title with the directory containing MicrosoftGame.config")?;
             translate::prepare_shaders(&paths, &title, console)
         }
@@ -630,30 +667,61 @@ fn main() -> Result<()> {
             // and a console given on the command line are kept; the plan
             // carries the values in effect either way.
             //
-            // The crash marker from an unclean previous run is read and
-            // consumed here, before the title: it forces Safe Mode once for
-            // this exact executable. A marker from another build, or a
-            // truncated/corrupt one, is cleared and does not.
+            // The crash marker from an unclean previous run is checked here,
+            // under a sidecar lock taken without waiting and held for this
+            // whole run. A matching marker asks the player before the title
+            // starts; the old marker remains until the choice is resolved. A
+            // marker from another build or a truncated/corrupt one does not
+            // prompt. If another live run holds the lock, this start skips
+            // recovery: no prompt, and no marker written or removed.
             let cache_dir = larp_core::Config::load()?.effective_cache_dir().to_path_buf();
+            // Night Drive's background pipeline preparation (`LARP_NIGHTDRIVE_BACKGROUND_PREP`)
+            // is not a play: it neither reads nor arms the Play crash marker, so a preparation
+            // job that exits from a worker cannot consume the recovery the next play should get.
             let marker = safe_mode::CrashMarker::for_execution(
                 &cache_dir, &exe, execute, larp_core::switch::background_preparation(),
             );
-            let marker_asked = marker
+            let last_run = marker
                 .as_ref()
-                .is_some_and(safe_mode::CrashMarker::take_previous);
+                .map_or(safe_mode::LastRun::Ended, safe_mode::CrashMarker::previous);
+            let marker_asked = last_run.crashed();
             let (env_safe, env_strict) = safe_mode::from_env();
-            // `LARP_SAFE_MODE=0` refuses the automatic Safe Mode the marker
-            // asks for (#6366): a run killed under Proton leaves the marker,
-            // and nothing could refuse the start that follows. The marker is
-            // consumed either way, so a refused start clears it.
+            // `LARP_SAFE_MODE=0` refuses the automatic recovery prompt; explicit
+            // command-line and environment requests for Safe Mode still apply.
             let auto_refused = safe_mode::refuses_auto_from_env();
-            if marker_asked && auto_refused {
-                tracing::warn!(
-                    "safe mode: LARP_SAFE_MODE=0 refused the automatic Safe Mode request from the previous \
-                     crash marker; explicit safe-mode requests still apply"
-                );
+            let explicit_safe = safe || safe_strict || env_safe || env_strict;
+            // The choice is offered at most once, and only for an incident
+            // that neither of those has already decided. What became of it
+            // goes to the log, whether or not a dialog was shown.
+            let recovery = safe_mode::Recovery::decide(
+                marker_asked,
+                auto_refused,
+                explicit_safe,
+                safe_mode::prompt_recovery,
+            );
+            recovery.log();
+            let previous_crash = recovery.safe_mode();
+            // The performance options and this run's marker go by what the last
+            // run did, not by the answer: a normal start after a crash is a
+            // start after a crash all the same.
+            let last_run = last_run.counted(auto_refused);
+            let marker = marker.map(|marker| marker.after(last_run.crashed()));
+            // Keep the old marker while the choice is on screen. Once it is
+            // resolved, this run's marker replaces it in one step, still under
+            // the lock, so no other launch can write a record in between. It is
+            // armed before the mods load: a crash while loading them offers
+            // the choice (and Safe Mode, which loads none) on the next start.
+            //
+            // Armed only for an executing run; `run` returning (Ok or Err)
+            // is a clean exit, so the marker goes. A killed process leaves
+            // it for the next start. An orderly title close ends the process
+            // through `TerminateProcess`, which skips the cleanup after `run`
+            // returns, so the clear is also registered to run when the
+            // shutdown begins: a normal window close must not offer the
+            // recovery choice on the next launch.
+            if let Some(marker) = &marker {
+                marker.arm_for_run();
             }
-            let previous_crash = marker_asked && !auto_refused;
             let safe_mode::Requests {
                 safe_requested,
                 strict_requested,
@@ -679,6 +747,7 @@ fn main() -> Result<()> {
             } else {
                 (console, stream_budget, card_budget)
             };
+            fast_defaults::apply(fast_defaults::Part::of(last_run, safe_asked));
             // Save the real executable path, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside larp.exe as its own dependency.
@@ -708,16 +777,6 @@ fn main() -> Result<()> {
                 advisor::check(read.as_ref(), own_exe.as_deref());
                 mods::load_all(host);
             }
-            // Armed only for an executing run; `run` returning (Ok or Err)
-            // is a clean exit, so the marker goes. A killed process leaves
-            // it for the next start. An orderly title close ends the process
-            // through `TerminateProcess`, which skips the cleanup after `run`
-            // returns, so the clear is also registered to run when the
-            // shutdown begins: a normal window close must not force Safe
-            // Mode on the next launch.
-            if let Some(marker) = &marker {
-                marker.arm_for_run();
-            }
             #[cfg(feature = "diagnostics")]
             larp_hle::modules::lifecycle::on_orderly_shutdown(Box::new(larp_tracy::flush));
             #[cfg(larp_pgo_generate)]
@@ -734,6 +793,11 @@ fn main() -> Result<()> {
                     }
                 }));
             }
+            if execute {
+                larp_hle::modules::lifecycle::on_orderly_shutdown(Box::new(
+                    larp_hle::modules::xgamesave::drain_pending_commits,
+                ));
+            }
             let result = run::run(
                 &exe,
                 unimplemented,
@@ -744,6 +808,9 @@ fn main() -> Result<()> {
                 card_budget,
                 &title_args,
             );
+            if execute {
+                larp_hle::modules::xgamesave::drain_pending_commits();
+            }
             if let Some(marker) = &marker {
                 marker.clear();
             }
@@ -757,6 +824,8 @@ fn main() -> Result<()> {
             let heap = None;
             recommend::run(exe.as_deref(), apply, heap)
         }
+        // Ended above, before the log is set up.
+        Command::CheckFiles { .. } => Ok(()),
         Command::Doctor { json } => {
             let code = doctor::run(json)?;
             if code != 0 {
@@ -831,7 +900,8 @@ mod tests {
 
     use super::{
         Cli, Command, ConfigKey, RelaunchState, config_get_path, describe_game_dir,
-        parse_budget_mb, prepare_relaunch, resolved_pipelines, title_profile_paths,
+        parse_budget_mb, prepare_relaunch, require_relaunch_ready, resolved_pipelines,
+        title_profile_paths,
     };
     use clap::{CommandFactory, Parser};
 
@@ -853,7 +923,7 @@ mod tests {
     }
 
     #[test]
-    fn relaunch_wait_disables_zone_trace_only_when_run_predecessor_is_unconfirmed() {
+    fn relaunch_wait_aborts_only_when_run_predecessor_is_unconfirmed() {
         let mut waited = false;
         let mut disabled = false;
         assert_eq!(
@@ -889,16 +959,29 @@ mod tests {
 
         assert_eq!(
             prepare_relaunch(true, || false, || true),
-            RelaunchState::Unconfirmed {
+            RelaunchState::Abort {
                 disabled_zone_trace: true
             }
         );
         assert_eq!(
             prepare_relaunch(true, || false, || false),
-            RelaunchState::Unconfirmed {
+            RelaunchState::Abort {
                 disabled_zone_trace: false
             }
         );
+    }
+
+    #[test]
+    fn unconfirmed_relaunch_cannot_continue_startup() {
+        assert!(require_relaunch_ready(RelaunchState::Ready).is_ok());
+        for disabled_zone_trace in [false, true] {
+            assert!(
+                require_relaunch_ready(RelaunchState::Abort {
+                    disabled_zone_trace
+                })
+                .is_err()
+            );
+        }
     }
 
     #[test]
@@ -1471,6 +1554,34 @@ fn translate_requires_a_positive_worker_count() {
     assert_eq!(zero.err().unwrap().kind(), clap::error::ErrorKind::ValueValidation);
     assert!(Cli::try_parse_from(["larp", "translate", "--jobs", "1"]).is_ok());
     assert!(Cli::try_parse_from(["larp", "translate"]).is_ok());
+}
+
+/// Wine's driver reads the setting once, when the process first uses a
+/// window, so anything of ours that could do so comes later.
+#[cfg(test)]
+#[test]
+fn the_input_method_is_settled_before_anything_else_of_a_run() {
+    let main = include_str!("main.rs").split_once("\nfn main() ").expect("main").1;
+    let at = |call: &str| main.find(call).unwrap_or_else(|| panic!("{call} in main"));
+    let settled = at("input_method::settle)");
+    for later in ["prepare_relaunch(", "own_log::keep(", "agility::choose(", "logging::init(", "header::print("] {
+        assert!(settled < at(later), "{later}");
+    }
+}
+
+/// Under Wine a DLL that `larp.exe` imports and that needs `wined3d.dll`
+/// loads the driver before `main`. (`dxgi.dll` does so too, but Proton puts
+/// its own in the place of Wine's, and mods go by that name.)
+#[cfg(all(test, target_env = "msvc"))]
+#[test]
+fn no_import_loads_wines_driver_before_the_input_method_is_settled() {
+    let this = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+    let image = larp_pe::ImageInfo::parse(&this).unwrap();
+    let has = |modules: &[larp_pe::ImportModule]| {
+        modules.iter().any(|module| module.dll.eq_ignore_ascii_case("d3dcompiler_47.dll"))
+    };
+    assert!(!has(&image.imports), "loaded with the program");
+    assert!(has(&image.delay_imports), "loaded at its first use");
 }
 
 /// Paths given on the command line, or the game directory (`LARP_GAME_DIR`).

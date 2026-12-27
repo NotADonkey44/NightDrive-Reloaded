@@ -74,6 +74,9 @@ pub enum Target {
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
+    /// The profile for cards with 4 to 6 GB of memory
+    /// (`larp_hle::settings` `small_card`): 0 off, 1 on.
+    SmallCard,
     /// Whether first-person view is available on foot.
     FirstPersonOnFoot,
     /// Whether first-person view is available in vehicles.
@@ -96,6 +99,9 @@ pub enum Target {
     /// The title's stuck weather put right (`larp_hle::weather`): 0 off,
     /// 1 on.
     WeatherFix,
+    /// The calendar's rain types drawn with a rainy sky
+    /// (`larp_hle::weather` `rain`): 0 off, 1 on.
+    WeatherRainSky,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -131,12 +137,12 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
-            Target::NvapiCvv => Some("off"),
+            Target::NvapiCvv | Target::SmallCard => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPersonOnFoot | Target::FirstPersonVehicle => Some("on"),
             Target::Vignette | Target::ScreenGradient | Target::FilmGrain | Target::LensFlares => Some("on"),
             Target::Fov(_) => Some("the title's own"),
-            Target::WeatherFix => Some("off"),
+            Target::WeatherFix | Target::WeatherRainSky => Some("off"),
         }
     }
 
@@ -163,7 +169,9 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::WeatherRainSky
             | Target::NvapiCvv
+            | Target::SmallCard
             | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
             | Target::Vignette
             | Target::ScreenGradient
@@ -312,6 +320,20 @@ const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
 }
 
+/// Why an option waits for the next start that the title takes at once but
+/// draws with only from what its renderer made for it.
+pub const MADE_AT_THE_START: &str =
+    "the title takes the value while it runs, but draws with it only once its renderer's resources are made again";
+
+/// The switches of the shadow pass that reads a texture made only at the start
+/// and at a frame reset. None of them is on the title's restart list. Tinted
+/// see-through shadows turned on while it runs have the pass read through a
+/// null pointer. Long and particle shadows switched one after the other ended
+/// it at the same place. Which of the two does is not known, and long shadows
+/// alone have been turned on without it, so both wait.
+pub const SHADOW_TEXTURE_KEYS: [&str; 3] =
+    ["shadow_alpha_tinted_shadows", "shadow_long_shadows", "shadow_particle_shadows"];
+
 const fn untested(
     key: &'static str,
     label: &'static str,
@@ -382,8 +404,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "language",
         page: Page::Picture,
-        label: "Language",
-        about: "Display language for the menu, performance overlay and advisor. Takes effect immediately.",
+        label: "Menu language",
+        about: "Language of this menu, the performance overlay and the advisor, not of the game itself. Takes effect immediately.",
         target: Target::Language,
         choices: &[
             c("en", 0.0),
@@ -405,7 +427,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "resolution",
         page: Page::Picture,
         label: "Resolution",
-        about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it).",
+        about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it). The 16:10 sizes show as much to the sides as 16:9, and more above and below.",
         // video.resolutionFullscreen: frame_settings_fill_device_cfg copies
         // it into the device config and takes the mode of that size from
         // the title's own fixed list (these five sizes; one not in it
@@ -419,6 +441,10 @@ pub const SETTINGS: &[Setting] = &[
             c("5120x1440", size(5120, 1440)),
             c("3440x1440", size(3440, 1440)),
             c("3840x1200", size(3840, 1200)),
+            c("2880x1800", size(2880, 1800)),
+            c("2560x1600", size(2560, 1600)),
+            c("1920x1200", size(1920, 1200)),
+            c("1280x800", size(1280, 800)),
             c("2560x1440", size(2560, 1440)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
@@ -691,6 +717,16 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "small_card",
+        page: Page::Picture,
+        label: "Small graphics card profile",
+        about: "For cards with 6 GB of memory or less, one switch: Series S, 1280x720 with the upscaler on performance, textures 2 levels down, 80% draw distance, half the cars, no frame generation or Ray Reconstruction, and memory budgets sized to the card. Your own settings are kept and come back when it is off.",
+        target: Target::SmallCard,
+        choices: SWITCH,
+        when: When::Start("the console and the output size are set before the title starts"),
+        env: Some("LARP_SMALL_CARD"),
+    },
+    Setting {
         key: "nvapi_cvv",
         page: Page::Picture,
         label: "NVAPI CPU-Visible VRAM (CVV)",
@@ -773,6 +809,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the hook is placed once, before the title starts"),
         env: Some("LARP_WEATHER_FIX"),
+    },
+    Setting {
+        key: "weather_rain_sky",
+        page: Page::Picture,
+        label: "Rain sky",
+        about: "Experimental: the season's rain types (drizzle, shower, rain, thunder) draw a sky with rain clouds, so rain falls where before only the sky clouded over and the ground got wet. Memory only; nothing is saved. Game build 1.0.2.1 only.",
+        target: Target::WeatherRainSky,
+        choices: SWITCH,
+        when: When::Start("the hook is placed once, before the title starts"),
+        env: Some("LARP_WEATHER_RAIN_SKY"),
     },
     Setting {
         key: "scaling_mode",
@@ -863,8 +909,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "sync_interval",
         page: Page::Picture,
-        label: "Sync interval",
-        about: "Display refreshes a frame; it sets the frame rate only while the frame-rate cap is 0.",
+        label: "VSync interval",
+        about: "How many display refreshes each frame of the game lasts: 1 is every refresh, 2 every second one. It sets the frame rate only while the frame-rate cap is 0, and it does not stop tearing.",
         // video.vSync: frame_settings_target_fps.
         target: field(0x664, Kind::U32),
         choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
@@ -924,14 +970,14 @@ pub const SETTINGS: &[Setting] = &[
     // picture keeps the old level until the renderer's resources are
     // made again. Seen on an RTX 5080: ultra set in the menu left the
     // shadows as they were, ultra from the start drew them blocky.
-    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Start("the title takes the value while it runs, but draws with it only once its renderer's resources are made again")),
+    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Start(MADE_AT_THE_START)),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
-    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Start(MADE_AT_THE_START)),
     untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
-    untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Start(MADE_AT_THE_START)),
+    untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Start(MADE_AT_THE_START)),
     untested("shadow_soft_shadows", "Soft shadows", "Soft shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset),
     untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
     untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
@@ -1048,11 +1094,34 @@ mod weather_fix_tests {
         assert!(!s.target.in_block());
         assert!(s.target.layer_default().is_some());
     }
+
+    #[test]
+    fn the_rain_sky_is_an_off_by_default_switch_read_at_start() {
+        let s = SETTINGS.iter().find(|s| s.key == "weather_rain_sky").expect("weather_rain_sky is no option");
+        assert_eq!((s.target, s.env), (Target::WeatherRainSky, Some("LARP_WEATHER_RAIN_SKY")));
+        assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
+        assert!(matches!(s.when, When::Start(_)));
+        assert!(!s.target.in_block());
+        assert_eq!(s.target.layer_default(), Some("off"));
+    }
 }
 
 #[cfg(test)]
 mod when_tests {
-    use super::{SETTINGS, When};
+    use super::{MADE_AT_THE_START, SETTINGS, SHADOW_TEXTURE_KEYS, When};
+
+    #[test]
+    fn the_switches_of_a_texture_made_at_the_start_wait_for_one() {
+        for key in SHADOW_TEXTURE_KEYS {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect("the option is there");
+            assert_eq!(s.when, When::Start(MADE_AT_THE_START), "{key}");
+        }
+        // Their neighbours change no texture and stay live.
+        for key in ["shadow_grass_shadows", "shadow_alpha_shadow_quality", "rt_dynamic_shadows"] {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect("the option is there");
+            assert_eq!(s.when, When::Now, "{key}");
+        }
+    }
 
     #[test]
     fn ray_traced_local_shadows_do_not_claim_to_take_effect_at_once() {

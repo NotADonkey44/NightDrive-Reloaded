@@ -5784,8 +5784,7 @@ void comp_main()
                         }
                         uint _18156 = min((((_172 + 480u) >> 5u) << 2u), 2147483584u);
                         float _18160 = mad(asfloat(_18151), float(_430), float(_428));
-                        precise float _18161 = 3.0f * _18160;
-                        uint _18165 = uint((_18160 == 0.0f) ? 0.0f : _18161);
+                        uint _18165 = 3u * uint(_18160); // whole: the title multiplies floats, which rounds from 2^24 on
                         bool _18166 = 0u == _18072;
                         uint _18293;
                         uint _18294;

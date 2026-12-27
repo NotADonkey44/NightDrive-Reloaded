@@ -22,10 +22,17 @@
 //! ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub mod conflicts;
+mod fifo;
+#[cfg(test)]
+mod latency_bench;
+#[cfg(test)]
+mod ordered_submit_tests;
+
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
@@ -78,7 +85,42 @@ const READABLE: usize = 100;
 /// Every save operation, so none sees another's half-made version.
 static SAVES: Mutex<()> = Mutex::new(());
 
-fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
+static ASYNC_COMMITS: LazyLock<bool> =
+    LazyLock::new(|| larp_core::switch::word("LARP_ASYNC_SAVE_COMMITS", &["0", "1"]) == Some("1"));
+// Four simultaneous 16 MiB saves may each have a small amount of metadata.
+static SAVE_FIFO: LazyLock<fifo::Fifo> = LazyLock::new(|| fifo::Fifo::new(4, 72 << 20));
+
+/// A normal function return and an orderly process shutdown both call this.
+/// Wait for admitted writes, not for callbacks that can reenter the title.
+pub fn drain_pending_commits() {
+    if *ASYNC_COMMITS {
+        if let Err(pending) = SAVE_FIFO.seal_and_drain(Duration::from_secs(2)) {
+            tracing::warn!(
+                jobs = pending.jobs,
+                bytes = pending.bytes,
+                inline_writes = pending.inline_writes,
+                "game save: shutdown drain incomplete; pending saves not confirmed"
+            );
+        }
+    }
+}
+
+struct SaveGuard {
+    // Drop in field order: finish the transaction before admitting the next turn.
+    _disk: MutexGuard<'static, ()>,
+    _turn: Option<fifo::Turn<'static>>,
+}
+fn saves_lock() -> SaveGuard {
+    let turn = (*ASYNC_COMMITS).then(|| SAVE_FIFO.observer());
+    if let Some(t) = &turn {
+        t.wait();
+    }
+    SaveGuard {
+        _disk: raw_saves_lock(),
+        _turn: turn,
+    }
+}
+fn raw_saves_lock() -> MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -310,6 +352,33 @@ fn version_number(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// Whether version folder version of container folder dir has a
+/// readable manifest naming that container.
+fn names_this(dir: &Path, version: &Path) -> bool {
+    let Some(name) = std::fs::read(version.join(MANIFEST))
+        .ok()
+        .and_then(|b| parse_manifest(&b))
+        .map(|mut n| n.swap_remove(0))
+    else {
+        return false;
+    };
+    let expected = container_dir(Path::new(""), &name);
+    dir.file_name()
+        .zip(expected.file_name())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// A count written before the manifest detects a cut at a string boundary.
+fn blob_count_matches(io: &SaveIo, path: &Path, count: usize) -> std::io::Result<bool> {
+    let Ok(count) = u32::try_from(count) else { return Ok(false) };
+    match io.retry(|| std::fs::read(path.join(BLOB_COUNT))) {
+        Ok(bytes) => Ok(bytes == count.to_le_bytes()),
+        // Older versions predate the count.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
 /// VIctory's recovery rule: establish a readable version before pruning
 /// any older one. A broken newer directory keeps its number, not its priority.
 fn current(io: &SaveIo, dir: &Path) -> std::io::Result<Option<Version>> {
@@ -340,11 +409,8 @@ fn current(io: &SaveIo, dir: &Path) -> std::io::Result<Option<Version>> {
         // A manifest cut at a string boundary parses with fewer blob names
         // whose files are here; the count, written before it, tells. None:
         // a version written before the count.
-        match io.retry(|| std::fs::read(path.join(BLOB_COUNT))) {
-            Ok(count) if count == (blob_names.len() as u32).to_le_bytes() => {}
-            Ok(_) => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        if !blob_count_matches(io, &path, blob_names.len())? {
+            continue;
         }
         let expected = container_dir(Path::new(""), &name);
         if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
@@ -365,7 +431,13 @@ fn current(io: &SaveIo, dir: &Path) -> std::io::Result<Option<Version>> {
             continue;
         }
         for old in &committed[i + 1..] {
-            let _ = io.remove(&dir.join(format!("v{old}")));
+            let old = dir.join(format!("v{old}"));
+            if names_this(dir, &old) {
+                let _ = io.remove(&old);
+            } else {
+                // Only an empty folder goes: what a held one left behind.
+                let _ = std::fs::remove_dir(&old);
+            }
         }
         return Ok(Some(Version { dir: path, highest, name, display, blobs }));
     }
@@ -746,12 +818,109 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
-struct Update {
+#[derive(Clone)]
+struct Update<D = Vec<u8>> {
     name: String,
     dir: PathBuf,
     display: Option<String>,
     /// Blob writes (`Some`) and deletions (`None`), in order.
-    changes: Vec<(String, Option<Vec<u8>>)>,
+    changes: Vec<(String, Option<D>)>,
+}
+
+/// The default mode retains the original in-place Update. With background
+/// writes enabled the title holds a copy-on-write description, so a worker
+/// never reads title-owned memory and admission copies no blob bytes.
+enum UpdateHandle {
+    Plain(Update),
+    Shared(Arc<Update<Arc<[u8]>>>),
+}
+impl UpdateHandle {
+    fn new(update: Update) -> Self {
+        if !*ASYNC_COMMITS {
+            return Self::Plain(update);
+        }
+        Self::Shared(Arc::new(Update {
+            name: update.name,
+            dir: update.dir,
+            display: update.display,
+            changes: update
+                .changes
+                .into_iter()
+                .map(|(name, data)| (name, data.map(Arc::from)))
+                .collect(),
+        }))
+    }
+    fn change(&mut self, name: String, data: Option<&[u8]>) {
+        match self {
+            Self::Plain(update) => update.changes.push((name, data.map(<[u8]>::to_vec))),
+            // Mutating a still-pending handle copies only the change descriptions;
+            // both generations share old blob allocations until they are released.
+            Self::Shared(update) => Arc::make_mut(update)
+                .changes
+                .push((name, data.map(Arc::from))),
+        }
+    }
+}
+/// Field drop order also applies when registration, activation or thread
+/// creation fails: release the retained allocation before returning its bytes.
+struct ReservedSave {
+    snapshot: Arc<Update<Arc<[u8]>>>,
+    permit: fifo::Permit<'static>,
+}
+impl ReservedSave {
+    fn activate(self) -> Result<ActiveSave, Self> {
+        let Ok(turn) = self.permit.activate() else {
+            // Keep the reservation alive through the caller's inline commit.
+            return Err(self);
+        };
+        #[cfg(test)]
+        latency_bench::ready(&self.snapshot);
+        Ok(ActiveSave { save: self, turn })
+    }
+}
+struct ActiveSave {
+    save: ReservedSave,
+    turn: fifo::Turn<'static>,
+}
+impl ActiveSave {
+    fn run(self) -> HRESULT {
+        self.turn.wait();
+        let hr = {
+            let _disk = raw_saves_lock();
+            self.save.snapshot.submit_locked()
+        };
+        drop(self);
+        hr
+    }
+}
+/// Charge retained allocation capacities (not only final blob lengths).
+/// Duplicate snapshots are pessimistically charged in full; allocator bookkeeping,
+/// thread stacks and the title's own mutable handle are not snapshot bytes.
+fn snapshot_bytes(u: &Update<Arc<[u8]>>) -> Option<usize> {
+    use std::alloc::Layout;
+    // ArcInner stores two atomic counts, then its allocation payload. Rust's
+    // requested layout includes tail padding to the header's alignment before
+    // the allocator sees it; omitting it undercounts every short shared blob.
+    let arc_bytes = |payload: Layout| {
+        Layout::new::<[std::sync::atomic::AtomicUsize; 2]>()
+            .extend(payload).ok().map(|(layout,_)| layout.pad_to_align().size())
+    };
+    let mut n = arc_bytes(Layout::new::<Update<Arc<[u8]>>>())?
+        .checked_add(u.dir.capacity())?
+        .checked_add(u.name.capacity())?
+        .checked_add(u.display.as_ref().map_or(0, String::capacity))?
+        .checked_add(
+            u.changes
+                .capacity()
+                .checked_mul(size_of::<(String, Option<Arc<[u8]>>)>())?,
+        )?;
+    for (name, data) in &u.changes {
+        n = n.checked_add(name.capacity())?;
+        if let Some(data) = data {
+            n = n.checked_add(arc_bytes(Layout::array::<u8>(data.len()).ok()?)?)?;
+        }
+    }
+    Some(n)
 }
 
 /// A handle we gave out.
@@ -782,9 +951,11 @@ impl Provider {
         let io = SaveIo::default();
         io.retry(|| std::fs::create_dir_all(&root)).map_err(|_| NO_ACCESS)?;
         let _saves = saves_lock();
+        conflicts::opened(saves); // apply last-run choices before anything is read
         if let Err(e) = containers(&io, &root, None) {
             tracing::warn!(root = %root.display(), %e, "game save: some containers could not be scanned during provider open");
         }
+        conflicts::scanned(&root);
         Ok(Provider { root })
     }
 
@@ -839,10 +1010,18 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
     }
 }
 
-impl Update {
+impl<D: AsRef<[u8]>> Update<D> {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
         let _saves = saves_lock();
+        self.submit_locked()
+    }
+
+    /// Caller holds SAVES; quotas, recovery and publication retain their existing transaction.
+    fn submit_locked(&self) -> HRESULT {
+        #[cfg(test)]
+        let _measure = latency_bench::disk(self);
+        conflicts::touched(&self.dir); // the title's copy is now in memory
         let io = SaveIo::default();
         let current = match current(&io, &self.dir) {
             Ok(v) => v,
@@ -864,7 +1043,7 @@ impl Update {
         for (name, data) in &self.changes {
             blobs.retain(|(n, _)| n != name);
             if let Some(data) = data {
-                blobs.push((name, Source::Data(data)));
+                blobs.push((name, Source::Data(data.as_ref())));
             }
         }
         blobs.sort_by(|a, b| a.0.cmp(b.0));
@@ -1531,6 +1710,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = saves_lock();
+    conflicts::touched(&c.dir); // a choice for it now waits for the next start
     let io = SaveIo::default();
     let version = current_named(&io, &c.dir, &c.name)
         .map_err(|e| io_error(&c.dir, &e))?
@@ -1978,28 +2158,28 @@ extern "system" fn create_update(
     _: This,
     container: *const Container,
     display: *const c_char,
-    out: *mut *mut Update,
+    out: *mut *mut UpdateHandle,
 ) -> HRESULT {
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
     put(
         out,
-        give(Update {
+        give(UpdateHandle::new(Update {
             name: c.name.clone(),
             dir: c.dir.clone(),
             display: text(display),
             changes: Vec::new(),
-        }),
+        })),
     )
 }
-extern "system" fn close_update(_: This, update: *mut Update) {
+extern "system" fn close_update(_: This, update: *mut UpdateHandle) {
     take(update);
 }
 
 extern "system" fn write_blob(
     _: This,
-    update: *mut Update,
+    update: *mut UpdateHandle,
     name: *const c_char,
     data: *const u8,
     size: usize,
@@ -2015,29 +2195,71 @@ extern "system" fn write_blob(
         return UPDATE_TOO_BIG;
     }
     let data = if size == 0 {
-        Vec::new()
+        &[]
     } else {
-        // SAFETY: the title passes `size` bytes.
-        unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
+        // SAFETY: the title passes `size` bytes, copied by change before return.
+        unsafe { std::slice::from_raw_parts(data, size) }
     };
-    update.changes.push((name, Some(data)));
+    update.change(name, Some(data));
     S_OK
 }
 
-extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char) -> HRESULT {
+extern "system" fn delete_blob(_: This, update: *mut UpdateHandle, name: *const c_char) -> HRESULT {
     // SAFETY: as in `write_blob`.
     match (unsafe { update.as_mut() }, text(name)) {
         (Some(update), Some(name)) if !name.is_empty() => {
-            update.changes.push((name, None));
+            update.change(name, None);
             S_OK
         }
         _ => E_INVALIDARG,
     }
 }
 
-extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+extern "system" fn submit_async(
+    _: This,
+    update: *const UpdateHandle,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    let id = (&raw const SUBMIT).cast();
+    let Some(update) = get(update) else {
+        return xasync::finished(block, id, E_INVALIDARG);
+    };
+    let data = match update {
+        UpdateHandle::Shared(data) => data,
+        UpdateHandle::Plain(data) => {
+            #[cfg(test)]
+            latency_bench::ready(data);
+            return xasync::finished(block, id, data.submit());
+        }
+    };
+    // Reserve BEFORE retaining the snapshot. No disk access and no FIFO ticket
+    // during registration of an XAsync block (old providers can run cleanup).
+    let permit = match SAVE_FIFO.admit(snapshot_bytes(data)) {
+        fifo::Admission::Snapshot(permit) => permit,
+        fifo::Admission::Inline(inline) => {
+            // At capacity, or once the exit began: written here, in FIFO order,
+            // as without the switch. The fallback was counted atomically with
+            // the admission decision, before it could wait for its turn.
+            // After a drain too: the title's suspend/exit code may still run.
+            let hr = data.submit();
+            drop(inline);
+            return xasync::finished(block, id, hr);
+        }
+    };
+    let reserved = ReservedSave {
+        snapshot: Arc::clone(data),
+        permit,
+    };
+    xasync::pending_status(block, id, move || {
+        let active = reserved.activate().map_err(|reserved| {
+            // Shutdown sealed the FIFO after reservation. Keep it charged until
+            // this transaction returns, but release it before completion callbacks.
+            let hr = reserved.snapshot.submit();
+            drop(reserved);
+            hr
+        })?;
+        Ok(move || active.run())
+    })
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -2375,10 +2597,45 @@ fn oversized_blob_is_refused_not_wrapped() {
     assert_eq!(reportable_size(16 * 1024 * 1024), Some(16 * 1024 * 1024));
 }
 
+#[cfg(all(test, windows))]
+fn mark_sparse(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+
+    let set_sparse = 1u8;
+    let mut returned = 0u32;
+    // SAFETY: the file is a valid writable handle, and the input points to a
+    // live one-byte FILE_SET_SPARSE_BUFFER-compatible BOOLEAN.
+    let result = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            (&raw const set_sparse).cast(),
+            std::mem::size_of_val(&set_sparse) as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if result == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+fn mark_sparse(_file: &std::fs::File) -> std::io::Result<()> {
+    // Extending a file without writing creates a sparse extent on Unix.
+    Ok(())
+}
+
 /// The by-name read path (`read_blobs` and `read_async` both go through
 /// `read_blob` then `layout`) refuses a blob past `u32::MAX` from its
-/// metadata, before allocating. `set_len` extends the file without writing
-/// any data, and the check fails before any byte is read. Before the fix the
+/// metadata, before allocating. The test marks the file sparse before
+/// extending it, so Windows does not reserve 4 GiB on the runner. Before the fix the
 /// file was read whole and `layout` wrote `len as u32`, which is 1 here.
 #[cfg(test)]
 #[test]
@@ -2391,6 +2648,7 @@ fn oversized_blob_read_is_refused_before_allocating() {
     std::fs::create_dir_all(&dir).unwrap();
     let big = dir.join("0");
     let f = std::fs::File::create(&big).unwrap();
+    mark_sparse(&f).expect("mark oversized fixture sparse");
     f.set_len(u64::from(u32::MAX) + 2).unwrap();
     drop(f);
     let small = dir.join("1");

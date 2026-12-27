@@ -1,0 +1,23 @@
+[package]
+name = "larp-pccheck"
+description = "What Windows says about the PC that decides whether a run fits on it: memory, page files, drives."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Nothing but the Windows declarations: the launcher, a package with a lock file
+# of its own, uses it too.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_SystemInformation",
+] }
+
+[lints]
+workspace = true

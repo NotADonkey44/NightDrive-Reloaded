@@ -62,10 +62,15 @@
 
 use std::hash::{Hash, Hasher};
 
+mod closing_count;
 #[path = "d2.rs"]
 mod d2;
+mod count_test;
+mod even_meetings;
 mod guarded_facts;
+mod meetings;
 mod road;
+mod zero_tests;
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, PACKED_HALF_STEPS,
@@ -1204,6 +1209,10 @@ impl Module {
                         tree = None;
                     }
                     changed |= simplified;
+                    // The next round's `prune` takes the branch away.
+                    if passes & FACTS != 0 && crate::emit::lower::folds_count_test_here() {
+                        changed |= self.fold_count_test();
+                    }
                 } else if changed {
                     dead_clean = false;
                 }
@@ -1775,7 +1784,7 @@ impl Module {
         }
     }
 
-    fn is_pos_normal_f32_const(&self, v: V) -> bool {
+    pub(super) fn is_pos_normal_f32_const(&self, v: V) -> bool {
         self.float_k(v).is_some_and(|k| k.is_normal() && k > 0.0)
     }
 
@@ -5573,7 +5582,8 @@ impl Module {
                 let Op::Call(f, args) = &self.insts[i].op else {
                     continue;
                 };
-                if let Some(x) = self.first_lane_of(V::Inst(i as u32))
+                if !self.keep_first_lane
+                    && let Some(x) = self.first_lane_of(V::Inst(i as u32))
                     && u.is_u(x, b)
                 {
                     repl[i] = Some(x);
@@ -5582,6 +5592,7 @@ impl Module {
                     && !matches!(self.int_k(per_lane), Some((_, 0)))
                 {
                     if self.int_k(per_lane) == Some((1, 1))
+                        && !self.keep_non_uniform
                         && !sized[i]
                         && u.is_u(index, b)
                         && !handle_escapes(i, index)
@@ -7366,6 +7377,53 @@ mod tests {
             "200 large shaders (Shader::op+opt+write+md5): {:.2}ms ({big_bytes} bytes)",
             elapsed_big.as_secs_f64() * 1e3
         );
+    }
+
+    /// The mark of a heap handle whose index is one value for the group, after the clean-up.
+    fn mark_of_a_uniform_index(pixel: bool, first_lane: bool, selected: bool) -> bool {
+        let mut m = Module::default();
+        m.heap_cleanup(pixel, first_lane, selected);
+        let (i32t, void) = (m.int(32), m.void());
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let group_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(group_ty);
+        let group = m.function("dx.op.groupId.i32", group_ty, Some(Attr::ReadNone), false);
+        let bool_t = m.int(1);
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, bool_t, bool_t]);
+        m.ptr(heap_ty);
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(void, vec![i32t, i32t]);
+        m.ptr(sink_ty);
+        let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
+        let b = m.new_block();
+        let (k94, k0, k218) = (m.i32(94), m.i32(0), m.i32(218));
+        let (no, yes) = (m.bool(false), m.bool(true));
+        let index = m.call(b, group, vec![k94, k0]);
+        let handle = m.call(b, heap, vec![k218, index, no, yes]);
+        m.call(b, sink, vec![k0, handle]);
+        m.terminate(b, Term::Ret);
+        m.optimise(ALL);
+        let mark = m.blocks[b].body.iter().find_map(|&i| match &m.insts[i as usize].op {
+            Op::Call(f, args) if m.funcs[*f as usize].name.ends_with("createHandleFromHeap") => m.int_k(args[3]),
+            _ => None,
+        });
+        mark.expect("the handle stays").1 != 0
+    }
+
+    #[test]
+    fn the_clean_up_leaves_the_marks_of_a_program_that_needs_them() {
+        // An unrelated compute program still folds a provably uniform heap handle,
+        // even on a host using the first-lane workaround for its pixel shaders.
+        for first_lane in [false, true] {
+            assert!(!mark_of_a_uniform_index(false, first_lane, false));
+            assert!(mark_of_a_uniform_index(false, first_lane, true));
+        }
+        // The global pixel workaround and program-specific policy remain independent.
+        assert!(!mark_of_a_uniform_index(true, false, false));
+        assert!(mark_of_a_uniform_index(true, true, false));
+        assert!(mark_of_a_uniform_index(true, false, true));
     }
 
     /// Two equal indices, one for a handle marked non-uniform and one for a handle that is
@@ -14010,6 +14068,61 @@ mod legacy_mul_fold_tests {
         assert_eq!(count_selects(&s.m), 2, "both the sign choice and zero guard must survive");
     }
 
+    /// `FMax` may flush a subnormal constant to zero, and its tie with `-0.0` may be `-0.0`.
+    #[test]
+    fn a_max_with_a_subnormal_constant_keeps_the_legacy_guard() {
+        for (k, proven) in [(1, false), (0x007f_ffff, false), (f32::MIN_POSITIVE.to_bits(), true)] {
+            for constant_first in [false, true] {
+                let mut s = Shader::new(false);
+                let b = s.entry;
+                let cond = s.m.undef(s.t.i1);
+                let (neg_zero, neg_one) = (s.m.f32(0x8000_0000), s.m.f32((-1.0f32).to_bits()));
+                let x = s.m.select(b, cond, neg_zero, neg_one);
+                let k = s.m.f32(k);
+                let args = if constant_first { [k, x] } else { [x, k] };
+                let max = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 35, &args);
+                let two = s.m.f32(2.0f32.to_bits());
+                assert_eq!(s.m.is_provably_nonneg_f32(max, 6), proven, "{args:?}");
+                assert_eq!(s.m.legacy_product_is_exact(max, two, None), proven, "{args:?}");
+                let out = emit_legacy_mul(&mut s, b, max, two);
+                sink_f32(&mut s, b, out);
+                s.m.terminate(b, Term::Ret);
+                s.m.optimise(FOLD | DEAD);
+                assert_eq!(count_selects(&s.m), if proven { 1 } else { 2 }, "the choice of x, and the guard: {args:?}");
+            }
+        }
+    }
+
+    /// Each rule needs every operand's sign bit clear, whichever one it is.
+    #[test]
+    fn a_clear_sign_bit_is_proven_through_sums_products_and_bounds() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let (xi, yi) = load_two_u32s(&mut s, b);
+        let signed = s.m.cast(b, Cast::Bitcast, xi, s.t.f32);
+        let y = s.m.cast(b, Cast::Bitcast, yi, s.t.f32);
+        let clear = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[y]);
+        for operands in 0..8u32 {
+            let [p, q, r] = [0, 1, 2].map(|i| if operands >> i & 1 != 0 { signed } else { clear });
+            let two = operands & 3 == 0;
+            let sum = s.m.bin(b, Bin::Add, p, q);
+            let product = s.m.bin(b, Bin::Mul, p, q);
+            let max = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 35, &[p, q]);
+            let min = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 36, &[p, q]);
+            let mad = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[p, q, r]);
+            for (name, v, expected) in
+                [("sum", sum, two), ("product", product, two), ("max", max, two), ("min", min, two), ("mad", mad, operands == 0)]
+            {
+                assert_eq!(s.m.is_provably_nonneg_f32(v, 6), expected, "{name} {operands:#b}");
+            }
+        }
+        // Saturate may keep a -0.0, and a difference may be negative.
+        let saturate = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[signed]);
+        let difference = s.m.bin(b, Bin::Sub, clear, clear);
+        assert!(!s.m.is_provably_nonneg_f32(saturate, 6));
+        assert!(!s.m.is_provably_nonneg_f32(difference, 6));
+    }
+
     #[test]
     fn only_defined_raw_load_lanes_prove_a_square() {
         let mut s = Shader::new(false);
@@ -14469,6 +14582,129 @@ mod legacy_mul_fold_tests {
             count_selects(&s_fmin.m),
             2,
             "FMin(FAbs(a), FAbs(b)) == 0 guard must keep select (including 0x0000_0001 * f32::MAX)"
+        );
+    }
+
+    #[test]
+    fn nonneg_proof_new_rules_require_their_sign_invariants() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let f32t = s.t.f32;
+        let (xi, yi) = load_two_u32s(&mut s, b);
+        let raw_x = s.m.cast(b, Cast::Bitcast, xi, f32t);
+        let x = s.m.cast(b, Cast::UiToFp, xi, f32t);
+        let y = s.m.cast(b, Cast::UiToFp, yi, f32t);
+        let zero = s.m.f32(0);
+        let negative = s.m.f32((-1.0_f32).to_bits());
+        let condition = s.m.undef(s.t.i1);
+
+        let add = s.m.bin(b, Bin::Add, x, y);
+        let add_negative = s.m.bin(b, Bin::Add, x, negative);
+        let mul = s.m.bin(b, Bin::Mul, x, y);
+        let mul_negative = s.m.bin(b, Bin::Mul, x, negative);
+        let selected = s.m.select(b, condition, x, y);
+        let selected_negative = s.m.select(b, condition, x, negative);
+        let abs = s.op(b, "unary.f32", Attr::ReadNone, f32t, 6, &[raw_x]);
+        let min_normal = s.m.f32(f32::MIN_POSITIVE.to_bits());
+        let fmax_normal = s.op(
+            b,
+            "binary.f32",
+            Attr::ReadNone,
+            f32t,
+            35,
+            &[raw_x, min_normal],
+        );
+        let fmax_nonneg = s.op(b, "binary.f32", Attr::ReadNone, f32t, 35, &[x, y]);
+        let fmax_negative = s.op(
+            b,
+            "binary.f32",
+            Attr::ReadNone,
+            f32t,
+            35,
+            &[negative, negative],
+        );
+        let fmin_nonneg = s.op(b, "binary.f32", Attr::ReadNone, f32t, 36, &[x, y]);
+        let fmin_negative = s.op(b, "binary.f32", Attr::ReadNone, f32t, 36, &[x, negative]);
+        let fmad_nonneg = s.op(b, "tertiary.f32", Attr::ReadNone, f32t, 46, &[x, y, zero]);
+        let fmad_negative = s.op(
+            b,
+            "tertiary.f32",
+            Attr::ReadNone,
+            f32t,
+            46,
+            &[x, y, negative],
+        );
+
+        for value in [
+            add,
+            mul,
+            selected,
+            abs,
+            fmax_normal,
+            fmax_nonneg,
+            fmin_nonneg,
+            fmad_nonneg,
+        ] {
+            assert!(s.m.is_provably_nonneg_f32(value, 6));
+        }
+        for value in [
+            add_negative,
+            mul_negative,
+            selected_negative,
+            fmax_negative,
+            fmin_negative,
+            fmad_negative,
+        ] {
+            assert!(!s.m.is_provably_nonneg_f32(value, 6));
+        }
+
+        let subnormal = s.m.f32(0x0000_0001);
+        let fmax_subnormal = s.op(
+            b,
+            "binary.f32",
+            Attr::ReadNone,
+            f32t,
+            35,
+            &[raw_x, subnormal],
+        );
+        assert!(!s.m.is_provably_nonneg_f32(fmax_subnormal, 6));
+    }
+
+    #[test]
+    fn legacy_mul_keeps_guard_for_fmax_with_positive_subnormal() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let (xi, _) = load_two_u32s(&mut s, b);
+        let zero_i32 = s.m.i32(0);
+        let condition = s.m.cmp(b, pred::OEQ, xi, zero_i32);
+        let negative_zero = s.m.f32(0x8000_0000);
+        let negative_one = s.m.f32((-1.0_f32).to_bits());
+        let negative = s.m.select(b, condition, negative_zero, negative_one);
+        let subnormal = s.m.f32(0x0000_0001);
+        let f32t = s.t.f32;
+        let value = s.op(b, "binary.f32", Attr::ReadNone, f32t, 35, &[negative, subnormal]);
+        let two = s.m.f32(2.0_f32.to_bits());
+
+        assert!(
+            s.m.is_provably_finite_f32(value, 6),
+            "the counterexample must reach the finite-and-nonnegative proof"
+        );
+        assert!(
+            !s.m.is_provably_nonneg_f32(value, 6),
+            "FMax with a positive subnormal is not a sign proof"
+        );
+        assert!(!s.m.legacy_product_is_exact(value, two, None));
+
+        // The raw-buffer store observes the product's sign bit, so dead-code
+        // elimination cannot hide a removed legacy +0 guard.
+        let out = emit_legacy_mul(&mut s, b, value, two);
+        sink_f32(&mut s, b, out);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(FOLD | DEAD);
+        assert_eq!(
+            count_selects(&s.m),
+            2,
+            "the runtime sign choice and legacy zero guard must both survive"
         );
     }
 
@@ -15137,6 +15373,34 @@ impl WaveUniform<'_> {
 mod wave_uniform_fold_tests {
     use super::*;
     use crate::emit::shader::Shader;
+
+    /// Where first-lane reads are there for AMD's driver, the clean-up leaves them.
+    #[test]
+    fn a_first_lane_read_ahead_of_a_heap_handle_stays_where_the_driver_needs_it() {
+        let reads = |keep: bool| {
+            let mut s = Shader::new(true);
+            s.m.keep_first_lane = keep;
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let group = s.op(b, "groupId.i32", Attr::ReadNone, s.t.i32, 94, &[zero]);
+            let first = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, s.t.i32, 118, &[group]);
+            let handle = s.heap_handle(b, first, false, false, (4107, 0));
+            let (mask, align, undef) = (s.m.i8(1), s.m.i32(4), s.m.undef(s.t.i32));
+            let store = [handle, zero, undef, zero, undef, undef, undef, mask, align];
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &store);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(ALL);
+            let calls = s.m.blocks.iter().flat_map(|blk| &blk.body);
+            calls
+                .filter(|&&i| {
+                    matches!(&s.m.insts[i as usize].op, Op::Call(f, _)
+                        if s.m.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32")
+                })
+                .count()
+        };
+        assert_eq!(reads(false), 0);
+        assert_eq!(reads(true), 1);
+    }
 
     #[test]
     fn folds_wave_read_lane_first_of_uniform_group_id_and_keeps_varying_thread_id() {

@@ -22,8 +22,14 @@ Include `fast_math.hlsli` and use `LARP_PRECISE` for the default `precise` quali
 Use `LARP_LEGACY_MUL(a, b)` to return zero when either operand is zero, or
 `LARP_GUARDED_PRODUCT(zero, value)` when the zero test is already available.
 Only the exact setting `LARP_FAST_REPLACE=1` selects available fast variants.
-They drop the qualifier and the zero guards, allowing contraction and changing
-how zero times infinity or NaN behaves.
+They drop the qualifier, which allows contraction and other groupings. The zero
+guards stay: the programs divide by zero where a feature is off and drop the result
+with a zero factor, and without the guard that product is NaN.
+
+`LARP_FINITE_MUL(a, b)` leaves the guard out of a relaxed build. Use it only where
+neither factor can be infinite or NaN while the loaded values are finite: nothing
+from a division, `log2`, `rsqrt`, `sqrt` or `exp2` may reach it, unless a `saturate`
+or a conversion to an integer lies between.
 
 ## Wave size of the shadow queries
 
@@ -59,8 +65,8 @@ A source that reads a ray query's committed hit has those reads twice: as they w
 `#ifdef LARP_COMMITTED_GUARD` inside a `[branch]` that only a committed triangle hit enters (so does
 `trace_shadow_rays.hlsli`). The build compiles such a source once more with the define into `intel/`
 (and `intel/heap-2097152/`), and the loader takes that build wherever the committed guard is on: by
-default on an Intel card under Windows, and on AMD under Windows only when `LARP_COMMITTED_GUARD=1`
-asks for it (`LARP_COMMITTED_GUARD`). The other form hung the device (#2246 on Intel; #6320 on AMD, where
+default on an Intel card under Windows and, in the AMD package's build, on an AMD card under Windows,
+and anywhere else when `LARP_COMMITTED_GUARD=1` asks for it. The other form hung the device (#2246 on Intel; #6320 on AMD, where
 `CommittedInstanceIndex` and the other getters of the committed instance hang after a miss against a
 top level with no active instance). The folder keeps its name. Without the define the source
 preprocesses to what it was: the files of the other folders do not change with it. Keep both forms in
@@ -122,6 +128,7 @@ the program reads, the title's root parameter, its type and the dword within it:
 | `Other(259)` | the bytes (0 to 15) the raw view bound for that root view begins before the title's address: add it to every byte offset through that view |
 | `Other(260)` | the first thread group in x of this part of a dispatch: a 1-D dispatch of more than 65,535 groups runs in parts; add it to `SV_GroupID.x` |
 | `Other(261)` + k | not read: names the structure view whose host top level is bound at `t<248+k>` (a substituted walk's, or a declared one: "Ray tracing") |
+| `Other(266)` | 0. A vertex, pixel or mesh program's translation has it on NVIDIA cards only and adds it to every row it reads: some of NVIDIA's drivers return stale values for a row the code names. A replacement that does so too (`ud[2 + ud[4].y]`) needs its hash and that dword in `ZERO_WORDS` (`shader_replace.rs`), which declares the dword on the other cards. Without it the replacement reads past its root constants there |
 
 A dword not in the list is not filled. Constant numbers: `larp_shader::emit::USER_*`,
 `emit::sites::USER_RTAS`.
@@ -364,7 +371,7 @@ their translated shaders until a matching wide build is available.
   16-bit shader operations`): the translation runs instead.
 - Diagnostics report: in `host ray tracing, query programs per frame`, per program
   with declared views, `(a replacement with declared structure views)` and its views bound to a host top level,
-  to the empty one, and its dispatches dropped before the host side was ready.
+  to the empty one, and its dispatches dropped before the host side was ready or a structure they trace was built.
 - Diagnostics report: `shader replacements (since the start)` with the counts, `without_translation` among them.
 - Diagnostics report: `host ray tracing: structures in view-heap slots`: slots showing a host top level and the
   empty one, slots made before the host side was ready, remakes after a build retired and run, dispatches of

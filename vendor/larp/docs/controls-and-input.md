@@ -8,26 +8,83 @@
 
 The equipment wheel's open actions use the left shoulder. Its known radial axes and face-button sources use the corresponding gamepad inputs while the wheel is open; slot navigation's mouse-wheel alternates (actions 17 and 18, `WheelUp`/`WheelDown` by default) cycle slots with the triggers whatever they are bound to, and its key actions (15 and 16) do not. The native game chooses which wheel to show; the code does not detect a motorcycle target. Some named quick-select actions have no verified controller equivalent and remain direct actions.
 
-Direct bindings are read from the same `controls.ini` used by the existing mode. Use an action name such as `input_jump = Space`, or its numeric alias such as `action_49 = Space`. Separate alternatives with commas, prefix an axis source with `-` to reverse it, and use `none` to unbind. Mouse sources include `Mouse1` through `Mouse5`, `MouseX`, `MouseY`, `WheelUp` and `WheelDown`. The default catalog and numeric aliases are in `crates/larp-hle/src/modules/gameinput/actions.rs`. Unidentified actions and many inferred defaults have not been individually verified in gameplay.
+Direct bindings are read from the same `controls.ini` used by the existing mode. Use an action name such as `input_jump = Space`, or its numeric alias such as `action_49 = Space`. Separate alternatives with commas, prefix an axis source with `-` to reverse it, and use `none` to unbind. The wheel (action 74) also follows `weapon_wheel` (or `lb`) where neither `input_open_wheel_menu` nor `action_74` has a line; changing it in the **Key bindings** tab leaves the `weapon_wheel` line to the gamepad-mapped keyboard. Quick Equip Item (action 560) has a key of its own; while it shares the wheel's key, that key goes to the wheel alone. Mouse sources include `Mouse1` through `Mouse5`, `MouseX`, `MouseY`, `WheelUp` and `WheelDown`. The default catalog and numeric aliases are in `crates/larp-hle/src/modules/gameinput/actions.rs`. Unidentified actions and many inferred defaults have not been individually verified in gameplay.
 
 Actions outside the indexed table use the named keys or `action_hash_XXXXXXXX` keys listed in `EXTRA_CATALOG`. They are resolved by the title at runtime and may not be registered in a given scene. The additional photo-mode action defaults to F12 because F6 is reserved for Larp's mouse-capture toggle. Binding cheat entry does not establish that text entry works.
 
 The new-look F10 **Key bindings** tab edits grouped direct-action bindings, saves them to `controls.ini`, and updates the input and prompt bindings live. The classic Controls editor remains for the gamepad-mapped profile. Restart the game after editing the file outside the menu. Direct mode currently supports only the identified title build; other builds reject it rather than applying unverified offsets.
 
-Contextual scenes have separate bindings. Prefix an action with the scene's prefix in `controls.ini` to change a scene binding, for example `photo_action_435 = Q` or `document_input_game_menu_cancel = Tab`. The prefixes (`SCENE_PREFIXES` in `actions.rs`) are `photo_`, `document_`, `phone_`, `vehicle_audio_`, `photo_dialog_`, `frontend_dialog_`, `radar_`, `vehicle_registration_`, `ladder_repair_`, `onfoot_shop_`, `gym_menu_`, `gym_workout_`, `order_menu_`, `fishing_`, `paper_inspect_`, `grapple_counter_`, `meditation_`, `browse_`, `drone_` and `nightclub_`; each value is checked when the file is read. Scene recognition and the title's handling of these bindings have not been verified in gameplay.
+Contextual scenes have separate bindings. Prefix an action with the scene's prefix in `controls.ini` to change a scene binding, for example `photo_action_435 = Q` or `document_input_game_menu_cancel = Tab`. The prefixes (`SCENE_PREFIXES` in `actions.rs`) are `photo_`, `document_`, `phone_`, `vehicle_audio_`, `photo_dialog_`, `frontend_dialog_`, `radar_`, `vehicle_registration_`, `ladder_repair_`, `onfoot_shop_`, `gym_menu_`, `gym_workout_`, `order_menu_`, `fishing_`, `paper_inspect_`, `grapple_counter_`, `meditation_`, `browse_`, `drone_`, `nightclub_`, `bomb_placement_`, `selection_menu_`, `bed_`, `alarm_`, `television_`, `television_view_` and `wardrobe_`; each value is checked when the file is read. Scene recognition and the title's handling of these bindings have not been verified in gameplay.
 
-Meditation focus follows the mouse and the keys bound to `meditation_action_699` (J/L by default) and `meditation_action_700` (I/K): the two add together, each axis limited to -1 to 1, and the mouse position resets when you leave meditation. An inspected paper turns with the mouse and with the keys bound to `paper_inspect_action_116` (`MouseX, L, -J` by default) and `paper_inspect_action_117` (`MouseY, K, -I`); `paper_inspect_action_426` (R by default) is its cancel action. A timed interaction follows the mouse and the left button together with the keys bound to the two move axes and the context action, so those keys keep working during it. The drone pad uses fixed W/A/S/D, I/K, J/L and Q/E keys and does not follow `drone_action_*` rebinds. The mosquito pad uses fixed W/A/S/D for its left stick and Ctrl/Space for its triggers; mouse motion drives its right stick. It does not follow `drone_action_*` rebinds either.
+Meditation focus follows the mouse and the keys bound to `meditation_action_699` (J/L by default) and `meditation_action_700` (I/K): the two add together, each axis limited to -1 to 1, and the mouse position resets when you leave meditation. An inspected paper turns with the mouse and with the keys bound to `paper_inspect_action_116` (`MouseX, L, -J` by default) and `paper_inspect_action_117` (`MouseY, K, -I`); `paper_inspect_action_426` (R by default) is its cancel action. A timed interaction follows the mouse and the left button together with the keys bound to the two move axes and the context action, so those keys keep working during it. The timed key press in a vehicle follows the keys bound to `input_veh_accelerate` and `input_veh_car_accelerate` (W by default), and its prompt shows the bound key. The drone pad uses fixed W/A/S/D, I/K, J/L and Q/E keys and does not follow `drone_action_*` rebinds. The mosquito pad uses fixed W/A/S/D for its left stick and Ctrl/Space for its triggers; mouse motion drives its right stick. It does not follow `drone_action_*` rebinds either.
 
-Direct defaults include Q/E for previous/next vehicle radio, J/L for aircraft roll, I/K for nose up/down and H for the next-headlight action. R targets the map/photo right-stick action and X targets a precision-aim action. These bindings have not all been individually verified in gameplay.
+Direct defaults include Q/E for previous/next vehicle radio, J/L for aircraft roll, I/K for nose up/down, H for the next-headlight action, Z for the player menu on foot and the vehicle menu in a vehicle, V for the camera and Ctrl to dive. R targets the map/photo right-stick action and X targets a precision-aim action. These bindings have not all been individually verified in gameplay.
+
+Some menus and minigames also accept keys of their own beside the bound ones, because their prompts name those: Space accepts in the pause menu and the shops, and R goes back in the shops and the dialogs. Minigames without prompts of their own show their keys in the bottom right corner, and those aimed with the mouse show a pointer. A controller keeps working in all of them while direct mode is on.
 
 Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our **Enhanced Fork (v2+)** adds Raw Input (`WM_INPUT`) mouse camera look, mouse triggers, scroll-wheel cycling, PC keyboard key-cap prompts, and customizable `controls.ini` keybinds.
 
+### Native keyboard and mouse (`LARP_NATIVE_KBM`)
+
+Off by default, experimental, build 1.0.2.1 only. Turn it on with `LARP_NATIVE_KBM=1` or in
+**F10 → Controls**, then start the game again.
+
+The other modes turn keys and mouse into a pad. This one attaches the engine's own keyboard and
+mouse device beside the pad and maps keys to the game's actions, so:
+
+- a key can do different things in different places (Q: cover on foot, radio in a car), and what
+  a prompt on screen asks for goes to that prompt;
+- the mouse turns the camera without a stick's dead zone or speed limit, with the game's own mouse
+  sensitivity rows (Settings, Controls; look and aim, each per axis) and its invert option;
+- the pad and the keyboard can be used in turn, and the game follows the last one used;
+- in minigames that read how far a trigger is pushed, the mouse buttons press slowly; roll the
+  wheel to hold the pressure;
+- a reel is turned by moving the mouse in circles, or with A, S, D and W; with
+  `LARP_NATIVE_REEL_MOUSE=0` the mouse stays the camera's there;
+- while a prompt to carry somebody is on screen, the key for it (R, or the one you set) does that
+  and does not reload; looting stays on E. This knows the English and the Chinese prompt; in other
+  languages carrying is on E too. `LARP_CARRY_ON_R=0` puts it on E everywhere.
+
+While it is on, `LARP_CONTROLS=direct` and the direct mouse camera do nothing, and the stand-in
+pad presses nothing for the keyboard; its hotkeys (`F5`, `F6`, `F11`, `[`, `]`) are off. If the
+device cannot be attached, the stand-in pad goes on as before. If the build or one byte at an
+address the mode uses is not as expected, the whole mode stays off and the log says why.
+
+Prompts show the key of the action they name:
+
+- the keys that move something are one picture (`W` `A` `S` `D` as a cluster), mouse movement and
+  the wheel have their own, and an action without a key shows `--`;
+- a prompt you hold a key for has a round cap that fits its ring;
+- changing between keyboard and pad changes the prompts on screen; with the pad they are the ones
+  you have without the mode;
+- a key you set later shows at once, except that a new pair or cluster shows as single keys until
+  the next start;
+- sign keys show what your keyboard layout prints on them, as it was at the start;
+- with a fixed pad style (`LARP_PROMPTS=xbox`, `playstation` or `nintendo`) the prompts keep it.
+
+In the menus the mouse is a pointer: hover and click items, tabs, arrows and sliders; the wheel
+goes through a list, scrolls a panel or changes the tab it is over. On the world map a click on the
+side bar or tab bar is the menu's, anywhere else the map's. On the weapon wheel a click chooses an
+item, or uses it when the wheel offers that.
+
+**F10 → Key bindings** shows the keys of this mode: two for each action, with a question before a
+key is taken from another action, and a way back to the defaults. The page is in our menu only; the
+game's own settings do not list the keys.
+
+The default keys are in [key-tables.md](key-tables.md). They are Windows' virtual keys: they follow
+the letters of your layout, not their place on the keyboard.
+
 ### Capturing & Releasing the Mouse
-- In `auto`, an active physical controller takes priority. Keyboard/mouse mapping returns after the last active pad has been idle for 300 ms, or immediately when it disconnects. `mnk` keeps the configured bindings available regardless of past controller input.
+- In `auto`, an active physical controller takes priority. Keyboard/mouse mapping returns after the last active pad has been idle for 300 ms, or immediately when it disconnects. A stick or trigger that rests off centre without moving does not count as active, up to half of its way. `mnk` keeps the configured bindings available regardless of past controller input.
 - While captured, every sampled button/trigger press reaches the game, also through a hitch: a press and release between two of the game's reads arrives as one press, several as that many (down, up, down, ...), each mouse wheel notch is a press of its own, and a click whose down and up messages arrive together still counts. A press waits up to 1 s for the game to read it, at most 8 per button. This does not change key bindings or extend mouse movement.
 - **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `LARP_CONTROLS=mnk`).
 - **Release mouse:** Press **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
 - **Toggle capture without a menu:** **`F6`** releases the mouse, or captures it again.
+- **Mouse camera timing (opt-in):** `mouse_raw_thread = 1` in `controls.ini` (or `LARP_MOUSE_RAW_THREAD=1`) reads the mouse on a thread of its own instead of through the game window's messages, which the game takes once a frame. With the direct camera (build 1.0.2.1) each frame then turns by the motion made up to that moment, instead of sometimes nothing and then twice as much on the next frame. In diagnostics builds, every 5 s of mouse movement `play.log` has a `mouse camera: delivery over the last 5 s` line; its `holes` count (frames with no motion between two with motion) is what this switch is meant to bring down. If the thread is not ready within half a second of the camera hook going in, the game window keeps the mouse for that session (`play.log` says so), and the thread does not take it later.
+- **Direct camera in `controls.ini`:** `native_aim = 0` puts the mouse on the right stick instead of the direct camera (`1` forces the direct camera; unset, `LARP_MOUSE_CAMERA` decides), read at start. `aim_sensitivity` sets the direct camera's radians per mouse count (default `0.0015`, range `0.00005`-`0.05`; `LARP_MOUSE_CAMERA_SENS` when unset) and applies live; `sensitivity` and `[` / `]` still multiply it. VODKA's `NativeAim` and `AimSensitivity` lines are read too, so they can be copied over.
+- **Reload on save (opt-in):** with `live_reload = 1` and the gamepad-mapped keyboard (Automatic or `mnk`), `controls.ini` is read again about a second after it is saved. Under `direct`, the Key bindings tab in F10 applies its changes live; restart after editing the file by hand. Key bindings, the profile, `sensitivity`, `invert_y`, `wheel_invert`, `vehicle_auto_center`, `keyboard_driving` and `aim_sensitivity` change at once; other options wait for the next start. A save caught while the file is still being written is read again on the next check, even if the file does not change after that. `play.log` says `controls.ini changed on disk`.
+- **Slow frames:** a frame of up to 250 ms while you keep moving the mouse keeps its motion on the camera (before, anything over 100 ms dropped it and sent the mouse to the right stick for a moment). When the game locks the look (both look scales zero, as in some minigames), the direct camera adds nothing either.
+- **Mouse on the game's menus (opt-in):** `menu_hover = 1` in `controls.ini` (or `LARP_MENU_HOVER=1`), read at start, build 1.0.2.1, with the gamepad-mapped keyboard (Automatic or `mnk`; under `direct` it is not installed, and `play.log` says `menu hover: not with LARP_CONTROLS=direct`; nor with the native keyboard and mouse, which has a pointer of its own). While a menu of the game's is up (pause, shop, frontend, a prompt), moving the mouse shows the Windows pointer and selects the entry under it; left click is A, right click B, the wheel D-pad up / down and the side buttons LB / RB. A click made while the pointer is still hidden only shows it. The mouse is captured again when the menu closes. `play.log` says `menu hover: hover-to-select hook installed` when it is on, and `menu hover: the pointer selected its first menu entry of this kind` the first time it selects each kind of entry (`kind`: a widget or a list item, of a focus controller or a focus manager).
 - **Look sensitivity:** while the mouse is captured, each press of **`]`** multiplies it by 1.15 and each press of **`[`** divides it by 1.15, so one undoes the other (0.05 to 10). The new value is saved to `controls.ini` as `sensitivity`.
 
 ### Default PC Keyboard & Mouse Bindings
@@ -92,7 +149,7 @@ When a puzzle shows the **R** stick icon, hold **R** or **Mouse5** and move the 
 Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editable in F10 or with `left_stick_drag` and `right_stick_drag`. The camera pauses during a drag. With both held, the mouse moves only the stick whose key was pressed last and the other stays where it was left, so two-stick puzzles such as hotwiring are set one stick at a time. `stick_drag_range` (default 400 mouse counts) sets how far you move the mouse to reach the edge of the stick's range.
 
 ### Analog Trigger Keys (`F11`)
-A key presses a trigger all the way, but some minigames want a trigger held part of the way: the safe drill wants both triggers held at different pressures. **`F11`** turns the analog trigger keys on (a system sound plays, and a different one when they are turned off). While they are on:
+A key presses a trigger all the way, but some minigames want a trigger held part of the way: the safe drill wants both triggers held at different pressures. **`F11`** turns the analog trigger keys on; a note on the screen and a system sound say whether they are on or off. **F10 → Controls → Analog trigger keys (F11)** does the same for the gamepad-mapped keyboard. In native keyboard and mouse mode this stand-in-pad option is hidden; partial trigger pressure there is controlled by `LARP_TRIGGER_PRESSURE`. While the stand-in keys are on:
 - the **move right / move left** keys (`D` / `A` by default) raise and lower the **left trigger**, and the **D-pad up / down** keys (`Up` / `Down`, also `1` / `2`) raise and lower the **right trigger**;
 - a trigger stays where it is when no key is held;
 - those keys no longer move the left stick or press the D-pad, and the mouse buttons press no trigger.
@@ -149,9 +206,9 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
    - **Capacitive Touchpad** (`LARP_DS_TOUCHPAD`, default `auto`/`on`, USB and Bluetooth): on the world map (build `1.0.2.1`), **1-finger drag** pans the map and **2-finger pinch** zooms smoothly around the center reticle; during gameplay, deliberate **4-direction 1-finger swipes** emit D-pad taps (up/down/left/right) with deadzone and duration filtering to ignore accidental thumb brushes. Set `LARP_DS_TOUCHPAD=map` for map pan/pinch only, `split` to also split right-half clicks to `Menu` (left half stays `View`), or `0`/`off` to disable capacitive gestures (physical click stays `View`).
    - **Works with `SDL3.dll` too:** when `LARP_DUALSENSE` is not `0`, larp tells SDL3 to ignore Sony PlayStation controllers (`SDL_JOYSTICK_HIDAPI_PS4=0`, `SDL_JOYSTICK_HIDAPI_PS5=0`, and `SDL_GAMECONTROLLER_IGNORE_DEVICES`) so larp's native HID reader keeps owning DualSense and DualShock 4 pads even while `SDL3.dll` reads Switch Pro, 8BitDo, or other pads. These win over the same SDL variables set in `user.ps1` or by a launcher. If `SDL_GAMECONTROLLER_IGNORE_DEVICES` is already set (a list, or `@` and the path of a file holding one), larp adds the PlayStation pads to that list, so SDL3 still ignores the pads it names. `play.log` shows `host pads: from SDL <version> (<path>)` alongside `PlayStation pad connected` and `PlayStation pad active: ...`. The copy in `Larp\bin\sdl\` that packages carry from v1.4-rc.2 is not loaded from there. Set `$env:LARP_DUALSENSE = '0'` only if you specifically want SDL3 to read your PlayStation pad instead (without adaptive triggers, light bar, haptics, or capacitive touchpad).
 5. **Optional Customization** (live in **`F10 → Controls → Pad`**, or via `Larp\user.ps1`):
-   - **DualSense trigger intensity** (`LARP_DS_TRIGGER_STRENGTH`): scale adaptive trigger strength live between `Strong` (default), `Medium`, `Weak`, or `Off`
+   - **DualSense trigger strength** (`LARP_DS_TRIGGER_STRENGTH`): scale adaptive trigger strength live between `Strong` (default), `Medium`, `Weak`, or `Off`
    - **DualSense light bar** (`LARP_DS_LIGHTBAR`): switch live between `Dynamic (game)`, `Off`, `Blue`, `Red`, `Amber`, `Magenta`, `White` (or set any `#RRGGBB` hex color in env)
-   - **DualSense USB haptics & gain** (`LARP_DS_HAPTICS`, `LARP_HAPTICS_GAIN_DB`): toggle USB actuator haptics and adjust gain (`0` to `+14 dB`, default `+8 dB`) live in `F10 → Controls`
+   - **DualSense vibration by USB, and its strength** (`LARP_DS_HAPTICS`, `LARP_HAPTICS_GAIN_DB`): toggle USB actuator haptics and adjust gain (`0` to `+14 dB`, default `+8 dB`) live in `F10 → Controls`
    - `$env:LARP_DS_TRIGGER_RUMBLE = 'wall'` (use rigid wall instead of 28–80 Hz vibration for scalar trigger rumble fallback)
    - `$env:LARP_PROMPTS = 'xbox'` (if you prefer Xbox ABXY icons on a PlayStation pad)
 
@@ -174,6 +231,7 @@ Notes:
 - **Steam Input:** Auto prefers the Steam mappings when SDL reports Steam handles and at least as many PS4 or PS5 virtual pads as open HID pads of the same family. A separate Xbox or the other PlayStation family still works alongside it. This matches by family, not by serial. If a remote Steam pad hides a separate local pad of the same family, set `LARP_DUALSENSE=1` to keep both. If the remapper only presents an unidentified Xbox pad or there are more HID pads than Steam pads of the same family, disable Steam Input for this game to keep native effects, or set `LARP_DUALSENSE=0` to use the remapper alone.
 - **Button prompts follow the last device used** with `LARP_CONTROLS=auto`. SDL-recognized DualShock 4 / DualSense pads select PlayStation prompts, Switch Pro / paired Joy-Con pads select Nintendo prompts, and Xbox or other generic pads (including remappers presenting a controller as XInput) select Xbox prompts; force a fixed style in `user.ps1` if needed (for example `$env:LARP_PROMPTS = 'playstation'`). With `LARP_CONTROLS=mnk` or `pad`, prompts are chosen once at start.
 - **Input follows pipeline compilation** the same as for any pad: on game build 1.0.2.1 the menu takes input while the count runs and the world loads once it reaches 100 %; on other builds input starts at 100 %.
+- **The triggers of Xbox One and Xbox Series controllers vibrate** where the game asks for it. That needs `SDL3.dll`: XInput drives the two motors in the grips only.
 - **DualSense/DS4 keep full HID features alongside `SDL3.dll`** (adaptive triggers, light bar, USB haptics, and touchpad gestures stay active unless `LARP_DUALSENSE=0`).
 
 ### Steam Controller (2026 / Gen 2) on Windows

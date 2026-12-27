@@ -27,7 +27,9 @@
 //! the console counted the bucket blocks the range lay in: added to the
 //! residency update's counter when it is handed out, taken from it (or
 //! released) when it is given back. The size each small handle was counted
-//! at is kept until its release.
+//! at is kept until its release. A job sets pages aside by the console's
+//! blocks, so its small ranges can come to more than that: the count then
+//! has bytes to take, not to give, which the next releases pay ([`settle`]).
 //!
 //! A loaded texture (a resource's, placed by `tex_init_loaded_q`) is held
 //! under the third kind of handle (`larp_gpu::mips::hand_out_loaded`),
@@ -69,6 +71,8 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 
 use larp_game::hooks::Function;
 use larp_hle::mips::{self as layer, Kind, Range};
+
+mod first_range;
 
 /// The table of the build and where the image is.
 struct At {
@@ -192,8 +196,26 @@ impl At {
     }
 
     fn pool_release(&self, bytes: u64) {
-        // SAFETY: `xmem_stream_pool_release(bytes)`.
-        unsafe { self.call1(self.m.calls.pool_release, bytes) };
+        self.pool_gives(i64::try_from(bytes).unwrap_or(i64::MAX));
+    }
+    /// `bytes` given back to the stream pool's count, or taken from it when
+    /// negative ([`settle`]).
+    fn pool_gives(&self, bytes: i64) {
+        if bytes < 0 {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    "mips: a streaming job's small textures came to {} bytes more than it had set aside; the next \
+                     textures given back pay for them (said once)",
+                    bytes.unsigned_abs()
+                );
+            });
+        }
+        let release = settle(&POOL_OWED, bytes);
+        if release != 0 {
+            // SAFETY: `xmem_stream_pool_release(bytes)`.
+            unsafe { self.call1(self.m.calls.pool_release, release) };
+        }
     }
     fn round_size(&self, bytes: u32) -> u32 {
         // SAFETY: `xmem_mip_round_alloc_size(bytes) -> bytes`.
@@ -237,7 +259,23 @@ impl At {
         // SAFETY: `tex_release_ref(texture)`.
         unsafe { self.call1(self.m.calls.release_ref, texture) };
     }
-    fn set_min_mip(&self, texture: u64, first: u32) {
+    /// The texture's view from level `first` on; `caller`, the address in the title of the call this
+    /// is in place of, and its class are for the log. A texture without a view has none to set, and
+    /// the title's function reads the view unasked: nothing is called for it, and its view, if one
+    /// is made later, does not get the level from here.
+    fn set_min_mip(&self, texture: u64, first: u32, caller: u64, class: Class) {
+        // SAFETY: the title's texture object, its view's address in the word at +0x28.
+        if !has_view(texture, |texture| unsafe { get::<u64>(texture + 0x28) }) {
+            warn(Warn::NoView, || {
+                format!(
+                    "texture {texture:#x} has no view to show its levels from {first} on (in place of the call at \
+                     {caller:#x}, class {:#x}, late view: {}); the call is left out",
+                    class.key(),
+                    class.late_view()
+                )
+            });
+            return;
+        }
         // SAFETY: `desc_texture_srv_set_min_mip(texture, 2, first)`.
         unsafe { self.call3(self.m.calls.set_min_mip, texture, 2, u64::from(first)) };
     }
@@ -296,6 +334,12 @@ impl At {
         // SAFETY: the title's slot array (a pointer to it) and texinfo.
         unsafe { Slot(get::<usize>(self.g(self.m.globals.slots)) + 16 * usize::from(get::<u16>(texinfo + 6))) }
     }
+}
+
+/// Whether `texture`, a texture object of the title or 0, has a view, `view_at` reading the view's
+/// address from the object.
+fn has_view(texture: u64, view_at: impl FnOnce(usize) -> u64) -> bool {
+    texture != 0 && view_at(texture as usize) != 0
 }
 
 /// A class table entry (56 bytes).
@@ -443,10 +487,36 @@ fn set_memory(texture: u64, value: u64) {
     unsafe { put(texture as usize + 0x18, value) }
 }
 
+/// Bytes the stream pool's count is short of what is handed out.
+static POOL_OWED: AtomicU64 = AtomicU64::new(0);
+
+/// What of `gives` bytes is released to the title's count once `owed` is paid
+/// from it. The title's release takes an unsigned count and stops the title
+/// (0x80000003 at +0x221C150) at one larger than what the pool has in use, so
+/// bytes to take from the pool (`gives` below 0) are owed instead, and the
+/// next ones given pay for them.
+fn settle(owed: &AtomicU64, gives: i64) -> u64 {
+    let left = |owed: u64| i128::from(gives) - i128::from(owed);
+    // Relaxed: the number is all there is to it.
+    let before = owed
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |owed| Some(u64::try_from(-left(owed)).unwrap_or(0)))
+        .unwrap_or_else(|owed| owed);
+    u64::try_from(left(before)).unwrap_or(0)
+}
+
+/// What a job gives back to the stream pool's count as its reads are issued:
+/// the 64 KiB pages it had set aside for whole ranges, less the small ranges
+/// handed out for it. Below 0 where those came to more.
+fn job_gives(pages_in: i32, small: i32) -> i64 {
+    (i64::from(pages_in) << 16) - i64::from(small)
+}
+
 /// What a premise of these replacements that turns out wrong looks like;
 /// each said once (a release build prints them).
 #[derive(Clone, Copy)]
 enum Warn {
+    /// A texture whose view is to show other levels has none.
+    NoView,
     /// A value the title gives back, or asks about, as a handle is not one.
     NotHandle,
     /// A small handle given back with no size counted for it, or at another
@@ -477,9 +547,12 @@ enum Warn {
     /// The colour ramp's texture is no loaded handle's, or has no plain
     /// image (a resource object).
     RampTexture,
+    /// A texture released with its description's flag 0x40 and a memory
+    /// field: the title breaks for a debugger there and goes on.
+    FlaggedRelease,
 }
 
-static WARNED: [AtomicBool; 11] = [const { AtomicBool::new(false) }; 11];
+static WARNED: [AtomicBool; 13] = [const { AtomicBool::new(false) }; 13];
 
 fn warn(kind: Warn, what: impl FnOnce() -> String) {
     if !WARNED[kind as usize].swap(true, Ordering::Relaxed) {
@@ -713,12 +786,26 @@ fn release_in_place_in(handle: u64, cpu_read_handles: &TrackedHandles<()>) {
 }
 
 /// The in-place handle `handle` holds the levels from entry `first` on.
-fn set_levels(handle: u64, first: u32) {
+/// `Some(end)`: the layer's texture will lack levels the title counts as
+/// held (a growth before this one did not bring them), and this change's
+/// reads are to bring the entries from `first` up to `end`
+/// (`layer::set_levels`).
+fn set_levels(handle: u64, first: u32) -> Option<u32> {
     if layer::is_handle(handle) {
-        layer::set_levels(handle, first);
+        layer::set_levels(handle, first)
     } else {
         warn(Warn::NotHandle, || format!("an in-place texture's memory is no handle ({handle:#x})"));
+        None
     }
+}
+
+/// The count of levels a growth's reads start above: the title's `cur`, or
+/// fewer where the layer's texture holds whole only the entries from
+/// `held_from` on (`layer::set_levels`; a class has `entries` of them). The
+/// reads are then the title's own of a growth from that count, which bring
+/// the levels between again.
+fn growth_from(held_from: Option<u32>, entries: u32, cur: u32) -> u32 {
+    held_from.map_or(cur, |end| entries.saturating_sub(end).min(cur))
 }
 
 /// In place of `tex_mip_residency_update_q(job) -> issued seq` 0x140122CE0,
@@ -760,7 +847,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
         let out = get::<i32>(job + 0x7C);
         if out < 0 {
             // 0x140122DBB
-            t.pool_release(out.wrapping_mul(-65536) as i64 as u64);
+            t.pool_release(u64::from(out.unsigned_abs()) << 16);
         }
         let mut i = get::<u32>(job + 0x68);
         let write_at = get::<u32>(job + 0x6C);
@@ -832,7 +919,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
         }
         // 0x14012308B
         let pages_in = get::<i32>(job + 0x78);
-        t.pool_release((i64::from(pages_in.wrapping_shl(16))).wrapping_sub(i64::from(counter)) as u64);
+        t.pool_gives(job_gives(pages_in, counter));
         put::<u64>(job + 0x58, u64::MAX);
         let pending = t.g(t.m.globals.jobs_pending);
         put::<usize>(pending, get::<usize>(get::<usize>(pending)));
@@ -884,6 +971,10 @@ fn slot_takes(t: &At, slot: Slot, memory: u64) {
 /// the layer answered from a texture on the card (`layer::wants_reads`)
 /// makes none of the reads; the rest is as the title's (the job's stamp,
 /// lists and the pool's count are the residency update's, unchanged).
+/// Where the layer's texture lacks levels the title counts as held (a
+/// growth before this one did not bring them), a growth in place reads from
+/// the levels the layer holds, not from `cur` ([`growth_from`]): the same
+/// reads the title makes for a growth from that count.
 fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
     let slot = t.slot(texinfo);
     let (cur, w) = (entry.cur(), entry.wanted());
@@ -922,9 +1013,11 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
         (self::memory(slot.texture()), 0)
     } else if n < cur {
         // 0x1443C4945: in place -> in place, the slot texture's handle grows.
+        // (From fewer levels than `cur` where the layer's texture lacks
+        // some of them: then the reads below bring those too.)
         let handle = self::memory(slot.texture());
-        set_levels(handle, class.first(w));
-        (handle, cur)
+        let held_from = set_levels(handle, class.first(w));
+        (handle, growth_from(held_from, class.entries(), cur))
     } else {
         // 0x1443C48C1: whole -> in place, every level into the new handle.
         (entry.memory(), 0)
@@ -1012,7 +1105,8 @@ fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) {
     } else {
         // 0x1443C4F6D: in place, to fewer.
         let handle = self::memory(slot.texture());
-        set_levels(handle, class.first(w));
+        // (A drop reads nothing, whatever the layer's texture lacks.)
+        let _ = set_levels(handle, class.first(w));
         layer::issued(handle);
         if u32::from(slot.resident()) > w {
             slot.set_resident(w);
@@ -1022,7 +1116,7 @@ fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) {
     if keep {
         // 0x1443C4F88
         t.take_storage(slot.texture(), 0);
-        t.set_min_mip(slot.texture(), 0);
+        t.set_min_mip(slot.texture(), 0, 0x1_443C_4F88, class);
     } else {
         // 0x1443C4F5F
         t.release_ref(slot.texture());
@@ -1065,7 +1159,7 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
             let first = slot.shown(class);
             if class.late_view() {
                 // 0x140121E9A
-                t.set_min_mip(slot.texture(), first);
+                t.set_min_mip(slot.texture(), first, 0x1_4012_1E9A, class);
             } else {
                 // 0x140121E82
                 t.slot_set_min_mip(texinfo, first);
@@ -1209,7 +1303,7 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
     // 0x1443C4D1E
     if !class.late_view() || entry.memory() == 0 {
         // 0x1443C4D8B
-        t.set_min_mip(slot.texture(), slot.shown(class));
+        t.set_min_mip(slot.texture(), slot.shown(class), 0x1_443C_4D8B, class);
     }
 }
 
@@ -1501,6 +1595,10 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
 /// other kind, where the title shifted the description to start at the
 /// level (a range laid out coarsest first, cut at its address).
 extern "system" fn rewrite_view(view: u64, first: u64, mode: u64) -> u64 {
+    if view == 0 {
+        // (no view: nothing to rewrite, and 0 is the title's word for no view made)
+        return 0;
+    }
     let t = at();
     let view = view as usize;
     // SAFETY: the title's view and its texture.
@@ -1866,8 +1964,22 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
 /// the layer told that the memory field no longer names a loaded handle
 /// (+0x18 is left as the title leaves it).
 extern "system" fn release(texture: u64) -> u64 {
-    let t = at();
-    let c = &t.m.calls;
+    // SAFETY: the title's texture; `tex_release_parts(parts)`.
+    unsafe {
+        release_with(texture, |parts| {
+            let t = at();
+            t.call1(t.m.calls.release_parts, parts);
+        });
+    }
+    0
+}
+
+/// [`release`], the parts' release called with the address of the parts.
+///
+/// # Safety
+/// `texture` is a texture of the title's, with its attribute list, that
+/// nothing else uses meanwhile.
+unsafe fn release_with(texture: u64, release_parts: impl FnOnce(u64)) {
     let tex = texture as usize;
     // SAFETY: the title's texture, its attribute list and functions; the
     // parts block lives through the call.
@@ -1875,7 +1987,15 @@ extern "system" fn release(texture: u64) -> u64 {
         let memory = get::<u64>(tex + 0x18);
         // 0x144FB0465
         if get::<u8>(tex + 0x44) & 0x40 != 0 && memory != 0 {
-            unreached(0x1_44FB_0508, "tex_release of a texture with description flag 0x40 and memory");
+            // 0x144FB0508: a breakpoint, then back to 0x144FB0479. A script
+            // that gives a picture back comes here; the memory stays whose
+            // it is.
+            warn(Warn::FlaggedRelease, || {
+                format!(
+                    "texture {texture:#x} is released with description flag 0x40 and its memory field at {memory:#x}, \
+                     where the title has a stop for a debugger (0x144fb0508); it is released as behind that stop"
+                )
+            });
         }
         // 0x144FB0479: the parts {+0 the object, +8 the owned memory's
         // address, +0x10 dword +0x14, +0x14 mem & 3, +0x15 mem & 0x40}.
@@ -1915,10 +2035,11 @@ extern "system" fn release(texture: u64) -> u64 {
             if private && get::<u8>(tex + 0x45) & 4 != 0 {
                 // 0x144FB04F0, 0x144FB0500: VirtualFree(address, 0,
                 // MEM_RELEASE) through the title's import.
-                let at = t.call2(c.cpu_address_of, memory, get::<u64>(tex + 0x20));
+                let t = at();
+                let address = t.call2(t.m.calls.cpu_address_of, memory, get::<u64>(tex + 0x20));
                 let free: extern "system" fn(u64, u64, u32) -> i32 =
                     std::mem::transmute(get::<usize>(t.g(t.m.globals.virtual_free)));
-                free(at, 0, 0x8000);
+                free(address, 0, 0x8000);
             }
         }
         // A promoted dictionary texture can have cleared its field since
@@ -1929,7 +2050,7 @@ extern "system" fn release(texture: u64) -> u64 {
             0
         };
         // 0x144FB04BC
-        t.call1(c.release_parts, parts.at() as u64);
+        release_parts(parts.at() as u64);
         put::<u64>(tex + 0x20, 0);
         if layer::is_handle(memory) {
             layer::field_names(memory, false);
@@ -1937,7 +2058,6 @@ extern "system" fn release(texture: u64) -> u64 {
             layer::promoted_released(promoted, tex);
         }
     }
-    0
 }
 
 /// The texture's loaded handle: its address ([`texture_address`]) when
@@ -2821,6 +2941,9 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
                               would be half replaced", f.rva),
         }
     }
+    // SAFETY: the same image, the function's code from its entry on; no title
+    // code runs yet.
+    unsafe { first_range::install(base, m.add_entry, &m.first_range) };
     Ok(())
 }
 
@@ -2834,6 +2957,140 @@ mod abort_tests {
     fn only_a_device_removal_delays_the_abort() {
         assert_eq!(wait_before_abort(false), None);
         assert_eq!(wait_before_abort(true), Some(REMOVAL_WAIT));
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use super::{job_gives, settle};
+
+    #[test]
+    fn a_job_whose_small_ranges_pass_its_pages_has_bytes_to_take() {
+        assert_eq!(job_gives(3, 0x1_1000), 0x1_F000);
+        assert_eq!(job_gives(1, 0x1_1000), -0x1000);
+        assert_eq!(job_gives(0, -0x3000), 0x3000);
+        // Past 2 GB of pages, where 32 bits wrap.
+        assert_eq!(job_gives(0x8000, 0), 0x8000_0000);
+    }
+
+    /// The title's count as its release keeps it: a stop below zero.
+    fn title(used: &mut u64, bytes: u64) {
+        *used = used.checked_sub(bytes).expect("the title's stop at +0x221C150");
+    }
+
+    #[test]
+    fn bytes_to_take_are_paid_by_the_next_releases_and_the_count_ends_right() {
+        let owed = AtomicU64::new(0);
+        // In use by the title's count, and what is handed out: one page set
+        // aside, 0x11000 bytes of small ranges.
+        let (mut used, mut held) = (0x1_0000u64, 0x1_1000i64);
+        title(&mut used, settle(&owed, job_gives(1, 0x1_1000)));
+        assert_eq!((used, owed.load(Relaxed)), (0x1_0000, 0x1000));
+        // Less than what is owed, then more, then with nothing owed.
+        for (gives, releases, still) in [(0x800, 0, 0x800), (0x3000, 0x2800, 0), (0x5000, 0x5000, 0)] {
+            let release = settle(&owed, gives);
+            assert_eq!((release, owed.load(Relaxed)), (releases, still));
+            title(&mut used, release);
+            held -= gives;
+        }
+        assert_eq!(i64::try_from(used).unwrap(), held);
+    }
+
+    #[test]
+    fn debts_add_up() {
+        let owed = AtomicU64::new(0);
+        assert_eq!((settle(&owed, -5), settle(&owed, 0), settle(&owed, -7)), (0, 0, 0));
+        assert_eq!(owed.load(Relaxed), 12);
+        assert_eq!(settle(&owed, 12), 0);
+        assert_eq!(settle(&owed, 1), 1);
+    }
+}
+
+#[cfg(test)]
+mod growth_tests {
+    use super::growth_from;
+
+    /// A class of 6 entries: a count of `k` levels starts at entry `6 - k`
+    /// (`Class::first`), and the title counts 3 levels as held.
+    #[test]
+    fn a_growth_reads_from_the_levels_the_layer_holds() {
+        // Nothing missing: the title's count.
+        assert_eq!(growth_from(None, 6, 3), 3);
+        // The layer holds entry 5 alone, one level: entries 4 and 3 are read again.
+        assert_eq!(growth_from(Some(5), 6, 3), 1);
+        // It holds entries 4 and 5.
+        assert_eq!(growth_from(Some(4), 6, 3), 2);
+        // It holds no whole level (the end is the class's last entry, or
+        // the texture's last level past it): every entry is read, as for a
+        // first residency.
+        assert_eq!(growth_from(Some(6), 6, 3), 0);
+        assert_eq!(growth_from(Some(9), 6, 3), 0);
+        // Never from more levels than the title counts.
+        assert_eq!(growth_from(Some(2), 6, 3), 3);
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    /// A texture's words that a release reads, no depth texture and none
+    /// that owns its memory: its object, its memory field and the byte of
+    /// its description's flags.
+    fn texture(object: u64, memory: u64, flags: u8) -> Block<0x60> {
+        let mut t = Block::new();
+        t.u64(0x18, memory);
+        t.u64(0x20, object);
+        t.0[0x44] = flags;
+        t
+    }
+
+    /// Released once, as any other: the object given up, the memory field as
+    /// it was, and the process still here.
+    #[test]
+    fn a_flagged_texture_with_memory_is_released_as_behind_the_titles_stop() {
+        for flags in [0, 0x40] {
+            let mut t = texture(0x7000, 0x1234_0000, flags);
+            let mut parts = Vec::new();
+            // SAFETY: a texture of the test's own; the parts live through the call.
+            unsafe { release_with(t.at_mut() as u64, |p| parts.push((get::<u64>(p as usize), get::<u64>(p as usize + 8)))) };
+            assert_eq!(parts, [(0x7000, 0)], "{flags:#x}");
+            assert_eq!((t.get64(0x18), t.get64(0x20)), (0x1234_0000, 0), "{flags:#x}");
+        }
+        assert!(WARNED[Warn::FlaggedRelease as usize].load(Ordering::Relaxed), "said");
+    }
+
+    /// The layer hears of it like of any other: a loaded texture's handle
+    /// goes with the field that named it.
+    #[test]
+    fn a_flagged_textures_handle_is_let_go() {
+        let handle = layer::hand_out_loaded(&layer::Loaded {
+            texture: 0, desc: [0; 14], memory: 0, size: 0, row_prefix_len: 0,
+        });
+        layer::field_names(handle, true);
+        let mut t = texture(0, handle, 0x40);
+        // SAFETY: as above.
+        unsafe { release_with(t.at_mut() as u64, |_| assert!(layer::is_loaded(handle), "until the parts are gone")) };
+        assert!(!layer::is_loaded(handle));
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::{has_view, rewrite_view};
+
+    /// Neither is read: the address 0 is not mapped, and nothing of the title is set here.
+    #[test]
+    fn a_missing_view_is_not_rewritten() {
+        assert_eq!(rewrite_view(0, 3, 2), 0);
+        assert!(!has_view(0, |_| panic!("read")));
+        assert!(!has_view(0x1000, |at| {
+            assert_eq!(at, 0x1000);
+            0
+        }));
+        assert!(has_view(0x1000, |_| 0x2000));
     }
 }
 

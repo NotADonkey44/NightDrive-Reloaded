@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Opening web pages and folders, and asking the desktop for a folder. Only
-//! `https://` addresses and existing folders are ever handed to the system, and
-//! never through a shell.
+//! Opening web pages, folders and the player's own settings file, and asking the
+//! desktop for a folder. Only `https://` addresses, existing folders, that one file,
+//! and the fixed Windows Power Settings URI are handed to the system, never through a shell.
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -87,6 +87,56 @@ pub fn open_url(url: &str, failed: Failed) -> Result<(), String> {
     start(opener(), &[url.as_ref()], url, opened, failed)
 }
 
+/// The pages of Windows' settings that the launcher opens; never an arbitrary scheme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowsPage {
+    /// System, About: from there to "Advanced system settings".
+    About,
+    Power,
+    /// System, Storage.
+    Storage,
+    /// Windows Update.
+    Update,
+}
+
+impl WindowsPage {
+    pub fn uri(self) -> &'static str {
+        match self {
+            WindowsPage::About => "ms-settings:about",
+            WindowsPage::Power => POWER_SETTINGS_URI,
+            WindowsPage::Storage => "ms-settings:storagesense",
+            WindowsPage::Update => "ms-settings:windowsupdate",
+        }
+    }
+    /// What it is called on a button and in a message.
+    pub fn label(self) -> &'static str {
+        match self {
+            WindowsPage::About => "Windows About page",
+            WindowsPage::Power => "Windows Power Settings",
+            WindowsPage::Storage => "Windows Storage Settings",
+            WindowsPage::Update => "Windows Update",
+        }
+    }
+}
+
+pub const POWER_SETTINGS_URI: &str = "ms-settings:powersleep";
+
+#[cfg(windows)]
+pub fn open_windows_page(page: WindowsPage, failed: Failed) -> Result<(), String> {
+    start(
+        opener(),
+        &[OsStr::new(page.uri())],
+        page.label(),
+        opened,
+        failed,
+    )
+}
+
+#[cfg(not(windows))]
+pub fn open_windows_page(page: WindowsPage, _failed: Failed) -> Result<(), String> {
+    Err(format!("{} is only available on Windows", page.label()))
+}
+
 pub fn open_folder(dir: &Path, failed: Failed) -> Result<(), String> {
     if !dir.is_dir() {
         return Err(format!("{} does not exist yet.", dir.display()));
@@ -95,6 +145,26 @@ pub fn open_folder(dir: &Path, failed: Failed) -> Result<(), String> {
         opener(),
         &[dir.as_os_str()],
         &dir.to_string_lossy(),
+        opened,
+        failed,
+    )
+}
+
+/// Opens a text file for editing. Windows knows no program for a name like `user.env`
+/// and would ask for one, so there it is Notepad, which every Windows has.
+pub fn open_text_file(path: &Path, failed: Failed) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(format!("{} does not exist yet.", path.display()));
+    }
+    let editor = if cfg!(windows) {
+        "notepad.exe"
+    } else {
+        opener()
+    };
+    start(
+        editor,
+        &[path.as_os_str()],
+        &path.to_string_lossy(),
         opened,
         failed,
     )
@@ -145,6 +215,7 @@ pub fn desktop_picture_dialog(start_in: &Path) -> Result<Option<String>, String>
 /// Shows `text` in a dialog of the desktop, for a problem met before the launcher
 /// has a window of its own. Best effort: with no dialog program there is only the
 /// terminal the launcher was started from.
+#[cfg(not(windows))]
 pub fn show_error(text: &str) {
     let tries = [
         (
@@ -166,6 +237,17 @@ pub fn show_error(text: &str) {
             return;
         }
     }
+}
+
+/// Shows `text` in a message box, for a problem met before the launcher has a window
+/// of its own. A program without a console has no other place to say it.
+#[cfg(windows)]
+pub fn show_error(text: &str) {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title(crate::APP_NAME)
+        .set_description(text)
+        .show();
 }
 
 #[cfg(test)]
@@ -201,6 +283,7 @@ mod tests {
             assert!(check_web_url(bad).is_err(), "{bad}");
         }
         assert!(open_folder(Path::new("Z:\\no\\such\\folder\\here"), Box::new(|_| {})).is_err());
+        assert!(open_text_file(Path::new("Z:\\no\\such\\user.env"), Box::new(|_| {})).is_err());
     }
 
     #[test]
@@ -289,3 +372,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "links_power_tests.rs"]
+mod power_settings_tests;

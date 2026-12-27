@@ -124,30 +124,34 @@ impl Server {
             }
         }
         let route = self.routes.lock().unwrap().get(&path).cloned();
-        let mut hit = Hit {
+        let hit = Hit {
             path: path.clone(),
             range: headers.get("range").cloned(),
             if_none_match: headers.get("if-none-match").cloned(),
             authorization: headers.get("authorization").cloned(),
-            status: 200,
+            // `send` fills it in.
+            status: 0,
         };
         let mut send = |status: u16, reason: &str, extra: &str, body: &[u8], announce: usize| {
             let head = format!(
                 "HTTP/1.1 {status} {reason}\r\nContent-Length: {announce}\r\nConnection: close\r\nAccept-Ranges: bytes\r\n{extra}\r\n"
             );
+            // Before the answer: a test may look as soon as it has that.
+            self.hits.lock().unwrap().push(Hit {
+                status,
+                ..hit.clone()
+            });
             let _ = stream.write_all(head.as_bytes());
             let _ = stream.write_all(body);
             let _ = stream.flush();
         };
         match route {
             None => {
-                hit.status = 404;
                 send(404, "Not Found", "", b"", 0);
             }
             Some(Route {
                 redirect: Some(to), ..
             }) => {
-                hit.status = 302;
                 send(302, "Found", &format!("Location: {to}\r\n"), b"", 0);
             }
             Some(route) => {
@@ -157,7 +161,6 @@ impl Server {
                     .map(|e| format!("ETag: {e}\r\n"))
                     .unwrap_or_default();
                 if route.etag.is_some() && route.etag == hit.if_none_match {
-                    hit.status = 304;
                     send(304, "Not Modified", &etag_header, b"", 0);
                 } else if let Some(start) = hit
                     .range
@@ -167,7 +170,6 @@ impl Server {
                     .and_then(|n| n.parse::<usize>().ok())
                 {
                     if start >= route.body.len() {
-                        hit.status = 416;
                         send(
                             416,
                             "Range Not Satisfiable",
@@ -176,7 +178,6 @@ impl Server {
                             0,
                         );
                     } else {
-                        hit.status = 206;
                         let part = &route.body[start..];
                         send(
                             206,
@@ -205,7 +206,6 @@ impl Server {
                 }
             }
         }
-        self.hits.lock().unwrap().push(hit);
     }
 }
 

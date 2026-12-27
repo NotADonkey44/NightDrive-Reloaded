@@ -10,22 +10,32 @@ It finds your graphics card, offers the LARP build made for it, downloads and ch
 
 | Area | What you get |
 |---|---|
-| First start | Three steps, as in owsware's mockups: choose the game folder (the one with `appxmanifest.xml` and the game's executable), choose where saves and cache live, choose the light or dark look. The folder can be picked, typed (the field says at once whether the manifest is there) or found for you ("Find it for me" looks in the `XboxGames` folder of each drive). |
+| First start | Four steps, as in owsware's mockups: choose the game folder (the one with `appxmanifest.xml` and the game's executable), choose where saves and cache live, choose the light or dark look. A player without settings or saves is also asked whether the game opens in full screen or in a window. The folder can be picked, typed (the field says at once whether the manifest is there) or found for you ("Find it for me" looks in the `XboxGames` folder of each drive). |
 | Home | The game's own title, icon and banner (read from your folder, never shipped; a banner picture of your own can be chosen instead), LARP version, PLAY / STOP, console profile (Series X or Series S), playtime, last played, sessions, average FPS, and as many achievements as fit in one row. |
 | Versions | Card and system detection, the right build per card (NVIDIA, AMD, Intel Arc, Linux), pre-releases shown, install, repair, update, one step back. |
 | Downloads | HTTPS only, resumable, every file checked against its published SHA-256 before anything is unpacked. A file without a published checksum is refused. |
+| Game files | Finds `.rpf` files that are missing, cut off or partly zeros after an interrupted copy, and says what to do about each. Quick (samples) or complete, read-only. |
 | Updates | Program files are replaced; `data`, `cache`, `logs`, `mods`, `user.env`, `user.ps1`, `options.ini`, `controls.ini`, `bindings.ini` and `game-dir.txt` are never touched. The files an update replaced are kept for one "Go back". An update or a "Go back" that fails partway is undone as a whole (files, version record and the earlier "Go back" together), and one cut short by a crash is undone at the next start. The folder that holds the files of the version before is deleted only when its plan was read and every file in it is back in place; a plan that is there and cannot be read (in use by another program, damaged) is not taken for a missing one: the folder is left as it is and the message names it. |
-| Settings | 37 documented switches in 7 groups (display, upscaling and frame generation, performance, input, mods and safety, diagnostics, controls file), written to the file LARP reads (`user.env`, `options.ini`, `controls.ini`; on Linux `~/.config/larp/launch.ini`). Those the F10 menu has too go to that menu's own files (`settings.ini`, `menu_style.ini`), so F10 can still change them. Comments, order and line endings of your files are kept. Each switch has "Default", and one button resets them all. `controls.ini` is edited only when the game has written one, and its key bindings are never touched. A file that is not UTF-8 text is left alone. Input presets match LARP's keyboard and gamepad launchers. |
-| Saves | Bring in the saves of another Larp folder (shown first, current saves backed up, the other folder only read), back up, restore (your current saves are backed up first; `saves` and `storage` always move together, and both are put back if either cannot be replaced), open the folder. |
+| Shader cache | Finds the cache of an older Larp folder when a new version sits in a new folder without one, and copies it after asking (size and free space shown, can be cancelled, the old folder only read). |
+| Disk space | Settings says what the shader cache, logs, save backups and packages take, counted in the background, and clears the compiled shaders of graphics drivers and LARP versions that are gone, after asking. Never while the game is open, never through links, never saves. |
+| Settings | 37 documented switches in 7 groups (display, upscaling and frame generation, performance, input, mods and safety, diagnostics, controls file), written to the file LARP reads (`user.env`, `options.ini`, `controls.ini`; on Linux `~/.config/larp/launch.ini`). Those the F10 menu has too go to that menu's own files (`settings.ini`, `menu_style.ini`), so F10 can still change them. Comments, order and line endings of your files are kept. Each switch has "Default", and one button resets them all. "Use recommended settings" shows what LARP's own table (`crates/larp-recommend`) gives for the card, sets it when the player agrees, and can put the old values back. `controls.ini` is edited only when the game has written one, and its key bindings are never touched. A file that is not UTF-8 text is left alone. Input presets match LARP's keyboard and gamepad launchers. A button opens your own `user.env` (Linux: `launch.ini`) in a text editor and makes it first if there is none; what you write there is taken over before the launcher writes the file. |
+| Saves | Bring in the saves of another Larp folder (shown first, current saves backed up, the other folder only read), back up, restore (your current saves are backed up first; `saves` and `storage` always move together, and both are put back if either cannot be replaced), open the folder. Copied by itself before the game starts and after it has closed when the saves have changed: on by default, the newest 10 of these copies are kept, and a copy that fails never keeps the game from starting. |
+| Save sync | Play on one PC and go on with another, through a folder both see (OneDrive, Google Drive, Dropbox, Syncthing, a network share, a USB stick). Off until a folder is chosen. Newer saves are brought in at PLAY, after a backup, and sent when the game has closed. If both PCs have new saves the player chooses, and the others are kept as a backup. See [Launcher, Save sync](../../docs/launcher.md#save-sync). |
 | Mods | The mods of all three folders LARP's loader reads (`Larp\mods`, `Larp\bin\mods`, `%LOCALAPPDATA%\larp\mods`), folder by folder, each with a switch (off is a rename to `.off`, never a delete) and a note when a namesake in an earlier folder is loaded in its place. "Start without any mods" covers all three. `.dll` / `.asi` files dropped on the page are copied into the folder you choose (never beside or over a mod of the same name). A script hook installed as `xinput1_4.dll` beside `larp.exe` is outside that loader: it is shown in a row of its own, with the note that "Start without any mods" does not switch it off, and is never renamed or touched. |
+| A new version in a new folder | The launcher notices that it sits in another Larp folder than the one set, and Home asks which to use. The new folder gets your settings, play time and achievements if nobody has played from it, and you are asked about the saves. The old folder is only read. "Keep" is remembered for that build. |
 | Browse mods | A second tab of the Mods page: links to mods made by other people, by category, each with author, licence, what it needs and an "Open page" button to the author's own page. Links only: nothing is downloaded, installed or shipped. The list is `assets/mods-catalog.json`, built into the program. |
 | Achievements | Progress LARP recorded locally. Names and pictures only from a pack folder you supply. |
 | Console | What LARP prints while the game runs, copy, and "Collect logs for a bug report": one zip with `play.log`, crash lists, settings and system information, with your user name, home folder, PC name and game folder replaced. Saves are never included; a crash dump only if you tick it. |
 | Its own files | Settings and statistics are saved whole, through a temporary file. A settings or statistics file that is there and cannot be understood is copied to `config.unreadable.json` / `stats.unreadable.json` before the defaults replace it; one that cannot be read at all is left alone, the defaults are used for that run and nothing is saved over it. Either way a message says so. |
+| A run that fails | The message names the exit code and, under it, the reason from the end of `play.log`: in plain words for a missing `shader-replace` folder, a lost graphics driver, a card LARP does not support and a crash, else the last error line. Recognized local paths are shortened and known personal roots masked; check the message before sharing a screenshot. **Collect logs** in the message makes the zip for a report. |
 | Search | Ctrl+K finds pages, actions and every setting. |
-| Links | Support on Ko-fi, Website, Join Fluxer (the invite is editable), About. |
-| Discord | Rich presence, off until you switch it on and enter an application ID. |
-| Launcher updates | A notice only, from an address you configure. Empty address: nothing is ever checked. The launcher never downloads or replaces itself. |
+| While you play | The launcher stays open, or is minimised and comes back when the game ends (Settings, Game and folders). It is not closed: it records the session and says when the game crashed. |
+| New versions | At its start the launcher asks the release source (git.larpcity.xyz) for the list of versions, and Home says when a newer one is there for the installed build (NVIDIA, AMD, Intel Arc or Linux). Nothing is downloaded or installed until you choose it in Versions. A look that fails is noted in the Console only. |
+| Links | Support on Ko-fi, Website (larpcity.xyz, the one community link), About. |
+| Discord | Rich presence, off until enabled and an application ID is set; the section is shown only when already configured. |
+| Launcher updates | A notice only, from an address already configured; it never downloads or replaces the launcher. |
+| PC checks | A page that says in plain words what on the PC can make the game crash or stutter (memory Windows can still hand out and the page file, RAM and its speed, card, driver age, NVIDIA shader heap and cache, hard disk or SSD and free space, Windows version, power plan) and what to do about each. Read-only, without administrator rights; what cannot be read is "not known", never a fault. PLAY asks first only when the game would run out of memory or the next save may not fit. |
+| NVIDIA shader heap | Windows with an NVIDIA card: Settings says whether it is set for `larp.exe`, the size recommended for the card's memory, and has the command to copy for an administrator's PowerShell. Home has a note while it is too small. |
 
 ## Accessibility
 
@@ -61,10 +71,10 @@ The cost: egui draws its own widgets, so they do not look like system controls, 
 ## What it never does
 
 - No telemetry, no account, no background service, no scheduled task, no autostart.
-- No network use except: the release list of the sources in Settings (cached; "anything new?" requests only), the files you choose to install, and the update notice if you configured one.
+- No network use except: the release list of the sources in Settings (asked for at the start and in Versions, cached; "anything new?" requests only), the files you choose to install, and the update notice if you configured one.
 - A `GITHUB_TOKEN` in the environment is sent to `api.github.com` and nowhere else.
 - It does not contain, download, unpack or decrypt any game. It names no game: the title, icon and banner on screen come from your own game folder while the program runs.
-- It loads no code from its own folder or from a download: it starts LARP's own `series-x.cmd` / `series-s.cmd` (Linux: `linux/run.sh`) and nothing else.
+- It loads no code from its own folder or from a download: it starts LARP's own `series-x.cmd` / `series-s.cmd` (Linux: `linux/run.sh`), and on Windows with an NVIDIA card `larp.exe nv-profile`, which only reads the driver's shader heap. It asks for no administrator rights.
 
 ## Build, run, test
 
@@ -76,7 +86,7 @@ larpcity-launcher --demo <folder>
 
 `--demo <folder>` builds a made-up game folder and a stand-in Larp folder under `<folder>` and runs against them, so the interface can be tried without LARP or a game. The demo runs as a made-up player whose home folder is inside `<folder>` too, so the settings, saves, logs and mods LARP keeps outside the Larp folder (on Linux nearly all of them) are stand-ins as well; the tests run the same way. A real player's files are never read or changed by either. `--screenshots <folder>` (with `--demo`) saves a picture of every screen in both looks.
 
-The package is on its own, outside the LARP workspace, with its own `Cargo.lock`, so the toolkit's dependencies do not enter the main lockfile. When it lives at `apps/launcher` in the LARP repository, the root `Cargo.toml` needs `exclude = ["apps/launcher"]` under `[workspace]` (the `apps/*` member pattern would otherwise claim it).
+The package is on its own, outside the LARP workspace, with its own `Cargo.lock`, so the toolkit's dependencies do not enter the main lockfile. It shares one crate with `larp.exe`, `crates/larp-archives` (the check of the game files), which has no dependencies. When it lives at `apps/launcher` in the LARP repository, the root `Cargo.toml` needs `exclude = ["apps/launcher"]` under `[workspace]` (the `apps/*` member pattern would otherwise claim it).
 
 ### Linux
 
@@ -102,7 +112,10 @@ The game is started as `bash linux/run.sh <game exe> -- --console series-x|serie
 | What | Windows | Linux |
 |---|---|---|
 | Launcher settings, statistics, release list | `%LOCALAPPDATA%\LarpCity Launcher` | `~/.local/share/larpcity-launcher` |
+| Log of the launcher's own starts | `start.log` in that folder | same |
 | Downloads (only the last package is kept), save backups, reports | `downloads`, `save-backups`, `reports` in that folder | same |
+| Which save backups the launcher made by itself | `save-copies.json` in that folder | same |
+| What the save sync last did, and its random id for this PC | `save-sync.json` in that folder | same |
 | LARP, when the launcher downloaded it | `Larp` in that folder | same |
 | LARP, when the launcher sits inside a Larp folder | that folder, found automatically | same |
 
@@ -110,9 +123,11 @@ Set `LARPCITY_LAUNCHER_HOME` to keep all of it somewhere else (a portable copy).
 
 ## Code map
 
-- `src/core/` has no interface code and holds the unit tests: `gpu` (card detection), `releases` (sources, build choice, checksums, cached list), `net` (HTTPS policy), `download` (resume, SHA-256), `ziputil` (safe unpacking), `install` (staged update, rollback, recovery), `failpoint` (failure injection for the recovery tests), `larp` (launch contract, process tree, where the player's files are on each system), `userenv` (whose folders: the real player's, or a made-up one for tests and the demo), `inifile` and `settings_schema` (settings files, and which of them each system reads), `gamesettings` (the F10 menu's own files), `safemode` (LARP's safe mode as its log tells it), `saves`, `mods` (the three folders, the hook beside the program), `catalog` (the Browse list), `achievements`, `stats`, `logs` (report zip, redaction), `game` (manifest reading), `update`, `discord`, `links`, `search`.
+- `src/core/` has no interface code and holds the unit tests: `gpu` (card detection), `releases` (sources, build choice, checksums, cached list), `net` (HTTPS policy), `download` (resume, SHA-256), `ziputil` (safe unpacking), `install` (staged update, rollback, recovery), `failpoint` (failure injection for the recovery tests), `larp` (launch contract, process tree, where the player's files are on each system), `userenv` (whose folders: the real player's, or a made-up one for tests and the demo), `inifile` and `settings_schema` (settings files, and which of them each system reads), `gamesettings` (the F10 menu's own files), `safemode` (LARP's safe mode as its log tells it), `endreason` (why a run failed, from the end of its log), `saves`, `savesync` (`decide`: what to do, from content and history, as pure functions; `store`: the shared folder; `places`: cloud folders to offer), `mods` (the three folders, the hook beside the program), `catalog` (the Browse list), `achievements`, `stats`, `logs` (report zip, redaction), `game` (manifest reading), `update`, `discord`, `links`, `search`.
 - `src/ui/` is the interface: `app` (state and actions), `views` (the window's frame and messages) with one module a screen under `views/`, `widgets`, `theme` (palette, fonts and contrast tests).
 - `src/demo.rs` builds the made-up setup used by tests and `--demo`.
+- `src/core/savecopies.rs` makes the copies of the saves around a session.
+- `src/core/shaderheap.rs` reads NVIDIA's shader heap, as `larp.exe nv-profile` tells it.
 - `tests/` has the end-to-end test (a local HTTP server and fixture releases), the interface tests and a guard that the tree names no game.
 
 ## Credits
@@ -131,5 +146,5 @@ Set `LARPCITY_LAUNCHER_HOME` to keep all of it somewhere else (a portable copy).
 - Optional third-party runtimes (for example an upscaler's files): needs a manifest of pinned versions and hashes from the maintainers.
 - Sources that publish `.7z` packages or no checksums.
 - A program icon and version resource in the `.exe`, and code signing.
-- Cloud saves, a key-binding editor, translations.
+- A key-binding editor, translations.
 - macOS.

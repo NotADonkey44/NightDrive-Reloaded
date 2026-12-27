@@ -197,7 +197,8 @@ const NON_LOCAL_MARGIN_DIVISOR: u64 = 20;
 
 impl Figures {
     // A zero budget gives no pressure signal. Placement still honors the limit.
-    fn over_target(self) -> bool {
+    /// Whether use exceeds the target of a known local memory budget.
+    pub(crate) fn over_target(self) -> bool {
         self.budget != 0 && self.used > self.target()
     }
 
@@ -211,6 +212,11 @@ impl Figures {
     /// of it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
         self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
+    }
+
+    /// [`small_card_full`] of these figures. (A budget of 0 is not known.)
+    fn small_and_full(self) -> bool {
+        self.budget != 0 && self.budget < SMALL_CARD && self.used >= self.target()
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -296,10 +302,66 @@ fn read_room(word: &AtomicU64) -> (u64, Option<u64>) {
 /// `None` where the system reports no figures, with the count of looks it
 /// is from: without a look, for a caller under a lock of the title's, which
 /// a look (this module's lock, the system's figures, the heaps' count)
-/// must not be taken under (`crate::pager`'s loan). The room is what the
-/// title's streamed memory may still grow by ([`pool_room`]).
+/// must not be taken under. The room is what the title's streamed memory may
+/// still grow by ([`pool_room`]).
 pub(crate) fn room() -> (u64, Option<u64>) {
     read_room(&ROOM_LOOK)
+}
+
+/// [`room`] for the title's streaming pause ([`pause_room_of`]), in a word
+/// of its own as [`ROOM_LOOK`] is.
+static PAUSE_ROOM_LOOK: AtomicU64 = AtomicU64::new(NO_FIGURES as u64);
+
+/// What the pool may still grow by in the title's streaming pause as of the
+/// last look, with the count of looks it is from: read as [`room`], for
+/// `crate::pager`'s loan.
+pub(crate) fn pause_room() -> (u64, Option<u64>) {
+    read_room(&PAUSE_ROOM_LOOK)
+}
+
+/// The most the pool may put on the card past its target in the title's
+/// streaming pause. A pool refused there ends the run (`crate::pager` **The
+/// loan**), while some hundreds of MB past the target are what the system
+/// moves to the PC's memory, as with the least automatic stream budget. A
+/// pause of an 8 GB card took 325 MB; the card is lost some GB past its
+/// budget (module comment), so it is not more than needed.
+pub(crate) const PAUSE_SPILL: u64 = 512 << 20;
+
+/// The least the pool may grow by in that pause, whatever the card and the
+/// system have: with nothing at all the title waits for what cannot come. It
+/// is small beside what either has when it calls itself full: the commit is
+/// critical from 1.5 GB of growable room down (`crate::commit_pressure`), and
+/// the spill already takes the card twice as far.
+pub(crate) const PAUSE_LEAST: u64 = 256 << 20;
+
+/// What the pool may grow by in the title's streaming pause: its room
+/// ([`pool_room`]) and [`PAUSE_SPILL`], as far as the memory shared with the
+/// card has that free under its last 5%. A card past its target already has
+/// used that much of it. The spill is not added on UMA, where both are one memory,
+/// with no figures of the shared memory, or with the system's `commit`
+/// nearly out or not known (`None`: `LARP_COMMIT_PRESSURE` off, as under
+/// Wine, or not read yet): the shared memory is the PC's own. Never less than
+/// [`PAUSE_LEAST`], except with commit nearly out ([`Critical`]): there only
+/// measured room is lent. Under Wine nobody reads the commit, so a figure not
+/// known keeps the least: without it a scripted load on a full card stands
+/// still.
+///
+/// [`Critical`]: crate::commit_pressure::CommitPressure::Critical
+pub(crate) fn pause_room_of(
+    s: Snapshot,
+    pending: u64,
+    free: u64,
+    commit: Option<crate::commit_pressure::CommitPressure>,
+) -> u64 {
+    use crate::commit_pressure::CommitPressure::Critical;
+    let spill = if s.discrete && commit.is_some_and(|c| c != Critical) {
+        let most = s.non_local_budget - s.non_local_budget / NON_LOCAL_MARGIN_DIVISOR;
+        PAUSE_SPILL.min(most.saturating_sub(s.non_local_used))
+    } else {
+        0
+    };
+    let room = pool_room(s.local, pending, free.saturating_add(spill));
+    if commit == Some(Critical) { room } else { room.max(PAUSE_LEAST) }
 }
 
 /// What the title's streamed memory may grow by with the card's use kept at
@@ -322,6 +384,7 @@ fn pool_room(f: Figures, pending: u64, free: u64) -> u64 {
 #[cfg(test)]
 pub(crate) fn set_room(room: Option<u64>) {
     publish_room(&ROOM_LOOK, room);
+    publish_room(&PAUSE_ROOM_LOOK, room);
 }
 
 /// The frame's look state (sample, heap bytes, and look generations).
@@ -358,6 +421,11 @@ fn look_state() -> Look {
     l.room_look = publish_room(
         &ROOM_LOOK,
         l.figures.map(|s| pool_room(s.local, pending_card, heaps.saturating_sub(taken))),
+    );
+    let commit = crate::commit_pressure::measured();
+    publish_room(
+        &PAUSE_ROOM_LOOK,
+        l.figures.map(|s| pause_room_of(s, pending_card, heaps.saturating_sub(taken), commit)),
     );
     l.sample_gen = sample_gen;
     (l.frame, l.at) = (frame, Some(Instant::now()));
@@ -457,6 +525,19 @@ pub(crate) fn last_figures() -> Option<Figures> {
     LOOK.try_lock().ok()?.figures.map(|s| s.local)
 }
 
+/// Whether a small card (a budget under [`SMALL_CARD`]) is at or over the
+/// target, by the last look at the system. Asks nobody and waits for no lock,
+/// so a caller may hold one; `false` where that look is not to be had.
+pub(crate) fn small_card_full() -> bool {
+    last_figures().is_some_and(Figures::small_and_full)
+}
+
+/// Whether the card is over the target, by the last look at the system. As
+/// [`small_card_full`], of a card of any size.
+pub(crate) fn full() -> bool {
+    last_figures().is_some_and(Figures::over_target)
+}
+
 /// A card under this much memory of its own is a small one: the automatic
 /// stream budget (`crate::pager`) and the card's memory reservation
 /// ([`vram_reserve_for`]) apply under it. 4, 6 and 8 GB cards, and a 10 GB
@@ -466,8 +547,27 @@ pub(crate) const SMALL_CARD: u64 = 10 << 30;
 /// The card's memory a small card is told by: the card's own (`adapter`,
 /// `DedicatedVideoMemory`), or the launch's budget (`asked`, `--card-budget`,
 /// 0 for none) where that is lower or the card's is not known (0).
-fn card_memory_of(adapter: u64, asked: u64) -> u64 {
+pub(crate) fn card_memory_of(adapter: u64, asked: u64) -> u64 {
     if asked != 0 && (adapter == 0 || asked < adapter) { asked } else { adapter }
+}
+
+/// The host card's memory as a small card is told by ([`card_memory_of`]),
+/// in bytes; 0: not known.
+fn card_memory(host: &crate::host::Host) -> u64 {
+    card_memory_of(host.adapter_memory(), ASKED.load(Relaxed))
+}
+
+/// [`card_memory_of`] for what only a card known to be large may have: 0
+/// (not known) as well where the card does not say its own memory and only
+/// the launch's budget names an amount. A budget is what may be used, not
+/// what is there.
+pub(crate) fn known_card_memory_of(adapter: u64, asked: u64) -> u64 {
+    if adapter == 0 { 0 } else { card_memory_of(adapter, asked) }
+}
+
+/// The host card's memory by [`known_card_memory_of`].
+pub(crate) fn known_card_memory(host: &crate::host::Host) -> u64 {
+    known_card_memory_of(host.adapter_memory(), ASKED.load(Relaxed))
 }
 
 /// `LARP_VRAM_RESERVE`: whether the process asks the system to keep its
@@ -488,7 +588,7 @@ fn card_memory_of(adapter: u64, asked: u64) -> u64 {
 fn vram_reserve_on(host: &crate::host::Host) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let memory = card_memory_of(host.adapter_memory(), ASKED.load(Relaxed));
+        let memory = card_memory(host);
         let uma = host.uma_classification();
         let asked = larp_core::switch::asked("LARP_VRAM_RESERVE");
         let on = vram_reserve_for(asked, uma, memory);
@@ -740,12 +840,57 @@ pub fn texture_drop() -> u32 {
 /// stepped by the frame ([`pressure_tick`]), not here: the title chooses
 /// bands only when it looks at a texture again, which may be seldom.
 pub fn band_drop(band: u32) -> u32 {
-    BAND_CALLS.fetch_add(1, Relaxed);
+    count_band();
     texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
 }
 
-/// Bands chosen since the start, for the pressure's periodic line.
+/// Bands chosen since the start, for the pressure's periodic line: less
+/// those the threads that chose them have yet to add ([`BAND_BATCH`]).
 static BAND_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// How many bands a thread counts by itself before it adds them to
+/// [`BAND_CALLS`]. A band is chosen for every streamed texture the title
+/// looks at, on whichever of its threads does the looking, and only the
+/// periodic line reads the count: written at every choice, its cache line
+/// went from core to core for a number nobody waited for.
+const BAND_BATCH: u32 = 64;
+
+/// A thread's bands not yet in [`BAND_CALLS`], fewer than [`BAND_BATCH`]:
+/// added when the thread ends.
+struct OwnBands(std::cell::Cell<u32>);
+
+impl Drop for OwnBands {
+    fn drop(&mut self) {
+        BAND_CALLS.fetch_add(u64::from(self.0.get()), Relaxed);
+    }
+}
+
+thread_local! {
+    static OWN_BANDS: OwnBands = const { OwnBands(std::cell::Cell::new(0)) };
+}
+
+/// One more band chosen on a thread that has `own` not yet added, added by
+/// the `batch`: what the thread keeps, and what it adds to the shared count
+/// now.
+fn band_counted(own: u32, batch: u32) -> (u32, u32) {
+    let own = own.saturating_add(1);
+    if own >= batch { (0, own) } else { (own, 0) }
+}
+
+/// Counts a band chosen on this thread.
+fn count_band() {
+    let add = OWN_BANDS.try_with(|bands| {
+        let (own, add) = band_counted(bands.0.get(), BAND_BATCH);
+        bands.0.set(own);
+        add
+    });
+    // (A thread that is ending has added its own already: this one goes
+    // straight to the shared count.)
+    let add = add.unwrap_or(1);
+    if add > 0 {
+        BAND_CALLS.fetch_add(u64::from(add), Relaxed);
+    }
+}
 
 /// The levels the streaming pressure `level` takes off a texture in `band`:
 /// the farthest bands first, the nearest last, so what is in front of the
@@ -787,19 +932,22 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// down one after a calm of [`LOWER_FRAMES`] frames (no refusals, local use
 /// under its target and no combined segment pressure; the title keeps its pool
 /// full as a cache, so a full pool that takes what it asks is calm), the calm
-/// asked for doubling each time a lowering is undone soon after
-/// ([`BOUNCE_FRAMES`]), up to [`MOST_BOUNCES`] doublings. A card with room
-/// stays at level 0. A full quiet interval there clears residual backoff.
+/// asked for doubling when a lowering is undone before its full hold,
+/// up to MOST_BOUNCES doublings. A full hold decays one bounce even
+/// above level 0; a quiet interval at level 0 clears residual backoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Pressure {
     pub(crate) level: u32,
     /// Frames in a row under pressure, and calm.
     hot: u32,
     calm: u32,
-    /// Lowerings undone soon after, which lengthen the calm asked for.
+    /// Lowerings undone before their full hold, which lengthen the next hold.
     bounces: u32,
-    /// Frames since the last lowering (saturating).
+    /// Frames since the last lowering (saturating), or MAX after a raise
+    /// or before the first lowering.
     since_lower: u32,
+    /// Consecutive calm frames used to decay a nonzero backoff.
+    backoff_calm: u32,
 }
 
 /// One frame's figures for [`Pressure::step`].
@@ -817,7 +965,6 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 pub(crate) const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 450;
-const BOUNCE_FRAMES: u32 = 300;
 const MOST_BOUNCES: u32 = 3;
 
 impl Default for Pressure {
@@ -828,7 +975,14 @@ impl Default for Pressure {
 
 impl Pressure {
     /// At level 0, with no lowering behind it.
-    const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
+    const NEW: Pressure = Pressure {
+        level: 0,
+        hot: 0,
+        calm: 0,
+        bounces: 0,
+        since_lower: u32::MAX,
+        backoff_calm: 0,
+    };
 
     /// Steps by one frame's figures; the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
@@ -841,18 +995,40 @@ impl Pressure {
         let pressed = s.refused > 0 || card_pressed;
         if pressed {
             self.calm = 0;
+            self.backoff_calm = 0;
             self.hot += 1;
             if self.hot >= RAISE_FRAMES && self.level < MOST_PRESSURE {
                 self.hot = 0;
-                if self.since_lower <= BOUNCE_FRAMES {
+                let bounce_window = if self.level == 0 {
+                    LOWER_FRAMES
+                } else {
+                    LOWER_FRAMES << self.bounces
+                };
+                if self.since_lower <= bounce_window {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
                 }
+                // Only the first raise undoes this lowering. Even a late
+                // raise ends the hold; do not decay thereafter.
+                self.since_lower = u32::MAX;
                 self.level += 1;
                 return Some(self.level);
             }
             return None;
         }
         self.hot = 0;
+        // A small card may stay above zero. Decay only after a full hold
+        // at the current backoff, even when the card-over floor prevents
+        // another lowering. A shorter interval is not proof of recovery.
+        if self.level != 0
+            && self.since_lower != u32::MAX
+            && self.bounces != 0
+        {
+            self.backoff_calm = self.backoff_calm.saturating_add(1);
+            if self.backoff_calm >= (LOWER_FRAMES << self.bounces) {
+                self.bounces = self.bounces.saturating_sub(1);
+                self.backoff_calm = 0;
+            }
+        }
         if s.card_over && self.level <= CARD_OVER_MOST {
             // The card past its target holds what it raised to.
             self.calm = 0;
@@ -875,9 +1051,7 @@ impl Pressure {
             self.calm = 0;
             self.level -= 1;
             self.since_lower = 0;
-            if self.level == 0 {
-                self.bounces = self.bounces.saturating_sub(1);
-            }
+            self.backoff_calm = 0;
             return Some(self.level);
         }
         None
@@ -951,6 +1125,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     }
     drop(g);
     crate::pager::elastic_tick(room, card_over);
+    crate::pager::stop_tick();
 }
 
 /// The streaming pressure's level now, for the menu and the panel.
@@ -1021,6 +1196,57 @@ fn reserve_committed_card_with<'a, W: PlacedWord>(
             continue;
         };
         match tracker.try_reserve_card(expected_sample_gen, figures, placed_bytes, bytes) {
+            crate::admission::ReserveAttempt::Reserved(res) => return Some(res),
+            crate::admission::ReserveAttempt::OverBudget => return None,
+            crate::admission::ReserveAttempt::StaleLook => {}
+        }
+    }
+    None
+}
+
+/// [`reserve_committed_card`] for a card-mapped staging arena, whatever limit
+/// staging has of its own (`LARP_STAGING_CARD_CAP`): that limit comes on top of
+/// this one. An arena can lie in ordinary upload memory instead, so it does not
+/// take the room between the placement line and the target, which required
+/// memory needs, and one released at the target is not made anew right below it.
+pub(crate) fn reserve_staging_card(size: u64) -> Option<crate::admission::Reservation<'static>> {
+    let bytes = crate::admission::committed_buffer_bytes(size)?;
+    reserve_staging_card_with(crate::admission::tracker(), &PLACED_SINCE, figures_with_looks, bytes)
+}
+
+fn reserve_staging_card_with<'a, W: PlacedWord>(
+    tracker: &'a crate::admission::Tracker,
+    placed: &W,
+    snapshot: impl FnMut() -> (Option<Snapshot>, u64, u64),
+    bytes: u64,
+) -> Option<crate::admission::Reservation<'a>> {
+    reserve_committed_card_with(tracker, placed, snapshot, bytes)
+}
+
+/// [`reserve_committed_card`] for what an optional feature can do without: only
+/// under the target ([`headroom`]), never by moving other memory out. `None`:
+/// no room, with everything reserved or made since the last look counted.
+pub(crate) fn reserve_card_under_target(size: u64) -> Option<crate::admission::Reservation<'static>> {
+    let bytes = crate::admission::committed_buffer_bytes(size)?;
+    reserve_card_under_target_with(crate::admission::tracker(), &PLACED_SINCE, figures_with_looks, bytes)
+}
+
+fn reserve_card_under_target_with<'a, W: PlacedWord>(
+    tracker: &'a crate::admission::Tracker,
+    placed: &W,
+    mut snapshot: impl FnMut() -> (Option<Snapshot>, u64, u64),
+    bytes: u64,
+) -> Option<crate::admission::Reservation<'a>> {
+    for _ in 0..8 {
+        let (figures, expected_look, expected_sample_gen) = snapshot();
+        let Some(placed_bytes) = current_placed_bytes(placed, expected_look) else {
+            continue;
+        };
+        // (A budget of 0 is no figure, as in `headroom`.)
+        let fits = |s: Snapshot, used: u64, _: u64, bytes: u64| {
+            s.local.budget == 0 || used.checked_add(bytes).is_some_and(|total| total <= s.local.target())
+        };
+        match tracker.try_reserve_card_with(expected_sample_gen, figures, placed_bytes, bytes, fits) {
             crate::admission::ReserveAttempt::Reserved(res) => return Some(res),
             crate::admission::ReserveAttempt::OverBudget => return None,
             crate::admission::ReserveAttempt::StaleLook => {}
@@ -1232,6 +1458,12 @@ pub(crate) fn copies_placeable_cap_for(f: Figures, max_bytes: u64) -> u64 {
     if f.budget == 0 { max_bytes } else { (f.target() / 10 * 4).min(max_bytes) }
 }
 
+/// The bytes of placeable copies that still fit under [`copies_placeable_cap_for`].
+pub(crate) fn copies_placeable_room() -> u64 {
+    let max = crate::shadow::COPIES_PLACEABLE_MOST;
+    figures().map_or(max, |f| copies_placeable_cap_for(f, max)).saturating_sub(COPY_BYTES.load(Relaxed))
+}
+
 /// Target bytes of placeable card/mapped copies to shed back to PC memory in
 /// `Host::sweep()`, or `0` when the card is not under copy-shedding pressure.
 pub(crate) fn copies_shed_target_for(f: Option<Figures>, pressure: u32) -> u64 {
@@ -1243,6 +1475,69 @@ pub(crate) fn copies_shed_target_for(f: Option<Figures>, pressure: u32) -> u64 {
         SHED_MIN
     } else {
         0
+    }
+}
+
+/// How long the card must have had room before copies return to it, and how much ([`Return`]).
+const RETURN_AFTER_MS: u64 = 5_000;
+const RETURN_ROOM: u64 = 256 << 20;
+/// The most bytes that may return at one look.
+const RETURN_MOST: u64 = 64 << 20;
+
+/// Since when the card has had [`RETURN_ROOM`] below the line new cold copies are placed up to
+/// (`LARP_COPIES_RETURN`), by the times of the looks.
+#[derive(Default)]
+struct Return {
+    since: Option<u64>,
+}
+
+impl Return {
+    /// The bytes of copies that may return to the card at a look at `now` (milliseconds): none
+    /// until the room has stood for [`RETURN_AFTER_MS`], under any streaming pressure, or with
+    /// figures not known.
+    fn step(&mut self, f: Option<Figures>, pressure: u32, now: u64) -> u64 {
+        let room = f.filter(|f| f.budget != 0 && pressure == 0).map_or(0, |f| {
+            // (cold copies are refused from 80 % of the budget on, and past the target)
+            (f.budget / 10 * 8).min(f.target()).saturating_sub(f.used)
+        });
+        if room < RETURN_ROOM {
+            self.since = None;
+            return 0;
+        }
+        let since = *self.since.get_or_insert(now);
+        if now.saturating_sub(since) < RETURN_AFTER_MS { 0 } else { RETURN_MOST }
+    }
+}
+
+/// The bytes of copies made in the PC's memory for want of room that may be made anew on the
+/// card now: 0 unless `LARP_COPIES_RETURN=1`.
+pub(crate) fn copies_return_most() -> u64 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| larp_core::switch::on("LARP_COPIES_RETURN")) {
+        return 0;
+    }
+    static ROOM: std::sync::Mutex<(Option<std::time::Instant>, Return)> =
+        std::sync::Mutex::new((None, Return { since: None }));
+    let (figures, pressure) = (figures(), pressure_level());
+    let mut room = ROOM.lock().unwrap_or_else(|e| e.into_inner());
+    let start = *room.0.get_or_insert_with(std::time::Instant::now);
+    room.1.step(figures, pressure, start.elapsed().as_millis() as u64)
+}
+
+#[test]
+fn copies_return_only_after_the_card_had_room_for_a_while() {
+    const GB: u64 = 1 << 30;
+    let at = |used: u64| Some(Figures { budget: 8 * GB, system: 8 * GB, used });
+    let line = (8 * GB / 10 * 8).min(at(0).unwrap().target());
+    let mut r = Return::default();
+    assert_eq!(r.step(at(line - RETURN_ROOM), 0, 1_000), 0, "room, but only now");
+    assert_eq!(r.step(at(line - RETURN_ROOM), 0, 5_999), 0);
+    assert_eq!(r.step(at(line - RETURN_ROOM), 0, 6_000), RETURN_MOST);
+    // Too little room, pressure or no figures: the wait begins again.
+    for (f, pressure) in [(at(line - RETURN_ROOM + 1), 0), (at(0), 1), (None, 0)] {
+        assert_eq!(r.step(f, pressure, 7_000), 0);
+        assert_eq!(r.step(at(0), 0, 8_000), 0);
+        assert_eq!(r.step(at(0), 0, 13_000), RETURN_MOST);
     }
 }
 
@@ -2123,7 +2418,16 @@ const DRIVER_REFUSED: usize = 12;
 /// Texture-heap growth requests refused by the card budget, and their bytes.
 const TEXHEAP_GROWTH_REFUSED: usize = 13;
 const TEXHEAP_GROWTH_REFUSED_BYTES: usize = 14;
-const COUNTS: usize = 15;
+/// Textures asked for again within a minute of their drop for the target, and
+/// for the ceiling.
+const KEPT_DROPPED_AGAIN: usize = 15;
+const KEPT_CEILING_AGAIN: usize = 16;
+/// Allocation bytes of the textures asked for again; only diagnostics track these.
+#[cfg(feature = "diagnostics")]
+const KEPT_DROPPED_AGAIN_BYTES: usize = 17;
+#[cfg(feature = "diagnostics")]
+const KEPT_CEILING_AGAIN_BYTES: usize = 18;
+const COUNTS: usize = if cfg!(feature = "diagnostics") { 19 } else { 17 };
 
 /// A failed attempt, separate from a skipped candidate or a cache hit.
 #[derive(Clone, Copy)]
@@ -2200,6 +2504,30 @@ impl KeptDrop {
             KeptDrop::Ceiling => [KEPT_CEILING, KEPT_CEILING_BYTES],
         }
     }
+}
+
+/// Counts a texture asked for again within a minute of its drop for `why`.
+pub(crate) fn kept_asked_again(why: KeptDrop) {
+    let count = match why {
+        KeptDrop::Target => KEPT_DROPPED_AGAIN,
+        KeptDrop::Ceiling => KEPT_CEILING_AGAIN,
+    };
+    add(count, 1);
+}
+
+/// Counts the old allocation's bytes when a texture is asked for again.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn kept_asked_again_bytes(why: KeptDrop, bytes: u64) {
+    count_kept_again_bytes(&COUNT, why, bytes);
+}
+
+#[cfg(feature = "diagnostics")]
+fn count_kept_again_bytes(count: &[AtomicU64; COUNTS], why: KeptDrop, bytes: u64) {
+    let i = match why {
+        KeptDrop::Target => KEPT_DROPPED_AGAIN_BYTES,
+        KeptDrop::Ceiling => KEPT_CEILING_AGAIN_BYTES,
+    };
+    count[i].fetch_add(bytes, Relaxed);
 }
 
 /// Counts a kept texture of `bytes` dropped for `why`.
@@ -2294,9 +2622,9 @@ fn format_budget_line(
 /// The counts `c` of [`line`], taken since the last line.
 fn since_line(c: &[u64; COUNTS]) -> String {
     let mb = |b: u64| b >> 20;
-    format!(
+    let text = format!(
         "since the last line: {} of {} looks over the target, {} kept textures dropped for it ({} MB) and {} for the \
-         kept side's ceiling ({} MB), {} textures placed in a heap made past the target, {} given a heap of their own; \
+         kept side's ceiling ({} MB), at least {} and {} asked for again within a minute of such a drop, {} textures placed in a heap made past the target, {} given a heap of their own; \
          of {} streamed textures placed {} on 4 KiB, {} MB less than at 64 KiB; {} heap drains rejected, \
          {} host texture requests refused; {} texture-heap growth requests refused ({} MB requested)",
         c[LOOKS_OVER],
@@ -2305,6 +2633,8 @@ fn since_line(c: &[u64; COUNTS]) -> String {
         mb(c[KEPT_DROPPED_BYTES]),
         c[KEPT_CEILING],
         mb(c[KEPT_CEILING_BYTES]),
+        c[KEPT_DROPPED_AGAIN],
+        c[KEPT_CEILING_AGAIN],
         c[PAST_TARGET],
         c[OWN_HEAP],
         c[PLACED],
@@ -2314,7 +2644,11 @@ fn since_line(c: &[u64; COUNTS]) -> String {
         c[DRIVER_REFUSED],
         c[TEXHEAP_GROWTH_REFUSED],
         mb(c[TEXHEAP_GROWTH_REFUSED_BYTES]),
-    )
+    );
+    #[cfg(feature = "diagnostics")]
+    let text = format!("{text}; old allocation bytes of kept textures asked for again: {} for target, {} for ceiling",
+        c[KEPT_DROPPED_AGAIN_BYTES], c[KEPT_CEILING_AGAIN_BYTES]);
+    text
 }
 
 #[cfg(test)]
@@ -2372,6 +2706,45 @@ mod tests {
         assert_eq!(ceiling(pool - moved, 500 * MB + moved), 2500 * MB);
     }
 
+    /// In the title's streaming pause a full card still has the spill for
+    /// room, less what it is past its target by, and only as far as the
+    /// memory shared with the card has it free; never less than
+    /// [`PAUSE_LEAST`], except with commit nearly out.
+    #[test]
+    fn the_streaming_pause_has_a_spill_past_a_full_cards_target() {
+        use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+        const MB: u64 = 1 << 20;
+        let budget = 6764 * MB;
+        let target = Figures { budget, system: budget, used: 0 }.target();
+        let at = |used, shared: [u64; 2], uma| {
+            Snapshot::from_video_memory([budget, used, shared[0], shared[1]], 0, Some(uma))
+        };
+        let shared = [16000 * MB, 1000 * MB];
+        let room = |used, free| pause_room_of(at(used, shared, false), 0, free, Some(Normal));
+        assert_eq!(room(target, 0), PAUSE_SPILL);
+        assert_eq!(room(target - 100 * MB, 0), 100 * MB + PAUSE_SPILL);
+        assert_eq!(room(target, 400 * MB), 400 * MB + PAUSE_SPILL);
+        // What the card is past its target by is taken from it, to nothing.
+        assert_eq!(room(target + 200 * MB, 0), PAUSE_SPILL - 200 * MB);
+        assert_eq!(room(target + PAUSE_SPILL + MB, 0), PAUSE_LEAST);
+        // The shared memory's last 5% is not for it.
+        assert_eq!(pause_room_of(at(target, [16000 * MB, 14900 * MB], false), 0, 0, Some(Normal)), 300 * MB);
+        assert_eq!(pause_room_of(at(target, [16000 * MB, 15900 * MB], false), 0, 0, Some(Normal)), PAUSE_LEAST);
+        // No spill on UMA, without figures of the shared memory, or with
+        // commit nearly out, where the least goes too; a tight commit still
+        // has both.
+        assert_eq!(pause_room_of(at(target, shared, true), 0, 0, Some(Normal)), PAUSE_LEAST);
+        assert_eq!(pause_room_of(at(target, [0, 0], false), 0, 0, Some(Normal)), PAUSE_LEAST);
+        assert_eq!(pause_room_of(at(target, shared, false), 0, 0, Some(Critical)), 0);
+        assert_eq!(pause_room_of(at(target - 100 * MB, shared, false), 0, 0, Some(Critical)), 100 * MB);
+        assert_eq!(pause_room_of(at(target, shared, false), 0, 0, Some(Tight)), PAUSE_SPILL);
+        // A commit nobody reads (Wine) is not one that is fine: the card's own
+        // room, and the least that keeps the load going.
+        assert_eq!(pause_room_of(at(target, shared, false), 0, 0, None), PAUSE_LEAST);
+        assert_eq!(pause_room_of(at(target - 100 * MB, shared, false), 0, 0, None), PAUSE_LEAST);
+        assert_eq!(pause_room_of(at(target - 300 * MB, shared, false), 0, 0, None), 300 * MB);
+    }
+
     /// Figures that are not there, or with no budget, are no full card.
     #[test]
     fn headroom_tells_an_unknown_budget_from_a_full_card() {
@@ -2391,17 +2764,39 @@ mod tests {
         assert_eq!((s.local.system, s.local.budget, s.local.used), (12 * GB, 8 * GB, 6 * GB));
         assert_eq!((s.non_local_budget, s.non_local_used), (10 * GB, 9 * GB));
         assert_eq!(s.local.target(), 7936 * MB);
-        let counts = [17, 4, 5, 6 * MB, 7, 8, 19, 10, 11 * MB, 12, 13 * MB, 14, 15, 16, 17 * MB];
+        let mut counts = [0; COUNTS];
+        counts[..17].copy_from_slice(&[17, 4, 5, 6 * MB, 7, 8, 19, 10, 11 * MB, 12, 13 * MB, 14, 15, 16, 17 * MB, 20, 21]);
+        #[cfg(feature = "diagnostics")]
+        {
+            counts[KEPT_DROPPED_AGAIN_BYTES] = 123;
+            counts[KEPT_CEILING_AGAIN_BYTES] = 456;
+        }
+        let again_bytes = if cfg!(feature = "diagnostics") {
+            "; old allocation bytes of kept textures asked for again: 123 for target, 456 for ceiling"
+        } else {
+            ""
+        };
         assert_eq!(
             format_budget_line(s, "cache 0", "; heaps", counts, [3, 1, 2, 0, 0]),
-            "; the card's budget: target 7936 of a budget of 8192 (--card-budget), the use under it by 1792; \
+            format!("; the card's budget: target 7936 of a budget of 8192 (--card-budget), the use under it by 1792; \
              by class: cache 0 (what no pool names is with the required); heaps; since the last line: \
              4 of 17 looks over the target, 5 kept textures dropped for it (6 MB) and 12 for the kept side's \
-             ceiling (13 MB), 7 textures placed in a heap made past the target, 8 given a heap of their own; \
+             ceiling (13 MB), at least 20 and 21 asked for again within a minute of such a drop, 7 textures placed in a heap made \
+             past the target, 8 given a heap of their own; \
              of 19 streamed textures placed 10 on 4 KiB, 11 MB less than at 64 KiB; 14 heap drains rejected, \
-             15 host texture requests refused; 16 texture-heap growth requests refused (17 MB requested); staging placed: 3 card-mapped, \
-             1 upload fallback, 2 upload over-budget; non-local memory: 9216 MB in use of 10240 MB"
+             15 host texture requests refused; 16 texture-heap growth requests refused (17 MB requested){again_bytes}; staging placed: 3 card-mapped, \
+             1 upload fallback, 2 upload over-budget; non-local memory: 9216 MB in use of 10240 MB")
         );
+    }
+
+    #[test]
+    fn idle_trim_requires_known_local_use_strictly_over_target() {
+        let known_budget = 8 * GB;
+        let target = 7936 * MB;
+        assert!(!local_sample(0, known_budget).local.over_target());
+        assert!(!local_sample(known_budget, target - 1).local.over_target());
+        assert!(!local_sample(known_budget, target).local.over_target());
+        assert!(local_sample(known_budget, target + 1).local.over_target());
     }
 
     #[test]
@@ -2737,6 +3132,22 @@ mod tests {
         assert_eq!(c, want);
     }
 
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn asked_again_bytes_are_separate_from_drop_bytes_and_counts() {
+        let count: [AtomicU64; COUNTS] = std::array::from_fn(|_| AtomicU64::new(0));
+        count_kept_again_bytes(&count, KeptDrop::Target, 123);
+        count_kept_again_bytes(&count, KeptDrop::Ceiling, 456);
+        count_kept_again_bytes(&count, KeptDrop::Ceiling, 789);
+        let c: [u64; COUNTS] = std::array::from_fn(|i| count[i].load(Relaxed));
+        let mut want = [0u64; COUNTS];
+        want[KEPT_DROPPED_AGAIN_BYTES] = 123;
+        want[KEPT_CEILING_AGAIN_BYTES] = 1245;
+        assert_eq!(c, want);
+        let text = since_line(&c);
+        assert!(text.contains("old allocation bytes of kept textures asked for again: 123 for target, 1245 for ceiling"), "{text}");
+    }
+
     #[test]
     fn texture_heap_growth_refusals_count_only_denied_requests() {
         let count: [AtomicU64; COUNTS] = std::array::from_fn(|_| AtomicU64::new(0));
@@ -2755,6 +3166,7 @@ mod tests {
         c[KEPT_DROPPED_BYTES] = 11 << 20;
         c[KEPT_CEILING] = 7;
         c[KEPT_CEILING_BYTES] = 13 << 20;
+        (c[KEPT_DROPPED_AGAIN], c[KEPT_CEILING_AGAIN]) = (1, 5);
         c[TEXHEAP_GROWTH_REFUSED] = 17;
         c[TEXHEAP_GROWTH_REFUSED_BYTES] = 19 << 20;
         let text = since_line(&c);
@@ -2762,6 +3174,7 @@ mod tests {
             text.contains("2 kept textures dropped for it (11 MB) and 7 for the kept side's ceiling (13 MB), "),
             "{text}"
         );
+        assert!(text.contains("(13 MB), at least 1 and 5 asked for again within a minute of such a drop, "), "{text}");
         assert!(text.contains("17 texture-heap growth requests refused (19 MB requested)"), "{text}");
         assert!(text.starts_with("since the last line: 101 of 100 looks over the target, "), "{text}");
     }
@@ -3102,6 +3515,33 @@ mod tests {
         (0..frames).filter_map(|_| p.step(s)).collect()
     }
 
+    /// 200 bands chosen on one thread, added by 64: none is counted twice
+    /// or lost, and the shared count is written three times, not 200.
+    #[test]
+    fn a_threads_bands_reach_the_shared_count_a_batch_at_a_time() {
+        let (mut own, mut shared, mut writes) = (0, 0u64, 0);
+        for chosen in 1..=200u64 {
+            let (kept, add) = band_counted(own, 64);
+            own = kept;
+            shared += u64::from(add);
+            writes += u32::from(add > 0);
+            assert_eq!(shared + u64::from(own), chosen);
+        }
+        assert_eq!((shared, own, writes), (192, 8, 3));
+    }
+
+    /// The bands a thread kept to itself are in the count once it has
+    /// ended. (The count only rises, and other tests may choose bands
+    /// meanwhile: at least this thread's five.)
+    #[test]
+    fn the_bands_a_thread_kept_are_counted_when_it_ends() {
+        let before = BAND_CALLS.load(Relaxed);
+        let chosen = std::thread::spawn(|| (0..5).map(|_| band_drop(3)).count()).join().expect("the thread ends");
+        assert_eq!(chosen, 5);
+        let counted = BAND_CALLS.load(Relaxed) - before;
+        assert!(counted >= 5, "{counted} of the thread's 5 bands were counted");
+    }
+
     #[test]
     fn far_bands_are_thinned_first_and_the_nearest_last() {
         for level in 0..=MOST_PRESSURE {
@@ -3181,7 +3621,7 @@ mod tests {
     fn old_bounces_expire_only_after_a_full_quiet_interval_at_zero() {
         let mut p = Pressure { level: 1, bounces: MOST_BOUNCES, ..Pressure::NEW };
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES), [0]);
-        assert_eq!(p.bounces, MOST_BOUNCES - 1);
+        assert_eq!(p.bounces, MOST_BOUNCES);
         assert!(run(&mut p, CALM, LOWER_FRAMES - 1).is_empty());
         assert!(p.bounces > 0);
         assert_eq!(p.step(PRESSED), None);
@@ -3191,6 +3631,33 @@ mod tests {
         assert_eq!(p.bounces, 0);
         assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [1]);
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [0]);
+    }
+
+    #[test]
+    fn repeated_relapses_between_zero_and_one_extend_backoff() {
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [1]);
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [0]);
+
+        for expected_bounces in 1..=MOST_BOUNCES {
+            assert!(run(&mut p, CALM, 100).is_empty());
+            assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [1]);
+            assert_eq!(p.bounces, expected_bounces);
+
+            let hold = LOWER_FRAMES << expected_bounces;
+            assert!(run(&mut p, CALM, hold - 1).is_empty());
+            assert_eq!(p.bounces, expected_bounces);
+            assert_eq!(run(&mut p, CALM, 1), [0]);
+            assert_eq!(p.bounces, expected_bounces);
+        }
+
+        // A further relapse at the cap must keep the longest hold.
+        assert!(run(&mut p, CALM, 100).is_empty());
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [1]);
+        assert_eq!(p.bounces, MOST_BOUNCES);
+        assert!(run(&mut p, CALM, (LOWER_FRAMES << MOST_BOUNCES) - 1).is_empty());
+        assert_eq!(run(&mut p, CALM, 1), [0]);
+        assert_eq!(p.bounces, MOST_BOUNCES);
     }
 
     #[test]
@@ -3210,6 +3677,58 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn one_lowering_earns_at_most_one_bounce() {
+        let mut p = Pressure { level: 2, ..Pressure::NEW };
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [1]);
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * 3), [2, 3, 4]);
+        assert_eq!(p.bounces, 1);
+        assert_eq!(p.since_lower, u32::MAX);
+        assert!(run(&mut p, PRESSED, LOWER_FRAMES * 3).is_empty());
+        assert_eq!(p.bounces, 1);
+    }
+
+    #[test]
+    fn a_held_nonzero_floor_decays_backoff_only_after_full_holds() {
+        const OVER: Sample = Sample { refused: 0, card_over: true };
+        let mut p = Pressure { level: CARD_OVER_MOST + 1, bounces: MOST_BOUNCES, ..Pressure::NEW };
+        assert_eq!(run(&mut p, OVER, LOWER_FRAMES << MOST_BOUNCES), [CARD_OVER_MOST]);
+        for current in (1..=MOST_BOUNCES).rev() {
+            let hold = LOWER_FRAMES << current;
+            assert!(run(&mut p, OVER, hold - 1).is_empty());
+            assert_eq!(p.bounces, current);
+            assert!(run(&mut p, OVER, 1).is_empty());
+            assert_eq!(p.bounces, current - 1);
+            assert_eq!(p.level, CARD_OVER_MOST);
+        }
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [CARD_OVER_MOST - 1]);
+    }
+
+    #[test]
+    fn relapse_before_full_hold_extends_backoff_after_the_old_300_frame_window() {
+        let mut p = Pressure { level: 2, bounces: 2, ..Pressure::NEW };
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES << 2), [1]);
+        // The old 300-frame decay window expired, but the 1800-frame hold has not.
+        assert!(run(&mut p, CALM, 300).is_empty());
+        assert_eq!(p.bounces, 2);
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [2]);
+        assert_eq!(p.bounces, 3);
+        assert_eq!(p.since_lower, u32::MAX);
+    }
+
+    #[test]
+    fn a_small_card_is_full_from_its_target_on() {
+        const GB: u64 = 1 << 30;
+        let at = |budget: u64, used: u64| Figures { budget, system: budget, used }.small_and_full();
+        let small = Figures { budget: 7 * GB, system: 7 * GB, used: 0 }.target();
+        assert!(!at(7 * GB, small - 1));
+        assert!(at(7 * GB, small));
+        assert!(at(7 * GB, 8 * GB));
+        // A larger card, however full, and a budget the system does not say.
+        assert!(!at(super::SMALL_CARD, 12 * GB));
+        assert!(!at(0, 8 * GB));
     }
 
     use super::{Figures, SPARE_LEAST, SPARE_MOST, spare_bytes};
@@ -3312,6 +3831,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Two panels of 24 MiB want a buffer on the card while one look says that
+    /// 32 MiB are free.
+    #[test]
+    fn two_optional_buffers_under_one_look_do_not_share_the_same_room() {
+        let tracker = crate::admission::Tracker::new();
+        let placed = AtomicU64::new(0);
+        let used = target(10 * GB) - 32 * MB;
+        let generation = tracker.begin_sample().finish(true);
+        let look = reset_placed_word(&placed);
+        let s = local_sample(10 * GB, used);
+        let reserve = |bytes| reserve_card_under_target_with(&tracker, &placed, || (Some(s), look, generation), bytes);
+
+        assert!(reserve(33 * MB).is_none(), "one alone past the target");
+        let first = reserve(24 * MB).expect("24 of 32 MiB");
+        assert!(reserve(24 * MB).is_none(), "while the first is being made");
+        first.commit();
+        assert!(reserve(24 * MB).is_none(), "made, and not in the look yet");
+        assert_eq!(tracker.pending_pair().0, 24 * MB, "a refusal keeps nothing");
+        assert!(reserve(8 * MB).is_some(), "the rest is still free");
+
+        // Seen by the next look, it counts once.
+        let generation = tracker.begin_sample().finish(true);
+        let look = reset_placed_word(&placed);
+        let s = local_sample(10 * GB, used + 24 * MB);
+        let reserve = |bytes| reserve_card_under_target_with(&tracker, &placed, || (Some(s), look, generation), bytes);
+        assert!(reserve(24 * MB).is_none());
+        assert!(reserve(8 * MB).is_some());
+        // Without figures nothing says that the card is full.
+        assert!(reserve_card_under_target_with(&tracker, &placed, || (None, look, generation), 24 * MB).is_some());
+    }
+
+    /// On a 4 GiB card the placement line is 80 % of the budget and the target
+    /// 96 %: a staging arena stops at the first, and at 75 % while the shared
+    /// memory is tight, where an arena in it would add to the spill.
+    #[test]
+    fn a_staging_arena_stays_under_the_placement_line_and_not_only_the_target() {
+        let tracker = crate::admission::Tracker::new();
+        let placed = AtomicU64::new(0);
+        let generation = tracker.begin_sample().finish(true);
+        let look = reset_placed_word(&placed);
+        let arena = 16 * MB;
+        let fits = |s: Snapshot| {
+            reserve_staging_card_with(&tracker, &placed, || (Some(s), look, generation), arena).is_some()
+        };
+        let line = 4 * GB / 10 * 8;
+        assert!(fits(local_sample(4 * GB, 2 * GB)));
+        assert!(fits(local_sample(4 * GB, line - arena)));
+        for used in [line - arena + 1, 4 * GB / 100 * 85, target(4 * GB) - arena] {
+            assert!(!fits(local_sample(4 * GB, used)), "{} MB in use", used / MB);
+            // (the target alone would have let it in)
+            let s = local_sample(4 * GB, used);
+            assert!(
+                reserve_card_under_target_with(&tracker, &placed, || (Some(s), look, generation), arena).is_some()
+            );
+        }
+        // The shared segment within its last twentieth.
+        let tight = |used| Snapshot::from_video_memory([4 * GB, used, 1000 * MB, 960 * MB], 0, Some(false));
+        assert!(!fits(tight(4 * GB / 100 * 76)));
+        assert!(fits(tight(2 * GB)));
+        assert_eq!(tracker.pending_pair().0, 0, "a reservation let go keeps nothing");
     }
 
     #[test]
@@ -4413,6 +4994,12 @@ mod vram_reserve_tests {
         assert_eq!(card_memory_of(8 * GB, 12 * GB), 8 * GB);
         assert_eq!(card_memory_of(0, 7178 * MB), 7178 * MB);
         assert_eq!(card_memory_of(0, 0), 0);
+        // For a card that has to be known as large, a budget alone says nothing.
+        assert_eq!(known_card_memory_of(0, 16 * GB), 0);
+        assert_eq!(known_card_memory_of(0, 0), 0);
+        assert_eq!(known_card_memory_of(16 * GB, 0), 16 * GB);
+        assert_eq!(known_card_memory_of(16 * GB, 7178 * MB), 7178 * MB);
+        assert_eq!(known_card_memory_of(8 * GB, 12 * GB), 8 * GB);
     }
 
     #[test]

@@ -15,9 +15,12 @@ The root [Cargo.toml](../Cargo.toml) defines a Rust workspace containing `apps/*
 | [`larp-hle`](../crates/larp-hle/src/lib.rs) | Console system API implementations, import registry and host pass-through policy. |
 | [`larp-gpu`](../crates/larp-gpu/src/lib.rs) | Console graphics API implementation on host D3D12: resources, descriptors, queues, pipeline states and frame pacing. |
 | [`larp-shader`](../crates/larp-shader/src/lib.rs) | Shader container parsing, GFX10 translation and host shader emission. |
+| [`larp-archives`](../crates/larp-archives/src/lib.rs) | The check for damaged `.rpf` files, from sizes, the open header fields and blocks of zeros. Shared by `larp check-files` and the launcher. |
 | [`larp-formats`](../crates/larp-formats/src/lib.rs) | Pure platform data-format transformations: texture layouts in [`texture.rs`](../crates/larp-formats/src/texture.rs), BCPack in [`bcpack.rs`](../crates/larp-formats/src/bcpack.rs), and XMA in [`xma.rs`](../crates/larp-formats/src/xma.rs). |
 | [`larp-pipeline`](../crates/larp-pipeline/src/lib.rs) | Deterministic offline converters and content-addressed caching of their outputs. |
 | [`larp-game`](../crates/larp-game/src/lib.rs) | Title-specific build identification, container formats, settings and hook definitions. |
+| [`larp-pccheck`](../crates/larp-pccheck/src/lib.rs) | What Windows says about the commit limit, the page files, the memory speed and the drives, and when that is too little for a run. Shared by `larp.exe` and the launcher's PC checks. |
+| [`larp-recommend`](../crates/larp-recommend/src/lib.rs) | The recommended settings for a graphics card, as a table without dependencies; used by the F10 menu, `larp recommend` and the launcher. |
 | [`larp-tracy`](../crates/larp-tracy/src/lib.rs) | Optional profiling instrumentation shared across subsystems. |
 
 ## How the pieces fit together
@@ -39,7 +42,7 @@ The root [Cargo.toml](../Cargo.toml) defines a Rust workspace containing `apps/*
 
 ## Verification
 
-The contribution guide specifies these workspace checks:
+CI's Windows job runs these workspace checks (`.github/workflows/ci.yml`, with `--locked`); the contribution guide asks contributors for the focused tests that cover their change rather than all of them on every PR:
 
 ```text
 cargo test --workspace

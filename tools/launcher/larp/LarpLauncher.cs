@@ -84,6 +84,8 @@ internal sealed class LarpLauncher {
     const string EarlyPlaySwitch="LARP_NIGHTDRIVE_EARLY_PLAY_QUEUE";
     const string AsyncResidencySwitch="LARP_NIGHTDRIVE_ASYNC_TEXTURE_RESIDENCY";
     const string MipAheadBudgetSwitch="LARP_NIGHTDRIVE_MIPS_AHEAD_MIB";
+    const string NativeModsSwitch="LARP_NO_MODS";
+    const string ViseChoice="nightdrive-vise";
     string cacheFolder="",appliedCacheFolder="";
     TextBox cacheShown;
     TextBlock cacheUsage;
@@ -116,6 +118,19 @@ internal sealed class LarpLauncher {
                 } catch(Exception e) {log.WriteLine(e);return 1;}
             }
         }
+        if(args.Length==4 && args[0]=="--install-vise") {
+            using(var log=new StreamWriter(args[3])) {
+                try {
+                    AppRoot=Path.GetFullPath(args[2]);
+                    var launcher=new LarpLauncher();
+                    string runtime=LarpRuntimeStore.Resolve(AppRoot),home=LarpMods.Vise.Home(AppRoot);
+                    Action<string> progress=line=>{log.WriteLine(line);log.Flush();};
+                    LarpMods.Vise.InstallVise(args[1],home,runtime,progress);
+                    LarpMods.Vise.SynchronizeRuntime(home,runtime,progress);
+                    log.WriteLine("VISE is installed for this launcher runtime.");return 0;
+                } catch(Exception error) {log.WriteLine(error);return 1;}
+            }
+        }
         if(args.Length==2 && args[0]=="--self-test") {
             string isolated=Path.Combine(Path.GetTempPath(),"nd-launcher-self-test-"+Guid.NewGuid().ToString("N"));
             using(var log=new StreamWriter(args[1])) {
@@ -136,7 +151,7 @@ internal sealed class LarpLauncher {
                 if(args[0]=="--export-plan")launcher.Set("LARP_UPSCALER","dlss");
                 bool folder=args[1]=="shader-folder";
                 var p=launcher.Plan(args[1]!="play",args[1]=="shaders"||folder,folder?launcher.game.Text:null);
-                new XElement("plan",new XAttribute("exe",p.FileName),new XAttribute("args",p.Arguments),new XAttribute("cwd",p.WorkingDirectory),p.EnvironmentVariables.Keys.Cast<string>().Where(k=>k.StartsWith("LARP_")).Select(k=>new XElement("env",new XAttribute("key",k),Env.Of(p, k)))).Save(args[4]);
+                new XElement("plan",new XAttribute("exe",p.FileName),new XAttribute("args",p.Arguments),new XAttribute("cwd",p.WorkingDirectory),p.EnvironmentVariables.Keys.Cast<string>().Where(k=>k.StartsWith("LARP_")||k.StartsWith("VISE_")).Select(k=>new XElement("env",new XAttribute("key",k),Env.Of(p, k)))).Save(args[4]);
                 return 0;
             }catch(Exception e){File.WriteAllText(args[4],e.ToString());return 1;}
         }
@@ -218,6 +233,7 @@ internal sealed class LarpLauncher {
             ReportChange("Quality settings restored",before);
         });form.Children.Add(saveSettings);
         AddExpertSettings(settings);
+        AddModSettings(settings);
         var controls=Find<StackPanel>("Page"+ControlsTab);
         controlsPage=new ControlsPage(view,Session,()=>Lease(Session()),Activity);
         controlsPage.Build(controls);
@@ -607,6 +623,127 @@ internal sealed class LarpLauncher {
     CancellationTokenSource cacheCancel;
     ProgressBar cacheProgress;
     Button cacheCancelButton;
+    void AddModSettings(StackPanel settings) {
+        form=Card(settings);Heading("Mods & VISE");
+        Choice(NativeModsSwitch,"Native DLL / ASI mods","Enabled|","Disabled|1");
+        Choice(ViseChoice,"VISE script extender","Off|0","On (requires installation)|1");
+        form.Children.Add(new TextBlock {Style=(Style)view.Resources["Hint"],Text="Native mods use larp’s shared per-user mods folder. VISE loads its own plugins and Luau scripts separately. Only install mods you trust: they execute code with your Windows account’s access. Graphics preparation always runs without either loader."});
+        var native=new WrapPanel();
+        Button(native,"Add native mods…",AddNativeMods);
+        Button(native,"Manage native mods…",()=>ManageModFiles(LarpMods.ModsRoot(),"Native mods"));
+        Button(native,"Open native mods folder",()=>OpenModFolder(LarpMods.ModsRoot()));
+        form.Children.Add(native);
+        var vise=new WrapPanel();
+        Button(vise,"VISE releases",()=>Process.Start(new ProcessStartInfo(LarpMods.ReleasesUrl){UseShellExecute=true}));
+        Button(vise,"Install / update VISE…",InstallVise);
+        Button(vise,"Add VISE plugins…",()=>AddViseFiles(false));
+        Button(vise,"Manage VISE plugins…",()=>ManageViseFiles(false));
+        Button(vise,"Add Luau scripts…",()=>AddViseFiles(true));
+        Button(vise,"Manage Luau scripts…",()=>ManageViseFiles(true));
+        Button(vise,"Open VISE folder",()=>OpenModFolder(LarpMods.Vise.Home(AppRoot)));
+        form.Children.Add(vise);
+        form.Children.Add(new TextBlock {Style=(Style)view.Resources["Hint"],Text="Download the Windows Runner Bundle from VISE’s releases and extract it into a separate folder, then select that folder here. Installation verifies its checksums and uses VISE’s own installer. Your VISE settings, plugins and scripts are kept across runtime updates. Turn VISE On and apply settings when you want to use it."});
+    }
+    void OpenModFolder(string path) {
+        Directory.CreateDirectory(path);
+        Process.Start(new ProcessStartInfo("explorer.exe"){Arguments=Quote(path),UseShellExecute=true});
+    }
+    void AddNativeMods() {
+        if(busy)return;
+        var chooser=new Microsoft.Win32.OpenFileDialog {Filter="Native mods (*.dll;*.asi)|*.dll;*.asi",Multiselect=true};
+        if(chooser.ShowDialog(view)!=true)return;
+        var files=chooser.FileNames;
+        RunModJob("Adding native mods",log=>Task.Run(()=> {
+            string root=LarpMods.ModsRoot();Directory.CreateDirectory(root);LarpMods.Enumerate(root);
+            foreach(string source in files) {
+                string name=Path.GetFileName(source),extension=Path.GetExtension(name);
+                if(!extension.Equals(".dll",StringComparison.OrdinalIgnoreCase)&&!extension.Equals(".asi",StringComparison.OrdinalIgnoreCase))throw new IOException("Choose DLL or ASI mod files.");
+                if(File.Exists(Path.Combine(root,name)+LarpMods.DisabledSuffix))throw new IOException("A disabled copy of "+name+" already exists. Enable that copy in Manage native mods instead.");
+                File.Copy(source,Path.Combine(root,name),false);log("Added "+name);
+            }
+        }));
+    }
+    void InstallVise() {
+        if(busy)return;
+        string bundle=ChooseFolder("Select the extracted VISE Windows Runner Bundle","");
+        if(bundle==null)return;
+        string runtime=LarpRuntimeStore.Resolve(AppRoot),home=LarpMods.Vise.Home(AppRoot);
+        RunModJob("Installing VISE",async log=> {
+            if(LarpMods.Vise.IsInstalled(home))await Task.Run(()=>LarpMods.Vise.CaptureRuntimeChanges(home,runtime,log));
+            var result=await LarpMods.Vise.InstallViseAsync(bundle,home,runtime,log);
+            await LarpMods.Vise.SynchronizeRuntimeAsync(home,runtime,log);
+            log("VISE installed. Select On in Settings → Mods and apply it before Play.");
+        });
+    }
+    // Installation and large VFS copies never run on WPF's dispatcher. Progress is
+    // posted into Activity while the user can still see that the operation is alive.
+    async void RunModJob(string name,Func<Action<string>,Task> job) {
+        if(busy)return;
+        busy=true;for(int i=0;i<3;i++)Find<StackPanel>("Page"+i).IsEnabled=false;Find<Button>("Launch").IsEnabled=false;
+        OpenActivity();status.Text=name+"…";
+        var progress=new Progress<string>(line=> {Activity(line);status.Text=line;});
+        try {
+            Directory.CreateDirectory(AppRoot);
+            using(var lease=GameLocation.Valid(game.Text.Trim())?Lease(Session()):new FileStream(Path.Combine(AppRoot,"mods.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None))
+                await job(line=>((IProgress<string>)progress).Report(line));
+            status.Text=name+" complete.";Activity(status.Text);
+        } catch(Exception error) {status.Text=error.Message;Activity(error.ToString());}
+        finally {busy=false;for(int i=0;i<3;i++)Find<StackPanel>("Page"+i).IsEnabled=true;Find<Button>("Launch").IsEnabled=GameLocation.Valid(game.Text.Trim());}
+    }
+    void AddViseFiles(bool scripts) {
+        if(busy)return;
+        string home=LarpMods.Vise.Home(AppRoot);
+        if(!LarpMods.Vise.IsInstalled(home))throw new IOException("Install VISE before adding its plugins or scripts.");
+        string extension=scripts?".luau":".asi";
+        var chooser=new Microsoft.Win32.OpenFileDialog {Filter=scripts?"Luau scripts (*.luau)|*.luau":"VISE plugins (*.asi)|*.asi",Multiselect=true};
+        if(chooser.ShowDialog(view)!=true)return;
+        var files=chooser.FileNames;
+        RunModJob(scripts?"Adding Luau scripts":"Adding VISE plugins",log=>Task.Run(()=> {
+            var items=scripts?LarpMods.Vise.EnumerateScripts(home):LarpMods.Vise.EnumeratePlugins(home);
+            Directory.CreateDirectory(items.ActiveDirectory);
+            foreach(string source in files) {
+                string name=Path.GetFileName(source);
+                if(!Path.GetExtension(name).Equals(extension,StringComparison.OrdinalIgnoreCase))throw new IOException("Choose "+extension+" files.");
+                if(items.Disabled.Contains(name,StringComparer.OrdinalIgnoreCase)||items.Conflicts.Contains(name,StringComparer.OrdinalIgnoreCase))throw new IOException("A disabled or conflicting copy of "+name+" already exists. Use Manage to enable the existing copy.");
+                File.Copy(source,Path.Combine(items.ActiveDirectory,name),false);log("Added "+name);
+            }
+        }));
+    }
+    void ManageViseFiles(bool scripts) {
+        string home=LarpMods.Vise.Home(AppRoot);
+        if(!LarpMods.Vise.IsInstalled(home))throw new IOException("Install VISE before managing its plugins or scripts.");
+        Func<LarpMods.ModsView> read=()=> {
+            var items=scripts?LarpMods.Vise.EnumerateScripts(home):LarpMods.Vise.EnumeratePlugins(home);
+            return new LarpMods.ModsView {Root=items.ActiveDirectory,Enabled=items.Enabled,Disabled=items.Disabled,Conflicts=items.Conflicts,Unsafe=items.Unsafe};
+        };
+        ManageModFiles(read().Root,scripts?"VISE Luau scripts":"VISE plugins",read,(name,enabled)=> {
+            if(scripts)LarpMods.Vise.SetScriptEnabled(home,name,enabled);
+            else LarpMods.Vise.SetPluginEnabled(home,name,enabled);
+        });
+    }
+    void ManageModFiles(string root,string title,Func<LarpMods.ModsView> read=null,Action<string,bool> set=null) {
+        if(busy)return;
+        read=read??(()=>LarpMods.Enumerate(root));
+        set=set??((name,enabled)=>LarpMods.SetEnabled(root,name,enabled));
+        var manager=new Window {Owner=view,Title=title,Width=650,Height=480,WindowStartupLocation=WindowStartupLocation.CenterOwner};
+        var rows=new StackPanel {Margin=new Thickness(18)};
+        var scroll=new ScrollViewer {Content=rows,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};manager.Content=scroll;
+        Action refresh=null;
+        refresh=()=> {
+            rows.Children.Clear();var mods=read();
+            rows.Children.Add(new TextBlock {Text=mods.Root,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,0,0,12)});
+            foreach(string name in mods.Enabled.Concat(mods.Disabled).OrderBy(x=>x,StringComparer.OrdinalIgnoreCase)) {
+                var check=new CheckBox {Content=name,IsChecked=mods.Enabled.Contains(name),Margin=new Thickness(0,4,0,4)};
+                check.Click+=(s,e)=> {try {set(name,check.IsChecked==true);refresh();}catch(Exception error){MessageBox.Show(manager,error.Message,title);refresh();}};
+                rows.Children.Add(check);
+            }
+            if(mods.Enabled.Length+mods.Disabled.Length==0)rows.Children.Add(new TextBlock {Text="No mods or scripts in this folder yet."});
+            foreach(string name in mods.Conflicts)rows.Children.Add(new TextBlock {Text="Duplicate enabled and disabled copies: "+name,TextWrapping=TextWrapping.Wrap});
+            foreach(string name in mods.Unsafe)rows.Children.Add(new TextBlock {Text="Linked or unsupported name left unchanged: "+name,TextWrapping=TextWrapping.Wrap});
+            var actions=new WrapPanel();Button(actions,"Open folder",()=>OpenModFolder(read().Root));Button(actions,"Refresh",refresh);rows.Children.Add(actions);
+        };
+        refresh();manager.ShowDialog();
+    }
     void Heading(string text) { form.Children.Add(new TextBlock {Text=text,Style=(Style)view.Resources["Section"]}); }    void Row(string title,FrameworkElement control) {form.Children.Add(new TextBlock {Text=title,Foreground=(Brush)view.Resources["Muted"],TextWrapping=TextWrapping.Wrap});if(control is TextBox)control.Margin=new Thickness(0,4,0,12);System.Windows.Automation.AutomationProperties.SetName(control,title);form.Children.Add(control);}
     void Choice(string key,string title,params string[] options) {
         var box=new ComboBox();
@@ -629,7 +766,10 @@ internal sealed class LarpLauncher {
     void Set(string key,string value) {var box=choices[key];foreach(ComboBoxItem item in box.Items)if((string)item.Tag==value){box.SelectedItem=item;break;}}
     string Get(string key) {return (string)((ComboBoxItem)choices[key].SelectedItem).Tag;}
     Dictionary<string,string> PresetSettings(int index) {
-        var values=choices.ToDictionary(pair=>pair.Key,pair=>(string)((ComboBoxItem)pair.Value.Items[0]).Tag);
+        // Mods are independent of graphics presets: changing Quality/Balanced must
+        // never enable executable plugins or discard the player's mod preferences.
+        var values=choices.Where(pair=>pair.Key!=NativeModsSwitch&&pair.Key!=ViseChoice)
+            .ToDictionary(pair=>pair.Key,pair=>(string)((ComboBoxItem)pair.Value.Items[0]).Tag);
         values["LARP_RESOLUTION"]=index==0?"1440p":"1080p";
         values["LARP_UPSCALER_SCALE"]=index==1?"balanced":"quality";
         values["LARP_UPSCALER"]="dittosr";
@@ -845,6 +985,12 @@ internal sealed class LarpLauncher {
         p.EnvironmentVariables["LARP_STREAMLINE_DIR"]=Path.Combine(vendor,"streamline");
         if(Get("controller-backend")=="sdl"&&Get("LARP_CONTROLS")!="mnk")p.EnvironmentVariables["LARP_SDL_PATH"]=Path.Combine(vendor,"sdl");
         p.EnvironmentVariables["LARP_LOG"]="info";
+        // Preparation maps the title through the same `run` command as Play. Neither
+        // native mods nor VISE hooks belong in that non-interactive operation.
+        if(warm)p.EnvironmentVariables[NativeModsSwitch]="1";
+        p.EnvironmentVariables.Remove("VISE_DISABLE_BOOTSTRAP");
+        LarpMods.Vise.ApplyEnvironment(p,!warm&&Get(ViseChoice)=="1");
+        p.EnvironmentVariables["VISE_GAME_DIR"]=game.Text.Trim();
         p.EnvironmentVariables["LARP_CONTROLS_INI"]=Path.Combine(session,"controls.ini");
         if(warm)p.EnvironmentVariables["LARP_NIGHTDRIVE_BACKGROUND_PREP"]="1";
         if(shaderSource!=null) {
@@ -1114,9 +1260,25 @@ internal sealed class LarpLauncher {
             timer.Start();
             using(Lease(plan.WorkingDirectory)) {
                 var setup=DependencySetup(Path.GetDirectoryName(plan.FileName));
+                bool vise=!warm&&Get(ViseChoice)=="1";
+                string viseHome=LarpMods.Vise.Home(AppRoot);
+                if(vise) {
+                    var dependencies=setup;
+                    setup=line=> {
+                        dependencies(line);
+                        if(!LarpMods.Vise.IsInstalled(viseHome))throw new IOException("Install the official VISE Runner Bundle in Settings → Mods before enabling VISE.");
+                        if(!LarpMods.Vise.ProxyEnabled(viseHome))throw new IOException("The VISE loader is disabled in its folder. Enable xinput1_4.dll before Play.");
+                        LarpMods.Vise.EnsureSynchronized(viseHome,plan.FileName,line);
+                    };
+                }
                 if(!warm&&Get("pipeline-scope")=="all"&&selected==null)
                     updates.Enqueue("Using Known startup. Prepare All recorded for these settings to load that list at startup.");
-                int exit=await Task.Run(()=>Run(plan,log,setup,updates.Enqueue));
+                int exit;
+                try {exit=await Task.Run(()=>Run(plan,log,setup,updates.Enqueue));}
+                finally {
+                    if(vise&&LarpMods.Vise.IsInstalled(viseHome))
+                        await Task.Run(()=>LarpMods.Vise.CaptureRuntimeChanges(viseHome,plan.FileName,updates.Enqueue));
+                }
                 bool prepared=warm&&exit==0&&(shaders?File.ReadLines(log).Any(l=>l.Contains(shaderSource==null?"Night Drive: shader preparation finished":"Night Drive: shader folder preparation finished")):PipelinePreparationComplete(File.ReadLines(log)));
                 if(prepared&&!shaders&&Get("pipeline-scope")=="all")
                     WriteProfile(AllReceipt(plan),AllPreparation(plan,selected));
@@ -1184,6 +1346,7 @@ internal sealed class LarpLauncher {
             return false;
         };
         LarpSetup.Test();
+        LarpMods.Vise.SelfTest();
         NvidiaShaderHeap.Test();
         // A Play truncates the log it writes, and that log is the only record of what
         // the run did with which settings. A second run must not be able to lose the
@@ -1228,6 +1391,17 @@ internal sealed class LarpLauncher {
         string tmp=Path.Combine(Path.GetTempPath(),"nd-larp-test-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(tmp);
         try {
             AppRoot=Path.Combine(tmp,"app"); game.Text=tmp; File.WriteAllText(Path.Combine(tmp,"game_scarlett_master.exe"),"");
+            // A graphics preset does not control executable mods. Preparation always
+            // suppresses both loaders, even when Play was explicitly opted into them.
+            Set(ViseChoice,"1");Set(NativeModsSwitch,"1");
+            Defaults(true);
+            if(Get(ViseChoice)!="1"||Get(NativeModsSwitch)!="1")throw new Exception("A preset changed mod preferences");
+            Environment.SetEnvironmentVariable("VISE_DISABLE_BOOTSTRAP","1");
+            try {
+                var enabledMods=Plan(false);var preparingMods=Plan(true);
+                if(Env.Of(enabledMods,LarpMods.Vise.NoBootstrapVariable)!=null||Env.Of(enabledMods,"VISE_DISABLE_BOOTSTRAP")!=null||Env.Of(preparingMods,LarpMods.Vise.NoBootstrapVariable)!="1"||Env.Of(preparingMods,NativeModsSwitch)!="1")throw new Exception("Mod isolation did not reach the launch plan");
+            } finally {Environment.SetEnvironmentVariable("VISE_DISABLE_BOOTSTRAP",null);}
+            Set(ViseChoice,"0");Set(NativeModsSwitch,"");
             TestRecovery(tmp);
             LarpSaveBackup.Test(tmp);
             LarpCacheLocation.Test(AppRoot);

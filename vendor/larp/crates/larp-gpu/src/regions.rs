@@ -442,6 +442,28 @@ impl OwnedIndex {
             .collect()
     }
 
+    fn taken_spans_meeting(&self, at: usize, len: usize) -> Vec<(usize, usize)> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let end = at.saturating_add(len);
+        if end <= at {
+            return Vec::new();
+        }
+        if let Some(snap) = self.fast.snapshot() {
+            if snap.taken_count == 0 || !(snap.taken_min < end && at < snap.taken_max) {
+                return Vec::new();
+            }
+            if snap.taken_count == 1 {
+                return vec![(snap.taken_min, snap.taken_max)];
+            }
+        }
+        meeting(&self.read().map, at, end)
+            .filter(|r| r.2 == Owner::Taken)
+            .map(|(s, e, _)| (s, e))
+            .collect()
+    }
+
     fn pool_ranges(&self) -> Vec<(usize, usize)> {
         if let Some(snap) = self.fast.snapshot() {
             if snap.pool_count == 0 {
@@ -1051,6 +1073,14 @@ pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
     OWNED.taken_meeting(at, len)
 }
 
+/// The full `(start, end)` spans of taken buffers sharing a byte with `[at, at + len)`.
+pub(crate) fn taken_spans_meeting(at: usize, len: usize) -> Vec<(usize, usize)> {
+    if !ANY_TAKEN.load(Relaxed) || len == 0 {
+        return Vec::new();
+    }
+    OWNED.taken_spans_meeting(at, len)
+}
+
 /// The buffer at `[start, start + len)` of the write-combined heap is the
 /// GPU's from now on (`crate::wcheap`). False, and nothing changes, if any
 /// of it is the GPU's already.
@@ -1471,6 +1501,9 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     coherent(base, len, protect);
     committed_heap(base, len, kind, flags, protect);
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+    if !title_placed {
+        forget_freed(&mut regions, base, len);
+    }
     if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
         (r.kind, r.flags, r.protect) = (kind, flags, protect);
     } else {
@@ -1485,6 +1518,17 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     }
     publish_exec_read(&EXEC_READ_FAST, &regions);
     publish_graphics_heap(&GRAPHICS_HEAP_FAST, &regions);
+}
+
+/// The host chose `[base, base + len)` for a new reservation, which it does
+/// among free addresses alone: whatever `regions` has there was freed since,
+/// and goes. Nothing is told here when the title frees memory. Kept, such an
+/// entry smaller than the new reservation would answer for its addresses
+/// ([`smallest`]), one with the graphics heap's flags would keep them in that
+/// heap, and every look-up would walk all of them.
+fn forget_freed(regions: &mut Vec<Region>, base: usize, len: usize) {
+    let end = base.saturating_add(len);
+    regions.retain(|r| (r.base, r.len) == (base, len) || r.base >= end || r.base.saturating_add(r.len) <= base);
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
@@ -1653,6 +1697,12 @@ pub(crate) fn in_graphics_heap(at: usize, end: usize) -> bool {
         }
     }
     reached >= end
+}
+
+/// Whether the first or the last byte of `[at, end)` lies in the title's
+/// graphics heap: whether a write no longer than the heap's runs meets it.
+pub(crate) fn meets_graphics_heap(at: usize, end: usize) -> bool {
+    at < end && (in_graphics_heap(at, at + 1) || in_graphics_heap(end - 1, end))
 }
 
 /// The title's graphics heap as runs of addresses `[start, end)`, in
@@ -2443,6 +2493,38 @@ mod tests {
     }
 
     #[test]
+    fn a_freed_reservation_does_not_answer_for_the_one_made_over_it() {
+        // Addresses no other test reserves.
+        const BASE: usize = 0x5_4a00_0000;
+        const MIB: usize = 1 << 20;
+        const POOL: u32 = GPU_EXECUTE_READ | 0x404;
+        let listed = || -> Vec<(usize, usize)> {
+            let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+            let mut all: Vec<_> =
+                regions.iter().map(|r| (r.base, r.len)).filter(|r| (BASE..BASE + 16 * MIB).contains(&r.0)).collect();
+            all.sort_unstable();
+            all
+        };
+        let heap = |at: usize| in_graphics_heap(at, at + 64);
+        // Three neighbours, the middle ones in the graphics heap.
+        reserved(BASE, MIB, 0x2000, 0x283, 0x2404, false);
+        reserved(BASE + MIB, MIB, 0x2000, GRAPHICS_HEAP, 0x404, false);
+        reserved(BASE + 4 * MIB, MIB, 0x2000, GRAPHICS_HEAP, 0x404, false);
+        assert!(heap(BASE + MIB) && heap(BASE + 4 * MIB));
+        // The title frees the second: the host gives its addresses to a larger one, no part of that heap.
+        reserved(BASE + MIB, 2 * MIB, 0x2000, 0x283, POOL, false);
+        assert_eq!(listed(), [(BASE, MIB), (BASE + MIB, 2 * MIB), (BASE + 4 * MIB, MIB)]);
+        assert!(in_execute_read(BASE + MIB, MIB), "answered by the freed one");
+        assert!(!heap(BASE + MIB), "the freed one keeps its addresses in the graphics heap");
+        assert!(heap(BASE + 4 * MIB));
+        // A part the title gives its own protection stands beside the whole; the same call again adds nothing.
+        reserved(BASE + 2 * MIB, 4096, 0x2000, 0x283, 0x404, true);
+        reserved(BASE + 4 * MIB, MIB, 0x2000, GRAPHICS_HEAP, 0x404, false);
+        assert_eq!(listed(), [(BASE, MIB), (BASE + MIB, 2 * MIB), (BASE + 2 * MIB, 4096), (BASE + 4 * MIB, MIB)]);
+        assert!(!in_execute_read(BASE + MIB, 2 * MIB));
+    }
+
+    #[test]
     fn exec_read_and_graphics_heap_snapshots_match_slow_path() {
         let make_region = |base: usize, len: usize, flags: u64, protect: u32| Region {
             base,
@@ -2878,5 +2960,34 @@ mod clamp_tests {
             ),
             Some((start, usize::MAX - start))
         );
+    }
+
+    #[test]
+    fn taken_spans_meeting_returns_full_taken_bounds_for_single_and_multiple_entries() {
+        let index = OwnedIndex::new();
+        assert!(index.taken_spans_meeting(0x1000, 0x40).is_empty());
+
+        {
+            let mut table = index.write();
+            assert!(table.insert_taken(0x1000, 0x1040));
+            index.fast.publish(&table);
+        }
+        assert!(index.taken_spans_meeting(0x1000, 0).is_empty());
+        assert!(index.taken_spans_meeting(0x0F00, 0x100).is_empty());
+        assert!(index.taken_spans_meeting(0x1040, 0x20).is_empty());
+        assert_eq!(index.taken_spans_meeting(0x1008, 0x10), vec![(0x1000, 0x1040)]);
+
+        {
+            let mut table = index.write();
+            assert!(table.insert_taken(0x1060, 0x10A0));
+            table.map.insert(0x2000, (0x2100, Owner::Pool));
+            table.recompute_bounds();
+            index.fast.publish(&table);
+        }
+        let mut hits = index.taken_spans_meeting(0x1030, 0x40);
+        hits.sort_unstable();
+        assert_eq!(hits, vec![(0x1000, 0x1040), (0x1060, 0x10A0)]);
+        assert!(index.taken_spans_meeting(0x1040, 0x20).is_empty());
+        assert!(index.taken_spans_meeting(0x2010, 0x20).is_empty());
     }
 }

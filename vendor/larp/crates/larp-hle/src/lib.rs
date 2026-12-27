@@ -49,6 +49,7 @@ macro_rules! eprintln {
 }
 
 mod achievements;
+pub mod benchroute;
 pub mod firstperson;
 pub mod fov;
 mod host;
@@ -57,16 +58,44 @@ pub mod screenfx;
 pub mod sunreach;
 pub mod modules;
 pub mod inputnames;
+pub mod input_gates;
+pub mod input_method;
+pub mod input_state;
+pub mod inputcontexts;
+mod firstbinding;
+mod fishing_mouse;
+pub mod keymap;
+pub mod lastinput;
+mod menucursor;
+mod menumappings;
+mod menupointer;
+mod mouselook;
+mod mousesens;
+pub mod nativekbm;
+pub mod nativeprompts;
+mod playerstate;
+mod carryprobe;
+mod promptwatch;
+mod titletext;
+mod triggerpressure;
 mod registry;
+#[cfg(test)]
+mod testtitle;
 pub mod playtime;
+pub mod population;
+pub mod first_move;
 pub mod rainrange;
+pub mod reflection_size;
 pub mod namehash;
 pub mod runtime;
 pub mod mapmouse;
+pub mod menuhover;
 pub mod memcheck;
 pub mod scriptevents;
 pub mod settings;
 pub mod inputrules;
+pub mod hair_shadows;
+mod keybinds;
 pub mod weather;
 pub mod water_order;
 pub mod spatial_fallback;
@@ -82,11 +111,13 @@ pub use larp_gpu::dlss;
 pub use larp_gpu::dlssfg;
 pub use larp_gpu::mfg;
 pub use larp_gpu::ffx;
-pub use larp_gpu::list::thin_drain;
+pub use larp_gpu::list::{thin_drain, thin_requested};
+pub use larp_gpu::framereset;
 pub use larp_gpu::fsr;
 pub use larp_gpu::sharpen;
 pub use larp_gpu::slfg;
 pub use larp_gpu::console;
+pub use larp_gpu::overlap;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
 pub use larp_gpu::on_wine;
@@ -170,6 +201,29 @@ fn hook_return_lost_text(hook: &str, thread: Option<&str>) -> String {
         "larp: {hook} returned on thread {} with no call of it pending (its return address is lost); ending",
         thread.unwrap_or("?")
     )
+}
+
+/// Wine gives each thread that uses the keyboard or a window an X connection
+/// and closes it when the thread ends. In libXi up to 1.8.4, closing the
+/// last one frees a record that another thread may just be using
+/// (libXi issue 20). That thread can then crash inside Xlib with its global
+/// lock held, and the test run stops for good. Tests run on short threads,
+/// so the main thread, which outlives them all, opens a connection first.
+#[cfg(all(test, windows))]
+mod keep_x_connection_for_tests {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC_EX, MapVirtualKeyW};
+
+    extern "C" fn open() {
+        // SAFETY: plain layout query. On Wine it opens this thread's connection.
+        unsafe { MapVirtualKeyW(0x41, MAPVK_VK_TO_VSC_EX) };
+    }
+
+    /// Run by the C runtime on the main thread before `main`.
+    // SAFETY: the C runtime calls each entry of this section as a function
+    // with this signature.
+    #[used]
+    #[unsafe(link_section = ".CRT$XCU")]
+    static OPEN: extern "C" fn() = open;
 }
 
 #[cfg(test)]

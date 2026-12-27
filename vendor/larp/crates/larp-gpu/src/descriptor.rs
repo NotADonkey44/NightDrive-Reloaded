@@ -10,6 +10,8 @@
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
+#[cfg(test)]
+mod copy_tests;
 pub(crate) mod host;
 #[cfg(test)]
 mod read_tests;
@@ -74,8 +76,86 @@ pub(crate) struct Heap {
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
+    /// Set only once a make succeeded: a failed one is tried again
+    /// ([`FailedMakes`]).
     host: std::sync::OnceLock<Option<std::sync::Arc<host::HostHeap>>>,
+    failed: FailedMakes,
     pending: std::sync::Mutex<Vec<u32>>,
+}
+
+/// The failed makes in a row of a heap's host heap, and when the last one
+/// ended ([`crate::host::now_ms`], 0: none failed). The next try waits as long
+/// as the placed textures' allocator does (`crate::texheap::retry_due`: 1 s,
+/// doubled at each failure up to a minute): a draw asks for its heaps several
+/// times, and a heap that can never be made must not be tried at each.
+#[derive(Default)]
+struct FailedMakes {
+    count: std::sync::atomic::AtomicU32,
+    last_ms: std::sync::atomic::AtomicU64,
+}
+
+impl FailedMakes {
+    fn due(&self, now_ms: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::texheap::retry_due(self.last_ms.load(Relaxed), self.count.load(Relaxed), now_ms)
+    }
+
+    fn note(&self, now_ms: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.count.store(self.count.load(Relaxed).saturating_add(1), Relaxed);
+        // (At least 1: 0 says that none failed.)
+        self.last_ms.store(now_ms.max(1), Relaxed);
+    }
+}
+
+/// The value of `cell`, made if it is not there and no failed make still
+/// rests. `make` runs under `pending`'s lock and fills the value from the
+/// slots waiting there; the cell is set before the lock is let go, so a
+/// writer that found it empty either queued its slot before the make or finds
+/// the value under the lock. A make that fails sets nothing and leaves the
+/// waiting slots for the next one. `now` is asked again after a failure: the
+/// rest runs from the end of a slow make.
+fn made_or_retried<'a, T>(
+    cell: &'a std::sync::OnceLock<Option<T>>,
+    failed: &FailedMakes,
+    pending: &std::sync::Mutex<Vec<u32>>,
+    now: impl Fn() -> u64,
+    make: impl FnOnce(&mut Vec<u32>) -> Option<T>,
+) -> Option<&'a T> {
+    // Before the lock: while a failure rests, draws ask at every turn and
+    // the title's writes queue under it.
+    if !failed.due(now()) {
+        return None;
+    }
+    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(made) = cell.get() {
+        return made.as_ref();
+    }
+    // Another thread's make may have failed while this one waited.
+    if !failed.due(now()) {
+        return None;
+    }
+    match make(&mut pending) {
+        Some(made) => cell.get_or_init(|| Some(made)).as_ref(),
+        None => {
+            failed.note(now());
+            None
+        }
+    }
+}
+
+/// Notes slot `index` of a heap of `count` for the making of its host heap.
+/// The making reads the slots' records as they are then, so a slot noted twice
+/// is made once too often and nothing else. While makes fail the title goes on
+/// writing, so past twice the heap's slots the doubles go: the list stays
+/// bounded, and as at least `count` writes lie between two such passes, a
+/// write costs little.
+fn note_pending(pending: &mut Vec<u32>, count: u32, index: u32) {
+    pending.push(index);
+    if pending.len() as u64 > 2 * u64::from(count) {
+        pending.sort_unstable();
+        pending.dedup();
+    }
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -89,6 +169,13 @@ impl Heap {
         self.desc.kind == SAMPLERS
     }
 
+    /// Whether this heap gets a host heap ([`Heap::host`]): a shader-visible
+    /// view or sampler heap. Where it does and has none, its making failed
+    /// and is tried again, so a later call may return one.
+    pub(crate) fn takes_host(&self) -> bool {
+        self.desc.flags & SHADER_VISIBLE != 0 && matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
+    }
+
     /// The host heap, made on first use from what the title wrote so far.
     /// Made late because a host view heap the size of the title's
     /// costs over 100 MB of commit, which its boot needs for its page pool.
@@ -96,23 +183,29 @@ impl Heap {
         if let Some(h) = self.host.get() {
             return h.as_deref();
         }
-        if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
-        {
+        if !self.takes_host() {
             return None;
         }
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let step = u64::from(increment(self.desc.kind)?);
         // A recorder can take the fast path as soon as the OnceLock is
         // initialized. Publish only after replaying the queued writes.
-        self.host
-            .get_or_init(|| {
-                let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
-                }
-                Some(std::sync::Arc::new(h))
-            })
-            .as_deref()
+        let tried_before = self.failed.count.load(std::sync::atomic::Ordering::Relaxed);
+        let made = made_or_retried(&self.host, &self.failed, &self.pending, crate::host::now_ms, |pending| {
+            let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+            for i in pending.drain(..) {
+                h.mirror(i, self.start + u64::from(i) * step, false);
+            }
+            if tried_before != 0 {
+                tracing::info!(
+                    count = self.desc.count,
+                    sampler = self.samplers(),
+                    failed = tried_before,
+                    "host descriptor heap: made after failed tries"
+                );
+            }
+            Some(std::sync::Arc::new(h))
+        });
+        made.map(|h| &**h)
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -148,7 +241,7 @@ const SHADER_VISIBLE: u32 = 1;
 pub(crate) fn test_view_heap() -> Box<Heap> {
     Box::new(Heap { object: Object::new(&FUNCTIONS),
         desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
-        start: 0, memory: None, host: Default::default(), pending: Default::default() })
+        start: 0, memory: None, host: Default::default(), failed: Default::default(), pending: Default::default() })
 }
 
 /// A private, registered view heap for submission tests. Drop unregisters it.
@@ -218,7 +311,7 @@ fn mirror(handle: u64, by: host::By) {
     }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
-        None => pending.push(index),
+        None => note_pending(&mut pending, heap.desc.count, index),
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
@@ -807,15 +900,14 @@ impl Drop for Heap {
             crate::draw::forget_heap(host);
             crate::memory::forget_heap(host);
         }
-        // On an Intel card under Windows the host descriptor heap is let go
-        // only once the submissions running now have finished
-        // (`crate::host::retire`; MaxiMaster3557's cnf-larp-arc-b580
-        // `1474ba18`, one of the changes a B580 no longer hung with, #2246).
-        // On every other host it goes with this heap's fields, as before.
-        if crate::host::is_intel()
-            && let Some(Some(host)) = self.host.take()
-        {
-            crate::host::retire(host);
+        // The host heap is let go only once the submissions running now have
+        // finished, and where freed memory is held for the lists recorded
+        // before (`crate::host::retire_held`) once those have ended too. A
+        // list keeps the host's heap object, but its shaders index the slots
+        // directly, and nothing tells which: what only the slots hold
+        // (`host::HostHeap`'s `kept`) may be read until then.
+        if let Some(Some(host)) = self.host.take() {
+            crate::host::retire_held(host, crate::host::retire);
         }
     }
 }
@@ -834,7 +926,7 @@ pub(crate) extern "system" fn increment_size(_: This, kind: u32) -> u32 {
 /// What our render target views hold: the resource and the view
 /// description, turned into a host view when a command uses them.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RtvRecord {
     tag: u32,
     described: u32,
@@ -849,6 +941,12 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
+    /// A 2D view of no resource, in DXGI format `format`.
+    #[cfg(test)]
+    pub(crate) fn null_for_test(format: u32) -> Self {
+        Self { tag: RTV_TAG, described: 1, resource: std::ptr::null_mut(), desc: [format, 4, 0, 0, 0, 0] }
+    }
+
     /// The view description in the host's type (the same layout).
     pub(crate) fn desc(
         &self,
@@ -1936,22 +2034,124 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 struct Stripe(std::sync::atomic::AtomicU64);
 const STRIPES: usize = 64;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
+/// The stripes of [`record_wake`]: a page of them is memory of the process only
+/// once a record of its slots is written or read.
+const HASHED_STRIPES: usize = 4096;
+static HASHED: [Stripe; HASHED_STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; HASHED_STRIPES];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
 const STRIPE_DONE: u64 = 1 << 16;
+/// The same in a word of [`HASHED`], where the bit between the two says that
+/// a reader waits for the writes under way ([`register_park`]).
+const STRIPE_PARKED: u64 = 1 << 16;
+const STRIPE_WRITERS: u64 = STRIPE_PARKED - 1;
+const WAKE_STRIPE_DONE: u64 = STRIPE_PARKED << 1;
+
+/// Whether records are counted in [`HASHED`] and a reader that spun in vain
+/// is woken by the last write under way (`LARP_DESCRIPTOR_RECORD_WAKE`);
+/// otherwise 64 stripes by the low slot bits, and a sleep of 1 ms.
+fn record_wake() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| larp_core::switch::asked("LARP_DESCRIPTOR_RECORD_WAKE") == Some(true));
+    *ON
+}
+
+/// What [`Writing`] and [`read_record`] do with a stripe's word. The tests run
+/// the same code, with the orderings it gives, on the words of a model.
+trait StripeWord {
+    fn load(&self, order: std::sync::atomic::Ordering) -> u64;
+    fn fetch_add(&self, n: u64, order: std::sync::atomic::Ordering) -> u64;
+    fn fetch_and(&self, bits: u64, order: std::sync::atomic::Ordering) -> u64;
+    /// `to` in place of `from`, relaxed; whether the word was `from`.
+    fn replace(&self, from: u64, to: u64) -> bool;
+    fn fence(order: std::sync::atomic::Ordering);
+}
+
+impl StripeWord for std::sync::atomic::AtomicU64 {
+    #[inline(always)]
+    fn load(&self, order: std::sync::atomic::Ordering) -> u64 {
+        self.load(order)
+    }
+
+    #[inline(always)]
+    fn fetch_add(&self, n: u64, order: std::sync::atomic::Ordering) -> u64 {
+        self.fetch_add(n, order)
+    }
+
+    #[inline(always)]
+    fn fetch_and(&self, bits: u64, order: std::sync::atomic::Ordering) -> u64 {
+        self.fetch_and(bits, order)
+    }
+
+    #[inline(always)]
+    fn replace(&self, from: u64, to: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.compare_exchange(from, to, Relaxed, Relaxed).is_ok()
+    }
+
+    #[inline(always)]
+    fn fence(order: std::sync::atomic::Ordering) {
+        std::sync::atomic::fence(order);
+    }
+}
+
+/// A stripe and which of the two layouts its word has.
+#[derive(Clone, Copy)]
+struct StripeRef {
+    word: &'static std::sync::atomic::AtomicU64,
+    wakeable: bool,
+}
+
+/// The stripe in [`HASHED`]: slots in a row lie in different stripes, and so do
+/// a slot and the one 4,096 further on.
+fn mixed_stripe(handle: u64) -> usize {
+    let slot = (handle >> 5) as usize;
+    (slot ^ (slot >> 12) ^ (slot >> 24)) % HASHED_STRIPES
+}
 
 /// The stripe of the record at `handle`: by its 32-byte slot.
-fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+fn stripe(handle: u64) -> StripeRef {
+    if record_wake() {
+        StripeRef { word: &HASHED[mixed_stripe(handle)].0, wakeable: true }
+    } else {
+        StripeRef { word: &STRIPE[(handle >> 5) as usize % STRIPES].0, wakeable: false }
+    }
 }
 
 /// A write of the record at a handle under way ([`writing`]).
-pub(crate) struct Writing(&'static std::sync::atomic::AtomicU64);
+pub(crate) struct Writing(StripeRef);
+
+/// Counts a write under way in `word`.
+fn begin_write<W: StripeWord>(word: &W) {
+    use std::sync::atomic::Ordering;
+    word.fetch_add(1, Ordering::Relaxed);
+    // The count is seen before any of the record's words: pairs with the
+    // fence in `read_once`.
+    W::fence(Ordering::Release);
+}
+
+/// Counts a write done, and calls `wake` if it was the last one under way and
+/// a reader waits for it.
+fn complete_write<W: StripeWord>(word: &W, wakeable: bool, wake: impl FnOnce()) {
+    use std::sync::atomic::Ordering;
+    let done = if wakeable { WAKE_STRIPE_DONE } else { STRIPE_DONE };
+    // Release: the record's words are stored before the write counts done.
+    // Pairs with the first load in `read_once`.
+    let old = word.fetch_add(done - 1, Ordering::Release);
+    if wakeable && old & (STRIPE_PARKED | STRIPE_WRITERS) == (STRIPE_PARKED | 1) {
+        // The bit goes before the wake. A reader may already have found it set
+        // and wait for a write that began meanwhile: this wake reaches it, and
+        // it sets the bit again. Cleared after the wake, the bit would be gone
+        // while that reader sleeps, and the write would wake nobody.
+        // Relaxed: the word's values stay behind the release above.
+        word.fetch_and(!STRIPE_PARKED, Ordering::Relaxed);
+        wake();
+    }
+}
 
 impl Drop for Writing {
     fn drop(&mut self) {
-        // The record's words are stored before the write counts done.
-        self.0.fetch_add(STRIPE_DONE - 1, std::sync::atomic::Ordering::Release);
+        complete_write(self.0.word, self.0.wakeable, || crate::fence::wake_address(self.0.word.as_ptr().cast()));
     }
 }
 
@@ -1960,12 +2160,53 @@ impl Drop for Writing {
 /// is done ([`Stripe`]). Holds no lock; nothing is to be waited for while
 /// a guard is held.
 pub(crate) fn writing(handle: u64) -> Writing {
-    use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
-    stripe.fetch_add(1, Ordering::Relaxed);
-    // The count is seen before any of the record's words.
-    fence(Ordering::Release);
+    begin_write(stripe.word);
     Writing(stripe)
+}
+
+/// What `read` gives if no write of the stripe was under way and none finished
+/// meanwhile, else the stripe's word as it was before.
+#[inline(always)]
+fn read_once<W: StripeWord, T>(word: &W, read: impl FnOnce() -> T) -> Result<T, u64> {
+    use std::sync::atomic::Ordering;
+    let before = word.load(Ordering::Acquire);
+    if before & STRIPE_WRITERS != 0 {
+        return Err(before);
+    }
+    let got = read();
+    // The words are read before the stripe is read again.
+    W::fence(Ordering::Acquire);
+    if word.load(Ordering::Relaxed) == before { Ok(got) } else { Err(before) }
+}
+
+/// Says in `word` that a reader waits for the writes `observed` has under way,
+/// and gives the value to wait on: `None` if none is under way in it, or if the
+/// word is another by now (read again).
+fn register_park<W: StripeWord>(word: &W, observed: u64) -> Option<u64> {
+    if observed & STRIPE_WRITERS == 0 {
+        return None;
+    }
+    let expected = observed | STRIPE_PARKED;
+    let registered = if expected == observed {
+        word.load(std::sync::atomic::Ordering::Relaxed) == expected
+    } else {
+        word.replace(observed, expected)
+    };
+    registered.then_some(expected)
+}
+
+#[cold]
+fn wait_for_writer(word: &std::sync::atomic::AtomicU64, observed: u64) {
+    let Some(expected) = register_park(word, observed) else { return };
+    // SAFETY: both words are aligned and live until the wait, which is bounded, ends.
+    let waited = unsafe { crate::fence::wait_on_address(word.as_ptr().cast(), std::ptr::from_ref(&expected).cast(), 8, 1) };
+    if waited.is_err() {
+        // No such wait on this system: the sleep of the other layout.
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    #[cfg(test)]
+    read_tests::parked();
 }
 
 /// Spin iterations in [`read_record`] before sleeping 1 ms.
@@ -1985,25 +2226,21 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     use read_tests::{read_words, sleep, spin_loop};
     #[cfg(not(test))]
     use std::{hint::spin_loop, thread::sleep};
-    use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
     let mut spins_left = READ_SPINS;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
-        let before = stripe.load(Ordering::Acquire);
-        if before.is_multiple_of(STRIPE_DONE) {
-            let words = read_words::<N>(handle);
-            // The words are read before the stripe is read again.
-            fence(Ordering::Acquire);
-            if stripe.load(Ordering::Relaxed) == before {
+        let before = match read_once(stripe.word, || read_words::<N>(handle)) {
+            Ok(words) => {
                 #[cfg(feature = "diagnostics")]
                 if again {
                     RECORDS[READS_RETRIED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 return words;
             }
-        }
+            Err(before) => before,
+        };
         #[cfg(feature = "diagnostics")]
         {
             again = true;
@@ -2013,6 +2250,9 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         if spins_left > 0 {
             spins_left -= 1;
             spin_loop();
+        } else if stripe.wakeable && before & STRIPE_WRITERS != 0 {
+            wait_for_writer(stripe.word, before);
+            spins_left = READ_SPINS;
         } else {
             sleep(std::time::Duration::from_millis(1));
         }
@@ -2084,8 +2324,10 @@ static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Entries [`ENDED`] keeps: after more releases than this between two asks,
-/// the asker is told that it does not have them all.
-const ENDED_LOG: usize = 1 << 14;
+/// the asker is told that it does not have them all, and looks at every slot
+/// of the heap (`crate::draw`: 0.1 s at best). 16 bytes an entry, so 4 MiB
+/// when full; it grows only as far as releases come.
+const ENDED_LOG: usize = 1 << 18;
 
 /// How many table entries releases have ended so far. A record read after
 /// this count names a view a later release ends only with a later count.
@@ -2099,11 +2341,26 @@ pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {
     if upto <= after {
         return Some(Vec::new());
     }
-    let log = ENDED.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|e| e.0 > after + 1) {
-        return None;
+    ended_from(&ENDED.lock().unwrap_or_else(|e| e.into_inner()), after, upto)
+}
+
+/// [`ended_in`] of `log`, the last ended entry first. The log's counts follow
+/// one another without a gap, so the asked ones are found by their place: a
+/// release waits for this lock, and the log may be long.
+fn ended_from(log: &std::collections::VecDeque<(u64, u32)>, after: u64, upto: u64) -> Option<Vec<u32>> {
+    let first = log.front()?.0;
+    let start = usize::try_from((after + 1).checked_sub(first)?).ok()?.min(log.len());
+    let end = usize::try_from(upto + 1 - first).ok()?.clamp(start, log.len());
+    Some(log.range(start..end).rev().map(|e| e.1).collect())
+}
+
+/// Notes in `log` that the view of entry `i` was the `count`th to end; past
+/// `keep` entries the oldest goes.
+fn log_ended(log: &mut std::collections::VecDeque<(u64, u32)>, keep: usize, count: u64, i: u32) {
+    if log.len() == keep {
+        log.pop_front();
     }
-    Some(log.iter().rev().skip_while(|e| e.0 > upto).take_while(|e| e.0 > after).map(|e| e.1).collect())
+    log.push_back((count, i));
 }
 
 /// The table entry named by the same record snapshot as the view. A view
@@ -2148,11 +2405,9 @@ pub(crate) fn forget(resource: usize) {
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
-        if ended.len() == ENDED_LOG {
-            ended.pop_front();
-        }
         // (The count is given under the log's lock: the log's are in order.)
-        ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
+        let count = ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        log_ended(&mut ended, ENDED_LOG, count, i);
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
         if stage::forgot(i, generation) {
@@ -2555,26 +2810,25 @@ pub(crate) extern "system" fn copy(
     let Some(step) = increment(kind) else {
         return;
     };
-    // Each range as (start, count); a null size array means one descriptor
-    // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
+    // Each range as (start, count), read from the title's arrays as the copy
+    // comes to it, so that no call allocates. A null size array means one
+    // descriptor per range.
+    let ranges = |n: u32, starts: *const u64, sizes: *const u32| {
+        (0..n as usize).map(move |i| {
+            // SAFETY: the title passes `n` starts and sizes (or null sizes).
+            unsafe {
+                (
+                    *starts.add(i),
+                    if sizes.is_null() { 1 } else { *sizes.add(i) },
+                )
+            }
+        })
     };
     if dst_starts.is_null() || src_starts.is_null() {
         return;
     }
     let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
+    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes);
     let (mut to, mut room) = dst.next().unwrap_or((0, 0));
     for (mut from, mut left) in src {
         while left > 0 {
@@ -2648,6 +2902,7 @@ pub(crate) extern "system" fn create_heap(
         start,
         memory,
         host: std::sync::OnceLock::new(),
+        failed: Default::default(),
         pending: Default::default(),
     });
     if visible {
@@ -2950,7 +3205,164 @@ mod view_index_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{SHAPES, View, ViewIndex, Views, due, fill_text, normalize_placed_desc, shape_of, view_hash};
+    use super::{
+        ENDED_LOG, SHAPES, FailedMakes, View, ViewIndex, Views, due, ended_from, fill_text, log_ended,
+        made_or_retried, normalize_placed_desc, note_pending, shape_of, view_hash,
+    };
+
+    /// A failed make is not kept: it rests a second from its end (then two),
+    /// the slots written meanwhile wait, and the make that works fills the
+    /// heap from all of them. Once made it is never made again.
+    #[test]
+    fn a_host_heap_that_failed_is_made_later_from_every_waiting_slot() {
+        let cell = std::sync::OnceLock::<Option<Vec<u32>>>::new();
+        let (failed, pending) = (FailedMakes::default(), std::sync::Mutex::new(vec![3, 7]));
+        let (clock, tries) = (std::cell::Cell::new(100u64), std::cell::Cell::new(0));
+        // Every make takes 5 s.
+        let ask = |works: bool| {
+            made_or_retried(&cell, &failed, &pending, || clock.get(), |waiting| {
+                tries.set(tries.get() + 1);
+                clock.set(clock.get() + 5_000);
+                works.then(|| std::mem::take(waiting))
+            })
+            .cloned()
+        };
+        assert_eq!(ask(false), None);
+        assert!(cell.get().is_none(), "a failure is not kept");
+        // It ended at 5,100: nothing is tried before 6,100.
+        for at in [5_100, 6_099] {
+            clock.set(at);
+            assert_eq!((ask(true), tries.get()), (None, 1), "at {at}");
+        }
+        note_pending(&mut pending.lock().unwrap(), 32, 9);
+        clock.set(6_100);
+        assert_eq!((ask(false), tries.get()), (None, 2));
+        // The second in a row rests two seconds from 11,100.
+        clock.set(13_099);
+        assert_eq!((ask(true), tries.get()), (None, 2));
+        clock.set(13_100);
+        assert_eq!(ask(true), Some(vec![3, 7, 9]));
+        assert!(pending.lock().unwrap().is_empty());
+        clock.set(100_000);
+        assert_eq!((ask(false), tries.get()), (Some(vec![3, 7, 9]), 3), "made once");
+    }
+
+    /// [`super::Heap::host`] goes that way: a sampler heap of more slots than
+    /// any D3D12 takes stays not made, with nothing kept and its writes there.
+    #[test]
+    fn a_heap_whose_host_heap_cannot_be_made_keeps_its_writes_and_no_failure() {
+        let mut heap = super::test_view_heap();
+        heap.desc = super::HeapDesc { kind: super::SAMPLERS, count: u32::MAX, flags: super::SHADER_VISIBLE, nodes: 0 };
+        heap.pending.lock().unwrap().push(42);
+        assert!(heap.host().is_none());
+        assert!(heap.takes_host(), "a draw with it bound is dropped until it is made");
+        assert!(heap.host.get().is_none(), "the failure is not kept");
+        assert_eq!(heap.failed.count.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // The retry delay and boundary are covered by the fake-clock test above.
+        // A second real-clock call could legitimately retry after descheduling.
+        assert_eq!(*heap.pending.lock().unwrap(), [42]);
+    }
+
+    /// Runs `body` in a process of its own, `LARP_HOLD_FREED` as `hold`, with
+    /// what makes a view heap with its host heap, drops it and tells whether
+    /// the host heap is still there.
+    fn with_dropped_heaps(name: &str, hold: &str, body: impl FnOnce(fn() -> std::sync::Weak<super::host::HostHeap>)) {
+        crate::host::alone_in_process::alone(module_path!(), name, &[("LARP_HOLD_FREED", hold)], || {
+            if crate::host::host().is_none() {
+                eprintln!("skipped: no host GPU here");
+                return;
+            }
+            body(|| {
+                let heap = super::registered_test_view_heap();
+                assert!(heap.host().is_some(), "a host view heap");
+                let host = heap.host.get().and_then(Option::as_ref).map(std::sync::Arc::downgrade);
+                drop(heap);
+                host.expect("made above")
+            });
+        });
+    }
+
+    /// The card may read what a view heap's slots show while a submission
+    /// runs, whether the title dropped the heap or not.
+    #[test]
+    fn a_dropped_view_heap_stays_until_the_submissions_running_have_finished() {
+        use crate::host::{started, test_finish_submission, test_mark_submission_started};
+        let name = "a_dropped_view_heap_stays_until_the_submissions_running_have_finished";
+        with_dropped_heaps(name, "0", |dropped_heap| {
+            let n = started() + 1;
+            test_mark_submission_started(n);
+            let host = dropped_heap();
+            assert!(host.upgrade().is_some(), "gone while a submission runs");
+            test_finish_submission(n);
+            assert!(host.upgrade().is_none(), "kept after the submission");
+            // With nothing running it goes with the title's heap.
+            assert!(dropped_heap().upgrade().is_none(), "kept with the card idle");
+        });
+    }
+
+    /// Where freed memory is held, a list recorded before the drop and not
+    /// submitted yet keeps it as well.
+    #[test]
+    fn a_dropped_view_heap_stays_for_the_lists_recorded_before_where_freed_memory_is_held() {
+        use crate::host::{started, test_finish_submission, test_mark_submission_started};
+        let name = "a_dropped_view_heap_stays_for_the_lists_recorded_before_where_freed_memory_is_held";
+        with_dropped_heaps(name, "1", |dropped_heap| {
+            let mut list = super::stage::Live::default();
+            list.begin();
+            let host = dropped_heap();
+            let n = started() + 1;
+            test_mark_submission_started(n);
+            test_finish_submission(n);
+            assert!(host.upgrade().is_some(), "gone before the list ran");
+            test_mark_submission_started(n + 1);
+            list.end();
+            assert!(host.upgrade().is_some(), "gone while a submission runs at the list's end");
+            test_finish_submission(n + 1);
+            assert!(host.upgrade().is_none(), "kept after the list and the submission");
+        });
+    }
+
+    /// The slots waiting for a heap that is not made stay bounded, and none
+    /// is lost.
+    #[test]
+    fn slots_waiting_for_a_heap_are_kept_once_past_twice_its_size() {
+        let mut pending = Vec::new();
+        for write in 0..1_000u32 {
+            note_pending(&mut pending, 8, write % 8);
+            assert!(pending.len() <= 16, "{}", pending.len());
+        }
+        pending.sort_unstable();
+        pending.dedup();
+        assert_eq!(pending, (0..8).collect::<Vec<_>>());
+    }
+
+    /// The releases of one heavy frame are all in the log (it kept 16,384,
+    /// and more meant a pass over every slot), each asked window gives exactly
+    /// its own, and one the log lost a part of gives none.
+    #[test]
+    fn the_log_of_ended_views_keeps_a_heavy_frame_and_says_when_it_does_not() {
+        let mut log = std::collections::VecDeque::new();
+        assert_eq!(ended_from(&log, 0, 1), None, "nothing kept");
+        let burst = 3 * 16_384u64;
+        assert!(burst as usize <= ENDED_LOG);
+        for count in 1..=burst {
+            log_ended(&mut log, ENDED_LOG, count, count as u32 * 2);
+        }
+        let all = ended_from(&log, 0, burst).expect("all of them");
+        assert_eq!((all.len() as u64, all[0], all[all.len() - 1]), (burst, burst as u32 * 2, 2));
+        assert_eq!(ended_from(&log, 10, 13), Some(vec![26, 24, 22]));
+        assert_eq!(ended_from(&log, burst - 1, burst + 5), Some(vec![burst as u32 * 2]));
+        assert_eq!(ended_from(&log, burst, burst + 5), Some(vec![]));
+
+        let mut short = std::collections::VecDeque::new();
+        for count in 1..=10 {
+            log_ended(&mut short, 4, count, count as u32);
+        }
+        assert_eq!(short.len(), 4);
+        assert_eq!(ended_from(&short, 6, 10), Some(vec![10, 9, 8, 7]));
+        assert_eq!(ended_from(&short, 5, 10), None, "the sixth is gone");
+        assert_eq!(ended_from(&short, 2, 4), None, "all of them are");
+    }
 
     fn views() -> Views {
         Views {
@@ -3237,5 +3649,239 @@ mod tests {
         // must return the new raw words and their matching decoded kind.
         assert_eq!(read_across_writes(rec_a, &[rec_b, rec_a, rec_b], read_slot), expected_b);
         assert_eq!(read_across_writes(rec_b, &[rec_a], read_slot), expected_a);
+    }
+}
+
+#[cfg(test)]
+mod record_stripe_wake_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering, Ordering::Relaxed};
+
+    /// cargo test --release -p larp-gpu --lib record_stripe_contention_cost -- --ignored --nocapture
+    ///
+    /// In a process of its own with `LARP_DESCRIPTOR_RECORD_WAKE=0` and `=1` each:
+    /// the addresses only name counters and are never read.
+    #[test]
+    #[ignore = "component timing on an idle host"]
+    fn record_stripe_contention_cost() {
+        use std::{hint::black_box, sync::Barrier, time::Instant};
+        for stride in [32u64, 2048, 131072] {
+            for workers in [1, 4, 8] {
+                let mut samples = Vec::new();
+                for _ in 0..5 {
+                    let barrier = Barrier::new(workers + 1);
+                    let t = std::thread::scope(|scope| {
+                        for i in 0..workers {
+                            let barrier = &barrier;
+                            scope.spawn(move || {
+                                let key = 0x1234_0000 + i as u64 * stride;
+                                barrier.wait();
+                                for _ in 0..100_000 {
+                                    drop(black_box(writing(black_box(key))));
+                                }
+                            });
+                        }
+                        let t = Instant::now();
+                        barrier.wait();
+                        t
+                    });
+                    samples.push(t.elapsed().as_nanos());
+                }
+                samples.sort_unstable();
+                eprintln!("wakeable={} stride={stride} workers={workers} elapsed median ns={} range={}..{}", stripe(0).wakeable, samples[2], samples[0], samples[4]);
+            }
+        }
+    }
+
+    #[test]
+    fn hashed_record_slots_break_old_two_kib_aliases() {
+        let start = 0x1234_0000u64;
+        let old = |h: u64| (h >> 5) as usize % STRIPES;
+        assert_eq!(old(start), old(start + 2048));
+        assert_ne!(mixed_stripe(start), mixed_stripe(start + 2048));
+        assert_ne!(mixed_stripe(start), mixed_stripe(start + 131072));
+        for h in [0, start, u64::MAX - 31, u64::MAX] {
+            assert!(mixed_stripe(h) < HASHED_STRIPES);
+        }
+    }
+
+    #[test]
+    fn wake_registration_and_overlapping_writers_preserve_completion() {
+        let word = AtomicU64::new(2);
+        let wakes = Cell::new(0);
+        let wake = || wakes.set(wakes.get() + 1);
+        let expected = register_park(&word, 2).unwrap();
+        assert_eq!(expected, 2 | STRIPE_PARKED);
+        // A second waiter or a timeout registers against the same state.
+        assert_eq!(register_park(&word, expected), Some(expected));
+        complete_write(&word, true, wake);
+        assert_eq!(wakes.get(), 0);
+        assert_eq!(word.load(Relaxed), WAKE_STRIPE_DONE | STRIPE_PARKED | 1);
+        complete_write(&word, true, wake);
+        assert_eq!(wakes.get(), 1);
+        assert_eq!(word.load(Relaxed), 2 * WAKE_STRIPE_DONE);
+        assert!(register_park(&word, expected).is_none());
+        assert!(register_park(&word, word.load(Relaxed)).is_none());
+    }
+
+    #[test]
+    fn address_wait_observes_write_completed_before_wait() {
+        let word = AtomicU64::new(1);
+        let expected = register_park(&word, 1).expect("writer still held");
+        // Exercise the completion-before-wait race without relying on thread scheduling.
+        // The separate completion test checks that the last writer calls the wake.
+        complete_write(&word, true, || crate::fence::wake_address(word.as_ptr().cast()));
+        assert_eq!(word.load(Relaxed), WAKE_STRIPE_DONE);
+        // SAFETY: both aligned words live until this bounded wait returns.
+        let waited = unsafe {
+            crate::fence::wait_on_address(word.as_ptr().cast(), std::ptr::from_ref(&expected).cast(), 8, 1_000)
+        };
+        assert_eq!(waited, Ok(true), "the compare value already changed; a timeout is not success");
+    }
+
+    #[test]
+    fn registration_racing_completion_and_spurious_returns_revalidate() {
+        let word = AtomicU64::new(1);
+        complete_write(&word, true, || panic!("unregistered reader"));
+        assert!(register_park(&word, 1).is_none());
+        assert_eq!(word.load(Relaxed), WAKE_STRIPE_DONE);
+        // A new writer publishes before an old waiting reader retries.
+        word.fetch_add(1, Relaxed);
+        let before = word.load(Relaxed);
+        let expected = register_park(&word, before).unwrap();
+        // Spurious wake or timeout does not authorise a read while a writer remains.
+        assert_ne!(word.load(Relaxed) & STRIPE_WRITERS, 0);
+        assert_eq!(register_park(&word, expected), Some(expected));
+        let woke = Cell::new(false);
+        complete_write(&word, true, || woke.set(true));
+        assert!(woke.get());
+        assert_eq!(word.load(Relaxed), 2 * WAKE_STRIPE_DONE);
+        let legacy = AtomicU64::new(2);
+        complete_write(&legacy, false, || panic!("legacy must not wake"));
+        complete_write(&legacy, false, || panic!("legacy must not wake"));
+        assert_eq!(legacy.load(Relaxed), 2 * STRIPE_DONE);
+    }
+
+    impl StripeWord for loom::sync::atomic::AtomicU64 {
+        fn load(&self, order: Ordering) -> u64 {
+            self.load(order)
+        }
+
+        fn fetch_add(&self, n: u64, order: Ordering) -> u64 {
+            self.fetch_add(n, order)
+        }
+
+        fn fetch_and(&self, bits: u64, order: Ordering) -> u64 {
+            self.fetch_and(bits, order)
+        }
+
+        fn replace(&self, from: u64, to: u64) -> bool {
+            self.compare_exchange(from, to, Relaxed, Relaxed).is_ok()
+        }
+
+        fn fence(order: Ordering) {
+            loom::sync::atomic::fence(order);
+        }
+    }
+
+    /// `WaitOnAddress` and `WakeByAddressAll` in a model: the word is compared, and
+    /// the reader lies down, under the lock a wake takes too.
+    #[derive(Default)]
+    struct Address {
+        lock: loom::sync::Mutex<()>,
+        change: loom::sync::Condvar,
+    }
+
+    impl Address {
+        fn wake(&self) {
+            drop(self.lock.lock());
+            self.change.notify_all();
+        }
+
+        /// [`read_record`] once its spins are used up. The wait has no time limit
+        /// here: where a wake is lost, the model reports a deadlock.
+        fn read<T>(&self, word: &loom::sync::atomic::AtomicU64, read: impl Fn() -> T) -> T {
+            loop {
+                let before = match read_once(word, &read) {
+                    Ok(got) => return got,
+                    Err(before) => before,
+                };
+                let Some(expected) = register_park(word, before) else {
+                    loom::thread::yield_now();
+                    continue;
+                };
+                let lock = self.lock.lock().expect("address");
+                if word.load(Relaxed) == expected {
+                    drop(self.change.wait(lock).expect("address"));
+                }
+            }
+        }
+    }
+
+    fn check(body: impl Fn() + Sync + Send + 'static) {
+        let mut model = loom::model::Builder::new();
+        model.preemption_bound = Some(3);
+        model.check(body);
+    }
+
+    /// Two writes in one stripe and a reader of one of the two records: the reader
+    /// never keeps half a write.
+    #[test]
+    fn a_waiting_reader_keeps_whole_records_under_loom() {
+        check(|| {
+            use loom::sync::Arc;
+            use loom::sync::atomic::{AtomicU32, AtomicU64};
+
+            let word = Arc::new(AtomicU64::new(0));
+            let address = Arc::new(Address::default());
+            let record = Arc::new([AtomicU32::new(0), AtomicU32::new(0)]);
+            // The one writes the record, the other a slot beside it in the stripe.
+            let writers = [true, false].map(|ours| {
+                let (word, address, record) = (Arc::clone(&word), Arc::clone(&address), Arc::clone(&record));
+                loom::thread::spawn(move || {
+                    begin_write(&*word);
+                    if ours {
+                        record.iter().for_each(|w| w.store(1, Relaxed));
+                    }
+                    complete_write(&*word, true, || address.wake());
+                })
+            });
+            let read = || record.each_ref().map(|w| w.load(Relaxed));
+            let got = address.read(&word, read);
+            assert_eq!(got[0], got[1], "half a write");
+            for writer in writers {
+                writer.join().expect("writer");
+            }
+            assert_eq!(read_once(&*word, read), Ok([1, 1]));
+        });
+    }
+
+    /// One write is under way when the reader comes and another begins at any time.
+    /// The reader may lie down for the first, be woken, and lie down for the second
+    /// before the first has gone on: it is woken again. That the reader finds a
+    /// write under way at once leaves the bound of three switches for this order,
+    /// which the test above does not reach.
+    #[test]
+    fn a_reader_that_waits_again_is_woken_again_under_loom() {
+        check(|| {
+            use loom::sync::{Arc, atomic::AtomicU64};
+
+            let word = Arc::new(AtomicU64::new(1));
+            let address = Arc::new(Address::default());
+            let writers = [false, true].map(|begins| {
+                let (word, address) = (Arc::clone(&word), Arc::clone(&address));
+                loom::thread::spawn(move || {
+                    if begins {
+                        begin_write(&*word);
+                    }
+                    complete_write(&*word, true, || address.wake());
+                })
+            });
+            address.read(&word, || ());
+            for writer in writers {
+                writer.join().expect("writer");
+            }
+        });
     }
 }

@@ -55,6 +55,7 @@
     <Compile Include="LarpLauncher.cs" />
     <Compile Include="LarpSetup.cs" />
     <Compile Include="LarpRuntimeStore.cs" />
+    <Compile Include="LarpMods.cs" />
     <Compile Include="LarpRecipePack.cs" />
     <Compile Include="LarpSaveBackup.cs" />
     <Compile Include="LarpCacheLocation.cs" />

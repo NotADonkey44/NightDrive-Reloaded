@@ -51,7 +51,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
     HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
-    USER_GROUP_BASE, UserData,
+    USER_GROUP_BASE, USER_ZERO, UserData,
 };
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
@@ -351,27 +351,111 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
     )
 }
 
-// Limit these replacements to wave32 profiles until runtime equivalence is verified on AMD wave64.
-const WAVE32_ONLY_COMPUTE: &[&str] = &["2dc364df5d3278b8", "940c2635dc1312f4", "e535cfd7baac93b8"];
+// Limit wave32-required compute replacements to wave32 profiles.
+const WAVE32_ONLY_COMPUTE: &[&str] = &[
+    "2dc364df5d3278b8",
+    "940c2635dc1312f4",
+    "df11dcd012cd7382",
+    "e535cfd7baac93b8",
+    "f0c91b4d2578f5bf",
+];
+
+// Fall back to the translated pixel shader when `LARP_HEAP_FIRST_LANE` is active
+// (Windows AMD default or explicit override), because these pixel replacements
+// index table-backed handles without `WaveReadLaneFirst` scalarization.
+const HEAP_FIRST_LANE_FALLBACK_PIXEL: &[&str] = &["19acd330dacc8f32", "6539386abadf88c7"];
+
+/// The graphics replacements that add the host's zero ([`USER_ZERO`]) to their user-data rows, each
+/// with the dword its code reads the zero from: the first past the console layout's own, where the
+/// translation has it on an NVIDIA card. No other card's translation asks for the zero, so
+/// [`with_zero`] declares it there. Without it the code reads past its root constants, takes
+/// what lies there for the row its descriptor tables are in, and draws garbage. Kept equal to the
+/// sources by `apps/larp/tests/shader_sources.rs`.
+const ZERO_WORDS: &[(&str, u32)] = &[
+    ("19acd330dacc8f32", 17),
+    ("4f4ec7b16673362f", 10),
+    ("6539386abadf88c7", 17),
+];
+
+/// Every replacement that adds the host's zero to its rows, with the dword it reads it from, sorted
+/// (for the source check in `apps/larp/tests/shader_sources.rs`).
+pub fn zero_words() -> &'static [(&'static str, u32)] {
+    ZERO_WORDS
+}
+
+/// The dword replacement `hash` reads the host's zero from, if it does ([`ZERO_WORDS`]).
+fn zero_word(hash: &str) -> Option<u32> {
+    ZERO_WORDS.iter().find(|z| z.0 == hash).map(|z| z.1)
+}
 
 fn wave_profile_allowed(hash: &str, stage: &str, host_wave32: bool) -> bool {
     host_wave32 || stage != "compute" || !WAVE32_ONLY_COMPUTE.contains(&hash)
+}
+
+fn heap_first_lane_allowed(hash: &str, stage: &str, heap_first_lane: bool) -> bool {
+    !heap_first_lane || stage != "pixel" || !HEAP_FIRST_LANE_FALLBACK_PIXEL.contains(&hash)
+}
+
+/// `LARP_REPLACE_EXCLUDE`: the programs that run their translation although the folder has a
+/// replacement, for telling on a tester's card whether a lost device is the replacement's.
+fn excluded() -> &'static [ReplacementHash] {
+    static EXCLUDED: OnceLock<Vec<ReplacementHash>> = OnceLock::new();
+    EXCLUDED.get_or_init(|| {
+        let value = std::env::var("LARP_REPLACE_EXCLUDE").unwrap_or_default();
+        let (hashes, unknown) = read_excluded(&value);
+        if !unknown.is_empty() {
+            tracing::warn!(?unknown, "LARP_REPLACE_EXCLUDE: neither `ray-walks` nor a hash of 16 hex digits, ignored");
+        }
+        if !hashes.is_empty() {
+            let programs = hashes.iter().map(|h| format!("{:016x}", h.0)).collect::<Vec<_>>().join(",");
+            tracing::info!(programs, "shader replacements left out, their translations are used (LARP_REPLACE_EXCLUDE)");
+        }
+        hashes
+    })
+}
+
+/// The programs `value` names, and its words that name none. `ray-walks` is every program whose
+/// walks through ray tracing structures the translator turns into host ray queries itself
+/// (`larp_shader::emit::sites`).
+fn read_excluded(value: &str) -> (Vec<ReplacementHash>, Vec<&str>) {
+    let (mut hashes, mut unknown) = (Vec::new(), Vec::new());
+    for word in value.split([',', ' ']).map(str::trim).filter(|w| !w.is_empty()) {
+        if word.eq_ignore_ascii_case("ray-walks") {
+            hashes.extend((0..).map_while(larp_shader::emit::sites::program_hash).map(ReplacementHash));
+        } else if let Some(hash) = ReplacementHash::parse(&word.trim_start_matches("0x").to_ascii_lowercase()) {
+            hashes.push(hash);
+        } else {
+            unknown.push(word);
+        }
+    }
+    (hashes, unknown)
 }
 
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     if !wave_profile_allowed(hash, stage, larp_shader::emit::host_uses_wave32()) {
         return None;
     }
+    if !heap_first_lane_allowed(hash, stage, larp_shader::emit::heap_first_lane_enabled()) {
+        return None;
+    }
+    if shadow_atlas_left_out(hash, stage, larp_shader::emit::linear_shadow_atlas()) {
+        return None;
+    }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let key = ReplacementHash::parse(hash)?;
+    if excluded().contains(&key) {
+        return None;
+    }
     files().get(&(key, stage)).and_then(|file| host_build(hash, file, committed_guard()))
 }
 
-/// The replacements whose source reads a ray query's committed hit behind
-/// `LARP_COMMITTED_GUARD` (its own, or `trace_shadow_rays.hlsli`'s), the ones
+/// The replacements whose source has something behind `LARP_COMMITTED_GUARD` (its own, or
+/// `trace_shadow_rays.hlsli`'s): the reads of a ray query's committed hit, or (in
+/// `b0f711280e298008` nothing else) the group-memory fences the translator's
+/// `lds_wave_fence_on` puts into translated programs for the same hosts. They are the ones
 /// `apps/larp/build.rs` also compiles into `intel/`. Kept equal to the sources
 /// by `apps/larp/tests/shader_sources.rs`.
-const GUARDED: [&str; 26] = [
+const GUARDED: [&str; 27] = [
     "002e93a6cc2aa355",
     "02737aba304c298a",
     "07c93bfb77fecebb",
@@ -392,6 +476,7 @@ const GUARDED: [&str; 26] = [
     "a74a0746279f960d",
     "aeb93e0888250bd3",
     "afeea48bbb9913ad",
+    "b0f711280e298008",
     "b58eb3ca6ee46427",
     "be59cd593738e557",
     "dbdbf36298727135",
@@ -414,8 +499,8 @@ pub fn committed_guard_hashes() -> &'static [&'static str] {
 
 /// Whether this host takes the replacements' builds with the ray queries' `Committed*`
 /// getters behind a branch: where the translator's own ray queries have them so
-/// (`larp_shader::emit::intel_forms`: an Intel card under Windows, or any host
-/// where `LARP_COMMITTED_GUARD` asks, AMD included). Asked at each call: the host is known once its device is.
+/// (`larp_shader::emit::intel_forms`: an Intel card under Windows, an AMD card there
+/// in a build with AMD's Windows defaults, or any host where `LARP_COMMITTED_GUARD` asks). Asked at each call: the host is known once its device is.
 fn committed_guard() -> bool {
     larp_shader::emit::intel_forms() & larp_shader::emit::INTEL_COMMITTED_GUARD != 0
 }
@@ -489,6 +574,16 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     entry(hash, stage).and_then(|f| pick_heap_variant(hash, stage, f))
 }
 
+/// Whether the folder has a file for the program with hash `hash`, of any
+/// stage and whichever of its builds this host takes: such a program is
+/// translated with the bindings every replacement was written for
+/// (`crate::shader_cache`). False before the folder is read ([`open`]: at
+/// the start, before any program is translated) and with replacements off.
+pub(crate) fn replaces(hash: u64) -> bool {
+    let h = format!("{hash:016x}");
+    STAGES.iter().any(|stage| has(&h, stage.0))
+}
+
 /// Reads the folder resolved for this executable once at the start of `larp run`
 /// and `translate`. `built` lists this build's base replacement filenames.
 pub fn open(built: &str) -> Result<(), String> {
@@ -524,7 +619,12 @@ pub fn open(built: &str) -> Result<(), String> {
                             );
                         }
                     }
-                    read(&folder, if expected_built { built } else { "" }).map(compact)
+                    let mut files = read(&folder, if expected_built { built } else { "" })?;
+                    let uncapped = larp_core::switch::word("LARP_VIEW_HEAP", &["uncapped"]).is_some();
+                    settle_shadow_atlas(&mut files, |hash, file| {
+                        shadow_atlas_member_usable(hash, file, excluded(), uncapped)
+                    });
+                    Ok(compact(files))
                 }
             }?;
             let loaded = files.values().filter(|file| file.fast.is_some()).count();
@@ -544,6 +644,123 @@ pub fn open(built: &str) -> Result<(), String> {
         .as_ref()
         .map(|_| ())
         .map_err(Clone::clone)
+}
+
+/// The compute replacements that write and read the ray-traced local shadows'
+/// mask atlas. They keep its bytes in a layout of the layer's own, as do two
+/// programs of the same path that are translated
+/// (`larp_shader::emit::use_linear_shadow_atlas`).
+const SHADOW_ATLAS: [&str; 7] = [
+    "002e93a6cc2aa355",
+    "07c93bfb77fecebb",
+    "0e64f14fae060d04",
+    "96ccb14ef981fd85",
+    "b1eb5db361c10621",
+    "c07823591d4c66c0",
+    "dbdbf36298727135",
+];
+
+/// All of [`SHADOW_ATLAS`] or none: with one of them missing (a folder that
+/// lost files, one refused, `LARP_NATIVE_SHADERS`) or not `usable`, the title's
+/// own program in its place would read the others' bytes in the console's
+/// layout. The others are then left out too, and the translated writers keep
+/// that layout. Before any program is translated.
+fn settle_shadow_atlas<F>(files: &mut HashMap<(String, &'static str), F>, usable: impl Fn(&str, &F) -> bool) {
+    let key = |hash: &str| (hash.to_owned(), "compute");
+    let missing: Vec<&str> =
+        SHADOW_ATLAS.into_iter().filter(|h| !files.get(&key(h)).is_some_and(|file| usable(h, file))).collect();
+    if !missing.is_empty() && SHADOW_ATLAS.iter().any(|h| files.contains_key(&key(h))) {
+        tracing::warn!(
+            missing = %missing.join(", "),
+            "shader replacements: the ray-traced local shadows' set is not complete, or one of it cannot be used, so \
+             none of it is used"
+        );
+        for hash in SHADOW_ATLAS {
+            files.remove(&key(hash));
+        }
+    }
+    larp_shader::emit::use_linear_shadow_atlas(missing.is_empty());
+}
+
+/// Whether [`entry`] and [`apply`] take member `hash` of [`SHADOW_ATLAS`] on every host this
+/// folder can meet, asked before the host is known:
+/// - it is not in `excluded` (`LARP_REPLACE_EXCLUDE`);
+/// - one that needs the committed guard has its `intel/` build, for the 2M-slot heap too where the
+///   portable file has that one ([`host_build`]);
+/// - with `uncapped` (`LARP_VIEW_HEAP=uncapped`) it has its build for that heap. Without it the
+///   host takes the larger heap only when no file lacks its build.
+fn shadow_atlas_member_usable(hash: &str, file: &File, excluded: &[ReplacementHash], uncapped: bool) -> bool {
+    if !ReplacementHash::parse(hash).is_some_and(|key| !excluded.contains(&key))
+        || (uncapped && file.wide.is_none())
+    {
+        return false;
+    }
+    // Even an optional intel/ build is selected by host_build when the guard
+    // is on. Check the same O3 selector as apply for both possible heaps:
+    // without an explicit uncapped request, a missing portable wide build
+    // already keeps the global heap portable.
+    [false, true].into_iter().all(|guard| {
+        shadow_atlas_variants_usable(hash, file, guard, uncapped, None)
+    })
+}
+
+/// The heap size is not fixed until after device creation. Check the real
+/// selection for a portable heap and, when possible, for a wide heap.
+/// Optional counted/fast variants that lack the wide build fall back to the
+/// next variant exactly as apply does. No runtime probing here.
+fn shadow_atlas_variants_usable(
+    hash: &str,
+    file: &File,
+    guard: bool,
+    uncapped: bool,
+    native_16bit_ops: Option<bool>,
+) -> bool {
+    let Some(base) = host_build(hash, file, guard) else { return false };
+    let allowed = |wide| {
+        o3_for_heap(wide, hash, "compute", base)
+            .is_some_and(|selected| device_refusal(selected.native_16bit, native_16bit_ops).is_none())
+    };
+    allowed(false) && (!(uncapped || file.wide.is_some()) || allowed(true))
+}
+
+/// Leaves all of [`SHADOW_ATLAS`] out ([`entry`]) on a host device that refuses one of them for its
+/// native 16-bit types ([`device_refusal`]). Called when the device is made: after [`open`], before
+/// any program is translated.
+pub(crate) fn settle_shadow_atlas_for_device(native_16bit_ops: Option<bool>) {
+    let Some(Ok(files)) = FOLDER.get() else { return };
+    let guard = committed_guard();
+    let uncapped = larp_core::switch::word("LARP_VIEW_HEAP", &["uncapped"]).is_some();
+    if shadow_atlas_device_refused(files, guard, uncapped, native_16bit_ops) {
+        tracing::warn!(
+            "shader replacements: the host device cannot run all of the ray-traced local shadows' set, so none of it is \
+             used"
+        );
+        larp_shader::emit::use_linear_shadow_atlas(false);
+    }
+}
+
+fn shadow_atlas_device_refused(
+    files: &HashMap<(ReplacementHash, &'static str), File>,
+    guard: bool,
+    uncapped: bool,
+    native_16bit_ops: Option<bool>,
+) -> bool {
+    SHADOW_ATLAS.iter().any(|hash| {
+        ReplacementHash::parse(hash)
+            .and_then(|key| files.get(&(key, "compute")))
+            .is_some_and(|file| {
+                // Preserve the conservative portable refusal, and include
+                // the selected variant for either heap that may be chosen.
+                device_refusal(file.native_16bit, native_16bit_ops).is_some()
+                    || !shadow_atlas_variants_usable(hash, file, guard, uncapped, native_16bit_ops)
+            })
+    })
+}
+
+/// Whether `hash` of `stage` is one of [`SHADOW_ATLAS`] while the set is not used (`linear`: what the
+/// translated writers were told).
+fn shadow_atlas_left_out(hash: &str, stage: &str, linear: bool) -> bool {
+    !linear && stage == "compute" && SHADOW_ATLAS.contains(&hash)
 }
 
 /// `LARP_SHADER_REPLACE=0` (or `off`): no replacement is read and every
@@ -1473,6 +1690,29 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// `host` with the host's zero ([`USER_ZERO`]) at user-data dword `word`, where a replacement reads
+/// it ([`zero_word`]; none: `host` as it is), as the translation for an NVIDIA card has it. Why not,
+/// where the translation keeps something else there.
+fn with_zero(mut host: HostShader, word: Option<u32>) -> Result<HostShader, String> {
+    let Some(index) = word else { return Ok(host) };
+    let zero = RootType::Other(USER_ZERO);
+    match host.user_data.iter().find(|u| u.index == index) {
+        Some(u) if u.root == zero => {}
+        Some(u) => {
+            return Err(format!(
+                "it reads the host's zero at user-data dword {index}, where the translation has {:?}, root parameter \
+                 {} dword {}",
+                u.root, u.slot, u.dword
+            ));
+        }
+        None => {
+            host.user_data.push(UserData { index, slot: 0, root: zero, dword: 0 });
+            host.user_data.sort_by_key(|u| u.index);
+        }
+    }
+    Ok(host)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NvidiaShadowPolicy {
     UseO3,
@@ -1552,7 +1792,8 @@ fn initialized_nvidia_shadow_info<T>(
 
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
-/// declares added to the interface. The file's path when it did.
+/// declares and the zero its rows add ([`ZERO_WORDS`]) added to the
+/// interface. The file's path when it did.
 ///
 /// `console_layout`: whether `host` was translated with its user data at the
 /// console layout's places (`larp_shader::emit::with_console_layout`), where
@@ -1657,7 +1898,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader, console_layout: boo
         );
         return None;
     }
-    let mut with = match with_views(host, &file.views) {
+    let mut with = match with_views(host, &file.views).and_then(|with| with_zero(with, zero_word(hash))) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -1807,6 +2048,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        promoted_srvs: Vec::new(),
     };
     for p in &native.layout {
         match p.root {
@@ -1909,6 +2151,202 @@ pub(crate) fn report() {
 }
 
 #[cfg(test)]
+#[test]
+fn the_shadow_atlas_set_is_used_whole_or_not_at_all() {
+    use larp_shader::emit::linear_shadow_atlas;
+
+    let replace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    for hash in SHADOW_ATLAS {
+        assert!(replace.join(format!("{hash}.compute.hlsl")).is_file(), "{hash}: no replacement of ours");
+    }
+    let other = ("0123456789abcdef".to_owned(), "compute");
+    let folder = |without: &[&str]| {
+        let mut files: HashMap<(String, &'static str), ()> = SHADOW_ATLAS
+            .iter()
+            .filter(|h| !without.contains(h))
+            .map(|h| (((*h).to_owned(), "compute"), ()))
+            .collect();
+        files.insert(other.clone(), ());
+        files
+    };
+    // All seven: every one kept, and the translated writers join them.
+    let mut files = folder(&[]);
+    settle_shadow_atlas(&mut files, |_, _| true);
+    let whole = (files.len(), linear_shadow_atlas());
+    // One missing, whichever: none of the seven, the console's layout, other files untouched.
+    let partial = SHADOW_ATLAS.map(|hash| {
+        larp_shader::emit::use_linear_shadow_atlas(true);
+        let mut files = folder(&[hash]);
+        settle_shadow_atlas(&mut files, |_, _| true);
+        (files.len(), files.contains_key(&other), linear_shadow_atlas())
+    });
+    // None (replacements off, or a folder without them).
+    larp_shader::emit::use_linear_shadow_atlas(true);
+    let mut files = folder(&SHADOW_ATLAS);
+    settle_shadow_atlas(&mut files, |_, _| true);
+    let none = (files.len(), linear_shadow_atlas());
+    // With `LARP_FAST_REPLACE` on: a fast build goes with its portable file, so it changes neither
+    // the count nor the layout, whether `fast/` holds none of the seven (as built now), one or all.
+    let dir = Path::new("shader-replace");
+    let with_fast = |without: &[&str], built: &[&str]| {
+        larp_shader::emit::use_linear_shadow_atlas(without.len() == 1);
+        let name = |hash: &str| format!("{hash}.compute.dxil");
+        let mut files: HashMap<_, _> = SHADOW_ATLAS
+            .iter()
+            .filter(|h| !without.contains(h))
+            .map(|h| (((*h).to_owned(), "compute"), tests::plain_file(dir.join(name(h)))))
+            .collect();
+        let built: Vec<PathBuf> = built.iter().map(|h| dir.join("fast").join(name(h))).collect();
+        attach_variants_with(dir, &mut files, &mut 0, false, true, |path, _, _, _| {
+            built.iter().any(|b| b == path).then(|| tests::plain_file(path.to_owned()))
+        });
+        settle_shadow_atlas(&mut files, |_, _| true);
+        let fast = files.values().filter(|f| f.fast.is_some()).count();
+        (files.len(), fast, linear_shadow_atlas())
+    };
+    let one = SHADOW_ATLAS[0];
+    let fast = [
+        with_fast(&[], &[]),
+        with_fast(&[], &[one]),
+        with_fast(&[], &SHADOW_ATLAS),
+        // A fast build does not stand in for its missing portable file.
+        with_fast(&[one], &SHADOW_ATLAS),
+    ];
+    // All seven there, but one the host may refuse, whichever: none of the seven either.
+    let refused = SHADOW_ATLAS.map(|hash| {
+        larp_shader::emit::use_linear_shadow_atlas(true);
+        let mut files = folder(&[]);
+        settle_shadow_atlas(&mut files, |h, _| h != hash);
+        (files.len(), files.contains_key(&other), linear_shadow_atlas())
+    });
+    larp_shader::emit::use_linear_shadow_atlas(false);
+    assert_eq!(refused, [(1, true, false); 7]);
+    assert_eq!(fast, [(7, 0, true), (7, 1, true), (7, 7, true), (0, 0, false)]);
+    assert_eq!(whole, (8, true));
+    assert_eq!(partial, [(1, true, false); 7]);
+    assert_eq!(none, (1, false));
+}
+
+#[cfg(test)]
+#[test]
+fn a_shadow_atlas_member_is_usable_only_with_every_build_a_host_may_take() {
+    let file = |wide: bool, intel: Option<bool>| {
+        let plain = || Box::new(tests::plain_file(PathBuf::from("member.dxil")));
+        let mut file = *plain();
+        file.wide = wide.then(plain);
+        file.intel = intel.map(|wide| {
+            let mut intel = plain();
+            intel.wide = wide.then(plain);
+            intel
+        });
+        file
+    };
+    let guarded: Vec<&str> = SHADOW_ATLAS.into_iter().filter(|h| needs_committed_guard(h)).collect();
+    assert_eq!(guarded.len(), 5);
+    for hash in SHADOW_ATLAS {
+        let needs = guarded.contains(&hash);
+        let usable = |wide, intel, uncapped| shadow_atlas_member_usable(hash, &file(wide, intel), &[], uncapped);
+        assert!(usable(true, Some(true), false) && usable(true, Some(true), true), "{hash}: whole");
+        // An Intel card, or AMD with `LARP_COMMITTED_GUARD=1`, has no build of a guarded one.
+        assert_eq!(usable(true, None, false), !needs, "{hash}: no intel/ build");
+        assert_eq!(host_build(hash, &file(true, None), true).is_some(), !needs, "{hash}: as host_build");
+        assert!(!usable(true, Some(false), false), "{hash}: selected intel/ build lacks larger heap");
+        // The larger heap is taken without a build for it only when asked for.
+        assert!(usable(false, Some(false), false), "{hash}: portable builds only");
+        assert!(!usable(false, Some(false), true), "{hash}: portable builds only, uncapped");
+        // `LARP_REPLACE_EXCLUDE` naming it, or another.
+        let named = |name: &str| read_excluded(name).0;
+        assert!(!shadow_atlas_member_usable(hash, &file(true, Some(true)), &named(hash), false), "{hash}: excluded");
+        assert!(shadow_atlas_member_usable(hash, &file(true, Some(true)), &named("0123456789abcdef"), false));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shadow_atlas_native16_preflight_covers_the_selected_builds() {
+    let hash = SHADOW_ATLAS[0];
+    let variant = |native_16bit| {
+        let mut file = tests::plain_file(PathBuf::from("member.dxil"));
+        file.native_16bit = native_16bit;
+        Box::new(file)
+    };
+    let mut base = *variant(false);
+    base.wide = Some(variant(false));
+    base.intel = Some(variant(false));
+    base.intel.as_mut().unwrap().wide = Some(variant(false));
+
+    for guard in [false, true] {
+        assert!(shadow_atlas_variants_usable(hash, &base, guard, false, Some(false)));
+    }
+    // A selected wide variant may be the only one requiring native 16-bit.
+    base.wide.as_mut().unwrap().native_16bit = true;
+    assert!(!shadow_atlas_variants_usable(hash, &base, false, false, Some(false)));
+    assert!(shadow_atlas_variants_usable(hash, &base, false, false, Some(true)));
+    assert!(shadow_atlas_variants_usable(hash, &base, false, false, None));
+    assert!(shadow_atlas_variants_usable(hash, &base, true, false, Some(false)));
+    base.wide.as_mut().unwrap().native_16bit = false;
+    base.intel.as_mut().unwrap().native_16bit = true;
+    assert!(!shadow_atlas_variants_usable(hash, &base, true, false, Some(false)));
+    assert!(shadow_atlas_variants_usable(hash, &base, false, false, Some(false)));
+    base.intel.as_mut().unwrap().native_16bit = false;
+    base.intel.as_mut().unwrap().wide.as_mut().unwrap().native_16bit = true;
+    assert!(!shadow_atlas_variants_usable(hash, &base, true, false, Some(false)));
+    base.intel.as_mut().unwrap().wide.as_mut().unwrap().native_16bit = false;
+
+    // A fast or counted build with no wide child falls back on a wide heap;
+    // a counted wide child takes precedence over fast or the base.
+    base.fast = Some(variant(false));
+    base.counted = Some(variant(false));
+    assert!(shadow_atlas_variants_usable(hash, &base, false, true, Some(false)));
+    base.fast.as_mut().unwrap().wide = Some(variant(true));
+    assert!(!shadow_atlas_variants_usable(hash, &base, false, true, Some(false)));
+    base.counted.as_mut().unwrap().wide = Some(variant(false));
+    assert!(shadow_atlas_variants_usable(hash, &base, false, true, Some(false)));
+    base.counted.as_mut().unwrap().native_16bit = true;
+    assert!(!shadow_atlas_variants_usable(hash, &base, false, true, Some(false)));
+}
+
+#[cfg(test)]
+#[test]
+fn one_refused_shadow_atlas_variant_disables_the_whole_set() {
+    let member = || {
+        let plain = || Box::new(tests::plain_file(PathBuf::from("member.dxil")));
+        let mut file = *plain();
+        file.wide = Some(plain());
+        file.intel = Some(plain());
+        file.intel.as_mut().unwrap().wide = Some(plain());
+        file
+    };
+    let mut files: HashMap<_, _> = SHADOW_ATLAS.into_iter()
+        .map(|hash| ((ReplacementHash::parse(hash).unwrap(), "compute"), member())).collect();
+    let mut unrelated = member();
+    unrelated.native_16bit = true;
+    files.insert((ReplacementHash::parse("191ecaed66eea3b1").unwrap(), "compute"), unrelated);
+    for guard in [false, true] {
+        assert!(!shadow_atlas_device_refused(&files, guard, false, Some(false)));
+    }
+    for hash in SHADOW_ATLAS {
+        let key = (ReplacementHash::parse(hash).unwrap(), "compute");
+        files.get_mut(&key).unwrap().intel.as_mut().unwrap().wide.as_mut().unwrap().native_16bit = true;
+        assert!(shadow_atlas_device_refused(&files, true, false, Some(false)));
+        assert!(!shadow_atlas_device_refused(&files, false, false, Some(false)));
+        assert!(!shadow_atlas_device_refused(&files, true, false, Some(true)));
+        files.get_mut(&key).unwrap().intel.as_mut().unwrap().wide.as_mut().unwrap().native_16bit = false;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_shadow_atlas_replacements_are_not_taken_while_the_set_is_off() {
+    for hash in SHADOW_ATLAS {
+        assert!(shadow_atlas_left_out(hash, "compute", false));
+        assert!(!shadow_atlas_left_out(hash, "compute", true));
+        assert!(!shadow_atlas_left_out(hash, "pixel", false));
+    }
+    assert!(!shadow_atlas_left_out("191ecaed66eea3b1", "compute", false));
+}
+
+#[cfg(test)]
 fn check_selected_folder(
     exe: &Path,
     built: &str,
@@ -1931,30 +2369,114 @@ fn check_selected_folder(
 mod tests {
     use super::{File, NvidiaShadowPolicy, attach_variants_with, counters_wanted, nvidia_shadow_policy, o3_for_heap};
 
+    use larp_shader::RootType;
+    use larp_shader::emit::{HostShader, USER_MEMORY_BASE, USER_ZERO, UserData};
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
 
+    fn word(index: u32, slot: u8, root: RootType, dword: u32) -> UserData {
+        UserData { index, slot, root, dword }
+    }
+
+    /// A pixel program's interface that lists `user_data` and nothing else.
+    fn pixel_host(user_data: &[UserData]) -> HostShader {
+        HostShader {
+            stage: larp_shader::HwStage::Ps,
+            dxil: Vec::new(),
+            user_data: user_data.to_vec(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            promoted_srvs: Vec::new(),
+        }
+    }
+
+    /// A graphics replacement whose rows add the host's zero finds it at the dword its code reads on
+    /// every card. Only an NVIDIA card's translation asks for it; on another card the code would
+    /// read past its root constants.
+    #[test]
+    fn the_zero_a_replacement_adds_to_its_rows_is_declared_on_every_card() {
+        // What the translations read, as `shader replaced` lists it on an Intel or AMD card.
+        let material = [
+            word(8, 0, RootType::Table, 0),
+            word(9, 1, RootType::Table, 0),
+            word(10, 2, RootType::Table, 0),
+            word(14, 4, RootType::Constants, 1),
+        ];
+        let cubic = [word(8, 0, RootType::Table, 0), word(9, 1, RootType::Table, 0)];
+        for (hash, own, index, dwords) in [
+            ("6539386abadf88c7", &material[..], 17, 20),
+            ("19acd330dacc8f32", &material[..], 17, 20),
+            ("4f4ec7b16673362f", &cubic[..], 10, 12),
+        ] {
+            let zero = word(index, 0, RootType::Other(USER_ZERO), 0);
+            let nvidia: Vec<UserData> = own.iter().copied().chain([zero]).collect();
+            for (card, user_data) in [("NVIDIA", &nvidia[..]), ("another", own)] {
+                let with = super::with_zero(pixel_host(user_data), super::zero_word(hash)).unwrap();
+                assert_eq!(with.user_data, nvidia, "{hash} on {card} card");
+                assert_eq!(with.user_data_dwords(), dwords, "{hash} on {card} card");
+            }
+        }
+        assert_eq!(super::zero_word("7c649c422f6208e4"), None);
+        assert_eq!(super::with_zero(pixel_host(&cubic), None).unwrap().user_data, cubic);
+    }
+
+    /// Another word where a replacement reads the zero: the code would add it to its rows.
+    #[test]
+    fn a_replacement_is_refused_where_another_word_stands_for_its_zero() {
+        for &(hash, index) in super::zero_words() {
+            let taken = [word(8, 0, RootType::Table, 0), word(index, 0, RootType::Other(USER_MEMORY_BASE), 0)];
+            assert!(super::with_zero(pixel_host(&taken), Some(index)).is_err(), "{hash}");
+        }
+    }
+
     #[test]
     fn final_gather_compute_requires_wave32() {
-        assert!(super::wave_profile_allowed("2dc364df5d3278b8", "compute", true));
-        assert!(super::wave_profile_allowed("940c2635dc1312f4", "compute", true));
-        assert!(super::wave_profile_allowed("e535cfd7baac93b8", "compute", true));
-        assert!(!super::wave_profile_allowed("2dc364df5d3278b8", "compute", false));
-        assert!(!super::wave_profile_allowed("940c2635dc1312f4", "compute", false));
-        assert!(!super::wave_profile_allowed("e535cfd7baac93b8", "compute", false));
+        for hash in [
+            "2dc364df5d3278b8",
+            "940c2635dc1312f4",
+            "df11dcd012cd7382",
+            "e535cfd7baac93b8",
+            "f0c91b4d2578f5bf",
+        ] {
+            assert!(super::wave_profile_allowed(hash, "compute", true));
+            assert!(!super::wave_profile_allowed(hash, "compute", false));
+        }
     }
 
     #[test]
     fn other_compute_programs_and_stages_allow_both_wave_profiles() {
         for wave32 in [false, true] {
             assert!(super::wave_profile_allowed("191ecaed66eea3b1", "compute", wave32));
+            assert!(super::wave_profile_allowed("c7feccae4e01e454", "compute", wave32));
+            assert!(super::wave_profile_allowed("34fb51b8a0312e82", "compute", wave32));
             assert!(super::wave_profile_allowed("2dc364df5d3278b8", "pixel", wave32));
             assert!(super::wave_profile_allowed("940c2635dc1312f4", "pixel", wave32));
+            assert!(super::wave_profile_allowed("df11dcd012cd7382", "pixel", wave32));
             assert!(super::wave_profile_allowed("e535cfd7baac93b8", "pixel", wave32));
+            assert!(super::wave_profile_allowed("f0c91b4d2578f5bf", "pixel", wave32));
         }
     }
 
-    fn plain_file(path: PathBuf) -> File {
+    #[test]
+    fn pixel_replacements_fall_back_under_heap_first_lane() {
+        for hash in ["6539386abadf88c7", "19acd330dacc8f32"] {
+            assert!(super::heap_first_lane_allowed(hash, "pixel", false));
+            assert!(!super::heap_first_lane_allowed(hash, "pixel", true));
+            assert!(super::heap_first_lane_allowed(hash, "compute", true));
+        }
+        assert!(super::heap_first_lane_allowed("4f4ec7b16673362f", "pixel", true));
+    }
+
+    pub(super) fn plain_file(path: PathBuf) -> File {
         File {
             path,
             bytes: Vec::new(),
@@ -2617,7 +3139,10 @@ mod env_tests {
 
 #[cfg(test)]
 mod host_build_tests {
-    use super::{File, GUARDED, host_build, needs_committed_guard, pick_for_heap};
+    use super::{
+        FOLDER, File, GUARDED, ReplacementHash, entry, host_build, needs_committed_guard, needs_wide_lighting_variant, pick_for_heap,
+        read_excluded,
+    };
 
     fn file(intel: Option<File>, wide: bool) -> File {
         File {
@@ -2635,6 +3160,43 @@ mod host_build_tests {
             intel: intel.map(Box::new),
             fast: None,
         }
+    }
+
+    /// `ray-walks` names the lighting programs whose replacements walk structures, and only
+    /// programs whose walks the translator replaces: without the file none runs the console's.
+    #[test]
+    fn replacements_are_excluded_by_name() {
+        assert!(read_excluded(" ").0.is_empty());
+        let (walks, unknown) = read_excluded("Ray-Walks");
+        assert!(unknown.is_empty());
+        assert!(walks.iter().all(|h| larp_shader::emit::sites::listed(h.0)));
+        assert!(walks.contains(&ReplacementHash(0x3592_426e_3e91_42d8)));
+        for h in &walks {
+            assert!(needs_wide_lighting_variant(&format!("{:016x}", h.0)), "{h:?}");
+        }
+        let (named, unknown) = read_excluded("0xB58EB3CA6EE46427, 191ecaed66eea3b1,shadows");
+        assert_eq!(named, [ReplacementHash(0xb58e_b3ca_6ee4_6427), ReplacementHash(0x191e_caed_66ee_a3b1)]);
+        assert_eq!(unknown, ["shadows"]);
+    }
+
+    /// An excluded program has no replacement, its neighbour in the folder still has.
+    #[test]
+    fn an_excluded_program_has_no_replacement() {
+        const EXCLUDED: &str = "3592426e3e9142d8";
+        if std::env::var("LARP_REPLACE_EXCLUDE").as_deref() != Ok(EXCLUDED) {
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "shader_replace::host_build_tests::an_excluded_program_has_no_replacement"])
+                .env("LARP_REPLACE_EXCLUDE", EXCLUDED)
+                .output()
+                .unwrap();
+            assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stdout));
+            return;
+        }
+        let key = |h: &str| (ReplacementHash::parse(h).unwrap(), "compute");
+        let files = [EXCLUDED, "0123456789abcdef"].map(|h| (key(h), file(None, false)));
+        assert!(FOLDER.set(Ok(files.into_iter().collect())).is_ok(), "the folder was read already");
+        assert!(entry("0123456789abcdef", "compute").is_some());
+        assert!(entry(EXCLUDED, "compute").is_none());
     }
 
     #[test]

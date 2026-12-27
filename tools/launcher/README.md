@@ -1,6 +1,6 @@
 # Night Drive launcher
 
-Night Drive uses the [larp runtime](https://github.com/larpcity/larp) on Windows. The launcher manages profiles, graphics preparation, and local saves; larp provides the renderer, shader compiler, ray tracing, upscaling, and file streaming.
+Night Drive uses the [larp runtime](https://git.larpcity.xyz/larpcity/larp) on Windows. The launcher manages profiles, graphics preparation, local saves and optional mods; larp provides the renderer, shader compiler, ray tracing, upscaling, and file streaming.
 
 ## Getting started
 
@@ -61,6 +61,25 @@ For a local recipe catalog, choose a **Preparation scope**:
 Use **Export recipes…** to save all recorded scopes. Choose a **shareable pack** (`.vlarp`) for pipeline recipes without shader files, or a **private backup** (`.ndrecipes`) to keep the local shader inputs as well. Do not share private backups.
 
 Use **Import recipes…** to open either format. For an older backup folder or a [converted catalog](../../docs/larp-runtime.md), select its `created-pipelines.bin`. Shareable packs resolve shader inputs from your installation before any recipes are installed. Import adds recipes to their original scopes without replacing compiled graphics or requiring an empty session. Then choose a scope and use **Prepare pipelines**.
+
+## Mods and VISE
+
+Open **Settings → Mods & VISE**. Native mods and VISE are separate loaders, so disabling native DLL / ASI mods does not disable VISE. Graphics preparation always disables both loaders. Changing a graphics preset keeps your mod preferences.
+
+### Native mods
+
+Use **Add native mods…** to copy trusted `.dll` or `.asi` files into `%LOCALAPPDATA%\larp\mods`, or open that folder to install a mod's accompanying files. This is larp's shared per-user folder, also used by other larp launchers. **Manage native mods…** enables or disables a file by renaming it to or from `.off`; it does not delete the mod. The native-mod switch controls the next Play launch.
+
+### VISE plugins and Luau scripts
+
+1. Choose **VISE releases** and obtain the official **Windows Runner Bundle** from [VISE](https://github.com/letilav0/VISE/releases/latest). Extract the whole archive into a separate folder, not into your game installation.
+2. Choose **Install / update VISE…** and select the extracted folder containing `vise-bundle.json`, `SHA256SUMS.txt` and `Install-VISE.cmd`.
+3. Follow the installation progress in **Activity**. Night Drive checks the bundle's file hashes and runs VISE's own installer without replacing your existing settings or custom plugins.
+4. Select **VISE script extender → On**, then **Apply** or **Play**. VISE's loader is copied beside the exact runtime Night Drive uses, without modifying the launcher package or game files.
+
+Use **Add VISE plugins…** or **Add Luau scripts…** to copy trusted `.asi` or `.luau` files into VISE's configured folders. **Manage VISE plugins…** and **Manage Luau scripts…** toggle files using VISE's own `.disabled` folders. **Open VISE folder** gives access to `vise.ini`, packages and accompanying mod files. Luau scripts require VISE's `vise-luau.asi` plugin. VISE settings and user files are kept separately from the per-build runtime folders so they can survive an update. Close the title before installing or changing mods.
+
+VODKA is a different larp-based launcher, not a dependency of Night Drive. A mod advertised for VODKA may use the shared native/VISE interfaces, or may depend on VODKA-specific hooks. Follow the mod author's requirements: support for a loader is not a guarantee that every mod works with every runtime. Only install code you trust; native plugins and VISE run with your Windows account's permissions. VISE has its own optional update checks and configuration.
 
 ## Memory and streaming
 

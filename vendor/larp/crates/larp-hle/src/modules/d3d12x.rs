@@ -59,8 +59,9 @@ pub fn set_default_present_cap(width: u32, height: u32) {
 }
 
 /// The title's watchdog heartbeat is at `at`: it is fed while the title's
-/// threads wait for pipelines.
+/// threads wait for pipelines, or NVIDIA's driver reads its shader cache.
 pub fn feed_watchdog_at(at: usize) {
+    larp_gpu::feed_watchdog_in_driver_at(at);
     larp_gpu::pipeline::feed_watchdog_at(at);
 }
 
@@ -101,5 +102,6 @@ pub(crate) fn module() -> HleModule {
 
 /// Computes the experimental title-side HUD dimensions selected in settings.
 pub use larp_gpu::hud_layout::{
-    enable_live, selected_edges, selected_virtual_size, set_active_virtual_size, virtual_hud,
+    applies_to as hud_layout_applies_to, enable_live, selected_edges, selected_virtual_size, set_active_virtual_size,
+    virtual_hud,
 };

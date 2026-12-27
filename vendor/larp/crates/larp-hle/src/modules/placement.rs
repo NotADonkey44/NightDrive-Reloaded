@@ -232,6 +232,8 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one_domain: bool) -> u64
 
 struct Placement {
     title: u64,
+    // Logical processors of strictly lower efficiency classes, not other CCDs.
+    hybrid_background: u64,
     // One sibling per physical core on the larger-L3 X3D domain, then the smaller-L3 domain.
     preload_large: u64,
     preload_small: u64,
@@ -250,7 +252,8 @@ fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], mode: Mode) -> Option<Plac
     let under = largest_cache_mask(caches, fast, mode == Mode::Ccd);
     let title = if under != 0 { under } else { fast };
     let (preload_large, preload_small) = preload_cores(cores, caches).unwrap_or_default();
-    Some(Placement { title, preload_large, preload_small })
+    let hybrid_background = cores.iter().fold(0, |all, &(_, mask)| all | mask) & !fast;
+    Some(Placement { title, hybrid_background, preload_large, preload_small })
 }
 
 // Only asymmetric two-domain L3 layouts (dual-CCD X3D). During startup warmup
@@ -347,6 +350,10 @@ fn from_description(
         placement.preload_large = 0;
         placement.preload_small = 0;
     }
+    // A partial/overlapping topology must not be used to decide worker affinity.
+    if count.is_none() {
+        placement.hybrid_background = 0;
+    }
     Some((placement, count))
 }
 
@@ -402,10 +409,126 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
-    if bound_to().is_some() {
+    if let Some(bound) = bound_to() {
         larp_gpu::on_frame_thread(frame_thread);
+        if larp_core::switch::asked("LARP_SHADOW_HYBRID_WORKERS") == Some(true)
+            && let Some(host) = topology()
+            && let Some(frame) = hybrid_shadow_frame_cpus(
+                mode(), host.allowed, bound, host.placement.hybrid_background as usize,
+            )
+        {
+            larp_gpu::set_shadow_frame_cpus(frame);
+        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
+    }
+    if larp_core::switch::asked("LARP_BACKGROUND_QUIET") == Some(true) {
+        let cpus = topology().and_then(|host| {
+            let cores = classed_cores().ok()?;
+            background_cpus(&cores, host.system as u64, host.allowed as u64, bound_to().unwrap_or(0) as u64)
+        });
+        match (topology(), cpus) {
+            (Some(host), Some(cpus)) => larp_gpu::set_driver_thread_cpus(host.system, cpus as usize),
+            _ => tracing::info!(
+                "driver threads: LARP_BACKGROUND_QUIET needs {QUIET_PROCESSORS} processors in one group, all of them \
+                 open to this process; the runtime's background threads are left alone"
+            ),
+        }
+    }
+}
+
+/// With fewer processors, two of them are too large a share to give away.
+const QUIET_PROCESSORS: u32 = 8;
+
+/// The two processors for work that is no part of a frame, or none where
+/// that is not safe to choose: the last two outside those the title is
+/// `bound` to, which are cores of the slower kind or under the other cache;
+/// with the title unbound, the last two of all, one core's hardware threads
+/// where a core has two.
+fn background_cpus(cores: &[(u8, u64)], system: u64, allowed: u64, bound: u64) -> Option<u64> {
+    physical_count(cores, system, system)?;
+    if allowed != system || system.count_ones() < QUIET_PROCESSORS {
+        return None;
+    }
+    let outside = system & !bound;
+    let from = if outside.count_ones() >= 2 { outside } else { system };
+    // A core's hardware threads need not have numbers next to each other.
+    let mut masks: Vec<u64> = cores.iter().map(|core| core.1 & from).filter(|&mask| mask != 0).collect();
+    masks.sort_unstable_by_key(|mask| mask.leading_zeros());
+    let mut chosen = 0u64;
+    for mut core in masks {
+        while core != 0 && chosen.count_ones() < 2 {
+            let cpu = 1 << (63 - core.leading_zeros());
+            chosen |= cpu;
+            core ^= cpu;
+        }
+    }
+    Some(chosen)
+}
+
+#[cfg(test)]
+#[test]
+fn background_work_gets_two_processors_the_title_needs_least() {
+    let pairs = |n: u32| (0..n).map(|i| (0, 0b11u64 << (2 * i))).collect::<Vec<_>>();
+    // Eight cores with two hardware threads each, nothing bound.
+    assert_eq!(background_cpus(&pairs(8), 0xffff, 0xffff, 0), Some(0xc000));
+    // The two hardware threads of a core numbered eight apart.
+    let apart: Vec<_> = (0..8).map(|i| (0, 0x101u64 << i)).collect();
+    assert_eq!(background_cpus(&apart, 0xffff, 0xffff, 0), Some(0x8080));
+    // Eight cores with one each.
+    let single: Vec<_> = (0..8).map(|i| (0, 1u64 << i)).collect();
+    assert_eq!(background_cpus(&single, 0xff, 0xff, 0), Some(0xc0));
+    // Two CCDs: the title on the first, or on the second.
+    assert_eq!(background_cpus(&pairs(16), 0xffff_ffff, 0xffff_ffff, 0xffff), Some(0xc000_0000));
+    assert_eq!(background_cpus(&pairs(16), 0xffff_ffff, 0xffff_ffff, 0xffff_0000), Some(0xc000));
+    // Performance cores in front, four slower ones behind.
+    let hybrid = [(1, 0b11), (1, 0b1100), (0, 1 << 4), (0, 1 << 5), (0, 1 << 6), (0, 1 << 7)];
+    assert_eq!(background_cpus(&hybrid, 0xff, 0xff, 0x0f), Some(0xc0));
+    // One processor outside is too few: the last two of all.
+    assert_eq!(background_cpus(&single, 0xff, 0xff, 0x7f), Some(0xc0));
+    // 64 processors, the most one group holds.
+    assert_eq!(background_cpus(&pairs(32), u64::MAX, u64::MAX, 0), Some(0b11 << 62));
+    // Too few processors, a process held to some of them, cores not all told.
+    assert_eq!(background_cpus(&pairs(3), 0x3f, 0x3f, 0), None);
+    assert_eq!(background_cpus(&pairs(8), 0xffff, 0x0fff, 0), None);
+    assert_eq!(background_cpus(&pairs(7), 0xffff, 0xffff, 0), None);
+}
+
+/// Only a real lower-efficiency class visible to the process justifies
+/// leaving extra wide workers unbound. An explicit CCD preference, unknown
+/// topology, or a homogeneous SMT part keeps the original placement.
+fn hybrid_shadow_frame_cpus(mode: Mode, allowed: usize, bound: usize, background: usize) -> Option<usize> {
+    (mode == Mode::Fast
+        && bound != 0
+        && bound & !allowed == 0
+        && background & allowed != 0
+        && bound == (allowed & !background))
+        .then_some(bound.count_ones() as usize)
+}
+
+#[cfg(test)]
+#[test]
+fn hybrid_shadow_worker_budget_requires_a_real_separate_allowed_class() {
+    let hybrid = [(2, 0x03u64), (2, 0x0c), (1, 0x10), (1, 0x20)];
+    assert_eq!(select(&hybrid, &[], Mode::Fast).unwrap().hybrid_background, 0x30);
+    assert_eq!(from_description(&hybrid, None, 0x3f, 0x3f, Mode::Fast)
+        .unwrap().0.hybrid_background, 0, "incomplete topology retains original policy");
+    let homogeneous = [(2, 0x03u64), (2, 0x0c), (2, 0x30)];
+    assert_eq!(select(&homogeneous, &[], Mode::Fast).unwrap().hybrid_background, 0);
+    for (mode, allowed, bound, background, expected) in [
+        (Mode::Fast, 0x00ff_ffff, 0x0000_00ff, 0x00ff_ff00, Some(8)),
+        (Mode::Fast, 0x0000_0f0f, 0x0000_000f, 0x0000_ff00, Some(4)),
+        (Mode::Fast, 0x0000_00ff, 0x0000_00ff, 0x0000_ff00, None),
+        (Mode::Fast, 0x0000_ffff, 0x0000_00ff, 0, None),
+        (Mode::Fast, 0x0000_ffff, 0x0000_01ff, 0x0000_ff00, None),
+        (Mode::Fast, 0x0000_ffff, 0x0000_000f, 0x0000_ff00, None), // smaller cache domain
+        (Mode::Fast, 0x0000_0fff, 0x0000_ffff, 0x0000_ff00, None),
+        (Mode::Fast, 0x0000_ffff, 0, 0x0000_ff00, None),
+        (Mode::Ccd, 0x0000_ffff, 0x0000_00ff, 0x0000_ff00, None),
+        (Mode::Title, 0x0000_ffff, 0x0000_00ff, 0x0000_ff00, None),
+        (Mode::Free, 0x0000_ffff, 0x0000_00ff, 0x0000_ff00, None),
+    ] {
+        assert_eq!(hybrid_shadow_frame_cpus(mode, allowed, bound, background), expected);
     }
 }
 

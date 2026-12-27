@@ -20,8 +20,9 @@ independently.
 
 On Windows, install the MSVC C++ toolchain and Windows SDK, and provide
 dxc.exe on PATH for the check dxil suite. Run
-`python tools/agent-runner/run.py build` for a locked release build or append
-`--profile diag` for diagnostics. With cargo-xwin and LLVM configured on Linux,
+`python tools/agent-runner/run.py build` for a locked release build. Append
+`--profile diag` for diagnostics, or `--profile local-fast` for quick rebuilds
+while you try edits. With cargo-xwin and LLVM configured on Linux,
 use `build --xwin`.
 
 ```sh
@@ -45,7 +46,8 @@ the standard `Z:` host mapping. Repeat `--runner` for arguments, using
 platform settings such as `PATH` and Wine configuration.
 
 Both commands start with inherited `LARP_*` variables cleared. For `run`,
-the wrapper sets the cache and data paths and enables capture when
+the wrapper sets the cache and data paths, sets `LARP_SAFE_MODE=0` so that a
+start after a crash does not wait for an answer, and enables capture when
 `--capture-dir` is present. Supply `--shader-replace PATH` to select a
 replacement shader directory explicitly. Builds under `target/` otherwise
 use `target/shader-replace/` if it exists. Packaged builds use the

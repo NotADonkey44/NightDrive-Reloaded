@@ -690,8 +690,8 @@ pub(crate) struct HostHeap {
     /// slot (plus `VIEW_INTEGER`/`VIEW_SIGNED` bits), for shaders that pick a
     /// buffer by index or issue buffer atomics through typed integer views
     /// (`larp_shader::emit::SLOT_STRIDES`): an upload buffer of
-    /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping ([`Strides`]).
-    strides: Option<(ID3D12Resource, u64, std::sync::Arc<Strides>)>,
+    /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapped owner ([`Strides`]).
+    strides: Option<(u64, std::sync::Arc<Strides>)>,
     /// View heaps: the bytes (0, 4, 8 or 12) by which the raw buffer view
     /// at each host slot begins before the console's view it was made from
     /// (`larp_shader::emit::SLOT_SHIFTS`; 0 for any other view), written
@@ -929,7 +929,9 @@ static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
 /// For device-removed reports: where host GPU address `va` lies against
 /// the host descriptor heaps.
 pub(crate) fn near_heaps(va: u64) -> String {
-    let ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ranges) = crate::host::lock_for_report(|| GPU_RANGES.try_lock()) else {
+        return "; the descriptor heaps are not looked at: another thread keeps their list locked".into();
+    };
     let mut text = String::new();
     for &(start, bytes, step, sampler) in ranges.iter() {
         let kind = if sampler { "sampler" } else { "view" };
@@ -1249,7 +1251,7 @@ impl HostHeap {
                 .flatten()
         };
         let strides = table("element strides by view heap slot")
-            .map(|(buffer, gpu, data)| (buffer, gpu, std::sync::Arc::new(Strides::new(data as *mut u32, count))));
+            .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Strides::new(buffer, data as *mut u32, count))));
         let shifts = table("raw view shifts by view heap slot")
             .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Shifts::new(buffer, data as *mut u32))));
         // A view heap: [0, count) the title's, `title_null` null, the single
@@ -1327,7 +1329,7 @@ impl HostHeap {
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
-            let strides = h.strides.as_ref().map(|s| s.2.clone());
+            let strides = h.strides.as_ref().map(|s| s.1.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts, strides);
             #[cfg(feature = "diagnostics")]
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
@@ -1594,7 +1596,11 @@ pub(crate) mod drawstat {
     /// Acquired stripe holds for title writes.
     pub(crate) const WRITE_LOCK_HOLDS: usize = WRITE_LOCK_WAIT_T + 1;
     pub(crate) const WRITE_LOCK_HOLD_T: usize = WRITE_LOCK_HOLDS + 1;
-    const N: usize = WRITE_LOCK_HOLD_T + 1;
+    /// Binds of render targets recorded, and those left out as repeats of
+    /// the last (`LARP_SKIP_REPEATED_TARGETS`; both 0 with it off).
+    pub(crate) const BINDS_RECORDED: usize = WRITE_LOCK_HOLD_T + 1;
+    pub(crate) const BINDS_REPEATED: usize = BINDS_RECORDED + 1;
+    const N: usize = BINDS_REPEATED + 1;
 
     /// The bucket for a call to `readable`: empty views return before any
     /// other classification; otherwise keep the classification found.
@@ -1791,6 +1797,13 @@ pub(crate) mod drawstat {
             v[TARGETS_COMPARED],
             v[TARGETS_DIFFERENT],
         );
+        if v[BINDS_RECORDED] + v[BINDS_REPEATED] > 0.0 {
+            tracing::debug!(
+                "  render target binds per frame: {:.0} recorded, {:.0} left out as repeats of the last",
+                v[BINDS_RECORDED],
+                v[BINDS_REPEATED],
+            );
+        }
         let fewest = match FEWEST_FREE.swap(u64::MAX, Relaxed) {
             u64::MAX => "none were taken".to_owned(),
             free => format!("the fewest free were {free}"),
@@ -2092,7 +2105,7 @@ impl HostHeap {
     /// The GPU address of the table of element strides by title slot (view
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
-        self.strides.as_ref().map(|s| s.1)
+        self.strides.as_ref().map(|s| s.0)
     }
 
     /// The GPU address of the table of raw view shifts by host slot (view
@@ -2130,12 +2143,12 @@ impl HostHeap {
     /// (`larp_shader::emit::SLOT_STRIDES`), written outside the title's view writes:
     /// kept with [`table_atomics`] only ([`write_stride`]).
     pub(crate) fn set_stride(&self, index: u32, stride_val: u32) {
-        write_stride(self.strides.as_ref().map(|s| &*s.2), index, stride_val);
+        write_stride(self.strides.as_ref().map(|s| &*s.1), index, stride_val);
     }
 
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
-        self.strides.as_ref().map(|s| &s.0)
+        self.strides.as_ref().map(|s| &s.1.buffer)
     }
 
     /// Makes host slot `index` (title slot `handle`) null again if it shows
@@ -2519,7 +2532,7 @@ impl HostHeap {
         // bits); readers of the stride mask them off.
         let kind = view.map_or(0, view_kind);
         let stride_val = stride.unwrap_or(0) | kind;
-        if let Some((_, _, strides)) = &self.strides {
+        if let Some((_, strides)) = &self.strides {
             strides.write(index, stride_val);
         }
         let word = (index as usize) >> 6;
@@ -3989,6 +4002,41 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     ))
 }
 
+/// [`buffer_range`] of a shader view of a buffer that is untyped beyond
+/// doubt: of the buffer dimension, described as raw (`R32_TYPELESS` with the
+/// raw flag alone and no stride) or as a structure (no format, a stride, no
+/// flag). These are the views the host makes raw ([`raw_window`]), and the
+/// only ones a root shader resource view can stand for (`crate::draw`,
+/// `larp_shader::emit::HostShader::promoted_srvs`): D3D12 takes raw and
+/// structured buffers as root descriptors, never one a format converts. None
+/// for every other view: one with a format, one with a flag other than the
+/// raw one (what its count and stride mean is then not known here), a
+/// description that is both raw and strided, an unordered access view, a
+/// texture, constants.
+pub(crate) fn untyped_range(view: &View) -> Option<(u64, u64)> {
+    let words: &[u32; 10] = match view {
+        View::Shader(_, Some(desc)) => desc,
+        View::Placed(false, resource, desc) if resource[0] == 1 => desc[..10].try_into().ok()?,
+        _ => return None,
+    };
+    let desc = srv_desc(words);
+    if desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER {
+        return None;
+    }
+    // SAFETY: a buffer view's union member.
+    let buffer = unsafe { desc.Anonymous.Buffer };
+    untyped_description(desc.Format, buffer.StructureByteStride, buffer.Flags.0 as u32).then(|| buffer_range(view))?
+}
+
+/// Whether a buffer view description of `format`, `stride` and `flags` is
+/// raw or a structure and nothing else ([`untyped_range`]).
+fn untyped_description(format: DXGI_FORMAT, stride: u32, flags: u32) -> bool {
+    let raw_flag = D3D12_BUFFER_SRV_FLAG_RAW.0 as u32;
+    let raw = format == DXGI_FORMAT_R32_TYPELESS && flags == raw_flag && stride == 0;
+    let structure = format == DXGI_FORMAT_UNKNOWN && flags == 0 && stride > 0;
+    raw || structure
+}
+
 /// The title memory the host slot of buffer view `view` is made on
 /// (address, bytes): the whole buffer the view is of, which is what
 /// [`make`] finds the host copy by. [`buffer_range`] is the part of it the
@@ -4157,22 +4205,26 @@ fn table_atomics() -> bool {
 /// (`larp_shader::emit::SLOT_STRIDES`): the dwords shaders read, mapped, and (with
 /// `LARP_OPT_VIEW_MIRROR`, or with [`table_atomics`]) what each holds in memory of ours,
 /// so that a store of the value a dword has skips the write-combined mapping.
-pub(crate) struct Strides {
+pub(crate) struct Strides<B = ID3D12Resource> {
+    /// Owns the mapped memory, including when `stage::REGION` holds
+    /// the first heap's table after the title has released that heap.
+    buffer: B,
     card: *mut u32,
     /// The copy: of the title's slots with `LARP_OPT_VIEW_MIRROR` alone (as before the
     /// table was kept for other slots), of the whole table with [`table_atomics`], else
     /// empty (every store goes to the mapping).
     held: Box<[std::sync::atomic::AtomicU32]>,
 }
-// SAFETY: the mapping stands for the run; a slot's dword is updated atomically
-// in `held` and written volatile to the upload mapping ([`Strides::write`]).
-unsafe impl Send for Strides {}
+// SAFETY: `buffer` owns the mapping for as long as `Strides` lives; a slot's
+// dword is updated atomically in `held` and written volatile to the upload
+// mapping ([`Strides::write`]).
+unsafe impl Send for Strides<ID3D12Resource> {}
 // SAFETY: as above.
-unsafe impl Sync for Strides {}
+unsafe impl Sync for Strides<ID3D12Resource> {}
 
-impl Strides {
-    /// Over the table mapped at `card`, of a heap with `count` title slots.
-    fn new(card: *mut u32, count: u32) -> Self {
+impl<B> Strides<B> {
+    /// Over the table mapped at `card` in `buffer`, of a heap with `count` title slots.
+    fn new(buffer: B, card: *mut u32, count: u32) -> Self {
         let len = if table_atomics() {
             larp_shader::emit::SLOT_STRIDES_COUNT as usize
         } else if crate::perf_flags::opt_view_mirror() {
@@ -4180,7 +4232,11 @@ impl Strides {
         } else {
             0
         };
-        Self { card, held: (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() }
+        Self::with_held(buffer, card, len)
+    }
+
+    fn with_held(buffer: B, card: *mut u32, len: usize) -> Self {
+        Self { buffer, card, held: (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() }
     }
 
     /// Slot `index`'s dword is `val`: stored unless the copy says it holds that.
@@ -5176,6 +5232,73 @@ fn buffer_uav(
     Ok((Some(shadow.buffer.clone()), shift))
 }
 
+/// Whether `count` levels or slices from `first` on are among `of` of them,
+/// at least one; `u32::MAX`: all from `first` on.
+fn within(first: u32, count: u32, of: u32) -> bool {
+    first < of && (count == u32::MAX || (count > 0 && count <= of - first))
+}
+
+/// Where the shader view `words` names its slices, if it does (the word of the
+/// first; the count is the next), and how many of them one of its count is: a
+/// cube has six, of any slice on.
+fn slices_named(words: &[u32; 10]) -> Option<(usize, u32)> {
+    match words[1] {
+        // Texture1D and Texture2D arrays.
+        3 | 5 => Some((6, 1)),
+        // Texture2DMSArray, which has no levels before them.
+        7 => Some((4, 1)),
+        // TextureCubeArray.
+        10 => Some((6, 6)),
+        _ => None,
+    }
+}
+
+/// Moves the shader view `desc` onto what a texture of description `d` has of
+/// it. The console takes a view of levels past its texture's last, and the
+/// host's null view in its place reads zero: a black edge or picture. Such a
+/// view shows the last level instead, as a view of a texture streamed in does
+/// (`crate::texevents::from_level`), and levels or slices past the last are
+/// cut off one that starts before them. One that starts past the last slice
+/// stays as it is, for [`in_texture`] to refuse: another slice is another
+/// picture. So does an unordered view: several of levels past the last would
+/// write one level over each other.
+fn onto_texture(d: &D3D12_RESOURCE_DESC, desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC) {
+    let mips = u32::from(d.MipLevels).max(1);
+    let slices = u32::from(d.DepthOrArraySize).max(1);
+    let named = view_words(desc);
+    let mut words = named;
+    // The first level and the count are words 4 and 5 of every view that has
+    // levels; a view of none is no view.
+    if words[5] != 0 && !within(words[4], words[5], mips) {
+        crate::texevents::from_level(&mut words, 0, 0, mips);
+    }
+    if let Some((at, of_one)) = slices_named(&words)
+        && words[at + 1] != u32::MAX
+    {
+        let there = slices.saturating_sub(words[at]) / of_one;
+        if there > 0 {
+            words[at + 1] = words[at + 1].min(there);
+        }
+    }
+    if words == named {
+        return;
+    }
+    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+        tracing::warn!(
+            view = ?named,
+            width = d.Width,
+            height = d.Height,
+            depth_or_array = d.DepthOrArraySize,
+            mips = d.MipLevels,
+            format = d.Format.0,
+            "texture view: past its host texture's last level or slice, reads the last it has"
+        );
+    }
+    // SAFETY: 40 bytes in the host's layout, as `view_words` took them.
+    *desc = unsafe { std::ptr::from_ref(&words).cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>().read_unaligned() };
+}
+
 /// Whether the mips and slices a view names are ones `texture` has.
 /// `words` is the view's description in the host's layout, `at` the dword
 /// its union starts on (4 for a shader view, 2 for an unordered access
@@ -5194,7 +5317,6 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
 fn in_texture_desc(d: &D3D12_RESOURCE_DESC, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     let mips = u32::from(d.MipLevels).max(1);
     let depth = u32::from(d.DepthOrArraySize).max(1);
-    let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
     let dimension = words[1];
     let ok = if unordered {
         let mip = words[at];
@@ -5208,13 +5330,16 @@ fn in_texture_desc(d: &D3D12_RESOURCE_DESC, words: &[u32; 10], at: usize, unorde
             _ => true,
         }
     } else {
-        match dimension {
-            // Texture1D, Texture2D, Texture3D, a cube.
-            2 | 4 | 8 | 9 => within(words[at], words[at + 1], mips),
-            // Texture1D and Texture2D arrays.
-            3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
+        let levels = match dimension {
+            // Texture1D, Texture2D, Texture3D, a cube, and the arrays of them.
+            2..=5 | 8..=10 => within(words[at], words[at + 1], mips),
             _ => true,
-        }
+        };
+        levels
+            // TextureCube names six faces implicitly (no slice words).
+            && (dimension != 9 || depth >= 6)
+            && slices_named(words)
+                .is_none_or(|(at, of_one)| within(0, words[at + 1], depth.saturating_sub(words[at]) / of_one))
     };
     if !ok {
         static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -5629,12 +5754,7 @@ fn make_with(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
-                    return None;
-                }
-                if let Some(d) = &desc
-                    && !in_texture(texture, &view_words(d), 4, false)
-                {
+                if !shader_view_fits(texture, desc.as_mut(), copy.casts()) {
                     return None;
                 }
                 // SAFETY: a live texture and a slot of our heap.
@@ -5801,6 +5921,7 @@ fn make_event_found(
                 crate::texevents::Miss::Other => crate::nullviews::OTHER_DESC,
                 crate::texevents::Miss::NoMemory => crate::nullviews::NO_MEMORY,
                 crate::texevents::Miss::Creation => crate::nullviews::CREATION,
+                crate::texevents::Miss::NotFilled => crate::nullviews::NOT_FILLED,
             });
             return None;
         }
@@ -5829,7 +5950,7 @@ fn make_event_texture(
 ) -> Option<Kept> {
     let host = host()?;
     let mut desc = srv_desc(words);
-    if !event_view_fits(texture, &mut desc) {
+    if !shader_view_fits(texture, Some(&mut desc), &[]) {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
@@ -5872,13 +5993,24 @@ fn make_event_texture(
     Some(Some(texture.clone()))
 }
 
-/// Whether the host can make the shader view `desc` of a registry texture
-/// ([`fits`], which may change its format, then [`in_texture`]): both judged
-/// from one description of `texture`, asked of the runtime once.
-fn event_view_fits(texture: &ID3D12Resource, desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC) -> bool {
+/// Whether the host can make the shader view `desc` of `texture` (none: the
+/// texture as it is): [`fits`], which may change its format, then
+/// [`in_texture`] of the levels and slices [`onto_texture`] leaves it, all
+/// judged from one description of `texture`, asked of the runtime once.
+fn shader_view_fits(
+    texture: &ID3D12Resource,
+    mut desc: Option<&mut D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    casts: &[u32],
+) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
-    fits_desc(&d, Some(&mut desc.Format), false, &[]) && in_texture_desc(&d, &view_words(desc), 4, false)
+    if !fits_desc(&d, desc.as_deref_mut().map(|v| &mut v.Format), false, casts) {
+        return false;
+    }
+    desc.is_none_or(|v| {
+        onto_texture(&d, v);
+        in_texture_desc(&d, &view_words(v), 4, false)
+    })
 }
 
 /// The host view a slot's record of `hosted` with the view `words` is made
@@ -5907,7 +6039,7 @@ pub(crate) fn preview(hosted: &crate::texevents::Hosted, words: &[u32; 10], by: 
         return;
     };
     let mut desc = srv_desc(words);
-    if !event_view_fits(texture, &mut desc) {
+    if !shader_view_fits(texture, Some(&mut desc), &[]) {
         hosted.view_noted(words, ViewNote::NoView);
         return;
     }
@@ -6474,6 +6606,32 @@ fn placed_units(at: u64) -> Option<u32> {
 }
 
 #[cfg(test)]
+mod untyped_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_raw_or_a_structured_description_is_untyped_beyond_doubt() {
+        let raw = D3D12_BUFFER_SRV_FLAG_RAW.0 as u32;
+        // The title's raw view, and a structure of 64 bytes.
+        assert!(untyped_description(DXGI_FORMAT_R32_TYPELESS, 0, raw));
+        assert!(untyped_description(DXGI_FORMAT_UNKNOWN, 64, 0));
+        // A format converts what a view reads: typed, with or without a stride.
+        assert!(!untyped_description(DXGI_FORMAT_R32_UINT, 0, 0));
+        assert!(!untyped_description(DXGI_FORMAT_R32G32B32A32_FLOAT, 16, 0));
+        assert!(!untyped_description(DXGI_FORMAT_R32_TYPELESS, 0, 0));
+        // No format and no stride is no structure; a raw view has no stride.
+        assert!(!untyped_description(DXGI_FORMAT_UNKNOWN, 0, 0));
+        assert!(!untyped_description(DXGI_FORMAT_R32_TYPELESS, 16, raw));
+        // A flag this host does not know says something of the view it cannot take into account.
+        for flags in [2, 4, 0x8000_0000] {
+            assert!(!untyped_description(DXGI_FORMAT_UNKNOWN, 64, flags), "{flags:#x}");
+            assert!(!untyped_description(DXGI_FORMAT_R32_TYPELESS, 0, raw | flags), "{flags:#x}");
+        }
+        assert!(!untyped_description(DXGI_FORMAT_UNKNOWN, 64, raw));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -6739,6 +6897,101 @@ mod tests {
         assert_eq!(outside.watch, (base, base + 36));
         assert_eq!(read(0).checked_read(offset), Some((base, 4)));
         crate::shadow::unregister(1, base);
+    }
+
+    /// A list's own view of one 64-byte record ends with it, as the title's does: a shader reads
+    /// zeros past it, though other records follow in the same copy. A view of two of them is the
+    /// control: it reads those bytes, as a word naming the record by its bytes' place does
+    /// (`crate::pipeline::host` `ended_entries`, `LARP_HIT_RECORD_ENDS`).
+    #[test]
+    fn a_lists_view_of_one_record_reads_zeros_past_it() {
+        // The buffer registry is process-wide.
+        crate::host::alone_in_process::alone(module_path!(), "a_lists_view_of_one_record_reads_zeros_past_it", &[], || {
+            use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+            const RECORD: usize = 16;
+            const READ: usize = 2 * RECORD;
+            let Some(host) = host() else {
+                eprintln!("skipped: no host GPU here");
+                return;
+            };
+            // Every dword of the title's buffer tells its place; none is zero.
+            let source: Vec<u32> = (0..1 << 14).map(|i| 0x5000_0000 | i).collect();
+            let base = source.as_ptr() as u64;
+            let len = size_of_val(&source[..]);
+            crate::shadow::register(1, base, len as u64);
+            let copy = crate::shadow::find(base, len as u64).expect("the buffer's copy");
+            // Its records from the third on, `count` of them.
+            let records = |count| {
+                let mut resource = [0; 14];
+                resource[0] = 1;
+                resource[4] = len as u32;
+                let mut desc = [0; 16];
+                (desc[1], desc[2], desc[4], desc[6], desc[7]) = (1, 0x1688, 2, count, 4 * RECORD as u32);
+                (desc[10], desc[11]) = (base as u32, (base >> 32) as u32);
+                View::Placed(false, resource, desc)
+            };
+            let heap = HostHeap::new(false, 2).expect("a host view heap");
+            let shown = [1, 2].map(|count| heap.make_held(count - 1, &records(count)).expect("a view of the copy"));
+            assert!(shown.iter().all(|resource| *resource == copy.buffer));
+
+            let range = D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                NumDescriptors: 2,
+                ..Default::default()
+            };
+            let root = crate::host::root_signature_from_params(&host.device, &[
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+            ])
+            .expect("a root signature");
+            let shader = b"ByteAddressBuffer one : register(t0); ByteAddressBuffer two : register(t1);
+                RWByteAddressBuffer dst : register(u0);
+                [numthreads(32, 1, 1)] void main(uint i : SV_DispatchThreadID) {
+                    dst.Store(i * 4, one.Load(i * 4)); dst.Store(128 + i * 4, two.Load(i * 4)); }";
+            let bytes = 2 * READ * 4;
+            let out = host.uav_buffer(crate::hostmem::Pool::FedHeap, bytes as u64).expect("a buffer to write");
+            let back = host.read_back_buffer(crate::hostmem::Pool::FedHeap, bytes as u64).expect("a buffer to read back");
+            let mut read = [[0xffff_ffffu32; READ]; 2];
+            let list = host.new_list().expect("a list");
+            list.defer_refresh(&copy, base as usize, len, crate::askwhy::Ask::sized(crate::askwhy::Who::HeapViews, len as u64));
+            // SAFETY: the views, the signature and the shader match; the dispatch writes exactly
+            // `out`; everything lives until the read back, which `execute` waits for.
+            unsafe {
+                let mut code = None;
+                D3DCompile(shader.as_ptr().cast(), shader.len(), windows::core::s!("records"), None, None,
+                    windows::core::s!("main"), windows::core::s!("cs_5_1"), 0, 0, &mut code, None).expect("the shader");
+                let code = code.expect("the shader");
+                let pipeline: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.GetBufferPointer(), BytecodeLength: code.GetBufferSize() },
+                    ..Default::default()
+                }).expect("a pipeline");
+                list.list.SetPipelineState(&pipeline);
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                list.list.SetComputeRootDescriptorTable(0, heap.heap.GetGPUDescriptorHandleForHeapStart());
+                list.list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+                list.list.Dispatch(1, 1, 1);
+                list.list.ResourceBarrier(&[crate::host::transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyBufferRegion(&back, 0, &out, 0, bytes as u64);
+                list.defer_read_back(back, read.as_mut_ptr().cast(), [bytes, 1, bytes]);
+                list.close();
+                host.execute(&[&list]);
+                drop(pipeline);
+            }
+            let [one, two] = read;
+            assert_eq!(two[..], source[2 * RECORD..][..READ], "the control: both records are in the copy");
+            assert_eq!(one[..RECORD], source[2 * RECORD..][..RECORD], "the record itself");
+            assert_eq!(one[RECORD..], [0; RECORD], "past the view's end");
+            list.release();
+            crate::shadow::unregister(1, base);
+        });
     }
 
     #[test]
@@ -8058,6 +8311,39 @@ mod tests {
     }
 
     #[test]
+    fn strides_keeps_backing_buffer_alive_for_stage_writes_after_heap_drops() {
+        use std::cell::UnsafeCell;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Backing {
+            drops: Arc<AtomicUsize>,
+            word: Box<UnsafeCell<u32>>,
+        }
+        impl Drop for Backing {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let backing = Backing { drops: drops.clone(), word: Box::new(UnsafeCell::new(0)) };
+        let card = backing.word.get();
+        // One test word, the production mapped-owner constructor and the
+        // existing held-word path, without initializing the host or switches.
+        let heap = Arc::new(Strides::with_held(backing, card, 1));
+        let stage = Arc::clone(&heap);
+        drop(heap);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        stage.write(0, 4);
+        // SAFETY: stage owns the backing of this single mapped test word;
+        // no other thread or reader accesses it during the write.
+        assert_eq!(unsafe { stage.buffer.word.get().read_volatile() }, 4);
+        drop(stage);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn shifts_keeps_backing_buffer_alive_after_heap_handle_drops() {
         use std::rc::Rc;
         use std::sync::Arc;
@@ -8126,7 +8412,7 @@ mod tests {
         }
         let heap = HostHeap::new(false, 64).expect("a host view heap");
         let stride = |index: u32| {
-            let (_, _, data) = heap.strides.as_ref().expect("a view heap has a table of strides");
+            let (_, data) = heap.strides.as_ref().expect("a view heap has a table of strides");
             // SAFETY: inside the table's mapping, which the heap owns.
             unsafe { data.card.add(index as usize).read_volatile() }
         };
@@ -8454,6 +8740,43 @@ mod tests {
         assert!(!crate::texevents::test_freed(s.slot(0)));
     }
 
+    /// A placed texture whose first copy a drain could not make is shown by no
+    /// slot: one made of it before is made null, waits though its record is a
+    /// copied one, and shows it once a copy is sent.
+    #[test]
+    fn a_slot_of_a_texture_with_no_contents_reads_null_until_its_copy_is_sent() {
+        const ADDRESS: u64 = 0x7e57_3000_0000;
+        let Some(mut s) = Streamed::new() else { return };
+        let (other, other_at) = streamed(true);
+        let other = s.handle(&other);
+        let texture = streamed_texture();
+        let at = raw(&texture);
+        let placed = crate::texevents::unfilled_tests::Placed::new(ADDRESS, STREAMED_KEY, texture);
+        let key = s.write(0, streamed_view(other), false);
+        assert!(s.make(0, By::Drain));
+        assert_eq!(s.state(0), (key, other_at, None));
+        // The slot given to the placed texture before its drain is made at once.
+        let key = s.write(0, streamed_view(ADDRESS), false);
+        assert!(s.make(0, By::Drain));
+        assert_eq!(s.state(0), (key, at, None));
+
+        placed.hosted.drained();
+        let slots = crate::texevents::slots_unfilled(&[(ADDRESS, placed.hosted.clone())]);
+        assert_eq!(slots, [s.slot(0)]);
+        s.heap.remake(0, s.slot(0), By::Drain);
+        assert_eq!(s.state(0), (0, 0, Some(false)));
+        // A bind, the slot-upkeep worker and the next drain leave it so.
+        s.make(0, By::Draw);
+        s.make(0, By::Ahead);
+        assert!(crate::texevents::due().is_empty());
+        assert_eq!(s.state(0), (0, 0, Some(false)));
+
+        placed.hosted.set_sent(1);
+        assert_eq!(crate::texevents::due(), [s.slot(0)]);
+        assert!(s.make(0, By::Drain));
+        assert_eq!(s.state(0), (key, at, None));
+    }
+
     /// A placed view of a title buffer.
     fn streamed_buffer_view() -> View {
         let mut resource = [0; 14];
@@ -8635,6 +8958,7 @@ mod tests {
             start: s.start,
             memory: None,
             host: std::sync::OnceLock::from(HostHeap::new(false, 64).map(Arc::new)),
+            failed: Default::default(),
             pending: Default::default(),
         });
         let entry = (heap.start, heap.end(), std::ptr::from_ref::<Heap>(&heap) as usize);
@@ -8671,6 +8995,124 @@ mod tests {
         assert!(!make_ahead(s.slot(3)));
     }
 
+    /// The levels and slices a shader view of a texture of 5 levels and 6
+    /// slices names, and those the host's view of it has; `None`: a null view.
+    #[test]
+    fn a_shader_view_past_the_last_level_reads_the_last_level() {
+        const ALL: u32 = u32::MAX;
+        let d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 128,
+            Height: 512,
+            DepthOrArraySize: 6,
+            MipLevels: 5,
+            Format: DXGI_FORMAT_R16_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let made = |words: [u32; 10]| {
+            let mut desc = srv_desc(&words);
+            onto_texture(&d, &mut desc);
+            let words = view_words(&desc);
+            in_texture_desc(&d, &words, 4, false).then_some(words)
+        };
+        // A least level of 1.5, which each kind of view has in another word.
+        let least = 1.5f32.to_bits();
+        let one = |dimension, [first, levels]: [u32; 2]| {
+            let mut words = [54, dimension, 0x1688, 0, first, levels, 0, 0, 0, 0];
+            words[if dimension == 4 { 7 } else { 6 }] = least;
+            words
+        };
+        for dimension in [2, 4, 8, 9] {
+            for (named, shown) in [
+                ([0, 5], Some([0, 5])),
+                ([1, ALL], Some([1, ALL])),
+                ([4, 1], Some([4, 1])),
+                // Past the last one: what there is.
+                ([0, 9], Some([0, 5])),
+                ([3, 4], Some([3, 2])),
+                // All past it: the last one.
+                ([5, 1], Some([4, 1])),
+                ([7, 3], Some([4, 1])),
+                ([9, ALL], Some([4, ALL])),
+                ([2, 0], None),
+            ] {
+                let shown = shown.map(|levels| one(dimension, levels));
+                assert_eq!(made(one(dimension, named)), shown, "dimension {dimension}, levels {named:?}");
+            }
+        }
+        let array = |[level, levels]: [u32; 2], [slice, slices]: [u32; 2]| {
+            [54, 5, 0x1688, 0, level, levels, slice, slices, 0, least]
+        };
+        for (levels, slices, shown) in [
+            ([0, 5], [0, 6], Some(([0, 5], [0, 6]))),
+            ([6, 1], [2, 1], Some(([4, 1], [2, 1]))),
+            ([0, 5], [2, ALL], Some(([0, 5], [2, ALL]))),
+            ([0, 5], [4, 6], Some(([0, 5], [4, 2]))),
+            // Another slice is another picture.
+            ([0, 5], [6, 1], None),
+            ([6, 1], [7, ALL], None),
+        ] {
+            assert_eq!(made(array(levels, slices)), shown.map(|(l, s)| array(l, s)), "{levels:?} {slices:?}");
+        }
+        // Cubes count in sixes, of any slice on: here one from slice 0 to 5.
+        let cubes = |[level, levels]: [u32; 2], [slice, cubes]: [u32; 2]| {
+            [54, 10, 0x1688, 0, level, levels, slice, cubes, least, 0]
+        };
+        for (levels, faces, shown) in [
+            ([0, 5], [0, 1], Some(([0, 5], [0, 1]))),
+            ([0, 5], [0, ALL], Some(([0, 5], [0, ALL]))),
+            ([0, 9], [0, 4], Some(([0, 5], [0, 1]))),
+            // Five slices are no cube.
+            ([0, 5], [1, 1], None),
+            ([0, 5], [1, ALL], None),
+            ([0, 5], [6, 1], None),
+            ([0, 5], [0, 0], None),
+        ] {
+            assert_eq!(made(cubes(levels, faces)), shown.map(|(l, f)| cubes(l, f)), "{levels:?} {faces:?}");
+        }
+        // Slices of several samples stand where the others have their levels.
+        let samples = |slice, slices| [54, 7, 0x1688, 0, slice, slices, 0, 0, 0, 0];
+        for ([slice, slices], shown) in [
+            ([0, 6], Some([0, 6])),
+            ([2, ALL], Some([2, ALL])),
+            ([4, 6], Some([4, 2])),
+            ([6, 1], None),
+            ([0, 0], None),
+        ] {
+            assert_eq!(made(samples(slice, slices)), shown.map(|[a, n]| samples(a, n)), "{slice} {slices}");
+        }
+        // Views a shader writes are judged as they are named: seven outputs on
+        // five levels are not to write the last one three times.
+        for mip in 0..7 {
+            let written = [54, 4, mip, 0, 0, 0, 0, 0, 0, 0];
+            assert_eq!(in_texture_desc(&d, &written, 2, true), mip < 5, "mip {mip}");
+        }
+    }
+
+    #[test]
+    fn a_single_cube_needs_six_faces_even_when_mips_are_clamped() {
+        for faces in [5, 1, 6, 12] {
+            let d = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 128,
+                Height: 128,
+                DepthOrArraySize: faces,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R16_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            for mip in [1, 0, 7] {
+                let mut desc = srv_desc(&[54, 9, 0x1688, 0, mip, 1, 0, 0, 0, 0]);
+                onto_texture(&d, &mut desc);
+                let words = view_words(&desc);
+                assert_eq!(&words[4..6], &[0, 1], "the one mip is shown");
+                assert_eq!(in_texture_desc(&d, &words, 4, false), faces >= 6, "{faces} faces, mip {mip}");
+            }
+        }
+    }
+
     /// One description asked of the texture accepts and refuses the views that
     /// one asked for each question did, and gives them the same format.
     #[test]
@@ -8688,9 +9130,13 @@ mod tests {
                 for dimension in [4, 5, 8] {
                     let words = [format, dimension, 0x1688, 0, first, levels, 0, 1, 0, 0];
                     let (mut once, mut each) = (srv_desc(&words), srv_desc(&words));
-                    let took = event_view_fits(&texture, &mut once);
-                    let takes = fits(&texture, Some(&mut each.Format), false, &[])
-                        && in_texture(&texture, &view_words(&each), 4, false);
+                    let took = shader_view_fits(&texture, Some(&mut once), &[]);
+                    let mut takes = fits(&texture, Some(&mut each.Format), false, &[]);
+                    if takes {
+                        // SAFETY: a live resource.
+                        onto_texture(&unsafe { texture.GetDesc() }, &mut each);
+                        takes = in_texture(&texture, &view_words(&each), 4, false);
+                    }
                     assert_eq!((took, once.Format), (takes, each.Format), "{words:?}");
                     *(if took { &mut fit } else { &mut unfit }) += 1;
                 }
@@ -8864,6 +9310,7 @@ mod tests {
             start,
             memory: None,
             host: std::sync::OnceLock::from(Some(Arc::clone(&host_arc))),
+            failed: Default::default(),
             pending: Default::default(),
         });
         let entry = (heap.start, heap.end(), std::ptr::from_ref::<Heap>(&heap) as usize);
@@ -8995,6 +9442,7 @@ mod tests {
             start: ret_start,
             memory: None,
             host: std::sync::OnceLock::from(Some(Arc::clone(&host_arc))),
+            failed: Default::default(),
             pending: Default::default(),
         });
         let ret_entry = (ret_heap.start, ret_heap.end(), std::ptr::from_ref::<Heap>(&ret_heap) as usize);

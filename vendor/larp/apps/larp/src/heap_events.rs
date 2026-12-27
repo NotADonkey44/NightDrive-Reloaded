@@ -7,7 +7,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 use larp_game::hooks::{Function, HeapEvents, RecordPool, ViewItems};
@@ -107,9 +107,25 @@ struct Pool {
     base: usize,
     page: usize,
     marks: Box<[AtomicUsize]>,
+    retirements: Box<[heapfeed::RetirementToken]>,
 }
 
 impl Pool {
+    fn retirement(&self, memory: usize) -> Option<&heapfeed::RetirementToken> {
+        if self.retirements.is_empty() {
+            return None;
+        }
+        let offset = memory.checked_sub(self.base)?;
+        if offset % self.page != 0 {
+            return None;
+        }
+        self.retirements.get(offset / self.page)
+    }
+
+    fn release(&self, memory: usize) -> bool {
+        self.retirement(memory).is_some_and(heapfeed::RetirementToken::release)
+    }
+
     /// The mark of the page at `memory`, if it is a page of the pool.
     fn mark(&self, memory: usize) -> Option<&AtomicUsize> {
         let offset = memory.wrapping_sub(self.base);
@@ -137,12 +153,121 @@ mod tests {
         assert_eq!(super::record_address(&r, 1, 77, usize::MAX - 60, 48, 960_000), None);
     }
 
+    static LOOPS: AtomicUsize = AtomicUsize::new(0);
+
+    /// The function as its entry has it: the last byte's address, whatever
+    /// the loop does.
+    extern "system" fn title_write_back(address: usize, len: usize) -> u64 {
+        LOOPS.fetch_add(1, Ordering::Relaxed);
+        (address as u64).wrapping_add(len as u64).wrapping_sub(1)
+    }
+
+    #[test]
+    fn a_write_back_without_its_loop_gives_the_same_result() {
+        for (address, len, last) in [
+            (0x1000, 0x40, 0x103F),
+            (0x1000, 1, 0x1000),
+            (0x1000, 0, 0xFFF),
+            (0, 0, u64::MAX),
+            (usize::MAX, 2, 0),
+        ] {
+            let before = LOOPS.load(Ordering::Relaxed);
+            assert_eq!(super::finish_write_back(true, address, len, title_write_back), last, "{address:#x} {len}");
+            assert_eq!(LOOPS.load(Ordering::Relaxed), before, "the loop ran");
+            assert_eq!(super::finish_write_back(false, address, len, title_write_back), last, "{address:#x} {len}");
+            assert_eq!(LOOPS.load(Ordering::Relaxed), before + 1, "the loop did not run");
+        }
+    }
+
+    /// Written by hand from what [`super::only_writes_back`] says, one
+    /// instruction a line.
+    const LOOP: [&[u8]; 8] = [
+        &[0x48, 0x8D, 0x44, 0x0A, 0xFF], // lea rax, [rdx+rcx-1]
+        &[0x48, 0x83, 0xE1, 0xC0],       // and rcx, -64
+        &[0x66, 0x0F, 0xAE, 0x31],       // clwb [rcx]
+        &[0x48, 0x83, 0xC1, 0x40],       // add rcx, 64
+        &[0x48, 0x39, 0xC1],             // cmp rcx, rax
+        &[0x76, 0xF3],                   // jbe the clwb
+        &[0xC3],                         // ret
+        &[0xCC; 16],
+    ];
+
+    #[test]
+    fn only_a_bare_write_back_loop_is_taken_for_one() {
+        let with = |at: usize, code: &[u8]| {
+            let mut lines = LOOP.to_vec();
+            lines[at] = code;
+            super::only_writes_back(&lines.concat())
+        };
+        assert!(super::only_writes_back(&LOOP.concat()));
+        assert!(with(1, &[0x48, 0x83, 0xE1, 0xC0, 0x0F, 0x1F, 0x40, 0x00]), "a no-op ahead of the loop");
+        for (what, at, code) in [
+            ("another last byte", 0, &[0x48, 0x8D, 0x44, 0x0A, 0xFE][..]),
+            ("the end in another register", 0, &[0x48, 0x8D, 0x54, 0x0A, 0xFF]),
+            ("another line size", 1, &[0x48, 0x83, 0xE1, 0xE0]),
+            ("clflushopt", 2, &[0x66, 0x0F, 0xAE, 0x39]),
+            ("another step", 3, &[0x48, 0x83, 0xC1, 0x20]),
+            ("compared with rdx", 4, &[0x48, 0x39, 0xD1]),
+            ("jb", 5, &[0x72, 0xF3]),
+            ("back to the add", 5, &[0x76, 0xF7]),
+            ("a fence behind the loop", 6, &[0x0F, 0xAE, 0xF8, 0xC3]),
+            ("rax changed behind the loop", 6, &[0x31, 0xC0, 0xC3]),
+            ("a return that takes 16 bytes off the stack", 6, &[0xC2, 0x10, 0x00]),
+            ("a return with an immediate of 0", 6, &[0xC2, 0x00, 0x00]),
+            ("a return that is a 16-bit one on AMD", 6, &[0x66, 0xC3]),
+            ("a jump that is a 16-bit one on AMD", 5, &[0x66, 0x76, 0xF2]),
+            ("a far return", 6, &[0xCB]),
+            ("a 64-bit far return", 6, &[0x48, 0xCB]),
+            ("a return from an interrupt", 6, &[0x48, 0xCF]),
+        ] {
+            assert!(!with(at, code), "{what}");
+        }
+        assert!(with(5, &[0x0F, 0x86, 0xEF, 0xFF, 0xFF, 0xFF]), "the longer form of the jump");
+        // A longer line of the loop, and the jump back made to fit it.
+        let line = |clwb: &[u8]| {
+            let mut lines = LOOP.to_vec();
+            let back = [0x76, 0xF3 - (clwb.len() - LOOP[2].len()) as u8];
+            (lines[2], lines[5]) = (clwb, &back[..]);
+            super::only_writes_back(&lines.concat())
+        };
+        assert!(line(&[0x66, 0x40, 0x0F, 0xAE, 0x31]), "a longer form of the same line is taken");
+        for (what, clwb) in [
+            ("fs:[rcx]", &[0x64, 0x66, 0x0F, 0xAE, 0x31][..]),
+            ("gs:[rcx]", &[0x65, 0x66, 0x0F, 0xAE, 0x31]),
+            ("[ecx]", &[0x67, 0x66, 0x0F, 0xAE, 0x31]),
+            ("[rcx+8]", &[0x66, 0x0F, 0xAE, 0x71, 0x08]),
+        ] {
+            assert!(!line(clwb), "{what}");
+        }
+        assert!(!super::only_writes_back(&LOOP[..6].concat()), "cut short");
+        assert!(!super::only_writes_back(&[]));
+    }
+
+    #[test]
+    fn retired_prefix_expires_on_release_even_if_the_cursor_repeats() {
+        let pool = Pool {
+            base: 100,
+            page: 32,
+            marks: Box::new([AtomicUsize::new(108)]),
+            retirements: Box::new([super::heapfeed::RetirementToken::new()]),
+        };
+        let token = pool.retirement(100).unwrap();
+        let gen0 = token.begin();
+        assert!(!pool.release(100));
+        assert!(!token.publish(gen0));
+        let gen2 = token.begin();
+        assert!(token.publish(gen2));
+        assert!(pool.release(100));
+        assert!(!pool.release(100));
+    }
+
     #[test]
     fn mark_selects_only_aligned_pages_inside_the_pool() {
         let pool = Pool {
             base: 0x1000,
             page: 0x100,
             marks: Box::new([AtomicUsize::new(0), AtomicUsize::new(0)]),
+            retirements: Box::new([]),
         };
 
         pool.mark(0x1000).unwrap().store(0x1010, Ordering::Relaxed);
@@ -203,7 +328,12 @@ impl Marks {
             return None;
         }
         let marks = (0..count).map(|_| AtomicUsize::new(0)).collect();
-        let _ = self.pool.set(Pool { base, page, marks });
+        let retirements = if heapfeed::async_unblock_s0() {
+            (0..count).map(|_| heapfeed::RetirementToken::new()).collect()
+        } else {
+            Box::<[heapfeed::RetirementToken]>::default()
+        };
+        let _ = self.pool.set(Pool { base, page, marks, retirements });
         self.pool.get()
     }
 }
@@ -211,7 +341,7 @@ impl Marks {
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark. Then the function ([`finish_write_back`]).
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
@@ -230,8 +360,100 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
                 MARKS.job_wrote(i, base, address + len);
             }
         }
+        // (Asked again: the announcement above can have ended the feed.)
+        return finish_write_back(LOOP_LEFT_OUT.load(Ordering::Relaxed) && heapfeed::on(), address, len, original);
     }
     original(address, len)
+}
+
+/// Whether [`written_back`] leaves the title's loop out while the heap is
+/// fed (`LARP_SKIP_WRITEBACK`), decided before the title runs from
+/// the function itself ([`only_writes_back`]).
+static LOOP_LEFT_OUT: AtomicBool = AtomicBool::new(false);
+
+/// The bytes of the function that [`only_writes_back`] is given.
+const WRITEBACK_BYTES: usize = 48;
+
+/// Whether `code` is a function that does nothing but write the lines of
+/// `[rcx, rcx + rdx)` back and return the address of the range's last byte:
+/// that address into rax, rcx down to its line, then per line `clwb [rcx]`,
+/// `add rcx, 64`, `cmp rcx, rax` and `jbe` back, and `ret` (no-ops aside).
+/// Anything else, a store or a fence included, is not that function. Nor is
+/// one that [`finish_write_back`] could not stand in for: a line in another
+/// segment, or a return that takes arguments off the stack or is far.
+fn only_writes_back(code: &[u8]) -> bool {
+    use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
+    const LINE: u64 = 64;
+    let mut decoder = Decoder::with_ip(64, code, 0, DecoderOptions::NONE);
+    // The next instruction but no-ops; one with a prefix that this function
+    // has no use for is none it knows.
+    let mut next = || loop {
+        let i = decoder.decode();
+        if i.mnemonic() == Mnemonic::Nop {
+            continue;
+        }
+        let prefixed = i.segment_prefix() != Register::None
+            || i.has_rep_prefix()
+            || i.has_repne_prefix()
+            || i.has_lock_prefix();
+        return if prefixed { Instruction::default() } else { i };
+    };
+    // `mnemonic rcx, value`.
+    let on_rcx = |i: Instruction, mnemonic: Mnemonic, value: u64| {
+        i.mnemonic() == mnemonic
+            && i.op0_register() == Register::RCX
+            && !matches!(i.op1_kind(), OpKind::Register | OpKind::Memory)
+            && i.immediate(1) == value
+    };
+    let last = next();
+    let ends = [last.memory_base(), last.memory_index()];
+    let last_byte = last.code() == Code::Lea_r64_m
+        && last.op0_register() == Register::RAX
+        && (ends == [Register::RCX, Register::RDX] || ends == [Register::RDX, Register::RCX])
+        && last.memory_index_scale() == 1
+        && last.memory_displacement64() == u64::MAX;
+    if !last_byte || !on_rcx(next(), Mnemonic::And, LINE.wrapping_neg()) {
+        return false;
+    }
+    let top = next();
+    let line = top.code() == Code::Clwb_m8
+        && top.memory_base() == Register::RCX
+        && top.memory_index() == Register::None
+        && top.memory_displacement64() == 0;
+    if !line || !on_rcx(next(), Mnemonic::Add, LINE) {
+        return false;
+    }
+    let compare = next();
+    let back = next();
+    let ret = next();
+    // (By their lengths too: an operand-size prefix makes a jump or a return
+    // a 16-bit one on AMD's processors, and the decoder follows Intel's, which
+    // ignore it there.)
+    compare.mnemonic() == Mnemonic::Cmp
+        && compare.op0_register() == Register::RCX
+        && compare.op1_register() == Register::RAX
+        && matches!((back.code(), back.len()), (Code::Jbe_rel8_64, 2) | (Code::Jbe_rel32_64, 6))
+        && back.near_branch_target() == top.ip()
+        && (ret.code(), ret.len()) == (Code::Retnq, 1)
+}
+
+/// The rest of a call of the write-back: the function, or with `left_out`
+/// its result alone. The host's caches are coherent with its card, and the
+/// feed copies the bytes itself, so the loop changes nothing any reader
+/// sees; the fence keeps the caller's earlier stores, write-combined ones
+/// too, ahead of what it tells other threads next.
+fn finish_write_back(
+    left_out: bool,
+    address: usize,
+    len: usize,
+    original: extern "system" fn(usize, usize) -> u64,
+) -> u64 {
+    if !left_out {
+        return original(address, len);
+    }
+    // SeqCst: on x86-64 the one ordering that emits an instruction.
+    fence(Ordering::SeqCst);
+    address.wrapping_add(len).wrapping_sub(1) as u64
 }
 
 /// In place of `frameheap_flip()`: before the function, the bottom-up
@@ -342,7 +564,7 @@ fn print_seen() {
         "heap events: since the start: page walks stopped at the pool's length {}, pages or cursors outside the \
          pool {}, marks of a page's earlier lifetime {}; bytes below the trimmed cursor at the nested enqueue: \
          kicks {}, ends of phase {}; transient bytes allocated inside an async kick {}; material binds ended while a \
-         material setter ran {}, waiting for a setter of the bound material {}, record pool overflows {}",
+         material setter ran {}, waiting for a setter of the bound material {}, record pool overflows {}, objects left out of a full instance list {}",
         n(WALK_STOPPED),
         n(OUTSIDE),
         n(STALE_MARK),
@@ -352,6 +574,7 @@ fn print_seen() {
         n(BIND_WHILE_SETTING),
         n(BIND_WAITED),
         crate::record_room::refused(),
+        crate::instance_room::refused(),
     );
 }
 
@@ -434,13 +657,20 @@ unsafe fn release_freed(t: &HeapEvents, image: usize, batch: usize) {
 #[derive(Clone, Copy, Default)]
 struct Held {
     kept: usize,
-    left: Option<(usize, usize)>,
+    left: Option<KeptPage>,
+}
+
+#[derive(Clone, Copy)]
+struct KeptPage {
+    memory: usize,
+    cursor: usize,
+    generation: Option<u64>,
 }
 
 /// Per context (its page state's address): the page it kept at its last
 /// keep-enqueue of the graphics queue and its cursor there, which is that
 /// page's mark until the page is released.
-static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
+static LAST_KEPT: Mutex<BTreeMap<usize, KeptPage>> = Mutex::new(BTreeMap::new());
 
 /// The pages a batch of the graphics queue names, at its enqueue. Its freed
 /// pages are final ([`release_freed`]). So are the pages its context
@@ -462,7 +692,7 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::
 /// knows by its mark. Each that is neither freed nor kept goes up, whole,
 /// or below its mark: nothing but the CPU writes a page of the pool, and
 /// below a retired page's last cursor lie bytes no list of this lifetime
-/// reads. Its release later sends it again.
+/// reads. The release can reuse a complete snapshot of that prefix.
 ///
 /// # Safety
 /// As [`walk_freed`].
@@ -483,12 +713,16 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
     }
     // The page kept at the keep-enqueue before, left since and not released
     // with this batch (its mark is still that cursor).
-    if let Some((memory, cursor)) = held.left
+    if let Some(KeptPage { memory, cursor, generation }) = held.left
         && cursor > memory
-        && let Some(mark) = MARKS.pool(t, image).and_then(|p| p.mark(memory))
+        && let Some(pool) = MARKS.pool(t, image)
+        && let Some(mark) = pool.mark(memory)
         && mark.load(Ordering::Acquire) == cursor
+        && heapfeed::transient_retired(memory, cursor - memory)
+        && let Some(expected) = generation
+        && let Some(token) = pool.retirement(memory)
     {
-        heapfeed::written(memory, cursor - memory, Event::TransientRetired);
+        let _ = token.publish(expected);
     }
 }
 
@@ -498,25 +732,21 @@ fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
         seen(OUTSIDE, 1);
         return;
     }
-    let end = memory + page;
-    let mark = match pool.and_then(|p| p.mark(memory)) {
-        Some(mark) => mark.swap(0, Ordering::AcqRel),
+    let mut retired = false;
+    let mark = match pool.and_then(|p| p.mark(memory).map(|m| (p, m))) {
+        Some((pool, mark)) => {
+            retired = pool.release(memory);
+            mark.swap(0, Ordering::AcqRel)
+        }
         None => {
             seen(OUTSIDE, 1);
             0
         }
     };
-    let top = match mark {
-        0 => end,
-        m if (memory..=end).contains(&m) => m,
-        _ => {
-            seen(STALE_MARK, 1);
-            end
-        }
-    };
-    if top > memory {
-        heapfeed::written(memory, top - memory, Event::TransientRelease);
+    if mark != 0 && mark.checked_sub(memory).is_none_or(|n| n > page) {
+        seen(STALE_MARK, 1);
     }
+    heapfeed::transient_release(memory, page, mark, retired);
 }
 
 /// A context's page state as it stands.
@@ -650,7 +880,11 @@ unsafe fn kept_at_enqueue(t: &HeapEvents, image: usize, keeping: Keeping) -> Hel
         last.remove(&keeping.cmdbuf);
         return Held::default();
     };
-    let before = last.insert(keeping.cmdbuf, (now.memory, now.cursor));
+    let generation = MARKS
+        .pool(t, image)
+        .and_then(|p| p.retirement(now.memory))
+        .map(heapfeed::RetirementToken::begin);
+    let before = last.insert(keeping.cmdbuf, KeptPage { memory: now.memory, cursor: now.cursor, generation });
     drop(last);
     if now.record == keeping.entry.record {
         let expected = trimmed(t, keeping.entry);
@@ -658,7 +892,7 @@ unsafe fn kept_at_enqueue(t: &HeapEvents, image: usize, keeping: Keeping) -> Hel
             seen(keeping.below_trim, (expected - now.cursor) as u64);
         }
     }
-    Held { kept: now.memory, left: before.filter(|b| b.0 != now.memory) }
+    Held { kept: now.memory, left: before.filter(|b| b.memory != now.memory) }
 }
 
 /// In place of `frame_gpuqueue_enqueue_lists(batch, ...)`: a keep-enqueue
@@ -710,7 +944,8 @@ extern "system" fn discarding(queue: usize, batch: usize) -> u64 {
         // SAFETY: the batch the title passed, alive for this call.
         unsafe {
             walk_freed(t, *image, batch, |pool, memory, _| {
-                if let Some(mark) = pool.and_then(|p| p.mark(memory)) {
+                if let Some(pool) = pool && let Some(mark) = pool.mark(memory) {
+                    pool.release(memory);
                     mark.store(0, Ordering::Release);
                 }
             })
@@ -1551,6 +1786,19 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     };
     let _ = TABLE.set((events, base));
     let e = &events;
+    if larp_core::switch::on("LARP_SKIP_WRITEBACK") {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`; its code goes on for far more than these bytes behind the
+        // function, and nothing has patched it yet.
+        let code = unsafe { std::slice::from_raw_parts((base + e.writeback.rva) as *const u8, WRITEBACK_BYTES) };
+        let left_out = only_writes_back(code);
+        LOOP_LEFT_OUT.store(left_out, Ordering::Relaxed);
+        tracing::info!(
+            left_out,
+            "heap events: the title's cache write-back loop while the graphics heap is fed (LARP_SKIP_WRITEBACK; \
+             false: this build's function does more than that loop, so it runs as it is)"
+        );
+    }
     // The enqueues and the discard first, which take what the kicks note
     // and mark; the flip before the write-back, whose marks it takes. Until
     // the feed is told the hooks are in, each placed hook only calls the

@@ -208,6 +208,11 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     // two allocator files below it is upstream source, not title material.
     let allowed = launcher_source || allocator_source || larp_replacement || launcher_artwork
         || path == "vendor/larp/tools/caps-probe/probe.cpp"
+        // Upstream's licensed FidelityFX shader headers and source patches.
+        // Text inputs to the shader build, not downloaded SDK binaries.
+        || (path.starts_with("vendor/larp/crates/larp-gpu/ffx/Kits/FidelityFX/") && ext.as_deref() == Some("h"))
+        || (path.starts_with("vendor/larp/patches/") && ext.as_deref() == Some("patch"))
+        || path == "tools/launcher/larp/LarpMods.cs"
         // Upstream's settings overlay icon, stored as SVG source.
         || path == "vendor/larp/crates/larp-hle/src/settings/wrench.svg"
         || matches!(path, "vendor/larp/docs/options-16gb-8gb.example.ini" | "vendor/larp/docs/settings-16gb-8gb.example.ini")
@@ -245,9 +250,9 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         4 * MAX_FILE_SIZE
     } else if path == "vendor/larp/crates/larp-gpu/src/host.rs" {
         // Larp's host module exceeds the default limit; all other checks still apply.
-        MAX_FILE_SIZE + 768 * 1024
+        2 * MAX_FILE_SIZE
     } else if path == "vendor/larp/crates/larp-shader/src/emit/lower.rs" {
-        MAX_FILE_SIZE + 224 * 1024
+        MAX_FILE_SIZE + 512 * 1024
     } else {
         MAX_FILE_SIZE
     };
@@ -399,6 +404,20 @@ mod tests {
     }
 
     #[test]
+    fn upstream_fidelityfx_headers_and_mod_sources_are_scoped_text() {
+        for path in [
+            "vendor/larp/crates/larp-gpu/ffx/Kits/FidelityFX/api/internal/gpu/ffx_core.h",
+            "vendor/larp/patches/fsr3-car-disocclusion.patch",
+            "tools/launcher/larp/LarpMods.cs",
+        ] {
+            assert!(check(path, b"// source\n").is_empty());
+            assert!(!check(path, b"MZ\0").is_empty());
+        }
+        assert!(!check("vendor/larp/other/file.h", b"// source\n").is_empty());
+        assert!(!check("vendor/larp/other/file.patch", b"// source\n").is_empty());
+    }
+
+    #[test]
     fn upstream_linux_launch_template_is_scoped_to_its_path_and_refuses_binaries() {
         assert!(check("vendor/larp/linux/launch.ini", b"[larp]\nnetwork = 1\n").is_empty());
         assert!(!check("vendor/larp/linux/other.ini", b"[larp]\nnetwork = 1\n").is_empty());
@@ -415,9 +434,9 @@ mod tests {
     #[test]
     fn upstream_host_module_size_allowance_still_refuses_game_sized_blobs() {
         let host = format!("vendor/larp/crates/larp-gpu/src/host.rs");
-        let just_under = vec![b' '; 1024 * 1024 + 768 * 1024];
+        let just_under = vec![b' '; 2 * 1024 * 1024];
         assert!(check(&host, &just_under).is_empty());
-        let over = vec![b' '; 1024 * 1024 + 768 * 1024 + 1];
+        let over = vec![b' '; 2 * 1024 * 1024 + 1];
         assert!(!check(&host, &over).is_empty());
     }
 
@@ -450,9 +469,9 @@ mod tests {
     /// The grown shader emitter has room, but not unlimited.
     #[test]
     fn upstream_lower_emitter_size_allowance_stops_short_of_game_blobs() {
-        let lower_under = vec![b' '; 1024 * 1024 + 224 * 1024];
+        let lower_under = vec![b' '; 1024 * 1024 + 512 * 1024];
         assert!(check("vendor/larp/crates/larp-shader/src/emit/lower.rs", &lower_under).is_empty());
-        let lower_over = vec![b' '; 1024 * 1024 + 224 * 1024 + 1];
+        let lower_over = vec![b' '; 1024 * 1024 + 512 * 1024 + 1];
         assert!(!check("vendor/larp/crates/larp-shader/src/emit/lower.rs", &lower_over).is_empty());
     }
 

@@ -233,7 +233,6 @@ void comp_main()
             precise float _583 = 1.0f - abs(_548);
             uint _585 = 76u + _517;
             uint _594 = 80u + _517;
-            precise float _602 = 3.0f * _552;
             uint _606 = 16u + _517;
             uint _614 = 20u + _517;
             uint _623 = 24u + _517;
@@ -260,7 +259,7 @@ void comp_main()
             float4 _758 = asfloat(uint4(heap_ByteAddressBuffer(_677).Load<uint>(_745 * 4 + 0), heap_ByteAddressBuffer(_677).Load<uint>((_745 + 1u) * 4 + 0), heap_ByteAddressBuffer(_677).Load<uint>((_745 + 2u) * 4 + 0), heap_ByteAddressBuffer(_677).Load<uint>((_745 + 3u) * 4 + 0)));
             precise float _763 = (-0.0f) - _658;
             float _771 = clamp(((asuint(_763) & 2147483647u) == 0u) ? _763 : max(_763, _763), 0.0f, 1.0f);
-            uint _772 = min(uint((_552 == 0.0f) ? 0.0f : _602), 134217727u);
+            uint _772 = min(3u * uint(_552), 134217727u); // whole: the title multiplies floats, which rounds from 2^24 on
             float4 _773 = heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_464 >> 2u) * 4 + 0))), NULL_SLOT))[_772].xxxx;
             uint _775 = asuint(_773.x);
             precise float _778 = (-0.0f) - _771;

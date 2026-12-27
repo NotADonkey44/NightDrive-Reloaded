@@ -1,7 +1,7 @@
 //! How the performance panels look, from the settings menu (live) or the
 //! start (`LARP_PANEL_*`, set by `larp run` from the menu's file): the corner
-//! the small and medium panels sit in, how dark the shade behind the panels
-//! is, and which of their parts show.
+//! the panels sit in, how dark the shade behind them is, their colour, and
+//! which of their parts show.
 
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
@@ -48,15 +48,25 @@ pub const COLOURS: [(&str, [[f32; 3]; 4]); 10] = [
 
 /// The background's colour at its corners.
 pub fn background() -> [[f32; 3]; 4] {
+    COLOURS[colour()].1
+}
+
+/// [`background`] if it is not the one the panels come with, for the medium panel, which has
+/// colours of its own.
+pub(super) fn chosen_background() -> Option<[[f32; 3]; 4]> {
+    Some(colour()).filter(|&i| i != 0).map(|i| COLOURS[i].1)
+}
+
+/// The place in [`COLOURS`] of the one chosen.
+fn colour() -> usize {
     let mut i = COLOUR.load(Ordering::Relaxed);
     if i == u8::MAX {
         let wanted = var("panel_color").unwrap_or_default();
         i = COLOURS.iter().position(|c| c.0 == wanted.trim()).unwrap_or(0) as u8;
         COLOUR.store(i, Ordering::Relaxed);
     }
-    COLOURS[usize::from(i).min(COLOURS.len() - 1)].1
+    usize::from(i).min(COLOURS.len() - 1)
 }
-
 
 fn var(key: &str) -> Option<String> {
     std::env::var(format!("LARP_{}", key.to_ascii_uppercase())).ok().filter(|v| !v.trim().is_empty())
@@ -125,6 +135,17 @@ pub fn opacity() -> f32 {
         OPACITY.store(p, Ordering::Relaxed);
     }
     f32::from(p) / 100.0
+}
+
+/// [`opacity`] for a panel of small text (the medium and the full one).
+pub(super) fn text_opacity() -> f32 {
+    text_opacity_of(opacity())
+}
+
+/// Stronger than chosen between the ends: at a plain 50 % its grey letters are lost on a
+/// bright sky. 0, 25, 50, 75 and 100 % give 0, 58, 88, 98 and 100 %.
+fn text_opacity_of(chosen: f32) -> f32 {
+    1.0 - (1.0 - chosen).powi(3)
 }
 
 /// The panels' size and their letters' size, in percent (`u8::MAX` unread).
@@ -208,6 +229,14 @@ mod tests {
                 "{value:?} should show the part"
             );
         }
+    }
+
+    #[test]
+    fn every_opacity_step_changes_the_text_panel() {
+        let steps = [0.0, 0.25, 0.5, 0.75, 1.0].map(text_opacity_of);
+        assert_eq!((steps[0], steps[4]), (0.0, 1.0));
+        assert!(steps.is_sorted_by(|a, b| a < b), "{steps:?}");
+        assert!(steps[2] > 0.85, "readable as it comes");
     }
 
     #[test]

@@ -4,10 +4,15 @@
 
 use eframe::egui;
 use larpcity_launcher::core::config::{AppDirs, Theme};
+use larpcity_launcher::core::links;
+use larpcity_launcher::core::startup::{PATIENCE, Startup, Step};
 use larpcity_launcher::core::{gpu, net::Net, sysinfo};
-use larpcity_launcher::ui::app::{Action, ModsTab, Page};
+use larpcity_launcher::core::savesync::{Last, Question, Side, decide::Why, places::Place};
+use larpcity_launcher::ui::app::sync::{Dialog, Status};
+use larpcity_launcher::ui::app::{Action, ModsTab, Page, SYNC_SECTION};
 use larpcity_launcher::ui::{App, Shell, widgets};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Walks every screen in both looks and saves a PNG of each (`--screenshots <dir>`).
@@ -27,10 +32,11 @@ struct Tour {
     mods: Vec<larpcity_launcher::core::mods::Mod>,
 }
 
-const SCREENS: [&str; 24] = [
+const SCREENS: [&str; 29] = [
     "onboarding-1-folder",
     "onboarding-2-game",
-    "onboarding-3-look",
+    "onboarding-3-window",
+    "onboarding-4-look",
     "home",
     "mods",
     "mods-browse",
@@ -39,6 +45,7 @@ const SCREENS: [&str; 24] = [
     "settings-larp",
     "console",
     "versions",
+    "pc-checks",
     "about",
     "search",
     "home-keyboard-focus",
@@ -46,6 +53,9 @@ const SCREENS: [&str; 24] = [
     "home-no-banner",
     "messages",
     "mods-empty",
+    "save-sync-off",
+    "save-sync",
+    "save-sync-choice",
     // Smaller windows and larger text. The two at 150 % come last: the size is set
     // while the text is still at 100 %.
     "home-1280x720",
@@ -56,12 +66,63 @@ const SCREENS: [&str; 24] = [
     "settings-150pct",
 ];
 
+/// Made-up states of the save sync for its pictures. No sync runs in them.
+fn sample_sync(app: &mut App, screen: &str) {
+    const SENT: u64 = 1_797_960_300;
+    app.sync = Default::default();
+    app.cfg.sync_folder.clear();
+    if !screen.starts_with("save-sync") {
+        return;
+    }
+    app.find_sync_places();
+    app.sync.places = vec![Place {
+        name: "OneDrive",
+        dir: "C:\\Users\\Alex\\OneDrive".into(),
+    }];
+    if screen == "save-sync-off" {
+        return;
+    }
+    app.cfg.sync_folder = "C:\\Users\\Alex\\OneDrive".into();
+    app.sync.last = Some(Last {
+        unix: SENT,
+        pc_name: "LAPTOP".into(),
+        this_pc: false,
+    });
+    app.sync.status = Status {
+        text: "This PC has the newest saves.".into(),
+        problem: false,
+    };
+    if screen == "save-sync-choice" {
+        let side = |id: Option<&str>, pc_name: &str, unix, bytes| Side {
+            id: id.map(str::to_owned),
+            pc_name: pc_name.into(),
+            unix,
+            files: 41,
+            bytes,
+        };
+        app.sync.status = Status {
+            text: "There are new saves on both sides. Choose which ones to go on with.".into(),
+            problem: true,
+        };
+        app.sync.question = Some(Question::sample(
+            Why::Both,
+            vec![
+                side(None, "DESK", SENT - 5_400, 3_460_000),
+                side(Some("sample"), "LAPTOP", SENT, 3_512_000),
+            ],
+        ));
+        app.sync.dialog = Some(Dialog::Choose { starting: true });
+    }
+}
+
 impl Tour {
     fn setup(&mut self, ctx: &egui::Context, app: &mut App, theme: Theme, screen: &str) {
         app.cfg.theme = theme;
         app.search_open = false;
         app.notices.clear();
         app.cfg.onboarded = !screen.starts_with("onboarding");
+        // The demo player has saves; force the question into onboarding screenshots.
+        app.first_window.asked = !app.cfg.onboarded;
         app.cfg.text_scale = if screen.ends_with("150pct") { 1.5 } else { 1.0 };
         let size = if screen.ends_with("1280x720") {
             [1280.0, 720.0]
@@ -102,10 +163,12 @@ impl Tour {
         } else if !self.mods.is_empty() {
             app.mods = std::mem::take(&mut self.mods);
         }
+        sample_sync(app, screen);
         match screen {
             "onboarding-1-folder" | "onboarding-keyboard-focus" => app.onboarding_step = 0,
             "onboarding-2-game" => app.onboarding_step = 1,
-            "onboarding-3-look" => app.onboarding_step = 2,
+            "onboarding-3-window" => app.onboarding_step = 2,
+            "onboarding-4-look" => app.onboarding_step = 3,
             "settings-1280x720" | "settings-1024x640" | "settings-150pct" => {
                 app.page = Page::Settings;
             }
@@ -121,6 +184,7 @@ impl Tour {
             "achievements" => app.page = Page::Achievements,
             "settings" => app.page = Page::Settings,
             "settings-larp" => app.run_action(Action::Setting("LARP_FRAME_GENERATION")),
+            s if s.starts_with("save-sync") => app.go_to_section(SYNC_SECTION),
             "console" => {
                 app.page = Page::Console;
                 if app.console.is_empty() {
@@ -128,6 +192,7 @@ impl Tour {
                 }
             }
             "versions" => app.page = Page::Versions,
+            "pc-checks" => app.page = Page::PcChecks,
             "about" => app.page = Page::About,
             _ => {
                 app.page = Page::Home;
@@ -203,6 +268,9 @@ struct Launcher {
     tour: Option<Tour>,
     /// `--measure-start <file>`: write the time to the third frame and close.
     measure: Option<(PathBuf, Instant, u32)>,
+    startup: Arc<Startup>,
+    /// The number of the first picture. A picture can take more than one `update`.
+    first: Option<u64>,
 }
 
 impl eframe::App for Launcher {
@@ -233,6 +301,14 @@ impl eframe::App for Launcher {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let picture = ctx.cumulative_frame_nr();
+        if *self.first.get_or_insert(picture) == picture {
+            self.startup.reach(Step::Picture);
+            ctx.request_repaint();
+        } else {
+            // The window is shown when the first picture is painted.
+            self.startup.reach(Step::Shown);
+        }
         if let Some(tour) = &mut self.tour {
             tour.step(ctx, &mut self.shell.app);
         }
@@ -271,6 +347,16 @@ fn main() -> eframe::Result {
         },
         None => (AppDirs::discover(), false),
     };
+    // From here on whatever holds the start up, or ends it, is said and logged.
+    let startup = Startup::begin(&dirs.root);
+    startup.watch(PATIENCE, links::show_error);
+    let crash = startup.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        let text = crash.crashed(&info.to_string());
+        eprintln!("{text}");
+        // On another thread: this one may be in the middle of drawing the window.
+        let _ = std::thread::spawn(move || links::show_error(&text)).join();
+    }));
     // The tour only draws: no browser, file manager or dialog is opened from it, and
     // the pictures show a made-up PC rather than this one.
     let touring = args.iter().any(|a| a == "--screenshots");
@@ -293,6 +379,12 @@ fn main() -> eframe::Result {
         App::for_player(dirs, Net::new(false), card)
     };
     app.dry_open = touring;
+    if demo {
+        app.pc.made_up = Some(larpcity_launcher::core::pccheck::Reading::example());
+    }
+    for card in &app.gpu.adapters {
+        startup.note(&format!("{}, driver {}", card.name, card.driver));
+    }
     if touring {
         app.sys.os = "Example system".into();
         app.sys.cpu = "Example processor".into();
@@ -334,11 +426,14 @@ fn main() -> eframe::Result {
         if let Some(problem) =
             sysinfo::missing_window_library(wayland, &library_loads)
         {
-            eprintln!("{problem}");
-            larpcity_launcher::core::links::show_error(&problem);
+            let text = startup.failed(&problem);
+            eprintln!("{text}");
+            links::show_error(&text);
             std::process::exit(1);
         }
     }
+    startup.reach(Step::Window);
+    let opening = startup.clone();
     let shown = eframe::run_native(
         larpcity_launcher::APP_NAME,
         options,
@@ -349,6 +444,8 @@ fn main() -> eframe::Result {
                 shell: Shell::new(app),
                 tour,
                 measure,
+                startup: opening,
+                first: None,
             }))
         }),
     );
@@ -358,12 +455,13 @@ fn main() -> eframe::Result {
         Err(error @ (eframe::Error::Glutin(_) | eframe::Error::OpenGL(_))) => {
             Some(sysinfo::opengl_failed(&error.to_string()))
         }
-        _ => None,
+        Err(error) => Some(format!("The launcher cannot open its window ({error}).")),
+        Ok(()) => None,
     };
     if let Some(problem) = problem {
-        eprintln!("{problem}");
-        #[cfg(unix)]
-        larpcity_launcher::core::links::show_error(&problem);
+        let text = startup.failed(&problem);
+        eprintln!("{text}");
+        links::show_error(&text);
     }
     shown
 }

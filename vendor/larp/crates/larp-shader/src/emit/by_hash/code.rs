@@ -750,6 +750,17 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             // 1d8 s_nop 0
         ],
     },
+    // CS_DepthProcessingHBO (2f03a2df10503cef), which writes a byte for each 16 x 16-pixel tile
+    // that the sun's shadows are chosen by: four bits of the tile (s8, at most 15) and above them
+    // four that are an OR over the wave (s20, read at 0xbe8). The OR can hold more than four bits,
+    // and all of it went into the number stored. A number over 255 is stored by the host as 255,
+    // every bit of both halves set: a black square on sunlit ground. The four bits are kept apart
+    // in s9, which nothing else uses here, before 0x1334 loads over s20. No scalar condition of
+    // the two is read before the next one is made (0x1390).
+    Code { len: 7424, fnv: 0x7c6d_ae8c_1b0c_607b, every_host: true, from: 0x1330, to: 0x1334,
+        words: &[0x8709_8F14] }, // s_and_b32 s9, s20, 15
+    Code { len: 7424, fnv: 0x7c6d_ae8c_1b0c_607b, every_host: true, from: 0x1354, to: 0x1358,
+        words: &[0x98AE_0809] }, // s_lshl4_add_u32 s46, s9, s8
     // CS_GenerateRayCoords (022eb4531da1421b) emits a 2x2 block of fog
     // reconstruction tiles per group. The final group can extend one tile
     // past the visible grid on either axis. Padding must never take a slot
@@ -777,5 +788,30 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     },
     Code { len: 2240, fnv: 0x344d95a200f626b7, every_host: true, from: 0x798, to: 0x79c,
         words: &[0x9304_0D0C] }, // s_mul_i32 s4, s12, s13 (the list stride)
+    // The reflections' ray hit program (f0c91b4d2578f5bf), on hosts that run its translation
+    // (waves of 64 lanes; the others take `shaders/replace`, which has the same change). Nine
+    // places fade a reflection out by a noise per pixel shifted by the frame number, s48, of
+    // which the title keeps the last three bits: eight patterns, over and over. The camera's
+    // own shift per frame repeats every 8, 14, 18, 24 or 32 frames (by the upscaler's mode),
+    // so a point of the picture met one pattern of the eight, or four, and the fade stood as
+    // grain. Each takes the whole number; its last eight bits are kept a step later.
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x32ac, to: 0x32b0,
+        words: &[0xBE97_0330] }, // s_mov_b32 s23, s48 (s_and_b32 s23, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x3368, to: 0x336c,
+        words: &[0xBE97_0330] }, // s_mov_b32 s23, s48 (s_and_b32 s23, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x3428, to: 0x342c,
+        words: &[0xBE97_0330] }, // s_mov_b32 s23, s48 (s_and_b32 s23, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x3690, to: 0x3694,
+        words: &[0xBE97_0330] }, // s_mov_b32 s23, s48 (s_and_b32 s23, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x374c, to: 0x3750,
+        words: &[0xBE97_0330] }, // s_mov_b32 s23, s48 (s_and_b32 s23, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x37fc, to: 0x3800,
+        words: &[0xBE97_0330] }, // s_mov_b32 s23, s48 (s_and_b32 s23, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x39c8, to: 0x39cc,
+        words: &[0xBE94_0330] }, // s_mov_b32 s20, s48 (s_and_b32 s20, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x3a84, to: 0x3a88,
+        words: &[0xBE94_0330] }, // s_mov_b32 s20, s48 (s_and_b32 s20, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x3b34, to: 0x3b38,
+        words: &[0xBE84_0330] }, // s_mov_b32 s4, s48 (s_and_b32 s4, s48, 7)
 ]
 }

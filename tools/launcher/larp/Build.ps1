@@ -41,7 +41,7 @@ $manifest=$rev+'.payload'
 try {
     $revision=git -C $root rev-parse --short=8 HEAD
     if($LASTEXITCODE){throw 'Cannot read launcher revision'}
-    [IO.File]::WriteAllText($rev,"$revision / larp de284c54")
+    [IO.File]::WriteAllText($rev,"$revision / larp 507b0b8b")
     $rows=Get-ChildItem -LiteralPath $bin -File -Recurse | Sort-Object FullName | ForEach-Object {
         (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash+' '+[IO.Path]::GetRelativePath($bin,$_.FullName).Replace('\','/')
     }
@@ -56,7 +56,8 @@ try {
     try {
         & dotnet publish $project -c Release -r win-x64 --self-contained true `
             -p:RevisionFile=$rev -p:PayloadManifest=$manifest `
-            -o $staging --nologo -v quiet 2>&1 | Where-Object { $_ -notmatch 'NETSDK1244' }
+            -p:BaseIntermediateOutputPath="$staging/obj/" -p:MSBuildProjectExtensionsPath="$staging/obj/" `
+            -p:BaseOutputPath="$staging/bin/" -o $staging --nologo -v quiet 2>&1 | Where-Object { $_ -notmatch 'NETSDK1244' }
         if($LASTEXITCODE){throw 'Launcher compilation failed'}
         $exe=Join-Path $staging 'VictoryLauncher.exe'
         if(!(Test-Path -LiteralPath $exe)){throw "Launcher executable was not produced in the publish folder"}

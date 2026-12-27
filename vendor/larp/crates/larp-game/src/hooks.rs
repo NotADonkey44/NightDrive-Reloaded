@@ -446,6 +446,51 @@ pub struct UpscalerMode {
     /// Offset in the image of `g_frame_reset_request`, the byte the
     /// title's settings set to 1 to have the frame reset run.
     pub reset_request: usize,
+    /// What the frame reset stands at, and its callback that reads through
+    /// two pointers of it (`larp_gpu::framereset`).
+    pub reset_state: ResetState,
+}
+
+/// A global of the title and an instruction that names it, whose operand is
+/// compared before the global is read: an entry's bytes say that a function is
+/// the one meant, and this says the same of a place in the data.
+#[derive(Debug, Clone, Copy)]
+pub struct Named {
+    /// Offset of the global in the image.
+    pub at: usize,
+    /// Offset of the instruction, where in it the 32-bit displacement of its
+    /// RIP-relative operand is, and its length.
+    pub by: usize,
+    pub operand: usize,
+    pub len: usize,
+}
+
+impl Named {
+    /// The displacement the instruction holds if it names the global.
+    pub const fn displacement(&self) -> [u8; 4] {
+        (self.at.wrapping_sub(self.by + self.len) as u32).to_le_bytes()
+    }
+}
+
+/// The title's frame reset: a loop of 48 callbacks (`+0x2473560`) the render
+/// thread runs at a frame's end.
+#[derive(Debug, Clone, Copy)]
+pub struct ResetState {
+    /// `g_frame_reset_request` as the loop tests it.
+    pub request: Named,
+    /// The loop's byte set around its callbacks, the byte that has it run
+    /// them without its lock, and the count (a u32) that holds it off.
+    pub running: Named,
+    pub forced: Named,
+    pub blockers: Named,
+    /// What the 40th callback, `pass`, makes a pass's four states from: the
+    /// pointer to its render target, which the 18th callback makes again, and
+    /// the pointer to its effect, found by name at the renderer's second init.
+    /// It reads through both.
+    pub target: Named,
+    pub effect: Named,
+    /// Takes nothing; no caller uses its result.
+    pub pass: Function,
 }
 
 /// The textures the card writes and the title's CPU reads by address
@@ -522,6 +567,98 @@ pub struct RainHeightRange {
     /// heights), written only by the phase's update
     /// (`pass_rain_collision_update_view`).
     pub range_at: usize,
+}
+
+/// Bytes the layer compares before it relies on them: where, and what.
+#[derive(Debug, Clone, Copy)]
+pub struct Code {
+    pub rva: usize,
+    pub bytes: &'static [u8],
+}
+
+/// Rain from the weather calendar (`larp_hle::weather` `rain`): the
+/// calendar's rain types draw a dry type's sky, so the rain map stays
+/// almost empty.
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherRain {
+    /// The frame's call of the weather update (in `+0xb0c990`): the
+    /// rain sky's step runs just before it.
+    pub update_call: CallSite,
+    /// The weather update's first instructions: the outer gate, then
+    /// the freeze flag.
+    pub update: Code,
+    /// The script mutex every weather native takes, and its lock and
+    /// unlock (`fn(mutex)`). Recursive: its lock word (`u64` at +0) has the
+    /// owner's thread id in its high half, `u32::MAX` while free; the
+    /// recursion count is at +0x10.
+    pub script_mutex: usize,
+    pub script_lock: Code,
+    pub script_unlock: Code,
+    /// An instruction of the title that names the script mutex (the
+    /// weather type native's `lea rdi, [mutex]`), and one that reads the
+    /// types' table pointer (the frame's `mov rcx, [types]`): compared
+    /// before anything is placed.
+    pub script_mutex_use: RipUse,
+    /// Right after `script_mutex_use`: `mov rcx, rdi; call` the lock.
+    pub script_mutex_call: Code,
+    pub types_use: RipUse,
+    pub manager: WeatherManager,
+    pub coverage: RainCoverage,
+}
+
+/// A rip-relative instruction: where it is, its bytes before the 32-bit
+/// displacement (which ends it).
+#[derive(Debug, Clone, Copy)]
+pub struct RipUse {
+    pub rva: usize,
+    pub opcode: &'static [u8],
+}
+
+/// The weather manager's globals the rain sky reads (image offsets).
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherManager {
+    /// u32 counts: types, sky presets, type infos.
+    pub type_count: usize,
+    pub preset_count: usize,
+    pub info_count: usize,
+    /// Pointers: the sky presets' table; the types' table (0x38 bytes a
+    /// type: name hash at +0, sky preset at +0x28, info at +0x30).
+    pub presets: usize,
+    pub types: usize,
+    /// The types shown: the blend's two (u32), the transition's target,
+    /// the pin and the script's pair (i32, -1 for none).
+    pub prev: usize,
+    pub next: usize,
+    pub transition_target: usize,
+    pub pinned: usize,
+    pub script_from: usize,
+    pub script_to: usize,
+}
+
+/// The rain map's coverage `K`: the float at +0x82C of the 3424-byte
+/// constant block of the weather's density pass, which compute
+/// `6336cb3769fc53d7` reads (`larp_hle::weather` `rain::linear`).
+#[derive(Debug, Clone, Copy)]
+pub struct RainCoverage {
+    /// The function that stores `K` in the block and sends the block.
+    pub owner: Code,
+    /// `K`'s store: `lea rax, [fallback]; cmove rcx, rax; mov rax,
+    /// [r15+0x30450]; vmovss xmm0, [rcx]; vmovss [block+0x82c], xmm0`.
+    pub store: Code,
+    /// The block's send: `lea r8, [rbp+0xf90]` through the call of the
+    /// upload. It fills the source descriptor at `r8` (`[r8] = 1`, CPU
+    /// memory; `[r8+8] = block`; `[r8+0x10] = 0xd60`).
+    pub send: Code,
+    /// That call (the last five bytes of `send`), which the layer
+    /// redirects to run first.
+    pub upload_call: CallSite,
+    /// The upload's thunk (`add rcx, 0x12780; jmp copy`) and the copy's
+    /// entry through `mov rbx, r8; mov rdi, rdx`.
+    pub upload: Code,
+    pub copy: Code,
+    /// The CPU block, and the buffer object right after it.
+    pub block: usize,
+    pub block_object: usize,
 }
 
 /// Title functions the copy-back replacements call, by offset in the image.
@@ -810,6 +947,9 @@ pub struct StreamPager {
     /// in (`larp_gpu::pager` `STREAMING_PAUSE`). `xmem_stream_pressure_frame_update_q`
     /// breaks into the debugger over a starved pool while the byte is over 1.
     pub pause: usize,
+    /// That break: an `int3`, behind which the function returns
+    /// (`larp_loader::stream_stop`).
+    pub stop: usize,
     /// `g_mem_pager_window_A_prereserved` and
     /// `g_mem_pager_window_size_prereserved`: the windows the boot reserved
     /// (`xmem_init_memtype_heaps`), whose size overrides the init's argument.
@@ -1189,6 +1329,42 @@ pub struct MaterialInstances {
     pub no_root_constant: u8,
 }
 
+/// The list of objects the visibility code picks for a frame, and its two
+/// appenders, neither of which compares the end with the capacity.
+#[derive(Debug, Clone, Copy)]
+pub struct InstanceList {
+    /// Appends one entry.
+    pub one: Function,
+    /// Appends up to `most_at_once` entries and one batch record.
+    pub many: Function,
+    /// Image offset of the first entry, and of the pointer to the end (u64),
+    /// which lies right after the last entry.
+    pub first: usize,
+    pub end_at: usize,
+    /// The size of an entry.
+    pub entry: usize,
+    pub most_at_once: usize,
+    /// Image offset of the count of batch records (u32), and their capacity.
+    pub batches_at: usize,
+    pub batches: usize,
+}
+
+/// The pool of what the title's texture streaming knows of each texture. The
+/// title stops itself when a take finds it empty (`+0x3E425DA`).
+#[derive(Debug, Clone, Copy)]
+pub struct TexturePool {
+    /// Image offsets of the one call that makes it, `maker(pool, count: u32,
+    /// size: u32)`, and of what it calls.
+    pub made: usize,
+    pub maker: usize,
+    /// How many the title makes, and how many it can. Its indices are 16
+    /// bits, 0xFFFE of them marks an empty pool, and the lookup table made
+    /// after it from the same count has `table_more` entries more.
+    pub stock: u32,
+    pub most: u32,
+    pub table_more: u32,
+}
+
 /// The record pool (R3) as `gpupool_record48_rebuild_q` writes it.
 #[derive(Debug, Clone, Copy)]
 pub struct RecordPool {
@@ -1341,6 +1517,28 @@ pub struct SpatialAudioInit {
     pub force_stereo_rva: usize,
 }
 
+/// The title's pools whose free places are the set bits of a u64: the events
+/// its batches of jobs wait on, and the locks of its shared tables.
+#[derive(Debug, Clone, Copy)]
+pub struct BitPools {
+    pub events: BitPool,
+    pub locks: BitPool,
+}
+
+/// One of them, by offsets in the image.
+#[derive(Debug, Clone, Copy)]
+pub struct BitPool {
+    /// `take() -> address of a place` and `give(address)`, each with its whole
+    /// code: the only two, with what sets the pool up, that touch the word.
+    pub take: (usize, &'static [u8]),
+    pub give: (usize, &'static [u8]),
+    /// The word, the first place, the bytes from one to the next, how many.
+    pub mask: usize,
+    pub first: usize,
+    pub stride: usize,
+    pub count: usize,
+}
+
 /// The title's fence wait and its default comparison helper.
 #[derive(Debug, Clone, Copy)]
 pub struct FenceWait {
@@ -1376,6 +1574,8 @@ pub struct Hooks {
     /// `WaitFrameEventX(origin)`. A record that has its token passes it,
     /// and the item makes no device call.
     pub post_frame_token: Option<Function>,
+    /// Its wait events and table locks (`apps/larp` `wait_events`).
+    pub bit_pools: Option<BitPools>,
     pub fence_wait: Option<FenceWait>,
     pub global_tables: Option<GlobalTables>,
     pub descriptor_tables: Option<DescriptorTables>,
@@ -1389,6 +1589,10 @@ pub struct Hooks {
     /// Guard against 16-bit capacity overflow in type-`0x1a` record sets
     /// (`apps/larp` `hooks.rs` `record_set_guard`).
     pub record_set_guard: Option<RecordSetGuard>,
+    /// The per-frame list of picked objects (`apps/larp` `instance_room`).
+    pub instance_list: Option<InstanceList>,
+    /// The pool of texture records (`apps/larp` `texture_room`).
+    pub texture_pool: Option<TexturePool>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1440,6 +1644,7 @@ pub struct Hooks {
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
+    pub weather_rain: Option<WeatherRain>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     /// The jump taken when the camera turned further since the last frame than
@@ -1449,6 +1654,9 @@ pub struct Hooks {
     pub turn_limit: Option<Load>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
+    /// Where its job worker takes the lock of a job's object (`apps/larp`
+    /// `stale_job`).
+    pub job_lock: Option<JobLock>,
     /// Where the take of a frame batch context breaks on an empty pool
     /// (issue #2989, `apps/larp` `hooks.rs` `frame_batch_take`).
     pub frame_batch_take: Option<FrameBatchTake>,
@@ -1465,10 +1673,63 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    pub population: Option<Population>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    bit_pools: Some(BitPools {
+        events: BitPool {
+            // mov rax, [mask]; tzcnt rcx, rax; mov edx, -2; rol edx, cl;
+            // movsxd rdx, edx; and rdx, rax; lock cmpxchg [mask], rdx; jne to
+            // its start; lea rax, [first]; lea rax, [rax+rcx*8]; ret.
+            take: (
+                0x55D_43A0,
+                &[
+                    0x48, 0x8B, 0x05, 0x59, 0x1B, 0xA1, 0x04, 0xF3, 0x48, 0x0F, 0xBC, 0xC8, 0xBA, 0xFE, 0xFF, 0xFF, 0xFF, 0xD3,
+                    0xC2, 0x48, 0x63, 0xD2, 0x48, 0x21, 0xC2, 0xF0, 0x48, 0x0F, 0xB1, 0x15, 0x3E, 0x1B, 0xA1, 0x04, 0x75, 0xE3,
+                    0x48, 0x8D, 0x05, 0xF5, 0x17, 0xA1, 0x04, 0x48, 0x8D, 0x04, 0xC8, 0xC3,
+                ],
+            ),
+            // lea rax, [first]; sub ecx, eax; mov eax, 1; shr ecx, 3;
+            // shlx rax, rax, rcx; lock or [mask], rax; ret.
+            give: (
+                0x503_0CD0,
+                &[
+                    0x48, 0x8D, 0x05, 0xE9, 0x4E, 0xFB, 0x04, 0x29, 0xC1, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC1, 0xE9, 0x03, 0xC4,
+                    0xE2, 0xF1, 0xF7, 0xC0, 0xF0, 0x48, 0x09, 0x05, 0x12, 0x52, 0xFB, 0x04, 0xC3,
+                ],
+            ),
+            mask: 0x9FE_5F00,
+            first: 0x9FE_5BC0,
+            stride: 8,
+            count: 40,
+        },
+        locks: BitPool {
+            // As the events', the place's address 0x140 further and 32 bytes apart.
+            take: (
+                0xAD_5DB0,
+                &[
+                    0x48, 0x8B, 0x05, 0x51, 0x01, 0x51, 0x09, 0xF3, 0x48, 0x0F, 0xBC, 0xC8, 0xBA, 0xFE, 0xFF, 0xFF, 0xFF, 0xD3,
+                    0xC2, 0x48, 0x63, 0xD2, 0x48, 0x21, 0xC2, 0xF0, 0x48, 0x0F, 0xB1, 0x15, 0x36, 0x01, 0x51, 0x09, 0x75, 0xE3,
+                    0xC1, 0xE1, 0x05, 0x48, 0x8D, 0x05, 0xE2, 0xFD, 0x50, 0x09, 0x48, 0x8D, 0x84, 0x01, 0x40, 0x01, 0x00, 0x00,
+                    0xC3,
+                ],
+            ),
+            give: (
+                0x44_8320,
+                &[
+                    0x48, 0x8D, 0x05, 0x99, 0xD8, 0xB9, 0x09, 0x29, 0xC1, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x81, 0xC1, 0xC0, 0xFE,
+                    0xFF, 0xFF, 0xC1, 0xE9, 0x05, 0xC4, 0xE2, 0xF1, 0xF7, 0xC0, 0xF0, 0x48, 0x09, 0x05, 0xC4, 0xDB, 0xB9, 0x09,
+                    0xC3,
+                ],
+            ),
+            mask: 0x9FE_5F08,
+            first: 0x9FE_5D00,
+            stride: 32,
+            count: 16,
+        },
+    }),
     fence_wait: Some(FenceWait {
         wait: Function {
             rva: 0x4FB_0AD0,
@@ -1641,6 +1902,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         // `sys_pause_update_q` at title+0x22264D0 (`or`/`and` of the byte at
         // +0x2226990/+0x22269A0); the kind 2 request at +0x23D5232.
         pause: 0x744_6278,
+        stop: 0x227_9DAA,
         prereserved: 0x71B_F970,
         prereserved_size: 0x71B_F980,
         window_a: 0x9E1_DAC0,
@@ -1871,6 +2133,34 @@ const HOOKS: &[Hooks] = &[Hooks {
         head_a: 0x908_F030,
         head_b: 0x908_F032,
     }),
+    texture_pool: Some(TexturePool {
+        // call +0x5B5_5A90 (E8 2A 4A D9 FF).
+        made: 0x5DC_1061,
+        maker: 0x5B5_5A90,
+        stock: 40_000,
+        most: 60_000,
+        table_more: 4_096,
+    }),
+    instance_list: Some(InstanceList {
+        one: Function {
+            rva: 0x25E_6310,
+            // push rsi, rdi, rbx; mov eax, 20h.
+            entry: &[0x56, 0x57, 0x53, 0xB8, 0x20, 0x00, 0x00, 0x00],
+            rip_relative: &[],
+        },
+        many: Function {
+            rva: 0x4F2_AAD0,
+            // push rsi, rdi, rbx; sub rsp, 20h.
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+        first: 0x940_BFF0,
+        end_at: 0x957_F170,
+        entry: 32,
+        most_at_once: 320,
+        batches_at: 0x940_BFE0,
+        batches: 5_500,
+    }),
     record_set_guard: Some(RecordSetGuard {
         pusher: Function {
             rva: 0x04E4_E010,
@@ -1955,6 +2245,22 @@ const HOOKS: &[Hooks] = &[Hooks {
         // vmovss xmm1, [rcx+0x94].
         own_resolve_size: Function { rva: 0x7E_9380, entry: &[0xC5, 0xFA, 0x10, 0x89, 0x94, 0x00, 0x00, 0x00], rip_relative: &[] },
         reset_request: 0x75D_E420,
+        reset_state: ResetState {
+            // cmp byte [rip+d], 1.
+            request: Named { at: 0x75D_E420, by: 0x247_35B6, operand: 2, len: 7 },
+            // mov byte [rip+d], 1.
+            running: Named { at: 0x75D_E421, by: 0x247_35A4, operand: 2, len: 7 },
+            // cmp byte [rip+d], 1.
+            forced: Named { at: 0x75D_E422, by: 0x247_3590, operand: 2, len: 7 },
+            // cmp dword [rip+d], 0.
+            blockers: Named { at: 0x75D_E448, by: 0x247_3587, operand: 2, len: 7 },
+            // mov rax, [rip+d].
+            target: Named { at: 0x7B9_7610, by: 0x577_D590, operand: 3, len: 7 },
+            // mov rsi, [rip+d].
+            effect: Named { at: 0x861_5FE8, by: 0x577_D44D, operand: 3, len: 7 },
+            // push r14, rsi, rdi, rbp.
+            pass: Function { rva: 0x577_D3C0, entry: &[0x41, 0x56, 0x56, 0x57, 0x55], rip_relative: &[] },
+        },
     }),
     // sub rsp, 28h; mov dl, 1.
     bvh_alloc: Some(Function { rva: 0x56A_BF90, entry: &[0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01], rip_relative: &[] }),
@@ -2242,6 +2548,72 @@ const HOOKS: &[Hooks] = &[Hooks {
         ],
         range_at: 0xF50,
     }),
+    weather_rain: Some(WeatherRain {
+        update_call: CallSite { rva: 0xB0_C9BD, bytes: [0xE8, 0x8E, 0x45, 0x86, 0x01] },
+        // push rsi; sub rsp, 50h; cmp [gate], 0; jne out.
+        update: Code {
+            rva: 0x237_0F50,
+            bytes: &[0x56, 0x48, 0x83, 0xEC, 0x50, 0x83, 0x3D, 0xB4, 0xA1, 0x1A, 0x05, 0x00, 0x0F, 0x85, 0x2D, 0x01, 0x00, 0x00],
+        },
+        script_mutex: 0xAAD_44E0,
+        script_lock: Code { rva: 0x4B40, bytes: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x69, 0x1C] },
+        script_unlock: Code { rva: 0x4D9_DAB0, bytes: &[0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75, 0x2A] },
+        // lea rdi, [mutex] in the weather type native; mov rcx, [types] after the update's call.
+        script_mutex_use: RipUse { rva: 0x3E9_20DF, opcode: &[0x48, 0x8D, 0x3D] },
+        script_mutex_call: Code { rva: 0x3E9_20E6, bytes: &[0x48, 0x89, 0xF9, 0xE8, 0x52, 0x2A, 0x17, 0xFC] },
+        types_use: RipUse { rva: 0xB0_C9EC, opcode: &[0x48, 0x8B, 0x0D] },
+        manager: WeatherManager {
+            type_count: 0xAB4_5E80,
+            preset_count: 0xAB4_5E84,
+            info_count: 0xAB4_5E88,
+            presets: 0xAB4_5E98,
+            types: 0xAB4_5EB8,
+            prev: 0xAB4_6190,
+            next: 0xAB4_6194,
+            transition_target: 0xAB4_61B0,
+            pinned: 0xAB4_61CC,
+            script_from: 0xAB4_61E8,
+            script_to: 0xAB4_61EC,
+        },
+        coverage: RainCoverage {
+            owner: Code {
+                rva: 0x545_BFA0,
+                bytes: &[
+                    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0xB8, 0x18, 0x11, 0x00, 0x00, 0xE8, 0x8A, 0xB1, 0x1E,
+                    0x00, 0x48, 0x29, 0xC4,
+                ],
+            },
+            store: Code {
+                rva: 0x545_D62F,
+                bytes: &[
+                    0x48, 0x8D, 0x05, 0xDA, 0xBE, 0x6E, 0x05, 0x48, 0x0F, 0x44, 0xC8, 0x49, 0x8B, 0x87, 0x50, 0x04, 0x03, 0x00, 0xC5, 0xFA, 0x10,
+                    0x01, 0xC5, 0xFA, 0x11, 0x05, 0x4F, 0x52, 0x03, 0x03,
+                ],
+            },
+            send: Code {
+                rva: 0x545_F608,
+                bytes: &[
+                    0x4C, 0x8D, 0x85, 0x90, 0x0F, 0x00, 0x00, 0x48, 0x8D, 0x05, 0x5A, 0x2A, 0x03, 0x03, 0xC5, 0xC8, 0x57, 0xF6, 0x48, 0x8D, 0x95,
+                    0xE0, 0x0D, 0x00, 0x00, 0x4C, 0x8D, 0x0D, 0xA8, 0x37, 0x03, 0x03, 0xC6, 0x81, 0xA4, 0x21, 0x01, 0x00, 0x01, 0x41, 0xC7, 0x00,
+                    0x01, 0x00, 0x00, 0x00, 0x49, 0x89, 0x40, 0x08, 0x31, 0xC0, 0x49, 0xC7, 0x40, 0x10, 0x60, 0x0D, 0x00, 0x00, 0xC7, 0x02, 0x00,
+                    0x00, 0x00, 0x00, 0x4C, 0x89, 0x4A, 0x08, 0x48, 0x89, 0x42, 0x10, 0xC5, 0xF8, 0x11, 0x72, 0x20, 0xC5, 0xF8, 0x11, 0x72, 0x2C,
+                    0x49, 0x89, 0x40, 0x18, 0x48, 0xC7, 0x42, 0x18, 0xFF, 0xFF, 0xFF, 0xFF, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0x8F, 0xDD, 0xE7, 0xFF,
+                ],
+            },
+            upload_call: CallSite { rva: 0x545_F66C, bytes: [0xE8, 0x8F, 0xDD, 0xE7, 0xFF] },
+            upload: Code { rva: 0x52D_D400, bytes: &[0x48, 0x81, 0xC1, 0x80, 0x27, 0x01, 0x00, 0xE9, 0x04, 0x6E, 0x21, 0xFB] },
+            copy: Code {
+                rva: 0x4F_4210,
+                bytes: &[
+                    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x88, 0x01, 0x00, 0x00, 0xC5, 0xF9,
+                    0x7F, 0xBC, 0x24, 0x70, 0x01, 0x00, 0x00, 0xC5, 0xF9, 0x7F, 0xB4, 0x24, 0x60, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x41, 0x48, 0x4C,
+                    0x89, 0xC3, 0x48, 0x89, 0xD7,
+                ],
+            },
+            block: 0x849_2070,
+            block_object: 0x849_2DD0,
+        },
+    }),
     speech: Some(Speech {
         // push r15, r14, r13 / push r15, r14, r12 / push r14, rsi, rdi, rbp, rbx.
         line_play: Function { rva: 0x1AA_9BB0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
@@ -2307,6 +2679,49 @@ const HOOKS: &[Hooks] = &[Hooks {
             use_pref_dist_at: 0xE8,
             director_override_at: 0xE9,
         },
+            text_lookup: Function {
+                rva: 0x375_80d0,
+                entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+                rip_relative: &[],
+            },
+            vis_check: Function {
+                rva: 0x23a_36d0,
+                entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28],
+                rip_relative: &[],
+            },
+            cond_attr_id_at: 0x98c_bba0,
+            input_call: FirstPersonCall { rva: 0x422_42de, bytes: [0xe8, 0xbd, 0x86, 0xf2, 0xfb] },
+            has_input_action: 0x014_c9a0,
+            cycle_call: FirstPersonCall { rva: 0x422_43d9, bytes: [0xe8, 0xe2, 0x01, 0x00, 0x00] },
+            cycle_view_mode: 0x422_45c0,
+            enforce_call: FirstPersonCall { rva: 0x422_4467, bytes: [0xe8, 0xb4, 0x01, 0x00, 0x00] },
+            enforce_restrictions: 0x422_4620,
+            follow_vehicle_ptr_at: 0x98c_16c0,
+            is_hood_cam: Function {
+                rva: 0x510_c6b0,
+                entry: &[0x80, 0xb9, 0xdc, 0x00, 0x00, 0x00, 0x01],
+                rip_relative: &[],
+            },
+            attach_pos: Function {
+                rva: 0x427_e590,
+                entry: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0xc5, 0xf8, 0x57, 0xc0],
+                rip_relative: &[],
+            },
+            head_pos: 0x427_e850,
+            pitch_offset: 0x427_f050,
+    }),
+    // mov rcx, r13 (the lock, +10h of the object in r15); call the lock;
+    // cmp dword [r15+0Ch], 3; je the unlock; mov rax, [r15]; mov rcx, r15;
+    // call [rax+8]; mov rcx, r13; call the unlock.
+    job_lock: Some(JobLock {
+        rva: 0x27_EFA9,
+        code: [
+            0x4C, 0x89, 0xE9, 0xE8, 0x8F, 0x5B, 0xD8, 0xFF, 0x41, 0x83, 0x7F, 0x0C, 0x03, 0x74, 0x09, 0x49, 0x8B, 0x07, 0x4C,
+            0x89, 0xF9, 0xFF, 0x50, 0x08, 0x4C, 0x89, 0xE9, 0xE8, 0xE7, 0xEA, 0xB1, 0x04,
+        ],
+        call_at: 3,
+        lock: 0x4B40,
+        lock_entry: [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53],
     }),
     frame_batch_take: Some(FrameBatchTake {
         pool: 0x99A_AD38,
@@ -2325,6 +2740,38 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         breaks: 0x8F_67E7,
         empty_rsi: 0xFFFF_FFFF_0000_0000,
+    }),
+    population: Some(Population {
+        // sub rsp, 48h; vmovaps [rsp+30h], xmm7.
+        ped_budget: Function {
+            rva: 0x4_0580,
+            entry: &[0x48, 0x83, 0xEC, 0x48, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x30],
+            rip_relative: &[],
+        },
+        // vmovss xmm0, [title+6DD5880h].
+        ped_density: Function {
+            rva: 0x4ED_4F00,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x09, 0xF0, 0x01],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [title+6DD5884h].
+        placed_ped_density: Function {
+            rva: 0xE_9F40,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x3C, 0xB9, 0xCE, 0x06],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [title+0A4A7D14h].
+        road_density: Function {
+            rva: 0x513_F300,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x0C, 0x8A, 0x36, 0x05],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [title+0A4A7D20h].
+        parked_density: Function {
+            rva: 0x4F5_66A0,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05],
+            rip_relative: &[4],
+        },
     }),
 }];
 
@@ -2357,6 +2804,20 @@ pub struct ViewStateLayout {
     pub director_override_at: usize,
 }
 
+/// A validated five-byte relative call site used by the native view-mode port.
+#[derive(Debug, Clone, Copy)]
+pub struct FirstPersonCall {
+    pub rva: usize,
+    pub bytes: [u8; 5],
+}
+
+impl FirstPersonCall {
+    /// Absolute RVA targeted by this E8 rel32 call instruction.
+    pub const fn target(&self) -> usize {
+        let disp = i32::from_le_bytes([self.bytes[1], self.bytes[2], self.bytes[3], self.bytes[4]]);
+        (self.rva + 5).wrapping_add_signed(disp as isize)
+    }
+}
 /// The title's first-person view (`larp_hle::firstperson`), driven through the
 /// title's native `view_state::Update` transition path (`title+0x42240E0`)
 /// instead of overwriting `view_mode` every frame from the camera selector.
@@ -2402,6 +2863,55 @@ pub struct FirstPerson {
     /// `UpdatePresets(view_state *this)` helper that refreshes view-mode preset slots.
     pub update_presets: usize,
     pub view_state_layout: ViewStateLayout,
+    /// CText::TryGet fallback strings for unlocked native first-person settings.
+    pub text_lookup: Function,
+    /// Settings visibility check that unlocks native first-person camera settings.
+    pub vis_check: Function,
+    /// Global condition attribute JOAAT ID.
+    pub cond_attr_id_at: usize,
+    /// View-toggle input check call site inside camViewModeManager::Update.
+    pub input_call: FirstPersonCall,
+    /// HasInputAction helper.
+    pub has_input_action: usize,
+    /// View-mode cycle call site inside camViewModeManager::Update.
+    pub cycle_call: FirstPersonCall,
+    /// CycleViewMode helper.
+    pub cycle_view_mode: usize,
+    /// First-person restriction enforcement call site.
+    pub enforce_call: FirstPersonCall,
+    /// EnforceFirstPersonRestrictions helper.
+    pub enforce_restrictions: usize,
+    /// Global current follow-vehicle pointer.
+    pub follow_vehicle_ptr_at: usize,
+    /// IsHoodCam, suppressed while native first-person view is active.
+    pub is_hood_cam: Function,
+    /// camFirstPersonPositionBehavior attach-position function.
+    pub attach_pos: Function,
+    /// Ped head/eye bone transform helper.
+    pub head_pos: usize,
+    /// First-person pitch offset curve helper.
+    pub pitch_offset: usize,
+}
+
+/// Where the title's job worker takes the lock of the object its job is about,
+/// calls the object's method and gives the lock back.
+#[derive(Debug, Clone, Copy)]
+pub struct JobLock {
+    /// The code from the lock's argument to behind the unlock, and the call of
+    /// the lock in it.
+    pub rva: usize,
+    pub code: [u8; 32],
+    pub call_at: usize,
+    /// `lock(object + 0x10)` and its first bytes.
+    pub lock: usize,
+    pub lock_entry: [u8; 8],
+}
+
+impl JobLock {
+    /// The bytes of the call of the lock.
+    pub fn call(&self) -> &[u8] {
+        &self.code[self.call_at..self.call_at + 5]
+    }
 }
 
 /// The title's take of a frame batch context (issue #2989). Each parallel
@@ -2437,6 +2947,31 @@ pub struct FrameBatchTake {
     pub empty_rsi: u64,
 }
 
+/// The title's getters of how full the city is (`larp_hle::population`).
+/// Each takes nothing and returns a float: a product of the title's own
+/// settings and what its scripts set for the frame.
+#[derive(Debug, Clone, Copy)]
+pub struct Population {
+    /// The share of the ambient people's budget to fill. Its two callers
+    /// multiply it with the budget less the people scripts have reserved.
+    pub ped_budget: Function,
+    /// The density of people out in the streets, with the factor of
+    /// `SET_PED_DENSITY_MULTIPLIER_THIS_FRAME`; also multiplied with the
+    /// head count of a group, and the group is made anew when it changes.
+    pub ped_density: Function,
+    /// The density multiplied with a placed group's head count when the
+    /// group is made. No script function of this build writes its factor.
+    pub placed_ped_density: Function,
+    /// The density of cars on the road, with the factor of
+    /// `SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME`. 0 is read as no
+    /// traffic at all, and the room between cars goes with 1 over it.
+    pub road_density: Function,
+    /// The density of parked cars, with the factor of
+    /// `SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME`: below 1, a place
+    /// without a flag of its own gets its car by a random draw against it.
+    pub parked_density: Function,
+}
+
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
@@ -2461,6 +2996,28 @@ mod tests {
         assert_eq!((r.laid_out.rva + 5).checked_add_signed(i32::from_le_bytes(rel) as isize), Some(0xCC_8170));
         assert!(events.record_rebuild.rva + events.record_rebuild.entry.len() <= r.taken.rva);
         assert_eq!((r.taken.rva, r.store), (0x4F3_FC06, 0x4F3_FC13));
+    }
+
+    #[test]
+    fn a_named_global_is_told_by_its_instructions_operand() {
+        let mode = hooks(crate::KNOWN_BUILDS[0].blake3).unwrap().upscaler_mode.unwrap();
+        let r = mode.reset_state;
+        // The loop's test of the request, seven bytes at +0x24735B6: +0x75DE420 lies 0x516AE63 behind its end.
+        assert_eq!(r.request.at, mode.reset_request);
+        assert_eq!(r.request.displacement(), [0x63, 0xAE, 0x16, 0x05]);
+        // The pass's load of its effect at +0x577D44D: 0x2E98B94 to +0x8615FE8.
+        assert_eq!(r.effect.displacement(), [0x94, 0x8B, 0xE9, 0x02]);
+        // A place before the instruction: a negative displacement.
+        assert_eq!(Named { at: 0x100, by: 0x200, operand: 3, len: 7 }.displacement(), [0xF9, 0xFE, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn the_instance_lists_end_pointer_follows_its_last_entry() {
+        let l = hooks(crate::KNOWN_BUILDS[0].blake3).unwrap().instance_list.unwrap();
+        assert_eq!(l.first + 47_500 * l.entry, l.end_at);
+        // The batch records end at their count: 16 bytes each from +0x93F6820.
+        assert_eq!(0x93F_6820 + l.batches * 16, l.batches_at);
+        assert!(l.one.entry.len() >= 5 && l.many.entry.len() >= 5);
     }
 
     /// The early return's `je` is retargeted from the plain epilogue to the
@@ -2522,6 +3079,61 @@ mod tests {
         );
         assert_eq!(s.force_stereo_rva, 0x9AE_A534);
     }
+    /// The weather rain's sites agree with each other: the calls reach
+    /// their targets, the send names the block, its length and its buffer
+    /// object, and the store writes `K` at +0x82C of the block.
+    #[test]
+    fn the_weather_rain_sites_agree() {
+        const PREFERRED: i64 = 0x1_4000_0000;
+        fn disp(bytes: &[u8], at: usize) -> i64 {
+            i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as i64
+        }
+        for h in HOOKS {
+            let Some(w) = h.weather_rain else { continue };
+            let call = |c: CallSite| PREFERRED + c.rva as i64 + 5 + disp(&c.bytes, 1);
+            // The unlock's first bytes: `mov rax, [rcx]` (the lock word at +0), then the
+            // recursion count's `dec dword [rcx+0x10]`.
+            assert!(w.script_unlock.bytes.starts_with(&[0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10]));
+            // The native's `lea rdi, [mutex]` ends where its `mov rcx, rdi; call lock` starts.
+            assert_eq!(w.script_mutex_use.rva + w.script_mutex_use.opcode.len() + 4, w.script_mutex_call.rva);
+            let lock_call = w.script_mutex_call.rva + 3;
+            assert_eq!(PREFERRED + lock_call as i64 + 5 + disp(w.script_mutex_call.bytes, 4), PREFERRED + w.script_lock.rva as i64);
+            assert_eq!(call(w.update_call), PREFERRED + w.update.rva as i64);
+            let c = w.coverage;
+            let send = PREFERRED + c.send.rva as i64;
+            assert_eq!(&c.send.bytes[..3], &[0x4C, 0x8D, 0x85]);
+            assert_eq!(disp(c.send.bytes, 3), 0xF90);
+            assert_eq!(send + 14 + disp(c.send.bytes, 10), PREFERRED + c.block as i64);
+            assert_eq!(send + 0x20 + disp(c.send.bytes, 0x1C), PREFERRED + c.block_object as i64);
+            assert_eq!(disp(c.send.bytes, 0x38), 0xD60);
+            assert_eq!(c.block + 0xD60, c.block_object);
+            let n = c.send.bytes.len();
+            assert_eq!(c.send.rva + n - 5, c.upload_call.rva);
+            assert_eq!(c.send.bytes[n - 5..], c.upload_call.bytes);
+            assert_eq!(call(c.upload_call), PREFERRED + c.upload.rva as i64);
+            let jmp = PREFERRED + c.upload.rva as i64 + 7;
+            assert_eq!(jmp + 5 + disp(c.upload.bytes, 8), PREFERRED + c.copy.rva as i64);
+            let st = PREFERRED + c.store.rva as i64 + 22;
+            assert_eq!(st + 8 + disp(c.store.bytes, 26), PREFERRED + c.block as i64 + 0x82C);
+        }
+    }
+
+    /// The getters' loads read the globals that the title's script functions
+    /// store their densities in (the placed groups' is the one after the
+    /// streets'), and every entry can be moved by a detour.
+    #[test]
+    fn the_population_getters_read_the_scripts_densities() {
+        let p = hooks(crate::KNOWN_BUILDS[0].blake3).and_then(|h| h.population).expect("the build's entry");
+        let reads = [p.ped_density, p.placed_ped_density, p.road_density, p.parked_density].map(|f| {
+            assert_eq!((f.entry.len(), f.rip_relative), (8, &[4][..]));
+            assert_eq!(f.entry[..4], [0xC5, 0xFA, 0x10, 0x05], "vmovss xmm0, [rip+disp32]");
+            let disp = i32::from_le_bytes(f.entry[4..].try_into().unwrap());
+            (f.rva + 8).checked_add_signed(disp as isize).unwrap()
+        });
+        assert_eq!(reads, [0x6DD_5880, 0x6DD_5884, 0xA4A_7D14, 0xA4A_7D20]);
+        assert!(p.ped_budget.rip_relative.is_empty());
+        assert!((5..=19).contains(&p.ped_budget.entry.len()));
+    }
 
     #[test]
     fn retail_render_phases_include_decoded_labels_in_sorted_order() {
@@ -2533,6 +3145,18 @@ mod tests {
         assert!(phases.names.contains(&(78, "g-buffer, ray-tracing structures")));
         for pair in phases.names.windows(2) {
             assert!(pair[0].0 < pair[1].0, "phase IDs must stay strictly sorted and unique");
+        }
+    }
+    #[test]
+    fn first_person_call_sites_reach_their_targets() {
+        for h in HOOKS {
+            let Some(fp) = h.first_person else { continue };
+            assert_eq!(fp.input_call.bytes[0], 0xE8);
+            assert_eq!(fp.input_call.target(), fp.has_input_action);
+            assert_eq!(fp.cycle_call.bytes[0], 0xE8);
+            assert_eq!(fp.cycle_call.target(), fp.cycle_view_mode);
+            assert_eq!(fp.enforce_call.bytes[0], 0xE8);
+            assert_eq!(fp.enforce_call.target(), fp.enforce_restrictions);
         }
     }
 }

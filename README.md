@@ -47,6 +47,7 @@ The title calls into `xgameruntime.dll`, `xmem.dll` and `d3d12_xs.dll`; the runt
 | **Play** | One **Play now** button, plus **Make it smoother** when you would rather prepare graphics first. A folder card reads whether the folder you picked is a title folder before you launch. |
 | **Play options** | Use Quality, Balanced, or Lower memory, or save your own profile. Choose windowed or borderless fullscreen, an upscaler, a frame-rate target, and frame generation. |
 | **Settings** | Configure HDR, NVIDIA Reflex, streaming and GPU memory budgets, decompression workers, and input. Every option can go back to the build's recommended value on its own. |
+| **Mods & VISE** | Install and toggle native DLL / ASI mods, or install an official VISE Runner Bundle for plugins and Luau scripts. Optional mod files remain outside the launcher package. See [mod setup](tools/launcher/README.md#mods-and-vise). |
 | **Controls** | Rebind the keyboard keys and mouse buttons the title uses. See [Controls](#controls) below. |
 | **Smoother play** | Build shaders from the installed title or an extracted folder. Choose **Known startup**, **Slow and known**, or **All recorded** pipelines. Play loads the selected list when available; **All recorded** requires successful preparation first. **New pipelines during Play → Queue when created** starts compiling new pipelines earlier after the initial world load, without expanding the startup preparation queue. It can reduce first-use waits but may increase background work. |
 | **Saves and profiles** | In **Play → Saves**, back up your progress to a `.ndsave` file or restore it. Restore keeps the saves it replaces in a recovery backup in the session folder. You can still copy saves from an older session. Save backups don’t include profiles, settings, or graphics caches. |
@@ -123,7 +124,7 @@ These are Night Drive's own interface, captured from the launcher itself. No gam
 - [Community compatibility and rights notice](COMMUNITY-POLICY.md)
 - [Launcher guide](tools/launcher/README.md)
 - [Build and package Night Drive](docs/release-packaging.md)
-- [larp runtime settings](https://git.larpcity.xyz/larpcity/larp/src/commit/de284c54f1d9c73efc40250a410a84bd5ff0bb35/docs/environment-variables.md)
+- [larp runtime settings](https://git.larpcity.xyz/larpcity/larp/src/commit/507b0b8bec00c530f9ae593af10f60ef3d424d2b/docs/environment-variables.md)
 - [Asset policy](docs/asset-policy.md)
 
 ## Credits
@@ -137,6 +138,7 @@ These are Night Drive's own interface, captured from the launcher itself. No gam
   shader compiler, ray-tracing implementation, frame-generation integration and upscaler
   support that Night Drive runs on. Night Drive tracks upstream `main` and carries a small
   integration patch on top, recorded in [vendor/larp-upstream.md](vendor/larp-upstream.md).
+- **[VISE](https://github.com/letilav0/VISE)** by letilav0 and contributors (`MIT`) — optional script extender, plugin framework and installer. Night Drive integrates its published loader and installer interfaces; VISE binaries are installed separately by the user and are not bundled here.
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors
   (`GPL-3.0-or-later`) — the launcher and integration lineage Night Drive forked from.
 - **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) — DualSense HID,

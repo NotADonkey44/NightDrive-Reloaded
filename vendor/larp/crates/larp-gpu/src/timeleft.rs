@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! How long the pipelines still being made will take, for the progress panel.
+//!
+//! The estimate is the work that is left at the pace of the last half minute, and there is
+//! none while that pace says little: at the start, while the queue still grows, and while
+//! one half of that time was much faster than the other. What is shown is rounded, stays
+//! for some seconds, and goes up only when the estimate is clearly longer.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+/// The pace is that of this long back.
+const WINDOW: Duration = Duration::from_secs(30);
+/// Less than this is no measure of the pace.
+const MEASURED_FROM: Duration = Duration::from_secs(10);
+const SAMPLE_EVERY: Duration = Duration::from_secs(1);
+/// How long the estimate must differ from what is shown before that changes.
+const STAYS: Duration = Duration::from_secs(5);
+/// The same for a longer time than the one shown.
+const STAYS_BEFORE_RISE: Duration = Duration::from_secs(10);
+/// An estimate is not worth beginning with for less than this.
+const WORTH_SAYING: f64 = 20.0;
+
+/// The queue at one moment: pipelines and new shaders, made and in all.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Queue {
+    pub made: u64,
+    pub of: u64,
+    pub shaders_made: u64,
+    pub shaders_of: u64,
+}
+
+impl Queue {
+    /// The work done and in all, a new shader counting `weight` pipelines.
+    fn work(self, weight: u64) -> (f64, f64) {
+        let work = |pipelines, shaders| pipelines as f64 + shaders as f64 * weight as f64;
+        (work(self.made, self.shaders_made), work(self.of, self.shaders_of))
+    }
+}
+
+/// The time left as the panel says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Left {
+    UnderAMinute,
+    Minutes(u64),
+}
+
+impl Left {
+    /// Whole minutes, and from ten on steps of five.
+    fn round(secs: f64) -> Self {
+        let minutes = secs / 60.0;
+        if secs < 45.0 {
+            Self::UnderAMinute
+        } else if minutes < 9.5 {
+            Self::Minutes((minutes.round() as u64).max(1))
+        } else {
+            Self::Minutes((minutes / 5.0).round() as u64 * 5)
+        }
+    }
+
+    pub fn text(self) -> String {
+        match self {
+            Self::UnderAMinute => larp_core::i18n::text("overlay.time_left_short").into(),
+            Self::Minutes(n) => larp_core::i18n::format("overlay.time_left", &[&n]),
+        }
+    }
+}
+
+/// How the estimate differs from what is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    Appears,
+    Goes,
+    Falls,
+    Rises,
+}
+
+#[derive(Default)]
+pub(crate) struct TimeLeft {
+    samples: VecDeque<(Instant, Queue)>,
+    shown: Option<Left>,
+    /// What would change, and since when.
+    change: Option<(Change, Instant)>,
+}
+
+impl TimeLeft {
+    /// What to show at `now`. To be called a few times a second with the same batch.
+    pub fn update(&mut self, now: Instant, queue: Queue, weight: u64) -> Option<Left> {
+        if self.samples.back().is_none_or(|s| now.duration_since(s.0) >= SAMPLE_EVERY) {
+            self.samples.push_back((now, queue));
+        }
+        while self.samples.front().is_some_and(|s| now.duration_since(s.0) > WINDOW) {
+            self.samples.pop_front();
+        }
+        let secs = self.estimate(now, queue, weight);
+        let next = secs.map(Left::round);
+        let change = match (self.shown, next, secs) {
+            (None, Some(_), Some(secs)) if secs >= WORTH_SAYING => Some(Change::Appears),
+            (Some(_), None, _) => Some(Change::Goes),
+            (Some(shown), Some(next), _) if next < shown => Some(Change::Falls),
+            // Near the edge between two values the estimate would go back and forth.
+            (Some(shown), _, Some(secs)) if Left::round(secs * 0.85) > shown => Some(Change::Rises),
+            _ => None,
+        };
+        self.change = match (change, self.change) {
+            (Some(change), Some((was, since))) if change == was => Some((was, since)),
+            (change, _) => change.map(|c| (c, now)),
+        };
+        if let Some((change, since)) = self.change {
+            let stays = if change == Change::Rises { STAYS_BEFORE_RISE } else { STAYS };
+            if now.duration_since(since) >= stays {
+                self.shown = next;
+                self.change = None;
+            }
+        }
+        self.shown
+    }
+
+    /// The seconds left, or `None` while the pace is not known.
+    fn estimate(&self, now: Instant, queue: Queue, weight: u64) -> Option<f64> {
+        let &(first_at, first) = self.samples.front()?;
+        let span = now.duration_since(first_at);
+        if span < MEASURED_FROM {
+            return None;
+        }
+        let &(middle_at, middle) = self.samples.iter().find(|s| s.0.duration_since(first_at) >= span / 2)?;
+        let (from, from_all) = first.work(weight);
+        let (half, _) = middle.work(weight);
+        let (done, all) = queue.work(weight);
+        if all > from_all * 1.05 {
+            return None;
+        }
+        let early = (half - from) / middle_at.duration_since(first_at).as_secs_f64();
+        // (The newest sample can be the one in the middle after a long pause.)
+        let late = (done - half) / now.duration_since(middle_at).as_secs_f64().max(0.001);
+        if early <= 0.0 || late <= 0.0 || early > late * 2.0 || late > early * 2.0 {
+            return None;
+        }
+        Some((all - done).max(0.0) * span.as_secs_f64() / (done - from))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plain(made: f64, of: f64) -> Queue {
+        Queue { made: made as u64, of: of as u64, shaders_made: 0, shaders_of: 0 }
+    }
+
+    /// What is shown at each quarter of a second for `secs` seconds.
+    fn run(secs: u32, weight: u64, at: impl Fn(f64) -> Queue) -> Vec<(f64, Option<Left>)> {
+        let (start, mut left) = (Instant::now(), TimeLeft::default());
+        (0..secs * 4)
+            .map(|tick| {
+                let t = f64::from(tick) / 4.0;
+                (t, left.update(start + Duration::from_secs_f64(t), at(t), weight))
+            })
+            .collect()
+    }
+
+    fn changes(shown: &[(f64, Option<Left>)]) -> Vec<(f64, Option<Left>)> {
+        let mut out = vec![(0.0, None)];
+        for &(t, left) in shown {
+            if out[out.len() - 1].1 != left {
+                out.push((t, left));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn times_are_rounded_to_what_an_estimate_can_say() {
+        let of = |secs| Left::round(secs);
+        assert_eq!(of(0.0), Left::UnderAMinute);
+        assert_eq!(of(44.0), Left::UnderAMinute);
+        assert_eq!(of(46.0), Left::Minutes(1));
+        assert_eq!(of(100.0), Left::Minutes(2));
+        assert_eq!(of(560.0), Left::Minutes(9));
+        assert_eq!(of(575.0), Left::Minutes(10));
+        assert_eq!(of(1000.0), Left::Minutes(15));
+    }
+
+    #[test]
+    fn a_steady_run_counts_down_calmly_and_truly() {
+        const SECS: f64 = 660.0;
+        // A pace that goes up and down by a third every few seconds.
+        let shown = run(660, 1, |t| plain(100.0 * (t + (t * 1.3).sin() / 4.0), 100.0 * SECS));
+        assert!(shown.iter().all(|&(t, left)| left.is_some() == (t >= 15.0)), "{:?}", changes(&shown));
+        for &(t, left) in &shown {
+            let minutes = (SECS - t) / 60.0;
+            let off = match left {
+                None => continue,
+                Some(Left::UnderAMinute) => minutes - 0.75,
+                Some(Left::Minutes(n)) => (n as f64 - minutes).abs() - if n >= 10 { 2.5 } else { 0.5 },
+            };
+            assert!(off < 0.4, "{left:?} with {minutes} minutes to go");
+        }
+        let changes = changes(&shown);
+        assert_eq!(changes.last().unwrap().1, Some(Left::UnderAMinute));
+        for pair in changes[1..].windows(2) {
+            assert!(pair[1].1 < pair[0].1, "never up: {pair:?}");
+            assert!(pair[1].0 - pair[0].0 > 15.0, "no jumping: {pair:?}");
+        }
+    }
+
+    #[test]
+    fn a_run_of_seconds_says_nothing() {
+        for secs in [3u32, 12, 30] {
+            let shown = run(secs, 1, |t| plain(100.0 * t, f64::from(secs) * 100.0));
+            assert_eq!(changes(&shown).len(), 1, "{secs} s: {:?}", changes(&shown));
+        }
+    }
+
+    #[test]
+    fn a_pace_that_changes_or_a_queue_that_grows_says_nothing() {
+        // Ten times as fast from the 60th second on.
+        let made = |t: f64| if t < 60.0 { 10.0 * t } else { 600.0 + 100.0 * (t - 60.0) };
+        let shown = run(120, 1, |t| plain(made(t), 24_600.0));
+        let at = |t: f64| shown[(t * 4.0) as usize].1;
+        assert_eq!(at(50.0), Some(Left::Minutes(40)));
+        assert_eq!(at(75.0), None, "{:?}", changes(&shown));
+        assert_eq!(at(110.0), Some(Left::Minutes(3)), "{:?}", changes(&shown));
+
+        let growing = run(120, 1, |t| plain(50.0 * t, 5000.0 + 100.0 * t));
+        assert_eq!(changes(&growing).len(), 1, "{:?}", changes(&growing));
+        // Standing still.
+        let stuck = run(120, 1, |t| plain(100.0 * t.min(40.0), 70_000.0));
+        assert_eq!(stuck[39 * 4].1, Some(Left::Minutes(10)));
+        assert_eq!(stuck.last().unwrap().1, None);
+    }
+
+    /// The pipelines with new shaders come first and take nearly all the time.
+    #[test]
+    fn new_shaders_count_by_their_weight() {
+        let at = |t: f64| Queue {
+            made: (10.0 * t) as u64,
+            of: 10_000,
+            shaders_made: (10.0 * t) as u64,
+            shaders_of: 2000,
+        };
+        // 100 a second of 28,000.
+        let shown = run(41, 9, at);
+        assert_eq!(shown.last().unwrap().1, Some(Left::Minutes(4)));
+        // Loaded from the cache a shader costs nothing: 10,000 pipelines, 10 a second.
+        let shown = run(41, 0, at);
+        assert_eq!(shown.last().unwrap().1, Some(Left::Minutes(15)));
+    }
+
+    #[test]
+    fn every_language_says_the_time() {
+        use larp_core::i18n::{languages, lookup_for};
+        assert!(languages().count() > 1);
+        for (tag, _) in languages() {
+            for key in ["overlay.time_left", "overlay.time_left_short"] {
+                let text = lookup_for(tag, key).unwrap();
+                // A text that is missing comes in English.
+                assert!(tag == "en" || Some(text) != lookup_for("en", key), "{tag}: no {key}");
+                assert_eq!(text.matches("{0}").count(), usize::from(key == "overlay.time_left"), "{tag}");
+            }
+        }
+        assert!(Left::Minutes(4).text().contains('4'));
+    }
+}

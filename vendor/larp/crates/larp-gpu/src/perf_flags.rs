@@ -5,6 +5,25 @@
 
 use std::sync::OnceLock;
 
+#[cfg(test)]
+thread_local! {
+    static OPT_RELEASE_HELD_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_opt_release_held_override<R>(on: bool, run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OPT_RELEASE_HELD_OVERRIDE.with(|value| value.set(self.0));
+        }
+    }
+    let previous = OPT_RELEASE_HELD_OVERRIDE.with(|value| value.replace(Some(on)));
+    let _restore = Restore(previous);
+    run()
+}
+
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
@@ -26,6 +45,9 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
 
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
+    if let Some(on) = crate::ab::pick("LARP_FAST_HEAP_TABLES") {
+        return on;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_FAST_HEAP_TABLES", "fast heap table cache")
 }
@@ -65,8 +87,46 @@ pub(crate) fn opt_list_reuse() -> bool {
     env_bool(&ON, "LARP_OPT_LIST_REUSE", "command-list reset/recycle fast path")
 }
 
+/// Whether textures, copies of title memory, ray tracing's structures and the
+/// space of streamed buffers the title let go wait for the lists recorded by
+/// then as well as for the submissions running (`LARP_HOLD_FREED`,
+/// `crate::host::retire_held`, `crate::pieces`). On
+/// for AMD cards unless said otherwise: there a list that names such memory
+/// after it is freed faults and the device is removed, and the card's
+/// removal reports named freed textures and heaps.
+pub(crate) fn hold_freed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let asked = larp_core::switch::asked_in("LARP_HOLD_FREED", std::env::var_os("LARP_HOLD_FREED").as_deref());
+    // The card is known once the host device is made. Before that nothing was
+    // submitted, and the answer is not kept.
+    let Some(host) = crate::host::host_if_initialized() else { return asked.unwrap_or(false) };
+    *ON.get_or_init(|| {
+        let on = asked.unwrap_or(host.is_amd());
+        tracing::info!(on, "freed textures, copies and structures wait for the lists recorded before (LARP_HOLD_FREED)");
+        on
+    })
+}
+
+/// Whether a list the title closed and does not submit stops holding what is
+/// let go of after a while (`crate::descriptor::stage`, "Lists given up").
+#[inline]
+pub(crate) fn give_up_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_GIVE_UP_LISTS", "freed memory does not wait for ever for a list closed and not submitted")
+}
+
 #[inline]
 pub(crate) fn opt_release_held() -> bool {
+    #[cfg(test)]
+    if let Some(on) = OPT_RELEASE_HELD_OVERRIDE.with(std::cell::Cell::get) {
+        return on;
+    }
+    if let Some(on) = crate::ab::pick("LARP_OPT_RELEASE_HELD") {
+        return on;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(
         &ON,
@@ -108,6 +168,19 @@ pub(crate) fn opt_draw_bind() -> bool {
 /// or an unrecognized value (with a warning) keeps it off.
 fn opt_draw_bind_value(value: Option<&std::ffi::OsStr>) -> bool {
     larp_core::switch::asked_in("LARP_OPT_DRAW_BIND", value).unwrap_or(false)
+}
+
+/// Whether a bind of the render targets the list has already is left out
+/// (`LARP_SKIP_REPEATED_TARGETS`, opt-in; `crate::draw`).
+#[inline]
+pub(crate) fn skip_repeated_targets() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let name = "LARP_SKIP_REPEATED_TARGETS";
+        let on = larp_core::switch::asked_in(name, std::env::var_os(name).as_deref()).unwrap_or(false);
+        tracing::info!(on, "perf: repeated render target binds left out ({name})");
+        on
+    })
 }
 
 /// `LARP_OPT_RECORD_PRIORITY` (opt-in, unlike the flags above): 1 (`1` or

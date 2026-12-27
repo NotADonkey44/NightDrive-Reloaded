@@ -62,6 +62,7 @@ async function classify(files, changedFiles = files.length, baseRef = 'main', st
 }
 
 const cache = 'crates/larp-gpu/src/shader_cache.rs';
+const replace = 'crates/larp-gpu/src/shader_replace.rs';
 test('a closed explicitly associated PR receives no label changes or comment', async () => {
   const result = await classify([{ filename: cache }], 1, 'main', 'closed');
   assert.deepEqual(result, { added: [] });
@@ -72,6 +73,14 @@ for (const [name, file, affectsCache] of [
   ['implementation renamed away', { filename: 'moved.rs', previous_filename: cache }, true],
   ['shader translator', { filename: 'crates/larp-shader/src/lib.rs' }, true],
   ['replacement shader', { filename: 'shaders/replace/example.hlsl' }, true],
+  ['shader replacement loader', { filename: replace }, true],
+  ['shader replacement loader renamed away', { filename: 'moved.rs', previous_filename: replace }, true],
+  ['similarly named shader replacement file', { filename: replace + '.bak' }, false],
+  ['shader integration test', { filename: 'crates/larp-shader/tests/sources.rs' }, false],
+  ['nested shader integration test', { filename: 'crates/larp-shader/tests/page_boundaries/dxil.rs' }, false],
+  ['shader path with tests prefix outside tests/', { filename: 'crates/larp-shader/tests_helper.rs' }, true],
+  ['translator file renamed into shader tests/', { filename: 'crates/larp-shader/tests/moved.rs', previous_filename: 'crates/larp-shader/src/lib.rs' }, true],
+  ['shader integration test renamed into src/', { filename: 'crates/larp-shader/src/moved.rs', previous_filename: 'crates/larp-shader/tests/sources.rs' }, true],
   ['similarly named GPU file', { filename: cache + '.bak' }, false],
 ]) {
   test(name, async () => {

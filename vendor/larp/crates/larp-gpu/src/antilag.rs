@@ -253,7 +253,7 @@ fn wanted() -> bool {
 /// - Streamline's DLSS-G: it owns the frame generation and a count is asked
 ///   for (`slfg::live() && dlssfg::asked_count() != 0`), since that backend
 ///   generates at each present without a count of ours.
-fn fg_enabled() -> bool {
+pub(crate) fn fg_enabled() -> bool {
     crate::dlssfg::generated_each() != 0
         || (crate::slfg::live() && crate::dlssfg::asked_count() != 0)
 }
@@ -329,7 +329,10 @@ pub fn tick_start() {
     let Some(api) = api(run) else {
         return;
     };
+    // (The driver holds the tick back in it.)
+    let waited = crate::overlay::waits::wait();
     let hr = update_tick(wanted, run, &GIVEN, &ASKED, &REFUSAL, |data| api.update(data));
+    drop(waited);
     if hr != S_OK {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| tracing::warn!(?hr, run, "Anti-Lag 2: the driver refused a tick's update (said once)"));

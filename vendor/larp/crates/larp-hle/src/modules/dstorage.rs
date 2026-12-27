@@ -36,6 +36,11 @@ use larp_gpu::mips::Destination;
 mod completion;
 mod destinations;
 mod file_io;
+mod io_tally;
+mod packed_reuse;
+mod past_cache;
+mod poll_wait;
+mod ready;
 mod stats;
 mod store;
 
@@ -231,7 +236,7 @@ extern "system" fn create_queue(
     let id = lanes.next_id;
     lanes.next_id += 1;
     let lane = Lane::new(desc.priority, desc.capacity);
-    lanes.lanes.insert(id, lane);
+    lanes.insert_lane(id, lane);
     drop(lanes);
     put(
         out,
@@ -303,7 +308,10 @@ struct File {
     file: std::fs::File,
     /// Independent worker handles on a drive known not to seek.
     /// No pool (and no pool lock) on seeking or unknown drives.
-    readers: Option<file_io::ReaderPool<std::fs::File>>,
+    readers: Option<file_io::ReaderPool<Reader>>,
+    /// The workers' handles read past Windows' file cache ([`past_cache`]).
+    /// Cleared for good once the host refuses such a handle or a read of it.
+    past_cache: AtomicBool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
@@ -311,14 +319,26 @@ struct File {
     len: std::sync::OnceLock<u64>,
 }
 
+/// A worker's own handle on a file.
+struct Reader {
+    file: std::fs::File,
+    /// Opened past Windows' file cache: read with [`past_cache::read`] only.
+    past_cache: bool,
+}
+
 impl File {
     /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
     /// host can't tell). Reads go side by side only where it's known not to.
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
+        Self::with(file, seeks, id, past_cache::on())
+    }
+
+    fn with(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>, past_cache: bool) -> Self {
         let len = file_io::cached_length(id.as_ref().map(store::FileId::size));
         File {
             file,
             readers: file_io::ReaderPool::for_drive(seeks),
+            past_cache: AtomicBool::new(past_cache),
             id,
             len,
         }
@@ -335,22 +355,67 @@ impl File {
 
     /// A handle of its own for one read: a returned one, else `file`
     /// reopened (`None` if the host refuses; read through `file` then).
-    fn reader(&self) -> Option<std::fs::File> {
-        self.readers.as_ref()?.take(|| {
-            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
-            const GENERIC_READ: u32 = 0x8000_0000;
-            // SAFETY: `file` is an open handle; the new one is ours alone.
-            let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
-            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-                return Err(std::io::Error::last_os_error());
-            }
-            // SAFETY: a handle we just opened and nobody else owns.
-            Ok(unsafe { std::fs::File::from_raw_handle(handle) })
-        }, |error| tracing::debug!(%error, "dstorage: reopening a file failed"))
+    fn reader(&self) -> Option<Reader> {
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        self.reader_with(|flags| file_io::reopen(&self.file, FILE_SHARE_READ, flags))
     }
 
-    fn return_reader(&self, reader: std::fs::File) {
+    /// [`File::reader`], `reopen` for `file` with the `FILE_FLAG_*` given.
+    fn reader_with(&self, reopen: impl Fn(u32) -> std::io::Result<std::fs::File>) -> Option<Reader> {
+        let pool = self.readers.as_ref()?;
+        loop {
+            let reader = pool.take(|| self.open_reader(&reopen), |error| {
+                let for_good = past_cache::refused(&error);
+                tracing::debug!(%error, for_good, "dstorage: reopening a file failed");
+                for_good
+            })?;
+            // Left in the pool from before a read past the cache was refused:
+            // closed. `open_reader` makes no more of them then.
+            if !reader.past_cache || self.past_cache.load(Ordering::Relaxed) {
+                return Some(reader);
+            }
+        }
+    }
+
+    /// `file` reopened: past the cache, where that is wanted and the host
+    /// does it, else through it. A host short of resources for a moment is
+    /// asked again for the next reader.
+    fn open_reader(&self, reopen: impl Fn(u32) -> std::io::Result<std::fs::File>) -> std::io::Result<Reader> {
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
+        if self.past_cache.load(Ordering::Relaxed) {
+            match reopen(FILE_FLAG_NO_BUFFERING) {
+                Ok(file) => return Ok(Reader { file, past_cache: true }),
+                Err(error) if past_cache::refused(&error) => self.stop_past_cache(&error),
+                Err(_) => {}
+            }
+        }
+        reopen(0).map(|file| Reader { file, past_cache: false })
+    }
+
+    /// The host does not read this file past its cache.
+    fn stop_past_cache(&self, error: &std::io::Error) {
+        if self.past_cache.swap(false, Ordering::Relaxed) {
+            tracing::info!(
+                %error,
+                file = ?self.id.as_ref().map(|id| file_name(id.path())),
+                "dstorage: a file could not be read past Windows' file cache; it is read through it from now on"
+            );
+        }
+    }
+
+    /// Whether a read of `len` bytes at `offset` that failed with `error` says
+    /// that the host does not read this file past its cache.
+    fn refuses_past_cache(&self, error: &std::io::Error, offset: u64, len: usize) -> bool {
+        past_cache::refused_read(error, offset, len, || self.len())
+    }
+
+    /// Kept for another read, unless it is of the other kind than the reads
+    /// want now: one opened through the cache in a bad moment is closed, so
+    /// that the next is opened past it.
+    fn return_reader(&self, reader: Reader) {
+        if reader.past_cache != self.past_cache.load(Ordering::Relaxed) {
+            return;
+        }
         // Only reader() can return an independent handle; the pool's
         // presence is immutable for this open even after a reopen failure.
         self.readers.as_ref().expect("a reopened reader has a pool").put(reader);
@@ -435,6 +500,7 @@ struct StatusArray {
     entries: Box<[AtomicI32]>,
     // Empty unless barrier priority is explicitly enabled.
     first_poll: Box<[AtomicU64]>,
+    submits: poll_wait::Submits,
 }
 
 impl StatusArray {
@@ -442,6 +508,7 @@ impl StatusArray {
         Self {
             entries: (0..capacity).map(|_| AtomicI32::new(S_OK)).collect(),
             first_poll: (0..if track_polls { capacity } else { 0 }).map(|_| AtomicU64::new(0)).collect(),
+            submits: poll_wait::Submits::new(capacity, poll_wait::on()),
         }
     }
 
@@ -453,6 +520,7 @@ impl StatusArray {
             static NEXT: AtomicU64 = AtomicU64::new(1);
             first.store(NEXT.fetch_add(2, Ordering::Relaxed), Ordering::Release);
         }
+        self.submits.begin(index);
         entry.store(E_PENDING, Ordering::Release);
         true
     }
@@ -493,7 +561,15 @@ type Array = *mut Instance<StatusArray>;
 /// failure, or success.
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
-    unsafe { &*this }.state.result(index as usize, poll_clock_us)
+    let state = &unsafe { &*this }.state;
+    let result = state.result(index as usize, poll_clock_us);
+    if poll_wait::on()
+        && let Some(entry) = state.entries.get(index as usize)
+        && poll_wait::polled(entry, &state.submits, index as usize, result)
+    {
+        return state.result(index as usize, poll_clock_us);
+    }
+    result
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -563,6 +639,8 @@ struct Lanes {
     barrier_prio: bool,
     barrier_overrides: u8,
     lanes: HashMap<u64, Lane>,
+    // Absent for the small-lane path. Only an active index owns storage.
+    ready: Option<ready::Ready>,
     destinations: destinations::Destinations,
     next_id: u64,
     /// Submission order over all queues.
@@ -586,6 +664,7 @@ struct Lanes {
 struct Lane {
     class: usize,
     capacity: usize,
+    ready_slot: ready::Slot,
     /// Bytes started, for round robin among the lanes of a class.
     clock: u64,
     /// Enqueued, not yet submitted.
@@ -638,11 +717,12 @@ fn total_ram_gib() -> Option<u64> {
     None
 }
 
-/// Physical-RAM worker tiers matching `larp_gpu::pipeline::make::memory_cap`.
+/// Physical-RAM worker tiers matching `larp_gpu::pipeline::make::memory_cap`,
+/// except that a 64 GiB PC has 16 here and 24 compile workers there.
 ///
 /// Unset `LARP_DSTORAGE_WORKERS` shares system RAM with concurrent host
 /// D3D12 pipeline compilation (~400–600 MiB working set per compile worker,
-/// capped by the same tiers) and DirectStorage staging (`STAGING` = 32 MiB
+/// capped by those tiers) and DirectStorage staging (`STAGING` = 32 MiB
 /// default, plus per-worker decode allocations and thread stacks). Bounding
 /// default decompression workers to `memory_cap(ram_gib)` (4 at <=16 GiB,
 /// 6 at <=24 GiB, 12 at <=32 GiB, 16 at <=64 GiB, 24 above, 8 if unknown;
@@ -677,6 +757,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     barrier_prio: barrier_priority_enabled(),
                     barrier_overrides: 0,
                     lanes: HashMap::new(),
+                    ready: None,
                     destinations: Default::default(),
                     next_id: 0,
                     next_seq: 0,
@@ -921,6 +1002,37 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 impl Lanes {
+    fn insert_lane(&mut self, id: u64, lane: Lane) {
+        self.lanes.insert(id, lane);
+        if self.ready.is_none() && self.lanes.len() >= ready::ENABLE_AT {
+            let mut index = ready::Ready::default();
+            for (&id, lane) in &mut self.lanes {
+                lane.ready_slot = None;
+                let head = lane.ready_head(id);
+                let moved = index.refresh(&mut lane.ready_slot, head);
+                debug_assert!(moved.is_none());
+            }
+            self.ready = Some(index);
+        }
+    }
+
+    fn remove_lane(&mut self, id: u64) {
+        // close already removed the front, before releasing the scheduler lock.
+        self.lanes.remove(&id);
+        if self.ready.is_some() && self.lanes.len() <= ready::DISABLE_AT {
+            self.ready = None;
+        }
+    }
+
+    fn refresh_ready(&mut self, id: u64) {
+        let Some(index) = &mut self.ready else { return };
+        let lane = self.lanes.get_mut(&id).expect("ready lane exists");
+        let head = lane.ready_head(id);
+        if let Some((moved, slot)) = index.refresh(&mut lane.ready_slot, head) {
+            self.lanes.get_mut(&moved).expect("moved ready lane exists").ready_slot = slot;
+        }
+    }
+
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any). If the winning lane's
@@ -968,14 +1080,16 @@ impl Lanes {
         let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
-        let (_, winner_id, winner_seq, winner_staging) = self
-            .lanes
-            .iter()
-            .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
-                Some((key(l, *seq), id, *seq, staging_bytes(req)))
-            })
-            .min_by_key(|&(k, _, _, _)| k)?;
+        let (_, winner_id, winner_seq, winner_staging) = if let Some(ready) = &self.ready {
+            ready.winner(&clock)
+        } else {
+            self.lanes.iter()
+                .filter_map(|(&id, l)| {
+                    let (seq, req, _, _) = l.reads.front()?;
+                    Some((key(l, *seq), id, *seq, staging_bytes(req)))
+                })
+                .min_by_key(|&(k, _, _, _)| k)
+        }?;
 
         let ordinary = if fits(winner_staging) {
             if self.blocked.is_some_and(|b| b.seq == winner_seq) {
@@ -998,16 +1112,18 @@ impl Lanes {
                 stats::refused();
                 return None;
             }
-            let Some(bypass_id) = self
-                .lanes
-                .iter()
-                .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
-                    fits(staging_bytes(req)).then_some((key(l, *seq), id))
-                })
-                .min_by_key(|&(k, _)| k)
-                .map(|(_, id)| id)
-            else {
+            let bypass_id = if let Some(ready) = &self.ready {
+                ready.bypass(&clock, fits)
+            } else {
+                self.lanes.iter()
+                    .filter_map(|(&id, l)| {
+                        let (seq, req, _, _) = l.reads.front()?;
+                        fits(staging_bytes(req)).then_some((key(l, *seq), id))
+                    })
+                    .min_by_key(|&(k, _)| k)
+                    .map(|(_, id)| id)
+            };
+            let Some(bypass_id) = bypass_id else {
                 self.starved = true;
                 stats::refused();
                 return None;
@@ -1046,6 +1162,7 @@ impl Lanes {
         self.clock[class] += size * COST[class];
         self.lane_now[class] = arrival_floor.unwrap_or(lane.clock);
         lane.clock += size;
+        self.refresh_ready(id);
         Some(Job {
             lane: id,
             seq,
@@ -1106,6 +1223,7 @@ impl Lanes {
             }
         }
         lane.flush();
+        self.refresh_ready(id);
         let waiting = self.lanes.values().map(|l| l.reads.len()).sum();
         stats::depth(waiting);
         waiting != 0
@@ -1113,10 +1231,19 @@ impl Lanes {
 }
 
 impl Lane {
+    fn ready_head(&self, lane: u64) -> Option<ready::Head> {
+        let (seq, request, _, _) = self.reads.front()?;
+        Some(ready::Head {
+            lane, class: self.class, clock: self.clock, seq: *seq,
+            staging: staging_bytes(request),
+        })
+    }
+
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
             class: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
+            ready_slot: None,
             clock: 0,
             unsubmitted: Vec::new(),
             reads: VecDeque::new(),
@@ -1143,9 +1270,7 @@ impl Lane {
                 return;
             };
             let first = completion::take_first_failure_before(&mut self.failures, seq);
-            status
-                .entry()
-                .store(first.unwrap_or(S_OK), Ordering::Release);
+            poll_wait::finish(status.entry(), first.unwrap_or(S_OK));
             stats::status_written(status.submitted);
         }
     }
@@ -1201,13 +1326,14 @@ fn close_lane(id: u64) {
         }
     }
     lane.statuses.clear(); // releases their arrays
+    lanes.refresh_ready(id);
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
     }
-    lanes.lanes.remove(&id);
+    lanes.remove_lane(id);
     scheduler.finished.notify_all();
     drop(lanes);
     drop(dropped_requests);
@@ -1642,7 +1768,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc, file)?;
+    let mut source = unpacked_source(request, bc, file)?;
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
@@ -1656,6 +1782,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     if let Some(kept) = kept {
         kept.put();
     }
+    // Publish only after actual destination success. Still decode BCPack
+    // and use the exact same destination/status path on every request.
+    source.remember_packed(request, file);
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -1695,8 +1824,9 @@ fn visit_scratch(mut visit: impl FnMut(&mut Vec<u8>)) {
 }
 
 fn has_large_scratch() -> bool {
-    let mut large = false;
-    visit_scratch(|buf| large |= buf.capacity() > IDLE_SCRATCH_CAP);
+    let mut large = ScratchSlot::Read.with(|buf| buf.capacity() > IDLE_SCRATCH_CAP)
+        || PACKED_SCRATCH.with_borrow(|slot| slot.capacity() > IDLE_SCRATCH_CAP);
+    store::with_reader_scratch(|buf| large |= buf.capacity() > IDLE_SCRATCH_CAP);
     large
 }
 
@@ -1706,18 +1836,29 @@ enum ScratchSlot {
     Packed,
 }
 
+thread_local! {
+    static READ_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static PACKED_SCRATCH: std::cell::RefCell<packed_reuse::PackedScratch> =
+        const { std::cell::RefCell::new(packed_reuse::PackedScratch::new()) };
+}
+
 impl ScratchSlot {
     fn with<R>(self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
-        thread_local! {
-            static READ_SCRATCH: std::cell::RefCell<Vec<u8>> =
-                const { std::cell::RefCell::new(Vec::new()) };
-            static PACKED_SCRATCH: std::cell::RefCell<Vec<u8>> =
-                const { std::cell::RefCell::new(Vec::new()) };
-        }
         match self {
             Self::Read => READ_SCRATCH.with_borrow_mut(f),
-            Self::Packed => PACKED_SCRATCH.with_borrow_mut(f),
+            Self::Packed => PACKED_SCRATCH.with_borrow_mut(|slot| slot.with_mut(f)),
         }
+    }
+}
+
+fn packed_descriptor(request: &Request) -> packed_reuse::Descriptor {
+    packed_reuse::Descriptor {
+        offset: request.offset,
+        source: request.source_size,
+        intermediate: request.intermediate_size,
+        destination: request.destination_size,
+        options: request.options,
     }
 }
 
@@ -1726,6 +1867,7 @@ struct ScratchBuf {
     buf: Vec<u8>,
     len: usize,
     slot: ScratchSlot,
+    packed_stamp: Option<packed_reuse::Stamp>,
 }
 
 impl ScratchBuf {
@@ -1745,7 +1887,7 @@ impl ScratchBuf {
         };
         // Own the taken buffer before growing it so a failed reservation
         // returns the warm allocation through the usual Drop path.
-        let mut scratch = Self { buf, len: 0, slot };
+        let mut scratch = Self { buf, len: 0, slot, packed_stamp: None };
         if scratch.buf.len() < len {
             let extra = len - scratch.buf.len();
             reserve(&mut scratch.buf, extra)?;
@@ -1756,11 +1898,30 @@ impl ScratchBuf {
     }
 
     fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.packed_stamp = None;
         &mut self.buf[..self.len]
     }
 
     fn truncate(&mut self, len: usize) {
+        self.packed_stamp = None;
         self.len = self.len.min(len);
+    }
+
+    fn previous_packed(request: &Request, file: &store::FileId) -> Option<Self> {
+        if store::check() { return None; }
+        let (buf, stamp) = PACKED_SCRATCH.with_borrow_mut(|slot| {
+            slot.take_hit(file.live_generation(), packed_descriptor(request))
+        })?;
+        Some(Self { buf, len: stamp.written, slot: ScratchSlot::Packed, packed_stamp: Some(stamp) })
+    }
+
+    fn remember_packed(&mut self, request: &Request, file: Option<&store::FileId>) {
+        if !matches!(self.slot, ScratchSlot::Packed)
+            || self.packed_stamp.is_some() || self.buf.capacity() > SCRATCH_RETAIN_CAP
+            || store::check()
+        { return; }
+        let Some(file) = file else { return };
+        self.packed_stamp = packed_reuse::Stamp::new(file.live_generation(), packed_descriptor(request), self.len);
     }
 }
 
@@ -1788,11 +1949,14 @@ impl Drop for ScratchBuf {
     fn drop(&mut self) {
         let buf = std::mem::take(&mut self.buf);
         if buf.capacity() <= SCRATCH_RETAIN_CAP && !buf.is_empty() {
-            self.slot.with(|cached| {
-                if cached.capacity() < buf.capacity() {
-                    *cached = buf;
-                }
-            });
+            match self.slot {
+                ScratchSlot::Read => self.slot.with(|cached| {
+                    if cached.capacity() < buf.capacity() { *cached = buf; }
+                }),
+                ScratchSlot::Packed => PACKED_SCRATCH.with_borrow_mut(|slot| {
+                    slot.give(buf, self.packed_stamp.take(), SCRATCH_RETAIN_CAP);
+                }),
+            }
         }
     }
 }
@@ -1801,6 +1965,12 @@ impl Drop for ScratchBuf {
 enum SourceBytes {
     Borrowed(&'static [u8]),
     Scratch(ScratchBuf),
+}
+
+impl SourceBytes {
+    fn remember_packed(&mut self, request: &Request, file: Option<&store::FileId>) {
+        if let Self::Scratch(buf) = self { buf.remember_packed(request, file); }
+    }
 }
 
 impl std::ops::Deref for SourceBytes {
@@ -1821,9 +1991,18 @@ fn unpacked_source(
     bc: u8,
     file: Option<&store::FileId>,
 ) -> Result<SourceBytes, HRESULT> {
+    let zlib_bcpack = bc != 0 && request.options & ZLIB != 0;
+    // The title's same live read-only archive cannot be modified/replaced.
+    // The stamp belongs to its exact descriptor and the existing Packed Vec.
+    // Memory sources never reach this branch; verification always reads.
+    if zlib_bcpack && request.options & MEMORY_SOURCE == 0 {
+        if let Some(previous) = file.and_then(|file| ScratchBuf::previous_packed(request, file)) {
+            return Ok(SourceBytes::Scratch(previous));
+        }
+    }
     let source =
         read_source(request).map_err(|hr| fail(request, file, hr, "reading the source"))?;
-    if bc != 0 && request.options & ZLIB != 0 {
+    if zlib_bcpack {
         let mut packed = ScratchBuf::take(ScratchSlot::Packed, request.intermediate_size as usize)
             .map_err(|_| fail(request, file, E_OUTOFMEMORY, "allocating packed scratch"))?;
         let n = inflate_source(request, file, &source, packed.as_mut_slice())?;
@@ -1911,47 +2090,20 @@ fn keep_first_inflate_error(
 /// cache; `None` for a memory source and on any failure.
 #[cold]
 fn read_uncached(request: &Request, size: usize) -> Option<Vec<u8>> {
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, ReOpenFile};
-    const GENERIC_READ: u32 = 0x8000_0000;
-    /// Such a read starts, ends and lands on whole sectors, of 4 KiB at most.
-    const SECTOR: usize = 4096;
-    #[derive(Clone, Copy)]
-    #[repr(align(4096))]
-    struct Sector(#[allow(dead_code)] [u8; SECTOR]);
-
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ};
     if request.options & MEMORY_SOURCE != 0 || size == 0 {
         return None;
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    // SAFETY: a live handle of ours, opened again with the same access.
-    let handle =
-        unsafe { ReOpenFile(state.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_NO_BUFFERING) };
-    if handle.is_null() || handle as isize == -1 {
-        return None;
-    }
-    // SAFETY: a handle just opened that nothing else owns.
-    let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let skip = (request.offset % SECTOR as u64) as usize;
-    let start = request.offset - skip as u64;
-    let wanted = skip.checked_add(size)?;
-    let mut sectors: Vec<Sector> = Vec::new();
-    sectors.try_reserve_exact(wanted.div_ceil(SECTOR)).ok()?;
-    sectors.resize(wanted.div_ceil(SECTOR), Sector([0; SECTOR]));
-    // SAFETY: initialized arrays of bytes, one after another, with no padding.
-    let bytes = unsafe { std::slice::from_raw_parts_mut(sectors.as_mut_ptr().cast::<u8>(), sectors.len() * SECTOR) };
-    let mut done = 0;
-    while done < wanted {
-        let n = file.seek_read(&mut bytes[done..], start + done as u64).ok()?;
-        done += n;
-        // The file's last sector comes short; nothing can be read after it.
-        if n == 0 || (n % SECTOR != 0 && done < wanted) {
-            return None;
-        }
-    }
+    let file = file_io::reopen(&state.file, FILE_SHARE_READ, FILE_FLAG_NO_BUFFERING).ok()?;
     let mut read = Vec::new();
     read.try_reserve_exact(size).ok()?;
-    read.extend_from_slice(&bytes[skip..wanted]);
+    read.resize(size, 0);
+    io_tally::measure(io_tally::Kind::AssetUncachedRetry, |tally| {
+        past_cache::read(&file, &mut read, request.offset, tally)
+    })
+    .ok()?;
     Some(read)
 }
 
@@ -2220,15 +2372,35 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     // SAFETY: a file object we created; `QueuedRequest` holds a reference on
     // it until the request finishes.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let reader = state.reader();
-    let file = reader.as_ref().unwrap_or(&state.file);
-    let read = read_whole(
-        out,
-        request.offset,
-        |buf, at| file.seek_read(buf, at),
-        std::thread::sleep,
-        std::time::Instant::now,
-    );
+    let mut reader = state.reader();
+    if let Some(past) = reader.take_if(|reader| reader.past_cache) {
+        let read = io_tally::measure(io_tally::Kind::AssetPastCache, |tally| {
+            past_cache::read(&past.file, out, request.offset, tally)
+        });
+        match read {
+            Ok(()) => {
+                state.return_reader(past);
+                return Ok(());
+            }
+            Err(error) if state.refuses_past_cache(&error, request.offset, out.len()) => {
+                state.stop_past_cache(&error);
+                reader = state.reader();
+            }
+            Err(_) => state.return_reader(past),
+        }
+        // The whole range again, through the cache: that read has the retries,
+        // and its error is the request's.
+    }
+    let file = reader.as_ref().map_or(&state.file, |reader| &reader.file);
+    let read = io_tally::measure(io_tally::Kind::Asset, |tally| {
+        read_whole(
+            out,
+            request.offset,
+            |buf, at| tally.read(buf, |buf| file.seek_read(buf, at)),
+            std::thread::sleep,
+            std::time::Instant::now,
+        )
+    });
     if let Some(reader) = reader {
         state.return_reader(reader);
     }
@@ -2410,13 +2582,14 @@ mod queue_tests {
         std::fs::write(&path, &bytes).unwrap();
         let state = File::new(std::fs::File::open(&path).unwrap(), Some(false), None);
         let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
-        let handles = [state.file.as_raw_handle(), a.as_raw_handle(), b.as_raw_handle()];
+        let handles = [state.file.as_raw_handle(), a.file.as_raw_handle(), b.file.as_raw_handle()];
         assert!(handles[0] != handles[1] && handles[0] != handles[2] && handles[1] != handles[2]);
         // Each its own file object (a duplicated handle would share one, and
-        // its reads would still wait for each other): positions are apart.
+        // its reads would still wait for each other): positions are apart. A
+        // handle past the cache takes only the start of a sector.
         use std::io::Seek;
-        a.seek(std::io::SeekFrom::Start(9)).unwrap();
-        assert_eq!(b.stream_position().unwrap(), 0);
+        a.file.seek(std::io::SeekFrom::Start(4096)).unwrap();
+        assert_eq!(b.file.stream_position().unwrap(), 0);
         state.return_reader(a);
         state.return_reader(b);
 
@@ -2506,6 +2679,129 @@ mod queue_tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// Where RAM is short, the handles beside each other read past the file
+    /// cache, with the same bytes and the same end; one whose read is refused
+    /// is closed, and the file is read through the cache from then on.
+    #[test]
+    fn a_file_read_past_the_cache_goes_back_to_it_when_a_read_is_refused() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-past-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..10_000u32).map(|i| (i ^ (i >> 8)) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let open = || std::fs::File::open(&path).unwrap();
+        // A drive that seeks or is not known, and a PC with enough RAM.
+        for (seeks, past_cache) in [(Some(true), true), (None, true), (Some(false), false)] {
+            let state = File::with(open(), seeks, None, past_cache);
+            assert!(state.reader().is_none_or(|reader| !reader.past_cache), "{seeks:?} {past_cache}");
+        }
+
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::with(open(), Some(false), None, true));
+        // SAFETY: created above and not shared.
+        let state = &unsafe { &*file.cast::<Instance<File>>() }.state;
+        let kept = || state.readers.as_ref().unwrap().idle_len();
+        let request = |offset, size| Request {
+            options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: size,
+            source: file.cast_const(), offset, source_size: size, intermediate_size: 0, tag: 0,
+            name: std::ptr::null(),
+        };
+        let check = |offset: u64, size: u32| {
+            let mut out = vec![0u8; size as usize];
+            assert_eq!(read_from(&request(offset, size), &mut out), Ok(()), "{size} bytes at {offset}");
+            assert_eq!(out, bytes[offset as usize..][..size as usize], "{size} bytes at {offset}");
+        };
+        let reader = state.reader().unwrap();
+        assert!(reader.past_cache);
+        // It is such a handle: it takes whole sectors only. (Wine takes the
+        // flag and still reads any range.)
+        assert!(larp_core::wine::on_wine() || reader.file.seek_read(&mut [0; 100], 1).is_err());
+        state.return_reader(reader);
+        for (offset, size) in [(0, 1), (1, 4096), (4095, 2), (9_999, 1), (0, 10_000)] {
+            check(offset, size);
+        }
+        // Past the end is the request's fault, not the file's.
+        assert_eq!(read_from(&request(9_990, 11), &mut [0; 11]), Err(END_OF_FILE));
+        assert!(state.past_cache.load(Ordering::Relaxed));
+        assert_eq!(kept(), 1);
+
+        // A handle that refuses every read, beside two good ones that wait.
+        let (good, other) = (state.reader().unwrap(), state.reader().unwrap());
+        state.return_reader(good);
+        state.return_reader(other);
+        let refuses = std::fs::File::create(path.with_extension("other")).unwrap();
+        state.return_reader(Reader { file: refuses, past_cache: true });
+        check(4_000, 200);
+        assert!(!state.past_cache.load(Ordering::Relaxed));
+        let reader = state.reader().unwrap();
+        assert!(!reader.past_cache, "the good ones past the cache are closed too");
+        assert_eq!(kept(), 0);
+        state.return_reader(reader);
+        check(0, 10_000);
+        assert_eq!(kept(), 1);
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(path.with_extension("other")).unwrap();
+    }
+
+    /// A moment without resources is no refusal, and neither is a range past
+    /// the file's end.
+    #[test]
+    fn only_a_refusal_ends_the_reads_past_the_cache() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-refusal-{}", std::process::id()));
+        std::fs::write(&path, [0; 100]).unwrap();
+        let state = File::with(std::fs::File::open(&path).unwrap(), Some(false), None, true);
+        let os = std::io::Error::from_raw_os_error;
+        let short = || std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        // ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, a file shorter than its length.
+        for error in [os(87), os(50), short()] {
+            assert!(state.refuses_past_cache(&error, 0, 100), "{error}");
+        }
+        for code in [1450, 8, 1455] {
+            assert!(!state.refuses_past_cache(&os(code), 0, 100), "{code}");
+        }
+        assert!(!state.refuses_past_cache(&short(), 1, 100));
+        assert!(!state.refuses_past_cache(&short(), u64::MAX, 100));
+        drop(state);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Handles that can't be opened for a moment are asked for again with the
+    /// next read; a refusal of those past the cache is for good.
+    #[test]
+    fn a_handle_past_the_cache_is_asked_for_again_unless_it_was_refused() {
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let path = std::env::temp_dir().join(format!("larp-dstorage-reopen-{}", std::process::id()));
+        std::fs::write(&path, [0; 100]).unwrap();
+        let state = File::with(std::fs::File::open(&path).unwrap(), Some(false), None, true);
+        let kept = || state.readers.as_ref().unwrap().idle_len();
+        let disabled = || state.readers.as_ref().unwrap().reopen_disabled();
+        let os = std::io::Error::from_raw_os_error;
+        let file = &state.file;
+        let cached = |error: i32| {
+            move |flags: u32| if flags == 0 { file_io::reopen(file, FILE_SHARE_READ, 0) } else { Err(os(error)) }
+        };
+        for code in [1450, 8, 14, 1451, 1452, 1453, 1455] {
+            let reader = state.reader_with(cached(code)).expect("through the cache for now");
+            assert!(!reader.past_cache, "{code}");
+            state.return_reader(reader);
+            assert_eq!(kept(), 0, "{code}: not kept for the reads to come");
+            // Neither kind of handle.
+            assert!(state.reader_with(|_| Err(os(code))).is_none(), "{code}");
+            assert!(!disabled(), "{code}");
+            let reader = state.reader().unwrap();
+            assert!(reader.past_cache, "{code}: it works again");
+        }
+        // ERROR_INVALID_PARAMETER.
+        let reader = state.reader_with(cached(87)).unwrap();
+        assert!(!reader.past_cache && !state.past_cache.load(Ordering::Relaxed));
+        state.return_reader(reader);
+        assert_eq!(kept(), 1);
+        let (one, other) = (state.reader_with(|_| panic!("one is kept")).unwrap(), state.reader().unwrap());
+        assert!(!one.past_cache && !other.past_cache, "it is not asked for again");
+        // ERROR_SHARING_VIOLATION: no handle beside the first at all.
+        assert!(state.reader_with(|_| Err(os(32))).is_none() && disabled());
+        drop((one, other, state));
+        std::fs::remove_file(&path).unwrap();
+    }
+
     fn test_pattern_byte(at: u64) -> u8 {
         (at.wrapping_mul(31) ^ (at >> 8)) as u8
     }
@@ -2560,6 +2856,47 @@ mod queue_tests {
 
         let mut empty = [];
         assert_eq!(run(0..0, &mut empty), (Ok(()), 0, Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn file_read_tally_keeps_partial_bytes_across_retry_and_eof() {
+        let clock = std::cell::Cell::new(std::time::Instant::now());
+        let mut tally = io_tally::ReadTally::default();
+        let mut output = [0; 8];
+        let mut calls = Vec::new();
+        let result = read_whole_with_policy(
+            &mut output,
+            40,
+            |buf, at| {
+                calls.push(at);
+                tally.read(buf, |out| match calls.len() {
+                    1 => {
+                        out[..3].copy_from_slice(b"abc");
+                        Ok(3)
+                    }
+                    2 => Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES)),
+                    _ => Ok(0),
+                })
+            },
+            |delay| clock.set(clock.get() + delay),
+            || clock.get(),
+            || false,
+        );
+
+        assert_eq!(result, Err(END_OF_FILE));
+        assert_eq!(calls, [40, 43, 43]);
+        assert_eq!(tally.counts(), (3, 3));
+        assert_eq!(&output[..3], b"abc");
+        let empty = read_whole_with_policy(
+            &mut [],
+            0,
+            |_, _| unreachable!("no call required for an empty read"),
+            |_| unreachable!("no retry required for an empty read"),
+            || clock.get(),
+            || false,
+        );
+        assert_eq!(empty, Ok(()));
+        assert_eq!(tally.counts(), (3, 3));
     }
 
     #[test]
@@ -3004,6 +3341,7 @@ mod queue_tests {
             barrier_prio: false,
             barrier_overrides: 0,
             lanes: HashMap::new(),
+            ready: None,
             destinations: Default::default(),
             next_id: 0,
             next_seq: 0,
@@ -3380,6 +3718,38 @@ mod queue_tests {
         assert_eq!(lanes.barrier_overrides, 0);
     }
 
+    /// A barrier override starts another lane than the ready index's winner.
+    /// The index has to follow that lane's new head as the map scan does.
+    #[test]
+    fn barrier_priority_starts_the_same_reads_with_the_ready_index() {
+        let run = |indexed: bool| {
+            let (mut lanes, status) = two_realtime_lanes(8, true);
+            for id in 3..=ready::ENABLE_AT as u64 {
+                let lane = Lane::new(2, 8);
+                if indexed {
+                    lanes.insert_lane(id, lane);
+                } else {
+                    lanes.lanes.insert(id, lane);
+                }
+            }
+            assert_eq!(lanes.ready.is_some(), indexed);
+            assert!(!is_complete(status.array, 0));
+            let now = status.first_poll().unwrap() + BARRIER_AGE_US;
+            let started: Vec<_> = (0..9)
+                .map(|_| {
+                    let job = lanes.start_with_clock(|| now).unwrap();
+                    lanes.finish(&job, Ok(()));
+                    (job.lane, job.seq)
+                })
+                .collect();
+            assert!(lanes.start_with_clock(|| now).is_none());
+            started
+        };
+        let indexed = run(true);
+        assert_eq!(indexed, run(false));
+        assert_eq!(indexed.iter().take(4).map(|j| j.0).collect::<Vec<_>>(), [2, 2, 2, 1]);
+    }
+
     #[test]
     fn interleaved_high_reads_do_not_reset_realtime_override_limit() {
         let (mut lanes, status) = two_realtime_lanes(8, true);
@@ -3448,6 +3818,146 @@ mod queue_tests {
             assert_eq!(lanes.barrier_overrides, 0);
             lanes.finish(&job, Ok(()));
             assert_eq!(lanes.staged, 32);
+        }
+    }
+
+    #[test]
+    fn adaptive_ready_index_matches_map_across_thresholds_and_staging_pressure() {
+        let mut indexed = test_lanes(16 << 20);
+        let mut reference = test_lanes(16 << 20);
+        let mut sequence = 0x8beef01a_u64;
+        let mut outstanding = Vec::new();
+        let blocked = |l: &Lanes| l.blocked.map(|b| (b.lane, b.seq, b.bypasses));
+        for cycle in 0..8 {
+            for id in 0..24 {
+                let priority = (id % 4) as i8 - 1;
+                indexed.insert_lane(id, Lane::new(priority, 1024));
+                reference.lanes.insert(id, Lane::new(priority, 1024));
+                if id < 8 {
+                    push_read(&mut indexed, id, 1 << 20);
+                    push_read(&mut reference, id, 1 << 20);
+                }
+                assert_eq!(indexed.ready.is_some(), id >= 15);
+            }
+            for _ in 0..2048 {
+                sequence = sequence.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let id = (sequence >> 32) % 24;
+                match sequence & 7 {
+                    0..=3 => {
+                        let size = (1 + ((sequence >> 16) % 24) as u32) << 20;
+                        push_read(&mut indexed, id, size);
+                        push_read(&mut reference, id, size);
+                    }
+                    4..=6 => {
+                        let a = indexed.start();
+                        let b = reference.start();
+                        let key = |j: &Job| (j.lane, j.seq, j.staging);
+                        assert_eq!(a.as_ref().map(key), b.as_ref().map(key));
+                        if let (Some(a), Some(b)) = (a, b) { outstanding.push((a, b)); }
+                    }
+                    _ => {
+                        if !outstanding.is_empty() {
+                            let at = (sequence >> 24) as usize % outstanding.len();
+                            let (a, b) = outstanding.swap_remove(at);
+                            indexed.finish(&a, Ok(()));
+                            reference.finish(&b, Ok(()));
+                        }
+                    }
+                }
+                assert_eq!(indexed.clock, reference.clock);
+                assert_eq!(indexed.lane_now, reference.lane_now);
+                assert_eq!(indexed.now, reference.now);
+                assert_eq!(indexed.staged, reference.staged);
+                assert_eq!(indexed.starved, reference.starved);
+                assert_eq!(blocked(&indexed), blocked(&reference));
+            }
+            for (a, b) in outstanding.drain(..) {
+                indexed.finish(&a, Ok(()));
+                reference.finish(&b, Ok(()));
+            }
+            // Close drains waiting requests and refreshes the index before
+            // releasing the lock, exactly as close_lane does.
+            for id in (0..24).rev() {
+                indexed.lanes.get_mut(&id).unwrap().reads.clear();
+                indexed.refresh_ready(id);
+                reference.lanes.get_mut(&id).unwrap().reads.clear();
+                indexed.remove_lane(id);
+                reference.remove_lane(id);
+                assert_eq!(indexed.ready.is_some(), id > 8, "cycle {cycle}");
+            }
+            assert!(indexed.start().is_none());
+            assert!(reference.start().is_none());
+        }
+    }
+
+    #[test]
+    fn adaptive_ready_index_does_not_schedule_status_only_lanes_or_retire_early() {
+        let mut lanes = test_lanes(STAGING);
+        for id in 0..ready::ENABLE_AT as u64 {
+            lanes.insert_lane(id, Lane::new(0, 8));
+        }
+        let array = status_array_for_test(2);
+        lanes.lanes.get_mut(&0).unwrap().unsubmitted.push(test_status(array, 0));
+        assert!(!lanes.submit(0));
+        assert_eq!(status_result(array, 0), S_OK);
+        assert!(lanes.start().is_none());
+        push_read(&mut lanes, 1, 16);
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(test_status(array, 1));
+        assert!(lanes.submit(1));
+        assert_eq!(status_result(array, 1), E_PENDING);
+        let job = lanes.start().expect("ready read");
+        assert_eq!(job.lane, 1);
+        assert!(lanes.start().is_none());
+        assert_eq!(status_result(array, 1), E_PENDING);
+        lanes.finish(&job, Ok(()));
+        assert_eq!(status_result(array, 1), S_OK);
+        release(array);
+    }
+
+    /// Measures actual start/finish while an identical pre-submitted queue
+    /// feeds the two selectors. Pure component timings, not title FPS.
+    #[test]
+    #[ignore]
+    fn adaptive_ready_index_cost() {
+        let measure = |total, active, indexed| {
+            const N: usize = 20_000;
+            let mut lanes = test_lanes(STAGING);
+            for id in 0..total {
+                let lane = Lane::new((id % 4) as i8 - 1, 1024);
+                if indexed {
+                    lanes.insert_lane(id, lane);
+                } else {
+                    lanes.lanes.insert(id, lane);
+                }
+            }
+            for i in 0..N {
+                push_read(&mut lanes, i as u64 % active, (1 + i % 8) as u32);
+            }
+            let start = std::time::Instant::now();
+            let mut sum = 0u64;
+            for _ in 0..N {
+                let job = lanes.start().expect("submitted read");
+                sum = sum.wrapping_add(job.seq ^ job.lane);
+                lanes.finish(&job, Ok(()));
+            }
+            (start.elapsed().as_nanos() / N as u128, std::hint::black_box(sum))
+        };
+        for (total, active) in [(1, 1), (4, 4), (8, 4), (15, 4), (16, 2), (16, 16), (64, 4), (128, 8), (128, 128)] {
+            let (mut map, mut adaptive) = ([0; 7], [0; 7]);
+            for i in 0..7 {
+                let (a, b) = if i % 2 == 0 {
+                    (measure(total, active, false), measure(total, active, true))
+                } else {
+                    let b = measure(total, active, true);
+                    (measure(total, active, false), b)
+                };
+                assert_eq!(a.1, b.1);
+                map[i] = a.0;
+                adaptive[i] = b.0;
+            }
+            map.sort_unstable();
+            adaptive.sort_unstable();
+            eprintln!("{total}/{active}: map {}/{}/{} -> adaptive {}/{}/{} ns/start+finish", map[0], map[3], map[6], adaptive[0], adaptive[3], adaptive[6]);
         }
     }
 
@@ -4470,6 +4980,43 @@ mod failure_tests {
         }
     }
 
+    // Existing BC1 regression stream from larp-formats/src/bcpack.rs,
+    // compressed once with CPython's zlib for this end-to-end fixture.
+    const ZLIB_BC1: &[u8] = &[0x78, 0x9c, 0x35, 0xca, 0x31, 0x01, 0x00, 0x30, 0x08, 0x03, 0xc1, 0x26, 0x4d, 0x76, 0x70, 0x80, 0x14, 0xfc, 0xab, 0xea, 0x00, 0xbd, 0xf5, 0x3f, 0x62, 0xdc, 0x05, 0x54, 0x57, 0x75, 0x01, 0x0a, 0x29, 0x74, 0x16, 0xe9, 0xb4, 0xd3, 0xff, 0xc5, 0x9a, 0x46, 0x3e, 0x71, 0xeb, 0x02, 0x63];
+    const BC1_PACKED_LEN: u32 = 72;
+
+    #[test]
+    fn exact_live_file_reuses_only_successful_packed_intermediate() {
+        // A prior test's warm TLS allocation is not evidence for this file.
+        PACKED_SCRATCH.with_borrow_mut(|slot| slot.with_mut(|buf| *buf = Vec::new()));
+        let (file, at) = file_at(ZLIB_BC1, "g:\\data\\packed-reuse.rpf");
+        let (other, other_at) = file_at(ZLIB_BC1, "g:\\data\\packed-reuse.rpf");
+        let mut out = [0u8; 8];
+        let mut r = read_request(file.cast_const(), ZLIB | 2, 0, ZLIB_BC1.len() as u32, out.as_mut_ptr().cast(), 8);
+        r.intermediate_size = BC1_PACKED_LEN;
+        let id = file_id(&r).unwrap();
+        assert!(ScratchBuf::previous_packed(&r, id).is_none());
+        assert_eq!(execute(&r, Some(&Destination::Refused)).err(), Some(E_INVALIDARG));
+        assert!(ScratchBuf::previous_packed(&r, id).is_none(), "failed destination never publishes");
+        assert!(matches!(run(&Lines::default(), &r), Ok(Served::Decoded)));
+        assert_eq!(out, [0,0,0,0,0xaa,0xaa,0xaa,0xaa]);
+        {
+            let previous = ScratchBuf::previous_packed(&r, id).expect("successful destination publishes");
+            assert_eq!(previous.len(), BC1_PACKED_LEN as usize);
+        }
+        let other_request = Request { source: other.cast_const(), ..r };
+        assert!(ScratchBuf::previous_packed(&other_request, file_id(&other_request).unwrap()).is_none());
+        out.fill(0x55);
+        assert!(matches!(run(&Lines::default(), &r), Ok(Served::Decoded)));
+        assert_eq!(out, [0,0,0,0,0xaa,0xaa,0xaa,0xaa]);
+        PACKED_SCRATCH.with_borrow_mut(|slot| slot.with_mut(|_| ()));
+        assert!(ScratchBuf::previous_packed(&r, id).is_none(), "ordinary mutation invalidates");
+        release::<File>(file.cast());
+        release::<File>(other.cast());
+        std::fs::remove_file(at).unwrap();
+        std::fs::remove_file(other_at).unwrap();
+    }
+
     /// A zlib stream of `b"hello world "` x20, from CPython's zlib (zlib-ng),
     /// not from zlib-rs.
     const HELLO: &[u8] = &[
@@ -4699,6 +5246,7 @@ mod failure_tests {
             barrier_prio: false,
             barrier_overrides: 0,
             lanes: HashMap::new(),
+            ready: None,
             destinations: Default::default(),
             next_id: 0,
             next_seq: 0,

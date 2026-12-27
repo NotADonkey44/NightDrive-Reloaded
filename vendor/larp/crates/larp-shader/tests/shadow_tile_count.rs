@@ -376,7 +376,7 @@ fn trace_shadow_rays_combines_both_wave32_halves_via_lds() {
         .expect("start of second 32-lane LDS combine block");
     assert_eq!(
         lines.get(lane0_start - 1).copied(),
-        Some("GroupMemoryBarrierWithGroupSync();"),
+        Some("AllMemoryBarrierWithGroupSync();"),
         "group barrier must precede the lane-0 branch"
     );
     let combine2_end = lane0_start - 1;
@@ -430,9 +430,18 @@ fn trace_shadow_rays_combines_both_wave32_halves_via_lds() {
     }
 }
 
+/// Whether `file` is a Linux program, as CI's `DXC` is under Wine: started from there it cannot read our
+/// files, and its error lands in the middle of the harness's output.
+#[cfg(windows)]
+fn is_linux_program(file: &std::path::Path) -> bool {
+    let mut start = [0; 4];
+    std::fs::File::open(file).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut start)).is_ok()
+        && start == *b"\x7fELF"
+}
+
 #[cfg(windows)]
 fn find_dxc_exe() -> Option<std::path::PathBuf> {
-    if let Some(named) = std::env::var_os("DXC").filter(|v| !v.is_empty()) {
+    if let Some(named) = std::env::var_os("DXC").filter(|v| !v.is_empty() && !is_linux_program(v.as_ref())) {
         return Some(std::path::PathBuf::from(named));
     }
     let kits = std::path::Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");

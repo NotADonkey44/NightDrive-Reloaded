@@ -77,6 +77,8 @@ use std::time::Instant;
 
 use windows::core::Interface;
 
+mod cpu_limit;
+
 /// NVAPI's functions, by their numbers for `nvapi_QueryInterface`.
 const INITIALIZE: u32 = 0x0150_E828;
 const SET_SLEEP_MODE: u32 = 0xAC1C_A9E0;
@@ -118,6 +120,7 @@ struct NvLatencyResult {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct NvFrameReport {
     timing: FrameTiming,
     gpu_active_render_time_us: u32,
@@ -236,11 +239,17 @@ fn wanted_now() -> u8 {
         static FORCED: OnceLock<bool> = OnceLock::new();
         return on_mode(sleep_enabled(), || {
             *FORCED.get_or_init(|| forced_on(std::env::var("LARP_REFLEX").ok().as_deref()))
-                || crate::slfg::reflex_ready() || crate::slfg::live()
-                || crate::dlssfg::asked_count() != 0 || crate::dlssfg::generated_each() != 0
+                || needs_low_latency()
         });
     }
     if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
+}
+
+/// Streamline's Reflex or frame generation, asked for or running, needs the
+/// low latency mode.
+fn needs_low_latency() -> bool {
+    crate::slfg::reflex_ready() || crate::slfg::live()
+        || crate::dlssfg::asked_count() != 0 || crate::dlssfg::generated_each() != 0
 }
 
 fn on_mode(sleep: bool, requires_low_latency: impl FnOnce() -> bool) -> u8 {
@@ -335,6 +344,7 @@ fn give() {
         frames.active = active;
         frames.every_frame = matches!(api, Some(Ok(api)) if api.streamline);
     }
+    cpu_limit::mode_given();
     GIVEN.store(wanted, Relaxed);
 }
 
@@ -427,6 +437,9 @@ struct Submitting {
     runway_end: u64,
     // Token users reserve the mode, not the mutex, across driver calls.
     users: usize,
+    /// The driver is being given another mode with the numbers kept
+    /// ([`State::changing`]): a new user waits until it has it.
+    changing: bool,
     tick: u64,
     flipped: u64,
     built: u64,
@@ -453,11 +466,12 @@ const POSTED: usize = 4;
 struct State {
     frames: Mutex<Submitting>,
     start_done: Condvar,
+    change_done: Condvar,
 }
 
 impl State {
     const fn new(frames: Submitting) -> Self {
-        Self { frames: Mutex::new(frames), start_done: Condvar::new() }
+        Self { frames: Mutex::new(frames), start_done: Condvar::new(), change_done: Condvar::new() }
     }
 
     fn default() -> Self {
@@ -474,16 +488,41 @@ impl State {
     }
 
     fn wait_start<'a>(&self, guard: MutexGuard<'a, Submitting>) -> MutexGuard<'a, Submitting> {
+        Self::wait(&self.start_done, guard)
+    }
+
+    fn wait<'a>(done: &Condvar, guard: MutexGuard<'a, Submitting>) -> MutexGuard<'a, Submitting> {
         #[cfg(test)]
         {
             let mut guard = guard;
             guard.waiters += 1;
-            let mut guard = self.start_done.wait(guard).unwrap_or_else(PoisonError::into_inner);
+            let mut guard = done.wait(guard).unwrap_or_else(PoisonError::into_inner);
             guard.waiters -= 1;
             guard
         }
         #[cfg(not(test))]
-        self.start_done.wait(guard).unwrap_or_else(PoisonError::into_inner)
+        done.wait(guard).unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The frames, once no change of the mode is under way.
+    fn lock_settled(&self) -> MutexGuard<'_, Submitting> {
+        let mut frames = self.lock();
+        while frames.changing {
+            frames = Self::wait(&self.change_done, frames);
+        }
+        frames
+    }
+
+    /// Reserves the mode for a change that keeps the frames' numbers: none
+    /// while a sleep or a Present uses it, and until the answer drops a new
+    /// one waits for it. The frame lock is not held meanwhile.
+    fn changing(&self) -> Option<Changing<'_>> {
+        let mut frames = self.lock();
+        if frames.users != 0 || frames.changing {
+            return None;
+        }
+        frames.changing = true;
+        Some(Changing(self))
     }
 
     /// Clears an in-flight start claim for `frame` and wakes competing
@@ -505,6 +544,16 @@ impl State {
             self.start_done.notify_all();
         }
         Some(last)
+    }
+}
+
+/// A change of the mode under way ([`State::changing`]).
+struct Changing<'a>(&'a State);
+
+impl Drop for Changing<'_> {
+    fn drop(&mut self) {
+        self.0.lock().changing = false;
+        self.0.change_done.notify_all();
     }
 }
 
@@ -545,7 +594,7 @@ struct Token<'a> {
 
 impl<'a> Token<'a> {
     fn acquire(state: &'a State, select: impl FnOnce(&mut Submitting) -> u64) -> Option<Self> {
-        let mut frames = state.lock();
+        let mut frames = state.lock_settled();
         let frame = select(&mut frames);
         if frame == 0 {
             return None;
@@ -561,7 +610,7 @@ impl<'a> Token<'a> {
     /// it. None while the mode is off.
     fn tick(state: &'a State, sleep: impl FnOnce(u64)) -> Option<Self> {
         let mut token = {
-            let mut frames = state.lock();
+            let mut frames = state.lock_settled();
             if !frames.active {
                 return None;
             }
@@ -652,7 +701,9 @@ fn sleep_enabled() -> bool {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
+    crate::overlay::waits::on(crate::overlay::waits::Thread::Update);
     apply_mode();
+    cpu_limit::tick(API.get().and_then(|api| api.as_ref().ok()));
     // (The token holds the mode until the marker is out.)
     let Some(token) = Token::tick(&SUBMITTING, driver_sleep) else { return };
     mark(token.frame, Kind::SimulationStart);
@@ -661,6 +712,10 @@ pub fn tick_begin() {
 /// The driver's sleep, unless it is turned off; `frame`: the tick's number,
 /// which Streamline's takes.
 fn driver_sleep(frame: u64) {
+    if cpu_limit::paused() {
+        cpu_limit::unslept();
+        return;
+    }
     if sleep_enabled() && let Some(Ok(api)) = API.get() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
@@ -679,6 +734,7 @@ fn driver_sleep(frame: u64) {
 
 /// Counts a sleep before a game tick of `us` microseconds, for [`line`].
 fn slept(us: u64) {
+    crate::overlay::waits::waited(us);
     SLEEPS.fetch_add(1, Relaxed);
     SLEPT_US.fetch_add(us, Relaxed);
     LONGEST_US.fetch_max(us, Relaxed);
@@ -714,6 +770,7 @@ pub fn frame_built() {
 /// event; its present takes a number of its own, or none
 /// ([`Submitting::own_number`]).
 pub fn frame_posted(token: u64) {
+    crate::overlay::waits::on(crate::overlay::waits::Thread::Render);
     let mut submitting = submitting();
     let built = std::mem::take(&mut submitting.built);
     if token != 0 {
@@ -832,7 +889,7 @@ impl Submitting {
     }
 
     fn reset(&mut self) -> Option<u64> {
-        if self.users != 0 {
+        if self.users != 0 || self.changing {
             return None;
         }
         // Never reuse a number, including after a refused mode change.
@@ -897,6 +954,12 @@ impl<'a> Presentation<'a> {
             if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
         }
         Self { frame, token: None, state, marker, submitted: false }
+    }
+
+    /// Whether Reflex follows this frame: its present is marked, so it has to
+    /// be made while this is held.
+    pub(crate) fn follows(&self) -> bool {
+        self.frame != 0
     }
 
     #[cfg(test)]
@@ -1073,11 +1136,16 @@ impl NvLatencyResult {
     }
 
     fn reports(&mut self, query: impl FnOnce(&mut Self) -> i32) -> Option<Vec<FrameTiming>> {
+        Some(self.query(query)?.iter().map(|r| r.timing).collect())
+    }
+
+    /// The rows of a successful `query`, in the driver's order.
+    fn query(&mut self, query: impl FnOnce(&mut Self) -> i32) -> Option<&[NvFrameReport]> {
         // SAFETY: exclusive access to an integer-only output buffer. Clear
         // stale rows and reserved fields before restoring the version word.
         unsafe { std::ptr::write_bytes(self, 0, 1) };
         self.version = version::<Self>();
-        (query(self) == 0).then(|| self.frame_report.iter().map(|r| r.timing).collect())
+        (query(self) == 0).then_some(&self.frame_report[..])
     }
 }
 
@@ -1212,6 +1280,7 @@ pub(crate) fn line() {
             longest as f64 / 1e3,
         );
     }
+    cpu_limit::line();
     if let Some(stats) = latency_since_line() {
         tracing::info!("  Reflex latency: {stats}");
     }
@@ -1339,6 +1408,10 @@ pub(crate) mod testing {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    /// When a wait for another thread counts as a hang. Only a broken test gets
+    /// there: two seconds were too short for a thread that found no free core.
+    const HANGS: std::time::Duration = std::time::Duration::from_secs(60);
 
     #[test]
     fn nvapi_latency_v1_resets_previous_results_and_ignores_failed_queries() {
@@ -2098,10 +2171,10 @@ mod tests {
 
     #[test]
     fn reflex_waiting_submitter_does_not_steal_next_frames_start() {
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
 
         let wait_flag = |(lock, cv): &(Mutex<bool>, Condvar), what: &str| {
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + HANGS;
             let mut flag = lock.lock().unwrap();
             while !*flag {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -2155,7 +2228,9 @@ mod tests {
 
                 let coordinator = scope.spawn(|| {
                     let _release = Release(&release);
-                    let deadline = Instant::now() + Duration::from_secs(2);
+                    // Not before the marker's look at the frame lock, which this takes too.
+                    wait_flag(&entered, "frame 1 SubmitStart entry");
+                    let deadline = Instant::now() + HANGS;
                     while state.lock().waiters == 0 {
                         assert!(Instant::now() < deadline, "timed out waiting for old submitter to reach wait_start");
                         std::thread::yield_now();
@@ -2239,7 +2314,7 @@ mod tests {
                             }
                         }
                         let _release = Release(&release);
-                        let deadline = Instant::now() + Duration::from_secs(2);
+                        let deadline = Instant::now() + HANGS;
                         while state.lock().waiters == 0 {
                             assert!(Instant::now() < deadline, "timed out waiting for frame 2 submitter to reach wait_start");
                             std::thread::yield_now();
@@ -2260,7 +2335,7 @@ mod tests {
 
     #[test]
     fn reflex_reset_with_parked_waiters_wakes_all_cleanly() {
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
 
         const WAITERS: usize = 4;
         let state = State::new(Submitting {
@@ -2273,7 +2348,7 @@ mod tests {
         let entered = (Mutex::new(false), Condvar::new());
         let release = (Mutex::new(false), Condvar::new());
         let wait_flag = |(lock, cv): &(Mutex<bool>, Condvar), what: &str| {
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + HANGS;
             let mut flag = lock.lock().unwrap();
             while !*flag {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -2306,7 +2381,7 @@ mod tests {
                 .collect();
             let resetter = scope.spawn(|| {
                 let _release = Release(&release);
-                let deadline = Instant::now() + Duration::from_secs(2);
+                let deadline = Instant::now() + HANGS;
                 while state.lock().waiters < WAITERS {
                     assert!(Instant::now() < deadline, "timed out waiting for all waiters to park");
                     std::thread::yield_now();

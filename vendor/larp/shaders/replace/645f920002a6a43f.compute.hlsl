@@ -1912,8 +1912,7 @@ void comp_main()
         float _4496 = mad(_128, _86, _85);
         float _4497 = asfloat(_4426);
         precise float _4498 = 2047.0f * _4497;
-        precise float _4504 = 3.0f * _4496;
-        uint _4515 = uint((_4496 == 0.0f) ? 0.0f : _4504);
+        uint _4515 = 3u * uint(_4496); // whole: the title multiplies floats, which rounds from 2^24 on
         uint _4530 = min(asuint(asfloat(table_lists.Load<uint>((min((((_79 + 192u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
         heap_RWBuffer_float4(_4530)[min(_4515, 134217727u)] = asfloat(((uint((_4497 == 0.0f) ? 0.0f : _4498) << 16u) | (32767u & ((_4423 & 4294901760u) | (uint(asuint16(float16_t(asfloat(_4431)))) & 65535u)))) | 4160749568u).xxxx;
         heap_RWBuffer_float4(_4530)[min((1u + _4515), 134217727u)] = asfloat((_4424 & 1023u) | (_4425 << 17u)).xxxx;

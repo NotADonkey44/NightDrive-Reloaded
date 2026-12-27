@@ -32,37 +32,64 @@ impl ConsoleProfile {
     }
 }
 
+/// What the launcher's window does while the game runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WhilePlaying {
+    #[default]
+    KeepOpen,
+    Minimise,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub onboarded: bool,
+    /// The answer of the first setup, whether the game opens over the whole screen, as
+    /// long as there is no LARP whose settings can have it.
+    pub first_full_screen: Option<bool>,
     pub theme: Theme,
     /// Folder with appxmanifest.xml and the game's executable.
     pub game_dir: String,
     /// The `Larp` folder in use (holds `bin`, `series-x.cmd`, `data`, ...).
     pub larp_root: String,
-    /// Empty: LARP's default (`data` in the Larp folder).
-    pub saves_dir: String,
-    /// Empty: LARP's default (`cache` in the Larp folder).
-    pub cache_dir: String,
+    /// Serialization compatibility for launchers that used config.json when
+    /// writing *both* folder keys. Never used to choose a current runtime path.
+    #[doc(hidden)]
+    #[serde(rename = "saves_dir", skip_serializing_if = "Option::is_none")]
+    pub previous_saves_dir: Option<String>,
+    #[doc(hidden)]
+    #[serde(rename = "cache_dir", skip_serializing_if = "Option::is_none")]
+    pub previous_cache_dir: Option<String>,
+    /// Copies the saves before the game starts and after it has closed.
+    pub auto_save_copies: bool,
+    /// Larp folders used before this one, newest first: an old cache may be there.
+    pub earlier_roots: Vec<String>,
+    /// The Larp folder for which the player did not want an older cache copied.
+    pub cache_offer_declined: String,
     pub profile: ConsoleProfile,
+    /// The player said no to the small graphics card profile, so Home offers it no more.
+    pub small_card_declined: bool,
+    /// The findings of the PC checks that Home need not mention any more, by their names.
+    pub pc_checks_seen: Vec<String>,
     pub keep_intro: bool,
     /// Release sources, tried in order. `https://` only.
     pub sources: Vec<String>,
     pub show_prereleases: bool,
+    /// Larp folders with a launcher that the player did not want to use from there.
+    pub own_folder_declined: Vec<super::own_folder::Declined>,
     /// Empty: detect. Otherwise `nvidia`, `amd` or `arc`.
     pub gpu_override: String,
     /// 1.0 is 100 %.
     pub text_scale: f32,
     pub reduced_motion: bool,
+    pub while_playing: WhilePlaying,
     pub system_title_bar: bool,
     pub discord_presence: bool,
     pub discord_client_id: String,
     pub discord_show_title: bool,
-    /// Empty: no update check. The launcher only ever notifies.
+    /// An address of the player's own for news of the launcher itself. Empty: none is
+    /// asked, and nothing about it is shown.
     pub update_url: String,
-    /// Empty: the "Join Fluxer" button is hidden.
-    pub fluxer_invite: String,
     /// Optional folder with a user-supplied achievement pack (`achievements.json` and icons).
     pub achievements_pack: String,
     pub include_dumps_in_reports: bool,
@@ -71,34 +98,50 @@ pub struct Config {
     pub banner: String,
     /// Which of LARP's three mods folders a file dropped on the Mods page goes to.
     pub mods_drop: super::mods::Place,
+    /// The folder the saves are synced through. Empty: save sync is off.
+    pub sync_folder: String,
+    /// What this PC is called there. Empty: the system's name for it.
+    pub sync_pc_name: String,
+    /// What the recommended settings replaced, for putting it back.
+    pub recommended_undo: Vec<super::replaced::Record>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             onboarded: false,
+            first_full_screen: None,
             theme: Theme::Dark,
             game_dir: String::new(),
             larp_root: String::new(),
-            saves_dir: String::new(),
-            cache_dir: String::new(),
+            previous_saves_dir: None,
+            previous_cache_dir: None,
+            auto_save_copies: true,
+            earlier_roots: Vec::new(),
+            cache_offer_declined: String::new(),
             profile: ConsoleProfile::SeriesX,
+            small_card_declined: false,
+            pc_checks_seen: Vec::new(),
             keep_intro: false,
             sources: vec![DEFAULT_SOURCE.to_owned()],
             show_prereleases: true,
+            own_folder_declined: Vec::new(),
             gpu_override: String::new(),
             text_scale: 1.0,
             reduced_motion: false,
+            while_playing: WhilePlaying::KeepOpen,
             system_title_bar: false,
             discord_presence: false,
             discord_client_id: String::new(),
             discord_show_title: false,
             update_url: String::new(),
-            fluxer_invite: crate::FLUXER_INVITE.to_owned(),
             achievements_pack: String::new(),
             include_dumps_in_reports: false,
             banner: String::new(),
             mods_drop: super::mods::Place::Larp,
+            sync_folder: String::new(),
+            sync_pc_name: String::new(),
+            recommended_undo: Vec::new(),
         }
     }
 }
@@ -309,6 +352,17 @@ pub fn load_own<T: Default + for<'de> Deserialize<'de>>(path: &Path, what: &str)
 }
 
 impl Config {
+    /// Update the older launcher's host-path hints only after the actual runtime
+    /// edit succeeded. Return whether saving config.json would change them.
+    pub(crate) fn remember_previous_folders(&mut self, current: &[Option<String>; 2]) -> bool {
+        if self.previous_saves_dir == current[0] && self.previous_cache_dir == current[1] {
+            return false;
+        }
+        self.previous_saves_dir.clone_from(&current[0]);
+        self.previous_cache_dir.clone_from(&current[1]);
+        true
+    }
+
     fn checked(mut self) -> Self {
         self.text_scale = self.text_scale.clamp(0.8, 2.0);
         if self.sources.is_empty() {
@@ -343,9 +397,11 @@ mod tests {
     #[test]
     fn defaults_are_private_and_quiet() {
         let c = Config::default();
+        assert_eq!(c.while_playing, WhilePlaying::KeepOpen);
         assert!(!c.discord_presence, "rich presence is opt-in");
         assert!(c.update_url.is_empty(), "no update check unless configured");
         assert!(c.show_prereleases);
+        assert!(c.sync_folder.is_empty(), "no save sync until a folder is chosen");
         assert_eq!(c.sources, [DEFAULT_SOURCE]);
         assert!(c.sources.iter().all(|s| s.starts_with("https://")));
     }
@@ -367,7 +423,7 @@ mod tests {
         assert_eq!(Config::load(&dirs), c);
         std::fs::write(
             dirs.config_file(),
-            br#"{"onboarded":true,"text_scale":9,"sources":[],"gone":1}"#,
+            br#"{"onboarded":true,"text_scale":9,"sources":[],"fluxer_invite":"https://example.org/x"}"#,
         )
         .unwrap();
         let old = Config::load(&dirs);
@@ -380,6 +436,44 @@ mod tests {
     }
 
     #[test]
+    fn old_launcher_folder_values_survive_other_edits_and_follow_confirmed_runtime_edits() {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Previous {
+            saves_dir: String,
+            cache_dir: String,
+        }
+        let mut cfg: Config =
+            serde_json::from_str(r#"{"saves_dir":"old saves","cache_dir":"warm cache"}"#).unwrap();
+        cfg.reduced_motion = true; // An unrelated preference save during the upgrade.
+        let previous = |cfg: &Config| {
+            serde_json::from_value::<Previous>(serde_json::to_value(cfg).unwrap()).unwrap()
+        };
+        let old = previous(&cfg);
+        assert_eq!(
+            (old.saves_dir.as_str(), old.cache_dir.as_str()),
+            ("old saves", "warm cache")
+        );
+        let selected = [
+            Some("new saves".to_owned()),
+            Some("externally moved cache".to_owned()),
+        ];
+        assert!(cfg.remember_previous_folders(&selected));
+        assert!(!cfg.remember_previous_folders(&selected));
+        let old = previous(&cfg);
+        assert_eq!(
+            (old.saves_dir.as_str(), old.cache_dir.as_str()),
+            ("new saves", "externally moved cache")
+        );
+        assert!(cfg.remember_previous_folders(&[None, selected[1].clone()]));
+        let old = previous(&cfg);
+        assert!(old.saves_dir.is_empty());
+        assert_eq!(old.cache_dir, "externally moved cache");
+        let clean = serde_json::to_value(Config::default()).unwrap();
+        assert!(clean.get("cache_dir").is_none() && clean.get("saves_dir").is_none());
+    }
+
+    #[test]
     fn leading_utf8_markers_do_not_turn_valid_settings_into_defaults() {
         let dirs = AppDirs {
             root: crate::core::ziputil::temp_dir("cfg-bom"),
@@ -388,7 +482,7 @@ mod tests {
         let wanted = Config {
             onboarded: true,
             game_dir: "D:\\Games\\Title".into(),
-            cache_dir: "E:\\Cache\\\u{feff}folder".into(),
+            larp_root: "E:\\Cache\\\u{feff}folder".into(),
             ..Config::default()
         };
         let json = serde_json::to_string(&wanted).unwrap();

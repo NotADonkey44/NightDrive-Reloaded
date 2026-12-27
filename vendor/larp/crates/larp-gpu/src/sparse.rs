@@ -79,9 +79,23 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 const IDLE_US: u64 = 2_000_000;
 const PRESSURE_IDLE_US: u64 = 500_000;
 
-/// Use the shorter grace period only when streaming pressure is severe.
-fn idle_expired(age: u64, pressure: impl FnOnce() -> u32) -> bool {
-    age >= IDLE_US || (age >= PRESSURE_IDLE_US && pressure() >= 3)
+/// Use the shorter grace period only while memory is `short` ([`short`]).
+fn idle_expired(age: u64, short: impl FnOnce() -> bool) -> bool {
+    age >= IDLE_US || (age >= PRESSURE_IDLE_US && short())
+}
+
+/// Whether idle chunks are wanted back early: the streaming pressure is severe
+/// (`pressure`), or, with `LARP_SPARSE_IDLE_FULL_CARD=1` (`asked`), a small card
+/// is full. A full card alone raises the pressure only to
+/// `crate::cardmem::CARD_OVER_MOST`, which is below severe.
+fn short(pressure: u32, asked: bool, small_card_full: impl FnOnce() -> bool) -> bool {
+    pressure >= 3 || (asked && small_card_full())
+}
+
+/// `LARP_SPARSE_IDLE_FULL_CARD`.
+fn idle_by_full_card() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_SPARSE_IDLE_FULL_CARD"))
 }
 
 /// What a buffer is for, for the counts.
@@ -743,6 +757,16 @@ impl Drop for Sparse {
     }
 }
 
+#[cfg(test)]
+impl Span {
+    /// A span of a buffer no registry has, and what tells that it was dropped.
+    pub(crate) fn unregistered() -> (Span, std::sync::Weak<Sparse>) {
+        let sparse = Arc::new(Sparse { id: u64::MAX, resource: None, width: 0, chunk: TILE, class: Class::Geometry });
+        let gone = Arc::downgrade(&sparse);
+        (Span { sparse, first: 0, last: 0 }, gone)
+    }
+}
+
 impl Span {
     /// Its chunks: the buffer's id, the first and the last.
     pub(crate) fn chunks(&self) -> (u64, u32, u32) {
@@ -868,10 +892,12 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
-        let mut pressure = None;
+        let mut memory_short = None;
         while let Some(&(at, id, c)) = idle.front() {
-            // Sample pressure at most once, only for entries whose age needs it.
-            if !idle_expired(now.saturating_sub(at), || *pressure.get_or_insert_with(crate::cardmem::pressure_level)) {
+            // Sample at most once, only for entries whose age needs it. (The registry's
+            // lock is held: neither of the two asks the system or waits.)
+            let look = || short(crate::cardmem::pressure_level(), idle_by_full_card(), crate::cardmem::small_card_full);
+            if !idle_expired(now.saturating_sub(at), || *memory_short.get_or_insert_with(look)) {
                 break;
             }
             idle.pop_front();
@@ -1159,10 +1185,22 @@ mod span_tests {
     fn sparse_idle_grace_shortens_only_at_severe_pressure() {
         use super::idle_expired;
         assert!(!idle_expired(499_999, || panic!("idle chunk too young to sample pressure")));
-        assert!(!idle_expired(500_000, || 2));
-        assert!(idle_expired(500_000, || 3));
-        assert!(!idle_expired(1_999_999, || 0));
+        assert!(!idle_expired(500_000, || false));
+        assert!(idle_expired(500_000, || true));
+        assert!(!idle_expired(1_999_999, || false));
         assert!(idle_expired(2_000_000, || panic!("grace expired regardless of pressure")));
+        use super::short;
+        assert!(!short(2, false, || panic!("not asked for")));
+        assert!(short(3, true, || panic!("severe pressure is enough")));
+        assert!(short(3, false, || false));
+    }
+
+    #[test]
+    fn a_full_small_card_shortens_the_idle_grace_only_if_asked() {
+        use super::short;
+        assert!(short(2, true, || true));
+        assert!(!short(2, true, || false));
+        assert!(!short(2, false, || true));
     }
 
     #[test]
@@ -1201,7 +1239,7 @@ mod sparse_ops_tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use super::{Chunk, Class, Entry, Op, RawKey, Registry, SpanSync, coalesce_ops, op_group_key, release_in, span_in};
+    use super::{Chunk, Class, Entry, IDLE_US, Op, RawKey, Registry, SpanSync, coalesce_ops, idle_expired, op_group_key, release_in, span_chunks, span_in};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct TestKey(usize);
@@ -1632,6 +1670,92 @@ mod sparse_ops_tests {
         let g = reg.lock().unwrap();
         assert_eq!(g.buffers[&0].chunks[&0].idle_at, Some(4242));
         assert_eq!(g.idle.back().copied(), Some((4242, 0, 0)));
+    }
+
+    #[test]
+    fn positions_steps_share_reuse_and_expire_backing() {
+        const MIB: u64 = 1 << 20;
+        for chunk in [64 << 10, 128 << 10, 256 << 10, 512 << 10, MIB] {
+            let reg = make_registry();
+            {
+                let mut g = reg.lock().unwrap();
+                let entry = g.buffers.get_mut(&0).unwrap();
+                entry.chunk = chunk;
+                entry.width = 2 * MIB;
+            }
+            let held = AtomicU64::new(0);
+            let refused = AtomicU64::new(0);
+            let pending = AtomicBool::new(false);
+            let sync = SpanSync { held: &held, refused: &refused, pending: &pending };
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let dropped_off_lock = Arc::new(AtomicBool::new(true));
+            let allocs = std::cell::Cell::new(0u64);
+            let acquire = |at, len| {
+                let (first, last) = span_chunks(2 * MIB, chunk, at, len).unwrap();
+                span_in(&reg, 0, first, last, chunk, &sync, |c| {
+                    let id = allocs.get() + 1;
+                    allocs.set(id);
+                    assert_eq!(c, 0, "the small positions share the first chunk");
+                    Some(make_tile(id, &reg, &dropped, &dropped_off_lock, None))
+                })
+            };
+            let release = |at, len, now| {
+                let (first, last) = span_chunks(2 * MIB, chunk, at, len).unwrap();
+                release_in(&reg, 0, first, last, || now, &held, &pending)
+            };
+            assert_eq!(acquire(0, 16), Some(()));
+            assert_eq!(acquire(16, 16), Some(()));
+            assert_eq!(allocs.get(), 1);
+            assert_eq!(held.load(Ordering::Relaxed), chunk);
+            // Model a completed map send. The tested producer/retirement logic is real;
+            // this flag transition and the expiration below stand in for the queue.
+            {
+                let mut g = reg.lock().unwrap();
+                assert!(g.to_map.remove(&(0, 0)));
+                let k = g.buffers.get_mut(&0).unwrap().chunks.get_mut(&0).unwrap();
+                assert_eq!(k.users, 2);
+                k.mapped = true;
+            }
+            assert!(release(0, 16, 100).is_empty());
+            {
+                let g = reg.lock().unwrap();
+                let k = &g.buffers[&0].chunks[&0];
+                assert_eq!(k.users, 1);
+                assert_eq!(k.idle_at, None);
+            }
+            assert!(release(16, 16, 200).is_empty());
+            assert_eq!(reg.lock().unwrap().buffers[&0].chunks[&0].idle_at, Some(200));
+            assert!(!idle_expired(IDLE_US - 1, || false));
+            assert_eq!(acquire(0, 16), Some(()));
+            assert_eq!(allocs.get(), 1, "reuse before expiry acquires no new backing");
+            assert_eq!(reg.lock().unwrap().buffers[&0].chunks[&0].idle_at, None);
+            assert!(release(0, 16, 400).is_empty());
+            // The old timestamp is stale; only the last zero-user timestamp can expire.
+            let removed = {
+                let mut g = reg.lock().unwrap();
+                let k = &g.buffers[&0].chunks[&0];
+                assert_eq!((k.users, k.idle_at), (0, Some(400)));
+                assert!(idle_expired(IDLE_US, || false));
+                assert_eq!(g.idle.pop_front(), Some((200, 0, 0)));
+                assert_eq!(g.idle.pop_front(), Some((400, 0, 0)));
+                g.buffers.get_mut(&0).unwrap().chunks.remove(&0).unwrap()
+            };
+            held.fetch_sub(chunk, Ordering::Relaxed);
+            drop(removed);
+            assert_eq!(held.load(Ordering::Relaxed), 0);
+            assert_eq!(acquire(0, 16), Some(()));
+            assert_eq!(allocs.get(), 2, "expiry then reuse acquires new backing");
+            assert_eq!(held.load(Ordering::Relaxed), chunk);
+            // Potential chunk allocations for a contiguous MiB: one at the default,
+            // up to sixteen with the finest step. Actual queue call count can coalesce.
+            let (first, last) = span_chunks(2 * MIB, chunk, 0, MIB).unwrap();
+            assert_eq!(u64::from(last - first + 1), MIB / chunk);
+            assert_eq!(refused.load(Ordering::Relaxed), 0);
+            drop(release(0, 16, 500));
+            assert_eq!(held.load(Ordering::Relaxed), 0);
+            assert_eq!(dropped.load(Ordering::Relaxed), 2);
+            assert!(dropped_off_lock.load(Ordering::Relaxed));
+        }
     }
 
     #[test]

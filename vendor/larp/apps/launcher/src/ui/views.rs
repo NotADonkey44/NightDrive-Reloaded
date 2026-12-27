@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The screens, after owsware's mockups: three-step onboarding, then the main
+//! The screens, after owsware's mockups: the steps of the first setup, then the main
 //! window with Home, Mods, Achievements, Settings and Console, plus Versions
 //! and About. Every control has a text name and is reachable with Tab, and no
 //! state is shown by colour alone.
@@ -7,16 +7,24 @@
 //! This file holds the window's frame (bars, messages) and what the pages share;
 //! the pages are in the modules below.
 
+mod carry;
+mod disk;
 mod home;
 mod onboarding;
 mod overlays;
+mod own_folder;
 mod pages;
+mod pc_checks;
+mod recommend;
 mod settings;
+mod verify;
 
+use super::app::window::WindowForGame;
 use super::app::{Action, App, NoticeKind, Page, Pick};
 use super::theme::{self, Palette};
 use super::widgets::{self as w, Art};
 use crate::core::config::Theme;
+use crate::core::larp::DataFolder;
 use crate::core::timefmt;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Key, Layout, Modifiers, RichText, Sense, Stroke, Ui, Vec2,
@@ -93,12 +101,24 @@ impl Shell {
         if self.app.poll() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
+        let minimised = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if let Some(minimise) = self.app.window_command(minimised) {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(minimise));
+        }
+        if self.app.window != WindowForGame::Free {
+            // Until the game is over, also when its start script has ended before it.
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) && self.app.cfg.onboarded {
             self.app.search_open = !self.app.search_open;
             self.app.search_query.clear();
             self.app.search_selected = 0;
             self.app.focus_search = true;
         }
+        let scale = ctx.pixels_per_point();
+        self.app.monitor = ctx
+            .input(|i| i.viewport().monitor_size)
+            .map(|s| ((s.x * scale).round() as u32, (s.y * scale).round() as u32));
         let p = theme::palette(self.app.cfg.theme);
         let art = self.art.get_or_insert_with(|| Art::load(ctx));
         let app = &mut self.app;
@@ -141,6 +161,7 @@ impl Shell {
                             Page::Settings => padded(ui, |ui| settings::page(ui, app, &p)),
                             Page::Console => padded(ui, |ui| pages::console(ui, app, &p)),
                             Page::Versions => padded(ui, |ui| pages::versions(ui, app, &p)),
+                            Page::PcChecks => padded(ui, |ui| pc_checks::page(ui, app, &p)),
                             Page::About => padded(ui, |ui| pages::about(ui, app, art, &p)),
                         }
                     });
@@ -150,6 +171,10 @@ impl Shell {
             toasts(ctx, app, &p, footer_rect.height() + 28.0);
             overlays::search(ctx, app, &p);
             overlays::confirm(ctx, app, &p);
+            overlays::save_sync(ctx, app, &p);
+            overlays::unfinished_saves(ctx, app, &p);
+            pc_checks::question(ctx, app, &p);
+            recommend::review(ctx, app, &p);
         } else {
             self.shown = None;
             onboarding::show(ctx, app, art, &p);
@@ -213,28 +238,26 @@ fn named_button(ui: &mut Ui, text: &str, name: &str) -> egui::Response {
 
 /// The Saves or Cache row: opens a folder dialog; "Use the default" appears once it was changed.
 fn folder_row(ui: &mut Ui, app: &mut App, p: &Palette, label: &str, pick: Pick) {
-    let (custom, default_name) = match pick {
-        Pick::Saves => (app.cfg.saves_dir.clone(), "data"),
-        _ => (app.cfg.cache_dir.clone(), "cache"),
+    let (folder, default_name) = match pick {
+        Pick::Saves => (DataFolder::Saves, "data"),
+        Pick::Cache => (DataFolder::Cache, "cache"),
+        _ => unreachable!("only the Saves and Cache rows"),
     };
-    let value = if custom.is_empty() {
-        format!("Default · {default_name}")
-    } else {
-        custom.clone()
+    let custom = app.data_folder_value(folder);
+    let value = match &custom {
+        Ok(Some(path)) => path.clone(),
+        Ok(None) => format!("Default · {default_name}"),
+        Err(_) => "Unknown · settings unreadable".to_owned(),
     };
     let lower = label.to_lowercase();
     let action = format!("Choose another {lower} folder");
     if w::nav_row(ui, p, label, &value, &action).clicked() {
         app.pick_folder(pick);
     }
-    if !custom.is_empty()
+    if matches!(custom, Ok(Some(_)))
         && w::text_button(ui, &format!("Use the default {lower} folder")).clicked()
     {
-        match pick {
-            Pick::Saves => app.cfg.saves_dir.clear(),
-            _ => app.cfg.cache_dir.clear(),
-        }
-        app.apply_data_dirs();
+        app.apply_data_dir(folder, "");
     }
 }
 
@@ -389,14 +412,6 @@ fn footer(ui: &mut Ui, rect: egui::Rect, app: &mut App, p: &Palette) {
     {
         app.open_url(crate::WEBSITE_URL);
     }
-    if !app.cfg.fluxer_invite.is_empty()
-        && named_button(ui, short("💬 Join Fluxer", "💬"), "Join Fluxer")
-            .on_hover_text(&app.cfg.fluxer_invite)
-            .clicked()
-    {
-        let url = app.cfg.fluxer_invite.clone();
-        app.open_url(&url);
-    }
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         if !app.cfg.system_title_bar {
             let grip = w::resize_grip(ui, p);
@@ -416,7 +431,7 @@ fn footer(ui: &mut Ui, rect: egui::Rect, app: &mut App, p: &Palette) {
         }
         ui.spacing_mut().item_spacing.x = 4.0;
         // Page links, words only.
-        for page in [Page::About, Page::Versions] {
+        for page in [Page::About, Page::PcChecks, Page::Versions] {
             if w::nav_tab(ui, p, app.page == page, "", page.label(), page.label()).clicked() {
                 app.run_action(Action::Go(page));
             }
@@ -476,6 +491,7 @@ fn toasts(ctx: &egui::Context, app: &mut App, p: &Palette, above: f32) {
         ctx.request_repaint_after(Duration::from_millis(500));
     }
     let mut dismiss = None;
+    let mut run = None;
     let mut focus_inside = false;
     let width = (ctx.content_rect().width() - 32.0).min(440.0);
     let area = egui::Area::new(egui::Id::new("toasts"))
@@ -520,6 +536,18 @@ fn toasts(ctx: &egui::Context, app: &mut App, p: &Palette, above: f32) {
                                         ui.label(theme::strong(format!("{word}:")).color(colour));
                                         ui.label(&n.text);
                                     });
+                                    if let Some(reason) = &n.reason {
+                                        ui.label(reason);
+                                    }
+                                    if let Some((name, action)) = &n.offer {
+                                        let offer = ui.button(*name).on_hover_text(
+                                            "Makes one zip for a bug report, with personal paths replaced",
+                                        );
+                                        focus_inside |= offer.has_focus();
+                                        if offer.clicked() {
+                                            run = Some(action.clone());
+                                        }
+                                    }
                                     ui.add_space(4.0);
                                 },
                             );
@@ -546,5 +574,8 @@ fn toasts(ctx: &egui::Context, app: &mut App, p: &Palette, above: f32) {
     ctx.data_mut(|d| d.insert_temp(hold_id, held));
     if let Some(i) = dismiss {
         app.notices.remove(i);
+    }
+    if let Some(action) = run {
+        app.run_action(action);
     }
 }

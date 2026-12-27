@@ -25,13 +25,20 @@ xml.SubElement(profile, 'setting', key='pipeline-scope').text = 'slow' if slow_c
 # smoke run proves the switch reaches the runtime and reports.
 if os.environ.get('ND_SMOKE_DRAW_TIMES') == '1':
     xml.SubElement(profile, 'setting', key='LARP_DRAW_TIMES').text = '1'
+vise_bundle = os.environ.get('ND_SMOKE_VISE_BUNDLE')
+if vise_bundle:
+    xml.SubElement(profile, 'setting', key='nightdrive-vise').text = '1'
+    # Do not let unrelated mods in larp's shared user folder contaminate this check.
+    xml.SubElement(profile, 'setting', key='LARP_NO_MODS').text = '1'
 xml.ElementTree(profile).write(scratch / 'launcher-larp.xml', encoding='utf-8')
 sp.run([launcher, '--setup-runtime', scratch, scratch / 'setup.log'], check=True)
+if vise_bundle:
+    sp.run([launcher, '--install-vise', vise_bundle, scratch, scratch / 'vise-install.log'], check=True)
 def plan(mode):
     output = scratch / (mode + '.xml')
     sp.run([launcher, '--export-current-plan', mode, str(scratch), str(game), str(output)], check=True)
     p = xml.parse(output).getroot()
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('LARP_', 'VICTORY_'))}
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('LARP_', 'VICTORY_', 'VISE_'))}
     env.update((item.attrib['key'], item.text or '') for item in p.findall('env'))
     return '"' + p.attrib['exe'] + '" ' + p.attrib['args'], Path(p.attrib['cwd']), env
 
@@ -87,6 +94,11 @@ expected_play = {k:v for k,v in env.items() if k not in ('LARP_PRELOAD', 'LARP_N
 assert expected_play['LARP_PREWARM_LIST_ONLY'] == '1'
 if early_queue:
     expected_play['LARP_NIGHTDRIVE_EARLY_PLAY_QUEUE'] = '1'
+if 'LARP_NO_MODS' not in env2:
+    expected_play.pop('LARP_NO_MODS', None)
+if vise_bundle:
+    assert env['VISE_XINPUT_NO_BOOTSTRAP'] == '1' and 'VISE_XINPUT_NO_BOOTSTRAP' not in env2
+    expected_play.pop('VISE_XINPUT_NO_BOOTSTRAP', None)
 assert play == warm and cwd == cwd2 and expected_play == env2
 log = scratch / 'play.log'
 with log.open('wb') as sink, sp.Popen(play, cwd=cwd, env=env2, stdout=sink, stderr=sp.STDOUT, stdin=sp.DEVNULL) as proc:

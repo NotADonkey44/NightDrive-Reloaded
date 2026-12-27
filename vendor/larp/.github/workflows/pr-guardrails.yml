@@ -57,8 +57,11 @@ jobs:
             // GitHub returns at most 3,000 files, even with pagination.
             const filesComplete = files.length >= pr.changed_files;
             const reviewPaths = files.flatMap(f => f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]);
-            const isShaderPath = name => name.startsWith('crates/larp-shader/') ||
-              name.startsWith('shaders/') || name === 'crates/larp-gpu/src/shader_cache.rs';
+            const isShaderPath = name =>
+              (name.startsWith('crates/larp-shader/') && !name.startsWith('crates/larp-shader/tests/')) ||
+              name.startsWith('shaders/') ||
+              name === 'crates/larp-gpu/src/shader_cache.rs' ||
+              name === 'crates/larp-gpu/src/shader_replace.rs';
             const touchesShader = reviewPaths.some(isShaderPath);
             const touchesBlobs = reviewPaths.some(n => n.includes('pipeline/blobs'));
             // The Linux/Proton paths: the scripts, the Nix dev shell and the Linux guide.
@@ -96,7 +99,7 @@ jobs:
             }
 
             const notes = [];
-            if (touchesShader) notes.push('- **Cache impact:** changes the shader translator, replacement shaders, or `crates/larp-gpu/src/shader_cache.rs`. Classify as **PARTIAL or FULL** (see `docs/releases.md`).');
+            if (touchesShader) notes.push('- **Cache impact:** changes the shader translator, replacement shaders, `crates/larp-gpu/src/shader_replace.rs`, or `crates/larp-gpu/src/shader_cache.rs`. Classify as **PARTIAL or FULL** (see `docs/releases.md`).');
             else if (filesComplete) notes.push('- **Cache impact:** `NONE` (no shader translator, replacement shader, or GPU shader cache files changed).');
             else notes.push('- **Cache impact:** the changed-file list is incomplete. Please classify the cache impact manually.');
             if (touchesBlobs) notes.push('- **Review gate:** modifies `pipeline/blobs*` — requires admin review to preserve PR #376 scoping.');

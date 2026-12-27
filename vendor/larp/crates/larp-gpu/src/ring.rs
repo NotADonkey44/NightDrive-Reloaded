@@ -3,7 +3,7 @@
 //! while no list holds its token, and with every slot held the pass goes
 //! without one; the ring never grows. Users: the guides of ray
 //! reconstruction (`crate::rr` `convert`) and the stabiliser
-//! (`crate::stabilise`).
+//! (`crate::stabilise`), and NIS sharpening (`crate::sharpen`).
 
 use std::sync::Arc;
 

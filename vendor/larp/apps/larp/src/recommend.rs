@@ -48,7 +48,7 @@ pub fn run(exe: Option<&Path>, apply: bool, heap: Option<HeapRead>) -> Result<()
     let hw = recommend::hardware();
     let proposal = recommend::propose(hw, heap.as_ref().map(|read| read.mb));
     println!("this PC        {}", recommend::hardware_line(hw));
-    if let Some(line) = cpu_line(crate::header::cpu_name().as_deref()) {
+    if let Some(line) = cpu_line(larp_gpu::hwinfo::cpu_name().as_deref()) {
         println!("{line}");
     }
     println!("class          {:?}, {:?}", proposal.family, proposal.tier);
@@ -77,10 +77,12 @@ pub fn run(exe: Option<&Path>, apply: bool, heap: Option<HeapRead>) -> Result<()
             println!("      (the series-s.cmd and series-x.cmd launchers name the console themselves: start {}.cmd)", c.line.value);
         }
     }
-    if !proposal.advice.is_empty() {
+    let small_card = settings.as_ref().is_ok_and(|path| larp_hle::settings::small_card::asked(path));
+    let advice: Vec<&Advice> = proposal.advice.iter().filter(|a| **a != Advice::SmallCard || !small_card).collect();
+    if !advice.is_empty() {
         println!("\n{}", larp_core::i18n::text("recommend.advice"));
-        for a in &proposal.advice {
-            println!("  - {}", a.text());
+        for a in advice {
+            println!("  - {}", recommend::advice_text(a));
             // The command for this executable, as the advisor gives it at the start.
             if let (Advice::Heap(mb), Some(read)) = (a, &heap) {
                 for line in crate::advisor::heap_fix_for(None, &read.target, *mb) {

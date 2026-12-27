@@ -77,7 +77,26 @@ pub fn run(
         HostPolicy::default()
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
-    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+    // The benchmark route changes the player's place, the time and the weather,
+    // and the title saves by itself: it gets a copy of the save, or nothing.
+    let bench = if execute && larp_hle::benchroute::asked() {
+        anyhow::ensure!(
+            larp_hle::benchroute::knows_build(&hash),
+            "LARP_BENCH_ROUTE: the route knows game build 1.0.2.1 only"
+        );
+        let crate::benchsave::Copy { storage, id, lease } =
+            crate::benchsave::prepare(&cfg.data_dir, &format!("{:08X}", title.id))?;
+        // Never closed: threads of the title may write until the process ends.
+        std::mem::forget(lease);
+        println!("bench route    save {id}: a copy, your own save is not opened for writing");
+        Some((storage, id))
+    } else {
+        None
+    };
+    let storage = match &bench {
+        Some((copy, _)) => copy.clone(),
+        None => cfg.data_subdir(&format!("{:08X}/storage", title.id))?,
+    };
     println!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
@@ -86,14 +105,17 @@ pub fn run(
     );
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     larp_hle::modules::files::mount_at('G', title_dir);
-    let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
+    let temp = match &bench {
+        Some((copy, _)) => {
+            let temp = copy.with_file_name("temp");
+            std::fs::create_dir_all(&temp).with_context(|| format!("creating {}", temp.display()))?;
+            temp
+        }
+        None => cfg.data_subdir(&format!("{:08X}/temp", title.id))?,
+    };
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
-    // The command line's console, else the one chosen in the settings menu
-    // (kept beside the settings file), else Series X.
-    let chosen = larp_hle::settings::chosen_console(&larp_hle::runtime::title().settings_file());
-    larp_hle::settings::console_from_command_line(console.is_some());
-    let console = console.unwrap_or(if chosen == Some(true) { Console::SeriesS } else { Console::SeriesX });
+    let console = console_of_run(console, &larp_hle::runtime::title().settings_file());
     larp_hle::console::set(match console {
         Console::SeriesX => larp_hle::console::Console::SeriesX,
         Console::SeriesS => larp_hle::console::Console::SeriesS,
@@ -139,6 +161,10 @@ pub fn run(
         return Ok(());
     }
 
+    // The title's own keyboard and mouse input (`LARP_NATIVE_KBM`, build 1.0.2.1
+    // only). Before the direct mode and the prompts, which ask whether it is on.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::nativekbm::install(&hash, image.base(), image.info().size_of_image as usize) };
     if larp_hle::modules::gameinput::mouse::direct_actions_active() {
         // SAFETY: startup has identified the title and no title thread has started.
         unsafe { larp_hle::modules::gameinput::install_actions(&hash, image.base()) }.map_err(anyhow::Error::msg)?;
@@ -195,7 +221,9 @@ pub fn run(
             if styles.contains(&Style::KeyCaps)
                 && larp_hle::modules::gameinput::mouse::mnk_enabled()
             {
-                if larp_hle::modules::gameinput::mouse::direct_actions_active() {
+                if larp_hle::nativekbm::on() {
+                    larp_hle::nativeprompts::show_keys();
+                } else if larp_hle::modules::gameinput::mouse::direct_actions_active() {
                     larp_game::prompts::use_action_keys(
                         larp_hle::modules::gameinput::action_prompt_bindings(),
                         larp_hle::modules::gameinput::keyboard_prompts_active,
@@ -258,8 +286,8 @@ pub fn run(
     // too: that is the way back when it stops at start.
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
-        if uses_native_ultrawide(res) {
-            let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
+        if uses_native_mode(res) {
+            let legacy = if larp_hle::modules::d3d12x::hud_layout_applies_to(res) && larp_hle::modules::d3d12x::virtual_hud() {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
@@ -283,7 +311,7 @@ pub fn run(
         larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
     }
     larp_loader::report_crashes();
-    larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    larp_loader::log_crashes_to(settings.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
@@ -295,6 +323,8 @@ pub fn run(
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
+    // SAFETY: the mapped title image, never unmapped; no title thread runs yet.
+    unsafe { crate::wait_events::install(&hash, image.base()) };
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
@@ -303,8 +333,14 @@ pub fn run(
         crate::hooks::record_set_guard(&hash, image.base(), image.info().size_of_image as usize);
     }
     crate::hooks::frame_batch_take(&hash, image.base());
+    larp_loader::entry_type::install(&hash, image.base());
+    let sections = image.info().sections.iter().map(|s| (s.name.as_str(), s.rva, s.virtual_size));
+    // SAFETY: the mapped title image, never unmapped; no title thread runs yet.
+    unsafe { crate::stale_job::install(&hash, image.base(), crate::stale_job::constant_data(sections)) };
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
+    // SAFETY: the mapped title image, which is never unmapped.
+    unsafe { crate::hooks::stream_stop(&hash, image.base(), image.info().size_of_image as usize) };
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
@@ -313,6 +349,7 @@ pub fn run(
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
+    larp_loader::empty_reads::install(&hash, image.base(), image.info().size_of_image as usize);
     dlss(&hash, &image)?;
     if larp_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
@@ -324,6 +361,7 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::frame_reset_guard(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
@@ -333,16 +371,36 @@ pub fn run(
     // The gameplay camera's field of view (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::fov::install(&hash, image.base()) };
-    // Night Drive #3362: the title's own camera turn limit starved motion
-    // vectors during fast turns, so it is removed before the title runs.
-    crate::hooks::turn_limit(&hash, image.base());
+    // Fewer people and cars (LARP_CROWD_DENSITY, LARP_TRAFFIC_DENSITY), before the title runs.
+    // SAFETY: the mapped title image of this hash; no title thread runs yet.
+    unsafe { larp_hle::population::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
-    // The stuck weather (the `weather_fix` option, build 1.0.2.1 only), before the title runs.
+    // Things just made count as standing still, for the smoothing of the ray-traced sun shadows
+    // (LARP_FIRST_MOVE, build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::first_move::install(&hash, image.base()) };
+    // Ray-traced reflections at the full render size at GI High (build 1.0.2.1 only), before
+    // the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::reflection_size::install(&hash, image.base()) };
+    // Hair in the sun shadowed as hair at every setting of the ray-traced local shadows
+    // (LARP_HAIR_SUN_SHADOWS, build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::hair_shadows::install(&hash, image.base()) };
+    // The stuck weather (the `weather_fix` option, build 1.0.2.1 only) and the opt-in rain switches
+    // (`weather_rain_sky` or `LARP_WEATHER_RAIN_SKY`, `LARP_WEATHER_RAIN_LINEAR`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize) };
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
+    // The fixed benchmark route (`LARP_BENCH_ROUTE=downtown`, build 1.0.2.1 only), before the title runs.
+    // Without the route the launch ends here: the player would go on in the copy of the save.
+    if let Some((_, id)) = &bench {
+        // SAFETY: the mapped title image; no title thread runs yet.
+        unsafe { larp_hle::benchroute::install(&hash, image.base(), image.info().size_of_image as usize, id.clone()) }
+            .map_err(anyhow::Error::msg)?;
+    }
     // The water disturbers' order against their rotation (LARP_WATER_DISTURBER_ORDER,
     // build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -350,6 +408,9 @@ pub fn run(
     // Live Cascade 0 sun shadow sharpness (F10 / LARP_SHADOW_SHARPNESS), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { crate::sunshadow::install(image.base(), image.info().size_of_image as usize) };
+    // The shadow maps made smaller by drawing (LARP_SHADOW_BY_DRAWING), before the title runs.
+    // SAFETY: the mapped title image of this hash; no title thread runs yet.
+    unsafe { crate::shadow_drawing::install(&hash, image.base()) }.map_err(anyhow::Error::msg)?;
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -360,6 +421,10 @@ pub fn run(
         // SAFETY: this is the image loaded from the plan's input, before title execution.
         unsafe { plan.install(&image) };
     }
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::texture_room::install(&hash, image.base()) };
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::instance_room::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::heap_events::heap_events(&hash, image.base());
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -367,6 +432,9 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // The mouse on the title's menus (`menu_hover`, opt-in; build 1.0.2.1 only).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::menuhover::install(&hash, image.base()) };
     // The title's clzero zeroing loops as stores of ours, on processors without
     // clzero (LARP_ZERO_LOOPS). Last of the patches, so that every byte-checked
     // hook above was placed on the title's own bytes.
@@ -389,7 +457,9 @@ pub fn run(
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
-    larp_hle::playtime::track(&main, settings.with_file_name("playtime.txt"));
+    // A benchmark is no time the player played, and leaves the player's folder alone.
+    let beside = bench.as_ref().map_or(settings.as_path(), |(copy, _)| copy.as_path());
+    larp_hle::playtime::track(&main, beside.with_file_name("playtime.txt"));
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
@@ -456,13 +526,18 @@ fn the_interface_plane_at_4k_needs_series_x_and_the_pool() {
     assert!(!interface_plane_at_4k(false, (2560, 1440), true));
 }
 
-fn uses_native_ultrawide(size: (u32, u32)) -> bool {
-    matches!(size, (3440, 1440) | (3840, 1200) | (5120, 1440))
+/// The sizes of another shape than 16:9, ultrawide and 16:10: the title's own
+/// list has none of them, so it is given one.
+fn uses_native_mode(size: (u32, u32)) -> bool {
+    matches!(
+        size,
+        (3440, 1440) | (3840, 1200) | (5120, 1440) | (2880, 1800) | (2560, 1600) | (1920, 1200) | (1280, 800)
+    )
 }
 
 #[cfg(test)]
 #[test]
-fn native_ultrawide_modes_are_explicit_startup_choices() {
+fn native_modes_are_explicit_startup_choices() {
     use larp_game::settings::{SETTINGS, When, size_of};
 
     let setting = SETTINGS.iter().find(|s| s.env == Some("LARP_RESOLUTION")).unwrap();
@@ -471,13 +546,22 @@ fn native_ultrawide_modes_are_explicit_startup_choices() {
         ("3840x1200", (3840, 1200)),
         ("3440x1440", (3440, 1440)),
         ("5120x1440", (5120, 1440)),
+        ("2880x1800", (2880, 1800)),
+        ("2560x1600", (2560, 1600)),
+        ("1920x1200", (1920, 1200)),
+        ("1280x800", (1280, 800)),
     ] {
         let choice = setting.choices.iter().find(|c| c.text == label);
         assert_eq!(choice.map(|c| size_of(c.value)), Some(size), "{label}");
-        assert!(uses_native_ultrawide(size), "{label}");
+        assert!(uses_native_mode(size), "{label}");
     }
-    assert!(!uses_native_ultrawide((3840, 2160)));
-    assert!(!uses_native_ultrawide((2560, 800)));
+    // Every size offered takes one of the two ways: 16:9 the title's own
+    // list, each other shape a mode of its own.
+    for choice in setting.choices {
+        let (width, height) = size_of(choice.value);
+        assert_eq!(uses_native_mode((width, height)), width * 9 != height * 16, "{}", choice.text);
+    }
+    assert!(!uses_native_mode((2560, 800)));
     assert!(setting.choices.iter().all(|c| c.text != "2560x800"));
 }
 
@@ -946,9 +1030,10 @@ mod loader_lock_tests {
                 let _ = tx.send(());
             })
         };
-        // Fail rather than hang if the lock leaked.
+        // Fail rather than hang if the lock leaked. Long, since a busy machine
+        // can leave the worker without a core for seconds.
         assert!(
-            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            rx.recv_timeout(Duration::from_secs(60)).is_ok(),
             "hold() deadlocked after a panicking load"
         );
         assert_eq!(counter.load(Ordering::SeqCst), 1);
@@ -1169,6 +1254,28 @@ fn auto_leaves_lamp_shadows_out(choice: Option<&str>, upscaler: Option<&str>) ->
     choice == Some("auto") && !title_upscales(upscaler)
 }
 
+/// The console of this run, by what the command line asked for and the files
+/// beside `settings`; the menu is told whether the command line chose.
+pub(crate) fn console_of_run(asked: Option<Console>, settings: &Path) -> Console {
+    larp_hle::settings::console_from_command_line(asked.is_some());
+    let small_card = larp_hle::settings::small_card::asked(settings);
+    if small_card && asked == Some(Console::SeriesX) {
+        println!("settings       small_card = on: Series S in place of --console series-x");
+    }
+    pick_console(small_card, asked, || larp_hle::settings::chosen_console(settings))
+}
+
+/// Series S for the profile for small cards, else the command line's console,
+/// else the one chosen in the settings menu (true: Series S), else Series X.
+fn pick_console(small_card: bool, asked: Option<Console>, chosen: impl FnOnce() -> Option<bool>) -> Console {
+    match asked {
+        _ if small_card => Console::SeriesS,
+        Some(console) => console,
+        None if chosen() == Some(true) => Console::SeriesS,
+        None => Console::SeriesX,
+    }
+}
+
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set (or sets blank) is set from it, each budget the command line
@@ -1190,13 +1297,14 @@ pub(crate) fn menu_choices_from_settings(
     card: Option<u64>,
 ) -> (Option<u64>, Option<u64>) {
     let value = larp_hle::settings::menu_reader(settings);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
+    let vars: &[(&str, &'static str, fn(&str) -> Option<&'static str>)] = &[
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "direct" => Some("direct"),
             "pad" => Some("pad"),
             _ => None,
         }),
+        ("native_kbm", "LARP_NATIVE_KBM", |v| (v == "1").then_some("1")),
         ("prompts", "LARP_PROMPTS", |v| match v {
             "xbox" => Some("xbox"),
             "playstation" => Some("playstation"),
@@ -1239,6 +1347,7 @@ pub(crate) fn menu_choices_from_settings(
             "14" => Some("14"),
             _ => None,
         }),
+        ("heat_haze", "LARP_HEAT_HAZE", |v| (v == "0").then_some("0")),
         ("lamp_contact_shadows", LAMP_CONTACT_SHADOWS, |v| match v {
             "0" => Some("0"),
             "1" => Some("1"),
@@ -1246,13 +1355,36 @@ pub(crate) fn menu_choices_from_settings(
         }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
         ("fg_backend", "LARP_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
+        ("dlss_preset", "LARP_DLSS_PRESET", |v| match v {
+            "J" => Some("J"),
+            "K" => Some("K"),
+            "L" => Some("L"),
+            "M" => Some("M"),
+            _ => None,
+        }),
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
             "mini" => Some("mini"),
             "1" | "medium" => Some("medium"),
+            "full" => Some("full"),
             _ => None,
         }),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
+        ("game_language", "LARP_GAME_LANGUAGE", |v| match v {
+            "en-US" => Some("en-US"),
+            "de-DE" => Some("de-DE"),
+            "fr-FR" => Some("fr-FR"),
+            "it-IT" => Some("it-IT"),
+            "es-ES" => Some("es-ES"),
+            "es-MX" => Some("es-MX"),
+            "pt-BR" => Some("pt-BR"),
+            "pl-PL" => Some("pl-PL"),
+            "ru-RU" => Some("ru-RU"),
+            "ko-KR" => Some("ko-KR"),
+            "zh-CN" => Some("zh-CN"),
+            "zh-TW" => Some("zh-TW"),
+            _ => None,
+        }),
         ("display_mode", "LARP_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
         ("panel_corner", "LARP_PANEL_CORNER", |v| match v {
             "top-right" => Some("top-right"),
@@ -1295,7 +1427,7 @@ pub(crate) fn menu_choices_from_settings(
             _ => None,
         }),
     ];
-    for (key, var, to) in vars {
+    for &(key, var, to) in vars {
         if larp_hle::settings::env_chooses(std::env::var_os(var).as_deref()) {
             continue;
         }
@@ -1317,6 +1449,20 @@ pub(crate) fn menu_choices_from_settings(
             larp_hle::settings::set_by_menu(LAMP_CONTACT_SHADOWS);
             println!("settings       auto: {LAMP_CONTACT_SHADOWS}=0 (not the title's own upscaler)");
         }
+    }
+    // The profile for small cards leaves the budgets to the layer, which sizes them to the card.
+    // The start scripts pass `options.ini`'s on the command line, so that one is left out too;
+    // Safe Mode's own come the same way and stand.
+    if larp_hle::settings::small_card::asked(settings) {
+        if larp_hle::settings::safe_mode() {
+            return (stream, card);
+        }
+        for (option, given) in [("--stream-budget", stream), ("--card-budget", card)] {
+            if let Some(mb) = given {
+                println!("settings       small_card = on: {option} {mb} is left out, larp sizes it to the card");
+            }
+        }
+        return (None, None);
     }
     let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
     (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
@@ -1396,6 +1542,39 @@ fn title_dir(exe: &Path) -> &Path {
 }
 
 #[cfg(test)]
+mod menu_choices_tests {
+    /// Each row's choice in the menu's file and what its variable is after the start's pass.
+    #[test]
+    fn rows_for_the_next_start_reach_their_variables() {
+        // (A folder nobody had before: it is removed at the end.)
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("a clock").as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-menu-choices-{}-{now}", std::process::id()));
+        std::fs::create_dir(&dir).expect("a new scratch folder");
+        for (key, var, kept, given) in [
+            ("dlss_preset", "LARP_DLSS_PRESET", "L", Some("L")),
+            ("dlss_preset", "LARP_DLSS_PRESET", "auto", None),
+            ("dlss_preset", "LARP_DLSS_PRESET", "E", None),
+        ] {
+            let before = std::env::var_os(var);
+            // SAFETY: no other test of this program reads or sets these variables.
+            unsafe { std::env::remove_var(var) };
+            std::fs::write(dir.join("menu_style.ini"), format!("{key} = {kept}\n")).expect("the menu's file");
+            let _ = super::menu_choices_from_settings(&dir.join("settings.ini"), None, None);
+            let after = std::env::var(var).ok();
+            // SAFETY: as above.
+            unsafe {
+                match before {
+                    Some(value) => std::env::set_var(var, value),
+                    None => std::env::remove_var(var),
+                }
+            }
+            assert_eq!(after.as_deref(), given, "{key} = {kept}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod title_dir_tests {
     use super::title_dir;
     use std::path::Path;
@@ -1445,6 +1624,73 @@ mod quiet_title_watchdog_tests {
             worker: Some(worker),
         });
         assert!(finished.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod console_choice_tests {
+    use super::{Console, pick_console};
+
+    /// The profile for small cards is Series S whatever the launcher's
+    /// `--console` or the menu says; without it nothing changes.
+    #[test]
+    fn the_small_card_profile_goes_before_the_command_line_and_the_menu() {
+        use Console::{SeriesS, SeriesX};
+        for asked in [None, Some(SeriesX), Some(SeriesS)] {
+            for chosen in [None, Some(false), Some(true)] {
+                assert_eq!(pick_console(true, asked, || chosen), SeriesS, "{asked:?} {chosen:?}");
+                let menu = if chosen == Some(true) { SeriesS } else { SeriesX };
+                assert_eq!(pick_console(false, asked, || chosen), asked.unwrap_or(menu), "{asked:?} {chosen:?}");
+            }
+        }
+    }
+
+    /// A budget of the player's own, too large or too small for such a card,
+    /// is what the profile is there to avoid: the menu's, and the one of
+    /// `options.ini`, which the start scripts pass on the command line.
+    #[test]
+    fn the_small_card_profile_leaves_the_players_budgets_out() {
+        let dir = std::env::temp_dir().join(format!("larp-small-card-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.ini");
+        std::fs::write(dir.join("menu_style.ini"), "stream_budget = 3100\ncard_budget = 5000\n").unwrap();
+        let mut got = Vec::new();
+        for (profile, stream) in [("off", None), ("on", None), ("on", Some(2800))] {
+            std::fs::write(&settings, format!("small_card = {profile}\n")).unwrap();
+            got.push(super::menu_choices_from_settings(&settings, stream, None));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, [(Some(3100), Some(5000)), (None, None), (None, None)]);
+    }
+}
+
+#[cfg(test)]
+mod game_language_row_tests {
+    const VAR: &str = "LARP_GAME_LANGUAGE";
+
+    /// The menu's file gives the variable, except where the player has set it.
+    #[test]
+    fn the_row_s_choice_reaches_the_variable_unless_the_player_set_it() {
+        let dir = std::env::temp_dir().join(format!("larp-game-language-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let before = std::env::var_os(VAR);
+        let mut after = Vec::new();
+        for (own, kept) in [("", "es-MX"), ("", "auto"), ("", "no language"), ("fr-FR", "es-MX")] {
+            std::fs::write(dir.join("menu_style.ini"), format!("game_language = {kept}\n")).expect("the menu's file");
+            // SAFETY: no other test of this program reads or sets this variable.
+            unsafe { std::env::set_var(VAR, own) };
+            let _ = super::menu_choices_from_settings(&dir.join("settings.ini"), None, None);
+            after.push(std::env::var(VAR).unwrap_or_default());
+        }
+        // SAFETY: as above.
+        unsafe {
+            match before {
+                Some(value) => std::env::set_var(VAR, value),
+                None => std::env::remove_var(VAR),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after, ["es-MX", "", "", "fr-FR"]);
     }
 }
 

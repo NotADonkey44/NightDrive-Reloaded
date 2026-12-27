@@ -2,8 +2,10 @@
 //! the build is `larp_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
+mod fp_port;
+
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
@@ -32,7 +34,10 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
             base + f.rva, f.entry, f.rip_relative, fence_wait_detour as *const () as usize, &FENCE_WAIT_ORIG,
         )
     } {
-        Ok(()) => tracing::info!("hook: installed title fence wait"),
+        Ok(()) => {
+            larp_gpu::overlay::waits::render_seen();
+            tracing::info!("hook: installed title fence wait");
+        }
         Err(error) => tracing::warn!(%error, "hook: could not install title fence wait"),
     }
 }
@@ -54,6 +59,7 @@ fn fence_reached(observed: u64, expected: u64) -> bool {
 }
 
 extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
+    let _waited = larp_gpu::overlay::waits::wait();
     let fallback = || {
         FALLBACKS.fetch_add(1, Ordering::Relaxed);
         type Original = extern "system" fn(*const c_void, u64, *const FenceDesc, u8);
@@ -353,10 +359,11 @@ fn ui_pool_load_stub(address: usize) -> Vec<u8> {
     code
 }
 
-/// Darner's native output profile (GPL-3.0-or-later). Verify the mode, scale
-/// and pool together before changing the mapped image or starting title threads.
+/// Darner's native output profile (GPL-3.0-or-later), for the ultrawide sizes
+/// and the 16:10 ones. Verify the mode, scale and pool together before
+/// changing the mapped image or starting title threads.
 pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
-    anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide output");
+    anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide or 16:10 output");
     let mode = base + 0x0615_c100;
     let scale = base + 0x028f_1e7e;
     let (pool, stock_pool) = if series_s {
@@ -486,6 +493,23 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3440, 1440)), 106 << 20);
         assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 1440)), 124 << 20);
+    }
+
+    /// The title stops at start when 2 MiB or more of the pool are left over,
+    /// or when it is too small. Two 3840x2160 planes take 1020 tiles of
+    /// 64 KiB; a tile is 128x128 pixels.
+    #[test]
+    fn the_16_by_10_sizes_leave_less_of_the_pool_than_the_title_stops_at() {
+        for (output, pool, tiles) in [
+            ((2880, 1800), 108 << 20, 23 * 15),
+            ((2560, 1600), 98 << 20, 20 * 13),
+            ((1920, 1200), 84 << 20, 15 * 10),
+            ((1280, 800), 74 << 20, 10 * 7),
+        ] {
+            assert_eq!(ui_pool_bytes_for_layout((3840, 2160), output), pool, "{output:?}");
+            let left = pool - (1020 + 2 * tiles) * 65_536;
+            assert!((0..=0x1F_FFFF).contains(&left), "{output:?}: {left:#x} left");
+        }
     }
 
     #[test]
@@ -933,6 +957,9 @@ mod range_allocator_tests {
     static LOCK_CALLS: AtomicUsize = AtomicUsize::new(0);
     static LOCK_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
     static UNLOCK_CALLS: AtomicUsize = AtomicUsize::new(0);
+    /// When a wait for the other worker counts as a hang. Only a broken test
+    /// gets there: a second was too short for a thread that found no free core.
+    const HANGS: std::time::Duration = std::time::Duration::from_secs(60);
 
     struct RestoreCallbacks {
         original: usize,
@@ -954,7 +981,7 @@ mod range_allocator_tests {
 
     unsafe extern "system" fn test_lock(_: usize) {
         LOCK_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let deadline = std::time::Instant::now() + HANGS;
         while LOCKED.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
             if std::time::Instant::now() >= deadline {
                 LOCK_TIMEOUT.store(true, Ordering::Relaxed);
@@ -981,7 +1008,7 @@ mod range_allocator_tests {
         let old = SLOT_VALUE.load(Ordering::Relaxed);
         // Keep the first call inside the original until the second worker
         // has reached the lock callback, so this is actual lock contention.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let deadline = std::time::Instant::now() + HANGS;
         while old == 0 && LOCK_ATTEMPTS.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
             std::thread::yield_now();
         }
@@ -1016,7 +1043,7 @@ mod range_allocator_tests {
 
         let (first, second, did_enter) = std::thread::scope(|scope| {
             let first = scope.spawn(|| unsafe { slot_ensure_locked(1, 1, 7) });
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            let deadline = std::time::Instant::now() + HANGS;
             while !ENTERED.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
                 std::thread::yield_now();
             }
@@ -2314,6 +2341,34 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
     Ok(())
 }
 
+/// Has the title pass its own stop over a wait for its streaming that stands
+/// still, in the image of `size` bytes at `base`, if it is a build we have it
+/// for (`larp_loader::stream_stop`; `LARP_STREAM_STOP=0` leaves it). Call
+/// before the title runs, after [`stream_pager`].
+///
+/// # Safety
+/// The image is mapped at `base` and stays so.
+pub unsafe fn stream_stop(blake3_hex: &str, base: usize, size: usize) {
+    const WITHOUT: &str = "a wait for the streaming that stands still ends the run (0x80000003)";
+    if larp_core::switch::asked("LARP_STREAM_STOP") == Some(false) {
+        tracing::info!("streamed memory: the title's own stop is left to it (LARP_STREAM_STOP): {WITHOUT}");
+        return;
+    }
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_pager) else {
+        tracing::debug!("hook: none for this build (stream stop): {WITHOUT}");
+        return;
+    };
+    // SAFETY: by contract; the `int3` is a debugger's: the title's function
+    // returns behind it.
+    match unsafe { larp_loader::stream_stop::install(std::slice::from_raw_parts(base as *const u8, size), p.stop) } {
+        Ok(()) => {
+            larp_hle::pager::stops_with(larp_loader::stream_stop::passed);
+            tracing::debug!("hook: the title's stop over its streaming at title+{:#x} is passed", p.stop);
+        }
+        Err(e) => tracing::warn!("hook: the title's stop over its streaming at title+{:#x}: {e}: {WITHOUT}", p.stop),
+    }
+}
+
 /// The title's function that calls a render phase, as it was; the offset
 /// of the phase's number in its record; and for each number the names of
 /// its zone on the card's rows and of its zone on the recording thread.
@@ -2323,7 +2378,7 @@ static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std
 
 /// In place of the title's call of a render phase: the same call, with the
 /// phase named to the layer for as long as it records
-/// (`larp_hle::cardzones::title_records`), and a zone on this thread.
+/// (`larp_hle::cardzones::title_records`, `larp_hle::overlap::phase`), and a zone on this thread.
 extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
@@ -2332,21 +2387,24 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
+    let phase_before = larp_hle::overlap::phase(Some(id));
     let result = original(phase);
+    larp_hle::overlap::phase(phase_before);
     larp_hle::cardzones::title_records(before);
     result
 }
 
-/// In a build that is a profiler's client or when `LARP_CARD_TIMES=1` sums
-/// GPU time by render phase: detours the title's call of a render phase in
+/// In a build that is a profiler's client, when `LARP_CARD_TIMES=1` sums
+/// GPU time by render phase, or when `LARP_DISPATCH_OVERLAP` (`skinning`, or `all`,
+/// which a card without known Xe2 identity takes as that) asks for one phase's dispatches (`larp_hle::overlap`): detours the title's call of a render phase in
 /// the image at `base`, if it is a build we have it for, so the zones of
 /// the card's time are grouped by the phase whose work they are. Call
 /// before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_hle::cardzones::on() {
+    if !larp_hle::cardzones::on() && !larp_hle::overlap::wants_phases() {
         return;
     }
-    const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
+    const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases, and LARP_DISPATCH_OVERLAP=skinning finds none";
     let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
         tracing::warn!("hook: none for this build (render phases): {WITHOUT}");
         return;
@@ -2440,13 +2498,16 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 /// In place of `frame_post_frame_token(token)`, which the render thread
 /// calls as it begins a frame: the frame takes its number
 /// (`larp_gpu::reflex`), a change of upscaler not yet taken asks for the
-/// title's frame reset (`larp_gpu::dlss` `render_frame_begins`), then
-/// the function, which posts the item the submit thread runs.
+/// title's frame reset (`larp_gpu::dlss` `render_frame_begins`), the
+/// reflections' upscale byte is held with the GI tier
+/// (`larp_hle::reflection_size`), then the function, which posts the item
+/// the submit thread runs.
 extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
+    larp_hle::reflection_size::frame();
     crate::hud_virtual::frame_begins();
     original(token)
 }
@@ -2494,6 +2555,11 @@ static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2]
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Microseconds those stood waiting, all threads together.
+static GLOBAL_TABLE_WAITED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A lock per block in place of the one (`LARP_TABLE_LOCKS=block`).
+static GLOBAL_TABLE_PER_BLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GLOBAL_TABLE_LOCKS: crate::table_locks::BlockLocks = crate::table_locks::BlockLocks::new();
 thread_local! {
     /// This thread is inside a bind that holds the lock (a block's setter
     /// may bind another block).
@@ -2516,30 +2582,43 @@ thread_local! {
 /// every rewrite; the layer reads them as each draw is recorded
 /// (`larp_gpu` `table_lists`), where a draw on one thread met another
 /// thread's rewrite and read that entry as null for one frame.
+///
+/// With `LARP_TABLE_LOCKS=block` a thread keeps out only those that bind the
+/// same block, and a bind inside another runs with no other thread writing any
+/// table (`crate::table_locks`).
 fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     // SAFETY: the function as it was, two integer arguments.
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+    let blocks = GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed);
+    let written = index < blocks && {
         // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+        let byte = unsafe { AtomicU8::from_ptr((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *mut u8) };
+        // Acquire: what the thread that set it wrote before, and ahead of the look at the locks.
+        byte.load(Ordering::Acquire) & 1 != 0
+    };
+    if GLOBAL_TABLE_PER_BLOCK.load(Ordering::Relaxed) {
+        let slot = crate::table_locks::slot_of(index, blocks);
+        if written && !GLOBAL_TABLE_LOCKS.unfinished(slot) {
+            return original(context, block);
+        }
+        return GLOBAL_TABLE_LOCKS.hold(slot, |way| global_table_way(index, way), || original(context, block));
+    }
+    if written {
+        return original(context, block);
+    }
+    if GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
     }
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
-            let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
-            if waited.is_power_of_two() {
-                tracing::debug!(
-                    "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
-                     first binds",
-                    GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
-                );
-            }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            let began = std::time::Instant::now();
+            let held = GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            global_table_waited(began.elapsed());
+            held
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
@@ -2553,6 +2632,46 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     drop(drained);
     drop(held);
     result
+}
+
+/// Counts a first bind that waited for another thread, and says so at each
+/// power of two.
+fn global_table_waited(waited: std::time::Duration) {
+    let us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
+    let total_us = GLOBAL_TABLE_WAITED_US.fetch_add(us, Ordering::Relaxed).saturating_add(us);
+    let times = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+    if times.is_power_of_two() {
+        tracing::debug!(
+            total_us,
+            "global tables: a frame's first bind waited for another thread in one {times} times so far, of {} first \
+             binds",
+            GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
+        );
+    }
+}
+
+/// Counts a first bind under a block's own lock.
+fn global_table_way(block: usize, way: crate::table_locks::Way) {
+    if let Some(waited) = way.waited {
+        global_table_waited(waited);
+    }
+    GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    if way.crossed {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                block,
+                "global tables: two threads were inside each other's blocks; one went on after the other (said once)"
+            );
+        });
+    }
+}
+
+/// Whether each block gets a lock of its own: asked for, and no thread of
+/// ours translates lists, whose rewrites take the tables' locks one rewrite
+/// at a time (`larp_gpu::list::thin_drain`).
+fn locks_per_block(asked: bool, deferred_lists: bool) -> bool {
+    asked && !deferred_lists
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
@@ -2575,6 +2694,16 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
     };
     GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
     GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Relaxed);
+    if larp_core::switch::word("LARP_TABLE_LOCKS", &["block", "one"]) == Some("block") {
+        let deferred_lists = larp_hle::thin_requested();
+        let per_block = locks_per_block(true, deferred_lists);
+        GLOBAL_TABLE_PER_BLOCK.store(per_block, Ordering::Relaxed);
+        tracing::info!(
+            per_block,
+            deferred_lists,
+            "global tables: a lock per block (LARP_TABLE_LOCKS=block; one lock for all with LARP_DEFER_LISTS)"
+        );
+    }
     let binds = [
         ("desc_global_table_bind_gfx_q", global_table_bound_gfx as *const () as usize),
         ("desc_global_table_bind_compute_q", global_table_bound_compute as *const () as usize),
@@ -3098,6 +3227,85 @@ pub fn frame_reset_for_hud(base: usize, mode: &larp_game::hooks::UpscalerMode) -
             tracing::warn!("HUD frame reset hook at title+{:#x} not placed: {e}", f.rva);
             false
         }
+    }
+}
+
+/// The frame reset's callback that makes a pass's states again, as it was.
+static RESET_PASS: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of that callback: the function itself, unless what it reads
+/// through is not there (`larp_gpu::framereset`).
+extern "system" fn reset_pass() {
+    if !larp_hle::framereset::pass_may_run() {
+        return;
+    }
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was, which takes nothing and whose result nobody uses.
+    let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_PASS.load(Ordering::Acquire)) };
+    original()
+}
+
+/// The first global of `names` that the code in the image at `base` does not
+/// name where the table says it does.
+///
+/// # Safety
+/// The image is mapped at `base` and the instructions lie in its code.
+unsafe fn first_other_name<'a>(base: usize, names: &[&'a larp_game::hooks::Named]) -> Option<&'a larp_game::hooks::Named> {
+    names.iter().copied().find(|n| {
+        // SAFETY: by contract.
+        let operand = unsafe { std::slice::from_raw_parts((base + n.by + n.operand) as *const u8, 4) };
+        operand != n.displacement()
+    })
+}
+
+/// Has the title's frame reset asked for only when it can run to its end, in
+/// the image at `base`, if it is a build we have the places for
+/// (`larp_gpu::framereset`, `LARP_RESET_GUARD`). Call before the title runs,
+/// after [`reflex`], whose hook of the render thread's frames raises the
+/// request.
+pub fn frame_reset_guard(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "an option that makes the renderer's resources again is changed as the title does it";
+    if !larp_hle::framereset::wanted() {
+        tracing::info!("frame reset: not guarded (LARP_RESET_GUARD is off): {WITHOUT}");
+        return;
+    }
+    let Some(mode) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.upscaler_mode.as_ref()) else {
+        tracing::warn!("hook: none for this build (the frame reset's state): {WITHOUT}");
+        return;
+    };
+    if POST_FRAME_TOKEN.load(Ordering::Acquire) == 0 {
+        tracing::warn!("frame reset: not guarded, the render thread's frames are not hooked: {WITHOUT}");
+        return;
+    }
+    let r = &mode.reset_state;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`.
+    if let Some(other) =
+        unsafe { first_other_name(base, &[&r.request, &r.running, &r.forced, &r.blockers, &r.target, &r.effect]) }
+    {
+        tracing::warn!("frame reset: not guarded, the code at title+{:#x} is not the code the table names: {WITHOUT}", other.by);
+        return;
+    }
+    // SAFETY: the globals of this image, as its own code names them, which
+    // stay mapped with it.
+    unsafe {
+        larp_hle::framereset::placed(larp_hle::framereset::Places {
+            request: base + r.request.at,
+            running: base + r.running.at,
+            forced: base + r.forced.at,
+            blockers: base + r.blockers.at,
+            target: base + r.target.at,
+            effect: base + r.effect.at,
+        });
+    }
+    let f = &r.pass;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`,
+    // and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, reset_pass as *const () as usize, &RESET_PASS) } {
+        Ok(()) => tracing::debug!("hook: the frame reset's pass callback at title+{:#x} (left out without its objects)", f.rva),
+        Err(e) => tracing::warn!(
+            "frame reset: its pass callback at title+{:#x} not placed: {e}; only resets the layer asks for are guarded",
+            f.rva
+        ),
     }
 }
 
@@ -3721,6 +3929,10 @@ pub fn lod_scale(blake3_hex: &str, base: usize) {
         return;
     };
     larp_hle::settings::lod_scale_at(base + r.scale);
+    if larp_gpu::lod_governor::enabled() && blake3_hex == RETAIL_BUILD {
+        // SAFETY: the image of the build compared here, mapped at `base` (the caller).
+        unsafe { larp_hle::vehicle::know_image(base) };
+    }
     if larp_hle::settings::live() {
         return;
     }
@@ -3770,6 +3982,7 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     unsafe {
         larp_hle::firstperson::install_view_state(base, p);
     }
+    fp_port::install(blake3_hex, base);
 }
 
 /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03): takes
@@ -3980,6 +4193,48 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
 static WRITEBACK: AtomicUsize = AtomicUsize::new(0);
 static VIDEO_FIELDS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 
+/// The current retail layout has five planes. Keep headroom for future layouts
+/// without allocating on each plane-set writeback.
+const INLINE_VIDEO_PLANES: usize = 8;
+
+struct PresentVideoPlanes {
+    inline: [(u32, usize); INLINE_VIDEO_PLANES],
+    len: usize,
+    overflow: Option<Vec<(u32, usize)>>,
+}
+
+impl Default for PresentVideoPlanes {
+    fn default() -> Self {
+        Self {
+            inline: [(0, 0); INLINE_VIDEO_PLANES],
+            len: 0,
+            overflow: None,
+        }
+    }
+}
+
+impl PresentVideoPlanes {
+    fn push(&mut self, plane: (u32, usize)) {
+        if let Some(overflow) = self.overflow.as_mut() {
+            overflow.push(plane);
+            return;
+        }
+        if self.len < INLINE_VIDEO_PLANES {
+            self.inline[self.len] = plane;
+            self.len += 1;
+            return;
+        }
+        let mut overflow = Vec::with_capacity(INLINE_VIDEO_PLANES * 2);
+        overflow.extend_from_slice(&self.inline[..self.len]);
+        overflow.push(plane);
+        self.overflow = Some(overflow);
+    }
+
+    fn as_slice(&self) -> &[(u32, usize)] {
+        self.overflow.as_deref().unwrap_or(&self.inline[..self.len])
+    }
+}
+
 /// In place of `tex_bink_writeback_frame_planes(player)`: the function
 /// itself (it only writes cache lines back), then, as it decides, the
 /// present planes of the set just decoded are told to the texture events
@@ -3987,6 +4242,7 @@ static VIDEO_FIELDS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 /// or why it did nothing. Wrapped: one argument in rcx, nothing read above
 /// its return address; the other argument registers are passed on as they
 /// come and `rax` is passed back.
+
 extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u64 {
     use larp_hle::texevents::VideoSkip;
     // SAFETY: the function as it was.
@@ -4017,7 +4273,7 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
         larp_hle::texevents::video_skipped(VideoSkip::SetIndex);
         return result;
     }
-    let mut present = Vec::with_capacity(planes);
+    let mut present = PresentVideoPlanes::default();
     for plane in 0..planes {
         // SAFETY: as above: the set's planes, 16 bytes each.
         let (buffer, allocate) = unsafe {
@@ -4028,7 +4284,7 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
             present.push((plane as u32, buffer as usize));
         }
     }
-    larp_hle::texevents::video_written(pager_windows(), player as usize, set, &present);
+    larp_hle::texevents::video_written(pager_windows(), player as usize, set, present.as_slice());
     result
 }
 
@@ -4205,10 +4461,41 @@ pub fn speech(blake3_hex: &str, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{
-        FENCE_WAIT_TIMEOUT_MS, fence_reached, first_other_code, map_upscaler_mode,
+        FENCE_WAIT_TIMEOUT_MS,
+        INLINE_VIDEO_PLANES,
+        PresentVideoPlanes,
+        RETAIL_BUILD,
+        fence_reached,
+        first_other_code,
+        first_other_name,
+        locks_per_block,
+        map_upscaler_mode,
         should_report_audio_change,
     };
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn deferred_lists_keep_the_one_table_lock() {
+        assert!(locks_per_block(true, false));
+        assert!(!locks_per_block(true, true));
+        assert!(!locks_per_block(false, false));
+        let blocks = larp_game::hooks::hooks(larp_game::KNOWN_BUILDS[0].blake3).unwrap().global_tables.unwrap().blocks;
+        assert!(blocks < crate::table_locks::SLOTS, "a block without a lock of its own");
+    }
+
+    #[test]
+    fn a_global_is_read_only_where_the_code_names_it() {
+        use larp_game::hooks::Named;
+        // cmp byte [rip+0x39], 1 at +0; mov rsi, [rip+0x32] at +7: both +0x40.
+        let mut image = vec![0x80u8, 0x3D, 0x39, 0, 0, 0, 1, 0x48, 0x8B, 0x35, 0x32, 0, 0, 0];
+        let byte = Named { at: 0x40, by: 0, operand: 2, len: 7 };
+        let pointer = Named { at: 0x40, by: 7, operand: 3, len: 7 };
+        // SAFETY: the instructions lie inside `image`, here and below.
+        assert!(unsafe { first_other_name(image.as_ptr() as usize, &[&byte, &pointer]) }.is_none());
+        image[10] = 0x33;
+        let other = unsafe { first_other_name(image.as_ptr() as usize, &[&byte, &pointer]) };
+        assert_eq!(other.map(|n| n.by), Some(7));
+    }
 
     #[test]
     fn own_upscaler_sizes_are_refused_both_when_either_entry_is_other_code() {
@@ -4277,6 +4564,37 @@ mod tests {
             assert_eq!(map_upscaler_mode(mode, 0x40, false), mode);
             assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
         }
+    }
+
+    #[test]
+    fn current_video_layout_stays_on_stack() {
+        let planes = larp_game::hooks::hooks(RETAIL_BUILD)
+            .and_then(|hooks| hooks.video_planes)
+            .expect("retail video plane metadata")
+            .planes as usize;
+        assert!(planes <= INLINE_VIDEO_PLANES);
+        let mut present = PresentVideoPlanes::default();
+        for plane in 0..planes {
+            present.push((plane as u32, 0x1000 + plane * 0x100));
+        }
+        let expected: Vec<_> = (0..planes)
+            .map(|plane| (plane as u32, 0x1000 + plane * 0x100))
+            .collect();
+        assert!(present.overflow.is_none());
+        assert_eq!(present.as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    fn overflow_preserves_video_plane_order() {
+        let mut present = PresentVideoPlanes::default();
+        let expected: Vec<_> = (0..=INLINE_VIDEO_PLANES)
+            .map(|plane| (plane as u32, 0x1000 + plane))
+            .collect();
+        for plane in expected.iter().copied() {
+            present.push(plane);
+        }
+        assert!(present.overflow.is_some());
+        assert_eq!(present.as_slice(), expected.as_slice());
     }
 }
 

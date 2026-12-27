@@ -17,6 +17,8 @@ pub(super) struct Input {
     pub(super) candidate: Option<Vec<u8>>,
     /// Bytes actually returned by reads, including a replay of a skipped prefix.
     pub(super) bytes_read: u64,
+    /// Total file extent observed by the final scan, excluding rereads.
+    extent: u64,
 }
 
 fn too_large() -> io::Error {
@@ -50,12 +52,57 @@ fn finish(
         return Err(too_large());
     }
     Ok(Input {
+        extent: skipped + data.len() as u64,
         candidate: Some(data),
         bytes_read: read + more,
     })
 }
 
+#[derive(Clone, Copy)]
+struct Stamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl Stamp {
+    fn from_file(file: &std::fs::File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "shader input is not a regular file"));
+        }
+        Ok(Self { len: metadata.len(), modified: metadata.modified().ok() })
+    }
+
+    fn unchanged(self, after: Self) -> bool {
+        self.len == after.len && self.modified.zip(after.modified).is_none_or(|(a, b)| a == b)
+    }
+}
+
 impl Probe {
+    /// Check the same open handle before and after the entire probe, including
+    /// any packed-record replay. A detectable mutation is an unread input,
+    /// not a successful empty result or a candidate to publish into the cache.
+    /// This cannot detect every same-size edit or enforce a snapshot on a
+    /// filesystem that does not expose a modification timestamp.
+    pub(super) fn read_file(&mut self, file: std::fs::File, limit: u64) -> io::Result<Input> {
+        self.read_stable(file, limit, Stamp::from_file)
+    }
+
+    fn read_stable<R: Read + Seek>(
+        &mut self,
+        mut reader: R,
+        limit: u64,
+        mut stamp: impl FnMut(&R) -> io::Result<Stamp>,
+    ) -> io::Result<Input> {
+        let before = stamp(&reader)?;
+        let input = self.read(&mut reader, before.len, limit)?;
+        let after = stamp(&reader)?;
+        if input.extent != before.len || !before.unchanged(after) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "shader input changed while reading"));
+        }
+        Ok(input)
+    }
+
     pub(super) fn read(
         &mut self,
         mut reader: impl Read + Seek,
@@ -82,6 +129,7 @@ impl Probe {
                 return Ok(Input {
                     candidate: None,
                     bytes_read: read,
+                    extent: read,
                 });
             }
             read += n as u64;
@@ -124,6 +172,79 @@ impl Probe {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn stable_probe_accepts_unchanged_files_without_a_modified_timestamp() {
+        let bytes = b"DXBCfixture";
+        for modified in [None, Some(std::time::UNIX_EPOCH)] {
+            let stamp = Stamp { len: bytes.len() as u64, modified };
+            let result = Probe::default().read_stable(Cursor::new(bytes), 100, |_| Ok(stamp)).unwrap();
+            assert_eq!(result.candidate.as_deref(), Some(bytes.as_slice()));
+        }
+    }
+
+    #[test]
+    fn stable_probe_rejects_detectable_mutation_even_for_negative_inputs() {
+        let bytes = vec![b'X'; PROBE_AT as usize];
+        let before = Stamp { len: bytes.len() as u64, modified: Some(std::time::UNIX_EPOCH) };
+        let later = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1));
+        for after in [
+            Stamp { len: before.len - 1, modified: before.modified },
+            Stamp { len: before.len + 1, modified: None },
+            Stamp { len: before.len, modified: later },
+        ] {
+            for positive in [false, true] {
+                let mut bytes = bytes.clone();
+                if positive {
+                    bytes[..4].copy_from_slice(b"DXBC");
+                }
+                let mut stamps = [before, after].into_iter();
+                let result = Probe::default().read_stable(Cursor::new(bytes), before.len + 1, |_| Ok(stamps.next().unwrap()));
+                assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+                assert!(stamps.next().is_none());
+            }
+        }
+        // Missing timestamps alone do not reject an otherwise stable-length input.
+        let mut stamps = [before, Stamp { modified: None, ..before }].into_iter();
+        assert!(Probe::default().read_stable(Cursor::new(&bytes), before.len, |_| Ok(stamps.next().unwrap())).is_ok());
+    }
+
+    #[test]
+    fn stable_probe_rejects_an_early_eof_even_with_unchanged_metadata() {
+        for size in [32, PROBE_AT as usize] {
+            for positive in [false, true] {
+                let mut bytes = vec![b'X'; size - 1];
+                if positive {
+                    bytes[..4].copy_from_slice(b"DXBC");
+                }
+                let stamp = Stamp { len: size as u64, modified: None };
+                let result = Probe::default().read_stable(Cursor::new(bytes), stamp.len, |_| Ok(stamp));
+                assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+            }
+        }
+        // Packed replay reads twice: compare extent, not the cumulative bytes read.
+        let mut bytes = vec![b'X'; PROBE_AT as usize];
+        bytes[3 * BLOCK..3 * BLOCK + 4].copy_from_slice(b"SGD5");
+        let stamp = Stamp { len: bytes.len() as u64, modified: None };
+        let found = Probe::default().read_stable(Cursor::new(&bytes), stamp.len, |_| Ok(stamp)).unwrap();
+        assert_eq!(found.candidate.as_deref(), Some(bytes.as_slice()));
+        assert!(found.bytes_read > stamp.len);
+    }
+
+    #[test]
+    fn stable_probe_uses_open_handle_length_and_propagates_post_read_stat_error() {
+        let bytes = b"DXBCfixture";
+        let stamp = Stamp { len: bytes.len() as u64, modified: None };
+        let too_big = Probe::default().read_stable(Cursor::new(bytes), stamp.len - 1, |_| Ok(stamp));
+        assert!(matches!(too_big, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        let mut count = 0;
+        let result = Probe::default().read_stable(Cursor::new(bytes), 100, |_| {
+            count += 1;
+            if count == 1 { Ok(stamp) } else { Err(io::Error::other("post-read metadata failed")) }
+        });
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::Other));
+        assert_eq!(count, 2);
+    }
 
     #[test]
     fn large_negative_uses_bounded_reusable_probe_and_reads_once() {
