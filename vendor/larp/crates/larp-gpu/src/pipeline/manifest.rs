@@ -246,6 +246,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_NIGHTDRIVE_MIPS_AHEAD_MIB",
     "LARP_NIGHTDRIVE_ASYNC_TEXTURE_RESIDENCY",
     "LARP_NIGHTDRIVE_MIPS_KEEP_REUSED",
+    // Loader policy only; any shader a mod changes has its own content key.
+    // Night Drive deliberately suppresses native mods during preparation.
+    "LARP_NO_MODS",
     "LARP_PRELOAD",
     "LARP_AB",
     // Lifetime policy for already captured RR hit tiles; no PSO input.
@@ -1836,6 +1839,7 @@ mod tests {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
         for (key, value) in [
+            ("LARP_NO_MODS", "1"),
             ("LARP_DIAG_CHECKS", "1"),
             ("LARP_TRACY_FINE", "1"),
             ("LARP_TRACY_WAIT", "10"),

@@ -141,3 +141,16 @@ with log.open('wb') as sink, sp.Popen(play, cwd=cwd, env=env2, stdout=sink, stde
     print(f'menu_input_released={input_released} startup_queue_drained={startup_drained} requested_stop={requested_stop} exit={proc.wait()} elapsed={time.monotonic()-start:.1f}', flush=True)
     if not (input_released and startup_drained) or (proc.returncode and not requested_stop):
         raise SystemExit(1)
+
+if vise_bundle:
+    # The proxy writes beside the actual larp.exe, not in the session folder.
+    # A successful menu alone does not establish that the extender attached.
+    runtime = Path(xml.parse(scratch / 'play.xml').getroot().attrib['exe']).parent
+    vise_log = runtime / 'vise.log'
+    if not vise_log.is_file():
+        raise SystemExit('VISE did not write its runtime log: ' + str(vise_log))
+    shutil.copy2(vise_log, scratch / 'vise.log')
+    attached = 'matched target image:' in vise_log.read_text(errors='replace').lower()
+    print('vise_target_matched=' + str(attached), flush=True)
+    if not attached:
+        raise SystemExit('VISE did not match the title image; see ' + str(scratch / 'vise.log'))
