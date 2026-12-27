@@ -64,6 +64,9 @@ internal sealed class LarpLauncher {
     internal const int ModsTab = 5;
     internal const int TabCount = 6;
     ModsPage modsPage;
+    TabControl playOptionTabs;
+    Grid playLayout;
+    StackPanel playBottom;
     // Read once when the window is built, then refreshed when the person asks to apply it.
     readonly NvidiaShaderHeap shaderHeap = new NvidiaShaderHeap();
     // The Controls page. Rebuilt when the person opens the tab so a profile or
@@ -169,31 +172,31 @@ internal sealed class LarpLauncher {
         game=Find<TextBox>("Game");status=Find<TextBlock>("Status");
         using(var rev=Assembly.GetExecutingAssembly().GetManifestResourceStream("revision.txt"))
         using(var reader=new StreamReader(rev)) Find<TextBlock>("BuildRevision").Text=reader.ReadToEnd();
-        form=new StackPanel {Margin=new Thickness(0,8,0,0)};
-        Find<Expander>("PlayTuning").Content=form;
+        playOptionTabs=new TabControl {Style=(Style)view.Resources["PlayTabs"],Margin=new Thickness(0,8,0,0)};
+        Find<Expander>("PlayTuning").Content=playOptionTabs;
+        form=PlayTab("Profiles")[0];
         Row("Quick presets",preset);
         activePresetLabel=new TextBlock {Style=(Style)view.Resources["Hint"]};form.Children.Add(activePresetLabel);
         var presets=new WrapPanel();var usePreset=Button(presets,"Use this preset",ApplyPreset);
         preset.SelectionChanged+=(s,e)=>usePreset.IsEnabled=preset.SelectedIndex>=0&&preset.SelectedIndex<CustomPreset;
         Button(presets,"Save profile…",()=>TransferProfile(false)); Button(presets,"Load profile…",()=>TransferProfile(true));form.Children.Add(presets);
-        Heading("Display & graphics");
-        Choice("console","Console model","Series X|series-x","Series S|series-s");
+        var display=PlayTab("Display",true);form=display[0];
         Choice("LARP_RESOLUTION","Output resolution","Title default|","4K|4k","1440p|1440p","1080p|1080p","936p|936p","720p|720p");
-        Choice("LARP_UPSCALER","Upscaler","DittoSR|dittosr","Automatic|","DLSS|dlss","FSR|fsr","Title upscaler|off");
-        Choice("LARP_UPSCALER_SCALE","Render scale","Quality|quality","Balanced|balanced","Performance|performance","Ultra performance|ultra performance","Ultra quality|ultra quality","Native|native");
-        Choice("LARP_FRAME_RATE","Frame rate target","Title default|","30 FPS|30","40 FPS|40","60 FPS|60","120 FPS|120","Effectively uncapped (1,000 FPS target)|1000");
-        Choice("LARP_PERF_OVERLAY","FPS display","Compact|mini","Detailed|medium","Off|off");
-        Choice("LARP_NIGHTDRIVE_DISABLE_DXR","Hardware ray tracing","On (recommended)|","Off (for troubleshooting)|1");
-        form.Children.Add(new TextBlock {Style=(Style)view.Resources["Hint"],Text="Turning ray tracing off can leave lighting and reflections missing. Some scenes may not load correctly without it."});
-        Choice("LARP_FRAME_GENERATION","Frame generation","Off|off","2×|2x","3×|3x","4×|4x","5×|5x","6×|6x");
-        Choice("LARP_FRAME_GENERATOR","Frame generator","Automatic|","DLSS|dlss","FSR|fsr","MVFG|mvfg","DittoSR|ditto");
-        Choice("LARP_DISPLAY_MODE","Window mode","Windowed|windowed","Borderless fullscreen|borderless");
-        // The title presents unsynchronised (SyncInterval 0) and the runtime lets that
-        // frame go straight to the display, which can tear when the frame rate sits
-        // below the refresh rate. Off is larp's own default; On hands the present to
-        // the desktop compositor instead, which is one frame behind but whole.
+        Choice("LARP_DISPLAY_MODE","Window mode","Windowed|windowed","Borderless fullscreen|borderless");form=display[1];
         Choice("LARP_NO_TEARING","Screen tearing","Allow (lowest latency)|","Prevent (composited)|1");
         form.Children.Add(new TextBlock {Style=(Style)view.Resources["Hint"],Text="Preventing tearing asks Windows to compose each frame before it reaches the screen. That costs about one frame of latency, so leave it on Allow unless you can see tearing."});
+        var rendering=PlayTab("Rendering",true);form=rendering[0];
+        Choice("LARP_UPSCALER","Upscaler","DittoSR|dittosr","Automatic|","DLSS|dlss","FSR|fsr","Title upscaler|off");
+        Choice("LARP_UPSCALER_SCALE","Render scale","Quality|quality","Balanced|balanced","Performance|performance","Ultra performance|ultra performance","Ultra quality|ultra quality","Native|native");form=rendering[1];
+        Choice("console","Console model","Series X|series-x","Series S|series-s");
+        Choice("LARP_NIGHTDRIVE_DISABLE_DXR","Hardware ray tracing","On (recommended)|","Off (for troubleshooting)|1");
+        choices["LARP_NIGHTDRIVE_DISABLE_DXR"].ToolTip="Turning ray tracing off can leave lighting and reflections missing. Some scenes may not load correctly without it.";
+        var frames=PlayTab("Frame rate",true);form=frames[0];
+        Choice("LARP_FRAME_RATE","Frame rate target","Title default|","30 FPS|30","40 FPS|40","60 FPS|60","120 FPS|120","Effectively uncapped (1,000 FPS target)|1000");
+        Choice("LARP_PERF_OVERLAY","FPS display","Compact|mini","Detailed|medium","Off|off");form=frames[1];
+        Choice("LARP_FRAME_GENERATION","Frame generation","Off|off","2×|2x","3×|3x","4×|4x","5×|5x","6×|6x");
+        Choice("LARP_FRAME_GENERATOR","Frame generator","Automatic|","DLSS|dlss","FSR|fsr","MVFG|mvfg","DittoSR|ditto");
+        choices["LARP_FRAME_GENERATION"].ToolTip="Frame generation adds displayed frames; it does not increase simulation speed. More settings are available on the Settings page.";
         var saveCard=Card(Find<StackPanel>("Page0"));
         form=new StackPanel {Margin=new Thickness(0,8,0,0)};
         saveCard.Children.Add(new Expander {Header="Saves",Content=form});
@@ -215,6 +218,15 @@ internal sealed class LarpLauncher {
             tuningCard.Margin=new Thickness(0,0,beside?6:0,12);savesBorder.Margin=new Thickness(beside?6:0,0,0,12);
         };
         tools.SizeChanged+=(s,e)=>arrangeTools();saves.Expanded+=(s,e)=>arrangeTools();saves.Collapsed+=(s,e)=>arrangeTools();tuning.Expanded+=(s,e)=>arrangeTools();tuning.Collapsed+=(s,e)=>arrangeTools();arrangeTools();
+        // A star-sized hero takes the remaining viewport; the lower controls stay
+        // at its bottom. Minimum content height still allows small windows to scroll.
+        var hero=(Border)playPage.Children[0];playPage.Children.Remove(hero);
+        playBottom=new StackPanel();
+        foreach(UIElement child in playPage.Children.Cast<UIElement>().ToArray()) {playPage.Children.Remove(child);playBottom.Children.Add(child);}
+        playLayout=new Grid();playLayout.RowDefinitions.Add(new RowDefinition {Height=new GridLength(1,GridUnitType.Star)});
+        playLayout.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
+        playLayout.Children.Add(hero);Grid.SetRow(playBottom,1);playLayout.Children.Add(playBottom);playPage.Children.Add(playLayout);
+        Find<ScrollViewer>("Viewport").SizeChanged+=(s,e)=>SizePlayLayout();
 
         var settings=Find<StackPanel>("Page2");
         settings.Children.Remove(Find<StackPanel>("CustomRuntimeSettings"));
@@ -397,29 +409,53 @@ internal sealed class LarpLauncher {
     // became Controls once that tab was added ahead of Activity, and a self-test that
     // navigated on its own passed regardless.
     void OpenActivity(){Navigate(ActivityTab);}
+    void SizePlayLayout() {if(playLayout!=null)playLayout.MinHeight=Math.Max(0,Find<ScrollViewer>("Viewport").ActualHeight-26);}
+    StackPanel[] PlayTab(string label,bool pair=false) {
+        var left=new StackPanel();var right=new StackPanel();
+        var grid=new Grid {Margin=new Thickness(0,8,0,0)};
+        grid.ColumnDefinitions.Add(new ColumnDefinition());grid.Children.Add(left);
+        if(pair) {grid.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(16)});grid.ColumnDefinitions.Add(new ColumnDefinition());Grid.SetColumn(right,2);grid.Children.Add(right);}
+        var tab=new TabItem {Header=label,Content=grid};
+        System.Windows.Automation.AutomationProperties.SetName(tab,label+" Play options");playOptionTabs.Items.Add(tab);
+        return new[]{left,right};
+    }
     void TestPlayLayout() {
         Navigate(0);
         var journey=Find<Border>("SetupJourney");var tuning=Find<Expander>("PlayTuning");
         var root=(FrameworkElement)view.Content;var viewport=Find<ScrollViewer>("Viewport");
-        var oldJourney=journey.Visibility;bool oldTuning=tuning.IsExpanded;
+        var oldJourney=journey.Visibility;bool oldTuning=tuning.IsExpanded;int oldTab=playOptionTabs.SelectedIndex;
+        Action<Size> layout=size=> {root.Measure(size);root.Arrange(new Rect(size));root.UpdateLayout();SizePlayLayout();root.Measure(size);root.Arrange(new Rect(size));root.UpdateLayout();};
+        var before=Snapshot();
         try {
             tuning.IsExpanded=false;
+            if(Find<Viewbox>("HeroArtwork").Stretch!=Stretch.UniformToFill)throw new Exception("Hero artwork can distort its aspect ratio.");
+            double shortHero=0;
             foreach(bool first in new[]{false,true}) {
                 journey.Visibility=first?Visibility.Visible:Visibility.Collapsed;
                 foreach(var size in new[]{new Size(1000,740),new Size(1100,800),new Size(1920,1080),new Size(2560,1380)}) {
-                    root.Measure(size);root.Arrange(new Rect(size));root.UpdateLayout();
+                    layout(size);
                     if(viewport.ScrollableHeight>1)throw new Exception("Play page overflows at "+size+" (first run="+first+", overflow="+viewport.ScrollableHeight+").");
-                    if(Find<Grid>("HeroScene").ActualHeight>300)throw new Exception("Decorative artwork inflated the Play hero.");
+                    double bottom=playBottom.TranslatePoint(new Point(0,playBottom.ActualHeight),viewport).Y;
+                    if(Math.Abs(bottom-(viewport.ActualHeight-6))>2)throw new Exception("Play tools are not anchored to the viewport bottom: "+bottom+" / "+viewport.ActualHeight);
+                    if(!first&&size.Height==740)shortHero=Find<Grid>("HeroScene").ActualHeight;
+                    if(!first&&size.Height==1380&&Find<Grid>("HeroScene").ActualHeight<=shortHero+400)throw new Exception("Play banner does not fill the available height.");
                 }
             }
             var tuningCard=(Border)tuning.Parent;var tools=(Grid)tuningCard.Parent;
             if(Grid.GetColumnSpan(tuningCard)!=1||Grid.GetRow((UIElement)tools.Children[1])!=0)throw new Exception("Collapsed Play tools do not share a row.");
-            tuning.IsExpanded=true;root.Measure(new Size(1000,740));root.Arrange(new Rect(0,0,1000,740));root.UpdateLayout();
-            if(Grid.GetColumnSpan(tuningCard)!=2||viewport.ScrollableHeight<=0)throw new Exception("Expanded Play options cannot use the full width and scroll.");
-            tuning.IsExpanded=false;
-            root.Measure(new Size(760,480));root.Arrange(new Rect(0,0,760,480));root.UpdateLayout();
+            if(playOptionTabs.Items.Count!=4)throw new Exception("Play options do not have four grouped tabs.");
+            journey.Visibility=Visibility.Collapsed;tuning.IsExpanded=true;
+            var keys=new[]{"", "LARP_RESOLUTION", "LARP_UPSCALER", "LARP_FRAME_GENERATION"};
+            for(int i=0;i<4;i++) {
+                playOptionTabs.SelectedIndex=i;layout(new Size(1200,900));
+                if(Grid.GetColumnSpan(tuningCard)!=2||viewport.ScrollableHeight>1)throw new Exception("Grouped Play options do not fit at a normal size: "+i+" / "+viewport.ScrollableHeight+" hero="+Find<Grid>("HeroScene").ActualHeight+" bottom="+playBottom.ActualHeight+" tabs="+playOptionTabs.ActualHeight);
+                var content=(Grid)((TabItem)playOptionTabs.Items[i]).Content;
+                if(i>0&&!choices[keys[i]].IsDescendantOf(content))throw new Exception("Play setting is not visible on its grouped tab.");
+            }
+            if(Snapshot().Any(x=>before[x.Key]!=x.Value))throw new Exception("Changing Play tabs changed saved settings.");
+            tuning.IsExpanded=false;journey.Visibility=Visibility.Visible;layout(new Size(760,480));
             if(viewport.ScrollableHeight<=0)throw new Exception("Small Play windows cannot scroll to their content.");
-        } finally {journey.Visibility=oldJourney;tuning.IsExpanded=oldTuning;}
+        } finally {journey.Visibility=oldJourney;tuning.IsExpanded=oldTuning;playOptionTabs.SelectedIndex=oldTab;}
     }
     void RefreshGame(){
         string folder=game.Text.Trim();bool valid=GameLocation.Valid(folder);

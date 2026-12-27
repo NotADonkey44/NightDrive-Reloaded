@@ -5,7 +5,7 @@ Night Drive uses the [larp runtime](https://git.larpcity.xyz/larpcity/larp) on W
 ## Getting started
 
 1. Keep the `runtime` folder beside `VictoryLauncher.exe`. Open the launcher and select the folder containing `game_scarlett_master.exe`.
-2. In **Play options**, pick a preset and select **Use this preset**, or set your preferences directly.
+2. Expand **Play options**. Use **Profiles** to pick and apply a preset, **Display** for resolution and window settings, **Rendering** for upscaling and ray tracing, and **Frame rate** for the target and frame generation.
 3. Choose **Play now** to start the title. To prepare graphics ahead of time, choose **Make it smoother** or open **Smoother play**.
 
 Choose **Choose save history…** to select a previous Night Drive save, or **Copy existing save…** to browse to a save folder. Both copy into an empty launcher session without changing the original. **Activity** shows setup and runtime output as it arrives. Choose **Open session logs** for the complete logs.
