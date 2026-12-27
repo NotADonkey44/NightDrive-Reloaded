@@ -2,7 +2,7 @@
 
 Night Drive is a Windows launcher for the [larp](https://git.larpcity.xyz/larpcity/larp) compatibility layer. It pairs an easy setup and settings interface with the runtime, so an Xbox Series title runs natively on Windows from files you supply.
 
-larp is not an Xbox 360-style emulator and it does not recompile the title ahead of time. It runs the console executable directly and supplies the Xbox system API surface the title imports — `xgameruntime.dll`, `xmem.dll` and `d3d12_xs.dll` — on top of Direct3D 12, translating the console's **D3D12** command stream, shaders and memory model to their PC equivalents. The launcher handles setup, profiles, display settings, upscaler and frame-generation choices, and graphics preparation so a first launch does not stall on shader and pipeline compilation.
+larp is not an Xbox 360-style emulator and it does not recompile the title ahead of time. It runs the console executable directly and supplies the Xbox system API surface the title imports — `xgameruntime.dll`, `xmem.dll` and `d3d12_xs.dll` — on top of Direct3D 12, translating the console's **D3D12** command stream, shaders and memory model to their PC equivalents. The launcher handles setup, profiles, display settings, upscaler and frame-generation choices, and graphics preparation to reduce first-use shader and pipeline compilation stalls.
 
 **This repository contains no game files, code or assets.** You need your own lawfully acquired copy of the title. Night Drive is an independent compatibility project: it is not a game, a game launcher service, or a source of game content, and it is not affiliated with, endorsed by, or sponsored by any game's developer or publisher, or with NVIDIA. See [COMMUNITY-POLICY.md](COMMUNITY-POLICY.md).
 
@@ -24,19 +24,19 @@ The practical consequence is worth knowing when you go looking for answers: wher
 | **Controls you can rebind** | 44 actions across five groups, with press-to-bind capture, conflict detection, alternative bindings and profiles. |
 | **Stability fix for NVIDIA** | Raises the driver's shader heap from 512 MiB to 1 or 2 GiB through the driver's own profile, which removes a known long-session crash. |
 | **Graphics prepared before you play** | Builds shaders and pipelines from your installed title files so the first minutes in a new scene are not spent compiling. |
-| **Self-contained launcher** | One executable. No .NET runtime to install, nothing written outside its own folders. |
+| **Self-contained launcher** | No .NET runtime to install. Keep the matching runtime folder beside the launcher; dependencies and user data are managed separately. |
 | **Your saves kept intact** | Copies an existing save without touching the original, and keeps profiles and caches separate. |
 
 ## Get started
 
 1. Extract the launcher package into its own folder. Keep the `runtime` folder beside `VictoryLauncher.exe`.
-2. Open `VictoryLauncher.exe`. Choose **Find my game…** and select the folder containing the title's `game_scarlett_master.exe`.
-3. In **Play options**, choose a preset or set your console model, output resolution, render scale, and window mode independently.
+2. Open `VictoryLauncher.exe`. Choose **Find my title…** or **Browse…** and select the folder containing the title's `game_scarlett_master.exe`.
+3. Expand **Play options**. Use **Profiles** to choose and apply a preset, **Display** for resolution and window settings, **Rendering** for upscaling and ray tracing, and **Frame rate** for the target and frame generation.
 4. Choose **Play now**, or open **Smoother play** to prepare shaders and pipelines before playing.
 
 ### What it needs
 
-Windows 10 or 11 on x64. An NVIDIA, AMD or Intel GPU with Direct3D 12 support — the runtime targets **D3D12** feature level 12_0 and up. The launcher is self-contained, so no .NET runtime needs installing. Nothing is installed system-wide: the launcher, its runtime, and your settings and graphics caches live in their own folders.
+Windows 10 or 11 on x64. An NVIDIA, AMD or Intel GPU with Direct3D 12 support — the runtime targets **D3D12** feature level 12_0 and up. The launcher is self-contained, so no .NET runtime needs installing. Required publisher components are downloaded and verified as needed. Optional NVIDIA driver-profile changes are separate and require administrator approval.
 
 The title calls into `xgameruntime.dll`, `xmem.dll` and `d3d12_xs.dll`; the runtime provides those from its own modules rather than from a console, and reaches the host GPU through Direct3D 12. DLSS, FSR and DittoSR need their vendor components and matching hardware.
 
@@ -44,10 +44,10 @@ The title calls into `xgameruntime.dll`, `xmem.dll` and `d3d12_xs.dll`; the runt
 
 | Area | What you can do |
 | --- | --- |
-| **Play** | One **Play now** button, plus **Make it smoother** when you would rather prepare graphics first. A folder card reads whether the folder you picked is a title folder before you launch. |
-| **Play options** | Use Quality, Balanced, or Lower memory, or save your own profile. Choose windowed or borderless fullscreen, an upscaler, a frame-rate target, and frame generation. |
+| **Play** | Start with **Play now**, open **Mods** directly, or choose **Make it smoother** to prepare graphics. The banner fills the available space while the title folder and tools stay below it. |
+| **Play options** | Four tabs—**Profiles**, **Display**, **Rendering**, and **Frame rate**—group presets, window settings, upscaling, ray tracing, and frame generation. Saved profiles retain their choices. |
 | **Settings** | Configure HDR, NVIDIA Reflex, streaming and GPU memory budgets, decompression workers, and input. Every option can go back to the build's recommended value on its own. |
-| **Mods & VISE** | Install and toggle native DLL / ASI mods, or install an official VISE Runner Bundle for plugins and Luau scripts. Optional mod files remain outside the launcher package. See [mod setup](tools/launcher/README.md#mods-and-vise). |
+| **Mods** | Manage native DLL/ASI mods, VISE plugins, and Luau scripts in one installed-file list. Search, filter, inspect enabled/disabled states, select multiple files, and remove files with recoverable backups. See [mod setup](#mods-and-vise). |
 | **Controls** | Rebind the keyboard keys and mouse buttons the title uses. See [Controls](#controls) below. |
 | **Smoother play** | Build shaders from the installed title or an extracted folder. Choose **Known startup**, **Slow and known**, or **All recorded** pipelines. Play loads the selected list when available; **All recorded** requires successful preparation first. **New pipelines during Play → Queue when created** starts compiling new pipelines earlier after the initial world load, without expanding the startup preparation queue. It can reduce first-use waits but may increase background work. |
 | **Saves and profiles** | In **Play → Saves**, back up your progress to a `.ndsave` file or restore it. Restore keeps the saves it replaces in a recovery backup in the session folder. You can still copy saves from an older session. Save backups don’t include profiles, settings, or graphics caches. |
@@ -56,6 +56,19 @@ The title calls into `xgameruntime.dll`, `xmem.dll` and `d3d12_xs.dll`; the runt
 DLSS, FSR, and DittoSR require their corresponding vendor components and compatible hardware. The title's own upscaler is also available. See the [launcher guide](tools/launcher/README.md) for setup and graphics preparation.
 
 Play and graphics preparation download and verify dependencies from their publishers as needed. The launcher package does not include vendor runtimes or SDK binaries.
+
+## Mods and VISE
+
+Open the **Mods** tab, or use the **Mods** shortcut beside **Play now**.
+
+- **Native mods:** use **Add native mods…** for trusted `.dll` or `.asi` files. Open the native mods folder when a mod also needs accompanying files.
+- **VISE:** obtain the official Windows Runner Bundle from [VISE releases](https://github.com/letilav0/VISE/releases/latest), extract it into a separate folder, and choose **Install / update VISE…**. The launcher verifies the bundle's checksums, reports installation progress, and preserves existing settings and custom files across runtime updates. VISE is optional and is not bundled with Night Drive.
+- **Plugins and scripts:** after installing VISE, use **Add VISE plugins…** or **Add Luau scripts…**. Luau scripts also require VISE's `vise-luau.asi` plugin to be enabled.
+- **Manage installed files:** search and filter by type or state, select files, then **Enable selected**, **Disable selected**, or **Remove selected…**. Removal keeps recoverable copies and leaves accompanying settings and data intact.
+
+Loader switches and file states are separate: an enabled file is available for the next Play launch, not a guarantee that it has attached successfully. Enable the relevant loader and apply settings before Play. Close the title before installing or changing mods; graphics preparation runs without either loader.
+
+Only install mods you trust—they execute code with your Windows account's access. VODKA is a separate launcher, not a Night Drive dependency. Mods that require VODKA-specific hooks or a particular runtime build may not be compatible. Follow each mod author's requirements. See the [full mod guide](tools/launcher/README.md#mods-and-vise) for setup and file management.
 
 ## Controls
 
@@ -74,29 +87,21 @@ A key bound to more than one action is flagged on the page, and both actions are
 
 ## Performance
 
-Frame rate depends heavily on the scene, so the figure below is context rather than a promise: it comes from one PC, at 2560×1440 with DLSS Quality and frame generation on, and other hardware will differ.
+Performance depends on the scene, CPU, GPU, drivers, and selected settings. Graphics preparation reduces first-use compilation work, but it cannot guarantee a stall-free session or prepare every pipeline a new scene may encounter.
 
-**Test machine:** RTX 5070 Ti (16 GB), Ryzen 9 5900XT, 32 GB RAM, Windows 11.
+Resolution and render scale can reduce GPU work; they may have less effect when recording or submitting commands is the limiting factor. Compare settings in the same scene rather than treating one frame-rate figure as representative of the whole title.
 
-| What you see | On this PC |
-| --- | --- |
-| Frame rate while playing | **25–40 fps**, and holding steady across a wide range of settings |
-| GPU load | **81–89% busy** once in a scene, about 50% while a scene loads |
-| Draw calls | **2,500–10,700 per frame** |
-| Video memory in use | 8,330 MB of a 15,227 MB budget |
-| Stalls once graphics are prepared | **None** |
-
-### Resolution and console model change how it looks, not how fast it runs
-
-Dropping to Series S, lowering the output to 720p and turning ray tracing off all landed in the same range on this machine. The limiting factor is the work the CPU submits each frame, so a faster graphics card does not lift it on its own.
-
-Practically, that means the resolution and console-model settings are ways to change how the scene looks and how much video memory it needs, rather than ways to raise the frame rate.
+Presets default to **DittoSR upscaling with 2× DLSS frame generation**, which requires compatible NVIDIA hardware. Other upscalers and frame generators remain selectable, and saved profiles keep their explicit choices.
 
 ### Frame generation
 
 Frame generation is the setting that clearly raises what you see on screen, because it adds frames between the ones the title draws.
 
 The in-game panel (**FPS display** under Play options, or **F9** in play) reports the title's own rate, and the rate frame generation presents at in brackets after it. The runtime's log file records only the first of those, so a generated session will read lower in the log than it looks in play.
+
+### Audio
+
+Audio crackling has been reported and remains under investigation. [Preview 29](https://github.com/NotADonkey44/NightDrive-Reloaded/releases/tag/v0.1.0-preview.29) does not contain a confirmed fix for this symptom.
 
 ## Stability: the NVIDIA shader heap
 
@@ -113,7 +118,7 @@ The card tells you plainly when the heap is still too small for long sessions, a
 These are Night Drive's own interface, captured from the launcher itself. No game footage is included, so nothing here needs a copy of the title to look at.
 
 | | |
-|:---:|:---:|
+|---|---|
 |[![The Play page](docs/images/play.png)](docs/images/play.png)|[![The Controls page](docs/images/controls.png)](docs/images/controls.png)|
 |**Play** — one button, and a folder it has already checked|**Controls** — every action, press any key to rebind, conflicts flagged|
 |[![The Settings page](docs/images/settings.png)](docs/images/settings.png)|[![The Smoother play page](docs/images/smoother.png)](docs/images/smoother.png)|
