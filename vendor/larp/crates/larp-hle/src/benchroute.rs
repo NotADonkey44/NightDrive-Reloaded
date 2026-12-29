@@ -196,10 +196,47 @@ fn asked_in(value: Option<&OsStr>) -> bool {
     larp_core::switch::word_in("LARP_BENCH_ROUTE", value, &ROUTES).is_some()
 }
 
-/// Whether the route is asked for, read once.
+/// Pure check for whether `LARP_BENCH_ROUTE` names a supported route without
+/// emitting a warning before tracing is initialized.
+pub fn env_requests_supported_route(value: Option<&OsStr>) -> bool {
+    let Some(raw) = value.and_then(OsStr::to_str) else {
+        return false;
+    };
+    let trimmed = raw.trim().trim_matches('"').trim();
+    ROUTES
+        .iter()
+        .any(|route| route.eq_ignore_ascii_case(trimmed))
+}
+
+static CLI_ROUTE: OnceLock<bool> = OnceLock::new();
+
+/// Records an explicit `--bench-route downtown` CLI request.
+pub fn request_cli_downtown() {
+    let _ = CLI_ROUTE.set(true);
+}
+
+/// Whether `--bench-route` was explicitly requested on the command line.
+pub fn asked_cli() -> bool {
+    CLI_ROUTE.get().copied().unwrap_or(false)
+}
+
+fn asked_with(cli: bool, value: Option<&OsStr>) -> bool {
+    cli || asked_in(value)
+}
+
+/// Whether the route is asked for (via `--bench-route` or `LARP_BENCH_ROUTE`).
 pub fn asked() -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| asked_in(std::env::var_os("LARP_BENCH_ROUTE").as_deref()))
+    static ASKED_ENV: OnceLock<bool> = OnceLock::new();
+    asked_with(
+        asked_cli(),
+        if asked_cli() {
+            None
+        } else {
+            // Read once when not overridden by CLI.
+            return *ASKED_ENV
+                .get_or_init(|| asked_in(std::env::var_os("LARP_BENCH_ROUTE").as_deref()));
+        },
+    )
 }
 
 /// Whether the offsets here are those of the build with this hash.
@@ -991,7 +1028,11 @@ impl Score {
                 } else {
                     String::new()
                 };
-                lines.push(format!("bench route: downtown: result of laps {first} to {end}: {all} save={save}{note}"));
+                let fg = larp_gpu::laps::fg_shown(&kept);
+                lines.push(format!(
+                    "bench route: downtown: result of laps {first} to {end}: {all} fg_shown={} save={save}{note}",
+                    fg.as_str()
+                ));
             }
         }
         lines
@@ -1461,7 +1502,14 @@ mod tests {
         }
         for unknown in ["drive", "1", "on", "downtown2"] {
             assert!(!asked_in(Some(OsStr::new(unknown))), "{unknown:?} should be ignored");
+            assert!(!env_requests_supported_route(Some(OsStr::new(unknown))));
         }
+        assert!(env_requests_supported_route(Some(OsStr::new(" \"Downtown\" "))));
+        assert!(!env_requests_supported_route(Some(OsStr::new("off"))));
+        assert!(!env_requests_supported_route(None));
+        assert!(asked_with(true, Some(OsStr::new("off"))));
+        assert!(asked_with(true, None));
+        assert!(!asked_with(false, Some(OsStr::new("off"))));
     }
 
     #[cfg(windows)]
@@ -1516,8 +1564,38 @@ mod tests {
         assert_eq!(score.lap(2, &[], a_lap(), "abc").len(), 1);
         let last = score.lap(3, &[], a_lap(), "abc");
         assert!(last[1].starts_with("bench route: downtown: result of laps 2 to 3: frames=4 "), "{last:?}");
+        assert!(last[1].contains(" fg_shown=no "), "{last:?}");
         assert!(last[1].ends_with(" save=abc"));
         assert_eq!(score.lap(4, &[], a_lap(), "abc").len(), 1);
+    }
+
+    #[test]
+    fn result_fg_shown_counts_scored_laps_only_and_freezes() {
+        use larp_gpu::laps::FgShown;
+        let lap_with = |fg| a_lap().with_fg_shown(fg);
+
+        // Warm-up Yes, scored laps No -> no.
+        let mut s = Score::default();
+        s.lap(1, &[], lap_with(FgShown::Yes), "abc");
+        s.lap(2, &[], lap_with(FgShown::No), "abc");
+        let done = s.lap(3, &[], lap_with(FgShown::No), "abc");
+        assert!(done[1].contains(" fg_shown=no "), "{done:?}");
+        // Post-result lap 4 Yes never alters or re-emits the score.
+        assert_eq!(s.lap(4, &[], lap_with(FgShown::Yes), "abc").len(), 1);
+
+        // Unknown + No -> unknown.
+        let mut s = Score::default();
+        s.lap(1, &[], lap_with(FgShown::No), "abc");
+        s.lap(2, &[], lap_with(FgShown::Unknown), "abc");
+        let done = s.lap(3, &[], lap_with(FgShown::No), "abc");
+        assert!(done[1].contains(" fg_shown=unknown "), "{done:?}");
+
+        // Unknown + Yes -> yes.
+        let mut s = Score::default();
+        s.lap(1, &[], lap_with(FgShown::No), "abc");
+        s.lap(2, &[], lap_with(FgShown::Unknown), "abc");
+        let done = s.lap(3, &[], lap_with(FgShown::Yes), "abc");
+        assert!(done[1].contains(" fg_shown=yes "), "{done:?}");
     }
 
     #[test]

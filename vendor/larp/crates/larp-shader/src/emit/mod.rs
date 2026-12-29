@@ -119,6 +119,10 @@ mod f16_tests;
 /// also run on a 64-lane GPU (Windows).
 #[cfg(test)]
 mod partial_wave_tests;
+/// A register that holds a number on one way and a lane mask on another, compared whole: translated,
+/// and run on the host GPU.
+#[cfg(all(test, windows))]
+mod number_mask_tests;
 /// Immediate sampler words decoded from synthetic samplers.
 #[cfg(test)]
 mod sampler_tests;
@@ -187,7 +191,7 @@ pub use bary_gs::{barycentric_gs, hands_on_triangles, reads_emulated_barycentric
 pub use lower::{folds_count_test, set_host_windows_rdna3};
 pub use lower::{heap_nonuniform_key, set_host_rdna2};
 pub use lower::{
-    EMULATED_BARYCENTRICS, INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, INTEL_LIGHT_FORMS, INTEL_LDS_ANY_WIDTH, EMULATED_CORNER, barycentrics_emulated, bvh_fences_enabled,
+    EMULATED_BARYCENTRICS, INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, INTEL_LIGHT_FORMS, INTEL_LDS_ANY_WIDTH, INTEL_MED3_BITS, EMULATED_CORNER, barycentrics_emulated, bvh_fences_enabled,
     coherent_views_enabled, fast_buf_addr, heap_first_lane_enabled, host_float_bits, host_nvidia,
     host_is_intel, host_uses_wave32, intel_forms, plain_wave_counter, ps_keep_waterfall_enabled, set_emulate_barycentrics, set_host_amd, set_host_intel,
     set_host_max_wave, host_native16, set_host_native16, host_f32tof16, host_f32tof16_asked, set_host_f32tof16,
@@ -494,6 +498,26 @@ pub fn native_f16_asked() -> bool {
     shader_opt() & bitcode::opt::NATIVE_F16 != 0
 }
 
+/// Whether a compute program that does not see its lanes declares a group of several rows as one
+/// row (`bitcode/one_row.rs`): on by default for AMD cards outside Wine, whose compiler gives such
+/// a group's threads out in blocks of two by two and not row by row as the console does.
+/// `LARP_ROW_GROUPS=0|1` overrides it. The shader cache and warm manifest use this effective value.
+pub fn row_groups() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ROW_GROUPS.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| larp_core::switch::asked("LARP_ROW_GROUPS"));
+    asked.unwrap_or_else(|| lower::host_is_amd() && !on_wine())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: override [`row_groups`].
+    pub(crate) static TEST_ROW_GROUPS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether the zero test of a legacy product is one compare where neither factor can be a
 /// denormal (`bitcode/opt/zero_tests.rs`): asked for with `LARP_LEGACY_MUL_ONE_COMPARE`, and the
 /// host's card is AMD's. The shader cache and warm manifest use this effective value.
@@ -510,6 +534,26 @@ pub fn legacy_mul_one_compare() -> bool {
 thread_local! {
     /// For tests on this thread: override [`legacy_mul_one_compare`].
     pub(crate) static TEST_LEGACY_MUL_ONE_COMPARE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a mesh program writes each of its outputs in one place (`bitcode/mesh_once.rs`): on by
+/// default for AMD cards, whose compiler keeps outputs written in several places in group memory.
+/// `LARP_MESH_OUTPUTS_ONCE=0|1` overrides it. The shader cache and warm manifest use this
+/// effective value.
+pub fn mesh_outputs_once() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_OUTPUTS_ONCE.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| larp_core::switch::asked("LARP_MESH_OUTPUTS_ONCE"));
+    asked.unwrap_or_else(lower::host_is_amd)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: override [`mesh_outputs_once`].
+    pub(crate) static TEST_MESH_OUTPUTS_ONCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether translations use native `half` code: asked for, and the host
@@ -1871,10 +1915,25 @@ fn forms(
             return emit_program(c, hash, native, p, &exact, io, &tracked).map(|(shader, _)| shader);
         }
     }
+    // A program named in [`by_hash`] whose group is one console wave: as the console runs it,
+    // two console lanes to a host thread ([`lane_pairs`]), before every other form. One host
+    // wave then is the whole console wave and makes its one reservation. Where the pairing
+    // does not take the program, it goes on as the rule below has it.
+    let rule = by_hash::rule_of(hash);
+    if rule == Some(by_hash::Rule::PairsOrLocalWaves)
+        && native.stage == HwStage::Cs
+        && one_console_wave(native)
+        && host_uses_wave32()
+    {
+        let paired = lane_pairs(c, hash, native, p);
+        if matches!(&paired, Ok((_, wave)) if *wave != Some(64)) {
+            return paired.map(|(shader, _)| shader);
+        }
+    }
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
-    if by_hash::rule_of(hash) == Some(by_hash::Rule::LocalWaves)
+    if (rule == Some(by_hash::Rule::LocalWaves) || rule == Some(by_hash::Rule::PairsOrLocalWaves))
         && native.stage == HwStage::Cs
         && native.wave64
         && host_uses_wave32()

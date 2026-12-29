@@ -45,6 +45,7 @@ mod aftermath;
 mod affinity;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use affinity::set_preload_cores;
+pub use background::{seats_given, set_efficient_cpus, unpacking};
 pub use driverthreads::set_driver_thread_cpus;
 mod allocators;
 mod askwhy;
@@ -64,8 +65,10 @@ mod sparse;
 mod adapter_ids;
 mod admission;
 pub mod cardmem;
+pub mod cardrecord;
 mod commit_pressure;
 mod drivercache;
+mod background;
 mod driverthreads;
 mod hostmem;
 mod vkqueue;
@@ -78,6 +81,7 @@ pub mod heapfeed;
 #[cfg(feature = "diagnostics")]
 mod passes;
 pub mod pager;
+pub mod photo;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
@@ -159,6 +163,7 @@ mod ray_counters;
 mod record_stats;
 pub mod reflex;
 pub mod regions;
+mod released;
 mod residency;
 pub mod resource;
 mod ring;
@@ -174,6 +179,7 @@ pub mod sharpen;
 pub mod stabilise;
 mod memory;
 mod memdiag;
+mod movedoff;
 mod shadow;
 pub use shadow::set_shadow_frame_cpus;
 mod safecopy;
@@ -218,6 +224,7 @@ pub use host::{
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use drivercache::{feed_watchdog_at as feed_watchdog_in_driver_at, shutdown as shutdown_driver_cache_trim};
+pub use stall::title_window_held;
 pub use titleviews::title_memory_view;
 
 /// Starts the periodic memory diagnostics worker before title/present threads begin.
@@ -292,8 +299,9 @@ pub fn mapping_change(origin: MappingOrigin, map: bool, pages: u64) {
 }
 pub use watch::{
     ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,
-    title_memory_remapping,
+    title_memory_mapped, title_memory_refreshed, title_memory_remapping, title_memory_unmapped,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
+    title_memory_view_stays,
 };
 
 #[cfg(windows)]

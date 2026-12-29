@@ -2,6 +2,7 @@
 //! One-click report bundle: the logs and settings a bug report needs, zipped,
 //! with personal paths replaced before anything is written.
 
+use super::endreason::{path_start, web_scheme};
 use super::timefmt;
 use super::ziputil::ZipBuilder;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -12,12 +13,18 @@ pub const MAX_TEXT: usize = 24 << 20;
 /// A crash dump larger than this is left out even when dumps are asked for.
 pub const MAX_DUMP: u64 = 256 << 20;
 
+const SEPARATORS: [char; 2] = ['\\', '/'];
+
 /// Replaces what identifies the player in a line of text: the home folder, the user
 /// name inside other paths, the computer name and the game folder.
 #[derive(Clone, Debug, Default)]
 pub struct Redactor {
     /// (text to find, replacement), longest first.
     rules: Vec<(String, String)>,
+    /// The user's name in every way a path spells it, as it is first.
+    names: Vec<String>,
+    /// The 8.3 name of the home folder where Windows gave it one: `ALEXDO~2`.
+    short_home: Option<String>,
 }
 
 impl Redactor {
@@ -37,21 +44,33 @@ impl Redactor {
         add(game_dir, "<game-folder>");
         add(home, "<home>");
         add(computer, "<computer>");
-        if user.trim().len() >= 3 {
-            for sep in ['\\', '/'] {
-                rules.push((
-                    format!("{sep}Users{sep}{}", user.trim()),
-                    format!("{sep}Users{sep}<user>"),
-                ));
-                rules.push((
-                    format!("{sep}home{sep}{}", user.trim()),
-                    format!("{sep}home{sep}<user>"),
-                ));
-            }
+        let user = user.trim();
+        let mut names = Vec::new();
+        if !user.is_empty() {
+            names.push(user.to_owned());
+            // `Alex%20Doe` in an address, where not every program encodes the other letters.
+            names.push(user.replace(' ', "%20"));
+            names.push(percent_encoded(user));
+            names.dedup();
         }
         rules.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
         rules.dedup();
-        Self { rules }
+        Self {
+            rules,
+            names,
+            short_home: None,
+        }
+    }
+
+    /// With `short`, the home folder `home` as Windows spells it in 8.3 names. Its last name
+    /// need not come from the user's: a folder keeps its name when the account gets another.
+    fn with_short_home(mut self, home: &str, short: &str) -> Self {
+        let last = |path: &str| path.trim_end_matches(SEPARATORS).rsplit(SEPARATORS).next().unwrap_or("").to_owned();
+        let name = last(short);
+        if name.contains('~') && !name.eq_ignore_ascii_case(&last(home)) {
+            self.short_home = Some(name);
+        }
+        self
     }
 
     /// From this process's environment and the configured game folder.
@@ -72,33 +91,348 @@ impl Redactor {
         } else {
             host_name(&var("HOSTNAME"), Path::new("/proc/sys/kernel/hostname"))
         };
-        Self::new(&home, &user, &computer, game_dir)
+        let short = short_path(Path::new(&home)).unwrap_or_default();
+        Self::new(&home, &user, &computer, game_dir).with_short_home(&home, &short)
     }
 
     pub fn apply(&self, text: &str) -> String {
+        self.replace(&self.without_encoded_names(text), false)
+    }
+
+    /// `text` without what a file address hides behind `%41` and the like: a program can
+    /// encode any letter, and the separators too. Such an address is read as the path it
+    /// stands for. One that says nothing of the player keeps its spelling.
+    fn without_encoded_names(&self, text: &str) -> String {
+        if !text.contains('%') {
+            return text.to_owned();
+        }
+        let lower = text.to_ascii_lowercase();
+        let mut out = String::with_capacity(text.len());
+        let mut copied = 0;
+        for (start, scheme) in lower.match_indices("file:") {
+            if start < copied || text[..start].ends_with(char::is_alphanumeric) {
+                continue;
+            }
+            let end = file_address_end(text, start);
+            let address = &text[start..end];
+            if !address.contains('%') {
+                continue;
+            }
+            let path = (address.len() <= MAX_ADDRESS).then(|| percent_decoded(address)).flatten();
+            let shown = match path {
+                Some(path) => {
+                    let shown = self.replace(&path, true);
+                    if shown == path {
+                        continue;
+                    }
+                    // Still one word in one line.
+                    let mut word = String::with_capacity(shown.len());
+                    for c in shown.chars() {
+                        if c.is_whitespace() || c.is_control() || matches!(c, '%' | '"' | '`') {
+                            word.push_str(&percent_encoded(c.encode_utf8(&mut [0; 4])));
+                        } else {
+                            word.push(c);
+                        }
+                    }
+                    word
+                }
+                // What it says is not known.
+                None => format!("{}…", &address[..scheme.len()]),
+            };
+            out.push_str(&text[copied..start]);
+            out.push_str(&shown);
+            copied = end;
+        }
+        out.push_str(&text[copied..]);
+        out
+    }
+
+    /// `text` with the words for the player's own. With `address` it is one file address, where
+    /// every word belongs to the path.
+    fn replace(&self, text: &str, address: bool) -> String {
         let mut out = text.to_owned();
         for (find, with) in &self.rules {
-            out = replace_ignore_case(&out, find, with);
+            out = replace_ignore_case(&out, find, with, |_, _| true);
+        }
+        if let Some(name) = &self.short_home {
+            out = replace_ignore_case(&out, name, "<user>", stands_alone);
+        }
+        // Before the name itself, which can be the beginning of one: `ALEX~1`.
+        if let Some(user) = self.names.first() {
+            out = hide_short_names(&out, user);
+        }
+        for name in &self.names {
+            // The name as a word of its own in any path: `E:\Users\<name>`,
+            // `/run/media/<name>/disk`, `D:\old <name>.zip`. One of one or two letters
+            // only where a folder or file begins with it. Other words stay as they are.
+            let tiny = name.chars().count() < 3;
+            // `Alex Doe` and `alex99` are no words of a message: a path before them is enough.
+            let word = name.chars().all(char::is_alphabetic);
+            out = replace_ignore_case(&out, name, "<user>", |before, after| {
+                let line = before.rsplit('\n').next().unwrap_or("");
+                stands_alone(before, after)
+                    && if tiny {
+                        line.ends_with(SEPARATORS)
+                    } else {
+                        address || in_path(line, after) || (!word && line.contains(SEPARATORS))
+                    }
+            });
+        }
+        out
+    }
+
+    /// `name`, the last name of a path and what follows it, for the screen: the user's name
+    /// is also taken out of the middle of a word in it (`alexbackup.zip`). Not behind the
+    /// first space, where the message can go on.
+    pub(super) fn hide_user(&self, name: &str) -> String {
+        let mut out = name.to_owned();
+        for user in self.names.iter().filter(|user| user.chars().count() >= 3) {
+            out = replace_ignore_case(&out, user, "<user>", |before, _| {
+                !before.contains(char::is_whitespace)
+            });
         }
         out
     }
 }
 
-/// Windows paths differ in case from one tool to the next; match them all.
-fn replace_ignore_case(text: &str, find: &str, with: &str) -> String {
-    if !text.is_ascii() || !find.is_ascii() {
-        return text.replace(find, with);
+/// Whether what is between `before` and `after` is not a part of a longer word.
+fn stands_alone(before: &str, after: &str) -> bool {
+    !before.ends_with(char::is_alphanumeric) && !after.starts_with(char::is_alphanumeric)
+}
+
+/// Whether the word between `line`, the line up to it, and `after` belongs to a path. A
+/// folder can have spaces in its name, so a path goes on until something ends it: a quote,
+/// `: ` or `; `, and behind a file name (`a.ini, `) other punctuation too. Where that leaves
+/// it open, the word counts as a part of the path.
+fn in_path(line: &str, after: &str) -> bool {
+    let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '`');
+    // `/mnt/max`, and `max/Larp` without a root.
+    let own = line.rsplit(ends).next().unwrap_or("");
+    let own_end = after.find(|c| ends(c) || "=:,;(".contains(c)).unwrap_or(after.len());
+    if own.contains(SEPARATORS) || after[..own_end].contains(SEPARATORS) {
+        return true;
     }
-    let (lower, needle) = (text.to_ascii_lowercase(), find.to_ascii_lowercase());
+    // In quotes that are still open it goes on, whatever is in it: `"D:\old; max"`.
+    let open = line.char_indices().rev().find(|&(i, c)| {
+        matches!(c, '"' | '`' | '\'') && !line[..i].ends_with(char::is_alphanumeric)
+    });
+    if let Some((i, quote)) = open {
+        let quoted = &line[i + 1..];
+        let first = quoted.split(char::is_whitespace).next().unwrap_or("");
+        if first.contains(SEPARATORS) && !quoted.contains(quote) {
+            return true;
+        }
+    }
+    let (mut path, mut file) = (false, false);
+    for word in line.split_whitespace() {
+        // Not the `/` of `5 / 6`.
+        if word.contains(SEPARATORS) && word.contains(char::is_alphanumeric) {
+            path = match path_start(word, 0) {
+                // A web address has no spaces.
+                Some(at) => web_scheme(&word.as_bytes()[at..]).is_none(),
+                // `50 MB/s` and `and/or` begin no path, `~/old` and `..\old` do.
+                None => path || word.contains('\\') || word.starts_with(['~', '.', '$']),
+            };
+            file = false;
+        }
+        let bare = word.trim_end_matches([',', '.', ')', ']', '}', ':', ';', '\'', '"', '`']);
+        file |= is_file_name(bare);
+        let end = &word[bare.len()..];
+        if end.contains([':', ';', '"', '`']) || (file && !end.is_empty()) {
+            (path, file) = (false, false);
+        }
+    }
+    path
+}
+
+/// Whether the last name in `path` ends like a file's: `.ini`, not the `.4` of a version.
+fn is_file_name(path: &str) -> bool {
+    let name = path.rsplit(SEPARATORS).next().unwrap_or("");
+    name.rsplit_once('.').is_some_and(|(stem, kind)| {
+        !stem.is_empty()
+            && (2..=5).contains(&kind.len())
+            && kind.starts_with(|c: char| c.is_ascii_alphabetic())
+            && kind.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+/// `text` without the 8.3 names Windows can make of `user` in a path. The number counts the
+/// folders with the same beginning (`ALEXDO~1`, `ALEXDO~2`, `ALEXD~10`); from the fifth on, and
+/// for a very short name, two letters and a checksum stand before it (`AL9320~1`).
+fn hide_short_names(text: &str, user: &str) -> String {
+    let (stem, kind) = match user.rsplit_once('.') {
+        Some((stem, kind)) if !stem.is_empty() => (stem, kind),
+        _ => (user, ""),
+    };
+    let letters = |of: &str, count: usize, ascii: bool| -> String {
+        let kept = of.chars().filter(|&c| !matches!(c, ' ' | '.') && (!ascii || c.is_ascii()));
+        kept.take(count).collect::<String>().to_lowercase()
+    };
+    // Windows leaves out letters its code page does not have: `JRGENG~1`.
+    let spellings = [false, true].map(|ascii| (letters(stem, 6, ascii), letters(kind, 3, ascii)));
     let mut out = String::with_capacity(text.len());
-    let mut at = 0;
-    while let Some(i) = lower[at..].find(&needle) {
-        out.push_str(&text[at..at + i]);
-        out.push_str(with);
-        at += i + needle.len();
+    let mut copied = 0;
+    for (at, _) in text.match_indices('~') {
+        let digits = text[at + 1..].bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=6).contains(&digits) {
+            continue;
+        }
+        // Where the `count` characters before the `~` begin.
+        let back = |count: usize| {
+            let (start, _) = text[..at].char_indices().rev().nth(count.checked_sub(1)?)?;
+            Some(start)
+        };
+        let end = at + 1 + digits;
+        let found = spellings.iter().find_map(|(stem, kind)| {
+            let first = |count: usize| stem.chars().take(count).collect::<String>();
+            let plain = first(7 - digits);
+            let plain = back(plain.chars().count()).filter(|&i| text[i..at].to_lowercase() == plain);
+            let two = first(2);
+            let hashed = back(two.chars().count() + 4).filter(|&i| {
+                let name = text[i..at].to_lowercase();
+                name.strip_prefix(&two)
+                    .is_some_and(|sum| sum.bytes().all(|b| b.is_ascii_hexdigit()))
+            });
+            let start = plain.or(hashed)?;
+            // `FIRSTN~1.LAS` of `firstname.lastname`.
+            let end = text[end..]
+                .strip_prefix('.')
+                .and_then(|rest| rest.get(..kind.len()))
+                .filter(|rest| !kind.is_empty() && rest.to_lowercase() == *kind)
+                .map_or(end, |rest| end + 1 + rest.len());
+            let line = text[..start].rsplit('\n').next().unwrap_or("");
+            let in_path = if stem.chars().count() < 3 {
+                line.ends_with(SEPARATORS)
+            } else {
+                in_path(line, &text[end..])
+            };
+            (start >= copied && in_path && stands_alone(&text[..start], &text[end..]))
+                .then_some((start, end))
+        });
+        if let Some((start, end)) = found {
+            out.push_str(&text[copied..start]);
+            out.push_str("<user>");
+            copied = end;
+        }
     }
-    out.push_str(&text[at..]);
+    out.push_str(&text[copied..]);
     out
+}
+
+/// `path` with the 8.3 names Windows has for its folders; one without such a name stays.
+#[cfg(windows)]
+fn short_path(path: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut short = [0u16; 1024];
+    // SAFETY: `wide` ends in a zero, `short` is as long as said; both outlive the call.
+    let len = unsafe { GetShortPathNameW(wide.as_ptr(), short.as_mut_ptr(), short.len() as u32) };
+    // No such folder, or a longer path than fits.
+    (1..short.len())
+        .contains(&(len as usize))
+        .then(|| String::from_utf16_lossy(&short[..len as usize]))
+}
+
+#[cfg(not(windows))]
+fn short_path(_: &Path) -> Option<String> {
+    None
+}
+
+/// `text` as an address spells it.
+fn percent_encoded(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// The longest file address that is decoded; a longer one is left out as a whole.
+const MAX_ADDRESS: usize = 128 << 10;
+
+/// Where the file address at `start` ends. It has no space in it, and a single quote can be
+/// a letter of it (`O'Brien`).
+fn file_address_end(text: &str, start: usize) -> usize {
+    text[start..]
+        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '`' | '<' | '>'))
+        .map_or(text.len(), |at| start + at)
+}
+
+/// `text` with its `%41` read as the characters they stand for; `None` where they are no text.
+fn percent_decoded(text: &str) -> Option<String> {
+    let hex = |b: u8| char::from(b).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [first, after @ ..] = rest {
+        if let (b'%', [high, low, after @ ..]) = (first, after)
+            && let (Some(high), Some(low)) = (hex(*high), hex(*low))
+        {
+            out.push(high << 4 | low);
+            rest = after;
+        } else {
+            out.push(*first);
+            rest = after;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Windows paths differ in case from one tool to the next; match them all, where `fits`
+/// says so to what stands before and after.
+fn replace_ignore_case(
+    text: &str,
+    find: &str,
+    with: &str,
+    fits: impl Fn(&str, &str) -> bool,
+) -> String {
+    // Other letters in the text keep their place either way.
+    let (lower, needle) = if find.is_ascii() {
+        (text.to_ascii_lowercase(), find.to_ascii_lowercase())
+    } else {
+        (lower_in_place(text), lower_in_place(find))
+    };
+    let mut out = String::with_capacity(text.len());
+    let (mut copied, mut at) = (0, 0);
+    while let Some(i) = lower[at..].find(&needle) {
+        let start = at + i;
+        at = start + needle.len();
+        if !in_placeholder(text, start) && fits(&text[..start], &text[at..]) {
+            out.push_str(&text[copied..start]);
+            out.push_str(with);
+            copied = at;
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// Whether `at` is inside a word a redactor has put into `text`: a user can be called
+/// `home`, and a PC `game`.
+fn in_placeholder(text: &str, at: usize) -> bool {
+    let line = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    text[line..at].rfind('<').is_some_and(|i| {
+        ["<game-folder>", "<computer>", "<home>", "<user>"]
+            .iter()
+            .any(|word| text[line + i..].starts_with(word) && at < line + i + word.len())
+    })
+}
+
+/// `text` in lower case with every letter where it was: one whose lower case takes more
+/// or fewer bytes stays as it is.
+fn lower_in_place(text: &str) -> String {
+    let lower = |c: char| {
+        let mut lower = c.to_lowercase();
+        match (lower.next(), lower.next()) {
+            (Some(one), None) if one.len_utf8() == c.len_utf8() => one,
+            _ => c,
+        }
+    };
+    text.chars().map(lower).collect()
 }
 
 fn read_trimmed<R: Read + Seek>(mut input: R, limit: usize) -> io::Result<String> {
@@ -360,11 +694,191 @@ mod tests {
             out.contains("unrelated: Alexander"),
             "plain words are left alone"
         );
+        // The user's name in a path outside the home folder, in every spelling, also in a text
+        // with letters of other alphabets.
+        for (text, want) in [
+            (r"é E:\Backup\ALEX DOE\x.ini", r"é E:\Backup\<user>\x.ini"),
+            (r"é c:\users\alex doe\x.ini", r"é <home>\x.ini"),
+            (r"D:\old Alex Doe.zip", r"D:\old <user>.zip"),
+            ("file:///C:/Users/Alex%20Doe/x.ini", "file:///<home>/x.ini"),
+            (r"C:\Users\ALEXDO~1\AppData\Local\Temp", r"C:\Users\<user>\AppData\Local\Temp"),
+            (r"E:\Alex Doeberman\x.ini", r"E:\Alex Doeberman\x.ini"),
+        ] {
+            assert_eq!(r.apply(text), want);
+        }
+        let r = Redactor::new("/home/jürgen", "jürgen", "", "");
+        assert_eq!(r.apply("/run/media/JÜRGEN/SSD/Larp"), "/run/media/<user>/SSD/Larp");
+        // A name that is a word too is only taken out of paths.
+        let r = Redactor::new("/home/max", "max", "", "");
+        assert_eq!(
+            r.apply("max 5 ms\n/run/media/max/Larp\nmaximum 5/maximum\nmax 6 ms"),
+            "max 5 ms\n/run/media/<user>/Larp\nmaximum 5/maximum\nmax 6 ms"
+        );
+        assert_eq!(Redactor::new("", "ab", "", "").apply("/mnt/ab/ab x ab"), "/mnt/<user>/<user> x ab");
         // Empty or tiny inputs make no rules (nothing like replacing every "a").
         assert_eq!(
             Redactor::new("", "ab", "", "").apply("ab C:\\x"),
             "ab C:\\x"
         );
+    }
+
+    #[test]
+    fn file_uri_percent_encoded_names_are_hidden_without_rewriting_the_address() {
+        let r = Redactor::new("", "alex", "", "");
+        for (text, want) in [
+            ("open file:///D:/al%65x/a.ini: denied", "open file:///D:/<user>/a.ini: denied"),
+            ("FILE:/mnt/%41lex/a.ini", "FILE:/mnt/<user>/a.ini"),
+            ("file:///mnt/al%65x/%41LEX/a%20b", "file:///mnt/<user>/<user>/a%20b"),
+            ("file:///mnt/al%65xander/a.ini", "file:///mnt/al%65xander/a.ini"),
+            ("see https://example.invalid/al%65x/a.ini", "see https://example.invalid/al%65x/a.ini"),
+            ("file:///mnt/other/a%20b; alex is wrong", "file:///mnt/other/a%20b; alex is wrong"),
+            ("file:///mnt/%FF/al%65x/a.ini access denied", "file:… access denied"),
+        ] {
+            assert_eq!(r.apply(text), want, "{text}");
+        }
+        let long = format!("file:///{}%41lex/a.ini: denied", "a".repeat(128 * 1024));
+        assert_eq!(r.apply(&long), "file:… denied");
+        let obrien = Redactor::new("", "Zoë O'Brien", "", "");
+        assert_eq!(
+            obrien.apply("file:///D:/Zo%C3%AB%20O'Brien/a.ini"),
+            "file:///D:/<user>/a.ini"
+        );
+    }
+
+    /// What an encoded address says is the path it stands for, with all that a path can hold.
+    #[test]
+    fn an_encoded_file_address_hides_what_a_path_hides() {
+        // The home folder of an account that has another name now, the PC and the game folder.
+        let r = Redactor::new(r"C:\Users\old name", "alex", "ALEX-PC", r"D:\My Games\Title");
+        for (text, want) in [
+            ("file:///C:/Users/old%20name/a%20b.ini", "file:///<home>/a%20b.ini"),
+            ("file:///C%3A%5CUsers%5Cold%20name%5Ca.ini", r"file:///<home>\a.ini"),
+            ("file:///D%3A%5CBackup%5Calex%5Ca.ini", r"file:///D:\Backup\<user>\a.ini"),
+            ("file://alex%2Dpc/share/a.ini", "file://<computer>/share/a.ini"),
+            ("file:///D:/My%20Games/Title/a.ini", "file:///<game-folder>/a.ini"),
+            ("file:///D:/ALEX%7E1/a.ini", "file:///D:/<user>/a.ini"),
+            ("file:///D:/a.txt,%20alex", "file:///D:/a.txt,%20<user>"),
+            ("{file:///D:/al%65x}", "{file:///D:/<user>}"),
+            ("file:%2F%2F%2FD:%2Falex%2Fa.ini", "file:///D:/<user>/a.ini"),
+            // One line stays one line, and the text around the address stays.
+            ("a file:///D:/al%65x/%0Ab%25/c d%41", "a file:///D:/<user>/%0Ab%25/c d%41"),
+            ("profile:/al%65x", "profile:/al%65x"),
+            ("file:///D:/a%20b/c%2Fd.ini", "file:///D:/a%20b/c%2Fd.ini"),
+        ] {
+            assert_eq!(r.apply(text), want, "{text}");
+        }
+        // A name of two letters only where a folder or file begins with it.
+        let r = Redactor::new("", "ab", "", "");
+        assert_eq!(r.apply("file:///D:/%61b/x%20ab"), "file:///D:/<user>/x%20ab");
+    }
+
+    /// The user's name can be a word of a message: it goes only where it is in a path.
+    #[test]
+    fn a_word_like_the_users_name_stays_beside_a_path() {
+        let max = Redactor::new(r"C:\Users\max", "max", "", "");
+        for text in [
+            r"max is not a valid value; see C:\temp\settings.ini",
+            r"see C:\temp\settings.ini; max is not a valid value",
+            r"C:\temp: Max is not a valid value",
+            r"cannot read C:\My Files\settings.ini, max is not a valid value",
+            r"cannot read (C:\temp\settings.ini) max is not a valid value",
+            r#"cannot read "C:\My Files" max is not a valid value"#,
+            r"cannot read 'C:\temp\settings.ini' max is not a valid value",
+            r#"{"path": "C:\\temp", "max": 5}"#,
+            "/mnt/disk/a.log: 5 MB/s, max 60 MB/s",
+            "read 5 / 6 at 50 MB/s max",
+            "see https://example.org/help max is not a valid value",
+            r"max=C:\temp",
+            r"maximum C:\maximum\climax.ini",
+        ] {
+            assert_eq!(max.apply(text), text);
+        }
+    }
+
+    #[test]
+    fn a_name_in_a_path_is_hidden_wherever_it_stands_in_it() {
+        let max = Redactor::new(r"C:\Users\max", "max", "", "");
+        for (text, want) in [
+            (r"max is wrong; see E:\Backup\MAX\a.ini", r"max is wrong; see E:\Backup\<user>\a.ini"),
+            (r"see C:\temp\a.ini; max is in /mnt/old Max", r"see C:\temp\a.ini; max is in /mnt/old <user>"),
+            (r"D:\old max.zip", r"D:\old <user>.zip"),
+            (r"D:\Photos, Max", r"D:\Photos, <user>"),
+            (r"D:\Larp v1.4, max", r"D:\Larp v1.4, <user>"),
+            (r"LARP.exe opened D:\Photos, max", r"LARP.exe opened D:\Photos, <user>"),
+            (r#"cannot read "D:\old; max": gone"#, r#"cannot read "D:\old; <user>": gone"#),
+            ("cannot read '/mnt/old: max'", "cannot read '/mnt/old: <user>'"),
+            (r"saves of max\Larp\a.ini", r"saves of <user>\Larp\a.ini"),
+            ("~/disk one/of max", "~/disk one/of <user>"),
+            (r"/mnt/a.ini, /mnt/max", r"/mnt/a.ini, /mnt/<user>"),
+        ] {
+            assert_eq!(max.apply(text), want);
+        }
+        // A name that is no word of a message needs no more than a path before it.
+        let alex = Redactor::new("", "Alex Doe", "", "");
+        assert_eq!(alex.apply(r"D:\a.ini; ALEX DOE"), r"D:\a.ini; <user>");
+        assert_eq!(alex.apply("Alex Doe is not a valid value; see D:\\a.ini"), "Alex Doe is not a valid value; see D:\\a.ini");
+        let jurgen = Redactor::new("", "Jürgen", "", "");
+        assert_eq!(jurgen.apply(r"D:\a.ini; jürgen in D:\old JÜRGEN"), r"D:\a.ini; jürgen in D:\old <user>");
+        // An address with nothing encoded but the space.
+        let obrien = Redactor::new("", "Zoë O'Brien", "", "");
+        assert_eq!(obrien.apply("file:///D:/Zoë%20O'Brien/a.ini"), "file:///D:/<user>/a.ini");
+    }
+
+    /// The forms are those Windows 11 gives to folders, and `~10` as other systems count on.
+    #[test]
+    fn every_short_name_of_the_user_is_hidden() {
+        for (user, short) in [
+            ("Alex Doe", "ALEXDO~1"),
+            ("Alex Doe", "alexdo~2"),
+            ("Alex Doe", "ALEXD~10"),
+            ("Alex Doe", "AL9320~1"),
+            ("alexander", "ALEXAN~3"),
+            ("alex", "ALEX~1"),
+            ("mary-ann smith", "MARY-A~2"),
+            ("firstname.lastname", "FIRSTN~2.LAS"),
+            ("a.b.longer", "ABE23C~1.LON"),
+            ("Jürgen Groß", "JRGENG~2"),
+            ("Jürgen Groß", "JÜRGEN~2"),
+            ("алексей петров", "CE81~1"),
+        ] {
+            let r = Redactor::new("", user, "", "");
+            assert_eq!(r.apply(&format!(r"E:\Users\{short}\Temp")), r"E:\Users\<user>\Temp", "{user}");
+        }
+        let alex = Redactor::new("", "Alex Doe", "", "");
+        for text in [
+            r"C:\PROGRA~1\x",
+            r"C:\ALEXDO~\x",
+            r"C:\XALEXDO~1\x",
+            r"C:\ALEXDO~1x\x",
+            r"C:\ALTONA~1\x",
+            r"see C:\a.ini; ALEXDO~1",
+        ] {
+            assert_eq!(alex.apply(text), text);
+        }
+    }
+
+    /// The folder of an account that has another name now, in the spelling Windows gives.
+    #[test]
+    fn the_short_name_of_the_home_folder_is_the_one_windows_gives() {
+        let home = r"C:\Users\old name";
+        let r = Redactor::new(home, "alex", "", "").with_short_home(home, r"C:\Users\OLDNAM~2");
+        assert_eq!(r.apply(r"c:\users\oldnam~2\AppData"), r"c:\users\<user>\AppData");
+        assert_eq!(r.apply(r"C:\Users\OLDNAM~21"), r"C:\Users\OLDNAM~21");
+        // A drive without such names gives the path back as it is.
+        let r = Redactor::new(home, "alex", "", "").with_short_home(home, home);
+        assert_eq!(r.short_home, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_is_asked_for_the_short_path() {
+        let dir = temp_dir("short-path").join("a folder with a long name");
+        std::fs::create_dir_all(&dir).unwrap();
+        // With or without an 8.3 name on this drive it is the same folder.
+        let short = short_path(&dir).unwrap();
+        assert_eq!(Path::new(&short).canonicalize().unwrap(), dir.canonicalize().unwrap());
+        assert_eq!(short_path(&dir.join("absent")), None);
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -406,7 +920,7 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(
             outside.join("play.log"),
-            "prefix C:\\Users\\Alex Doe\\pfx on ALEX-PC\n",
+            "prefix C:\\Users\\Alex Doe\\pfx on ALEX-PC\nfile:///mnt/%41lex%20Doe/a.ini: denied\n",
         )
         .unwrap();
         let extra = vec![
@@ -458,6 +972,8 @@ mod tests {
         );
         assert!(!all.contains("SAVE"));
         assert!(all.contains("prefix <home>\\pfx on <computer>"), "{all}");
+        assert!(all.contains("file:///mnt/<user>/a.ini: denied"), "{all}");
+        assert!(!all.contains("%41lex%20Doe"), "{all}");
 
         // The PC's name on Linux: the variable when it is passed on, else the kernel's.
         let kernel = dir.join("hostname");

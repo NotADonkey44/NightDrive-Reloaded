@@ -24,6 +24,9 @@ use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
 use crate::{HleExport, HleModule, hle_export};
 
+mod archive_cache;
+mod read_again;
+
 /// The host's own function: what the import would have been bound to.
 macro_rules! host {
     ($dll:literal, $name:literal: $ty:ty) => {{
@@ -125,26 +128,19 @@ const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u1
 const LONG: usize = 248;
 const PATH_CAP: usize = 32_768;
 
-/// `root` and an uncleaned `tail` as a `\\?\` path, for the tests.
+/// Root and tail as a verbatim path, without the NUL, for the tests.
 #[cfg(test)]
 fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
-    let clean = clean_tail(tail);
-    verbatim_clean(root, &clean)
+    let mut out = rewrite_with_root(root, true, tail);
+    out.pop();
+    out
 }
 
-/// `root` and the title's tail, cleaned by [`clean_tail`], as a `\\?\` path.
-/// That form turns off the host's own clean-up, so `/`, `.` and `..` must be
-/// gone from the tail already.
-fn verbatim_clean(root: &[u16], clean: &[u16]) -> Vec<u16> {
+/// The verbatim root, exactly as for the original path builder. Only
+/// backslashes are trimmed here; the ordinary path trims either separator.
+fn append_verbatim_root(out: &mut Vec<u16>, root: &[u16]) {
+    let floor = out.len();
     let backslash = u16::from(b'\\');
-    let prefix_len = if root.starts_with(&VERBATIM) {
-        root.len()
-    } else if let Some(unc) = root.strip_prefix(&[backslash; 2][..]) {
-        VERBATIM.len() + 4 + unc.len()
-    } else {
-        VERBATIM.len() + root.len()
-    };
-    let mut out = Vec::with_capacity(prefix_len + clean.len());
     if root.starts_with(&VERBATIM) {
         out.extend_from_slice(root);
     } else if let Some(unc) = root.strip_prefix(&[backslash; 2][..]) {
@@ -155,45 +151,49 @@ fn verbatim_clean(root: &[u16], clean: &[u16]) -> Vec<u16> {
         out.extend_from_slice(&VERBATIM);
         out.extend_from_slice(root);
     }
-    while out.last() == Some(&backslash) {
+    while out.len() > floor && out.last() == Some(&backslash) {
         out.pop();
     }
-    out.extend_from_slice(clean);
-    out
 }
 
-/// The title's `tail` (what follows `X:` on a virtual drive) as
-/// `\part\part`, `/` turned to `\`, with `.` and `..` resolved here and `..`
-/// stopping at the root: left to the host, `X:\..\..` would climb out of the
-/// folder the drive stands for. A trailing separator stays (a directory
-/// asked for as one); nothing left is the root, `\`.
-fn clean_tail(tail: &[u16]) -> Vec<u16> {
+/// Append the cleaned tail directly after any root already in out.
+/// From the right, a parent consumes the next ordinary component to its
+/// left; leftover parents stop at the prefix. Write only surviving
+/// components in reverse order, then reverse just the appended tail.
+/// This restores the original component order and every UTF-16 code unit.
+fn append_clean_tail(out: &mut Vec<u16>, tail: &[u16]) {
+    let floor = out.len();
     let backslash = u16::from(b'\\');
     let dot = u16::from(b'.');
-    let mut parts: Vec<&[u16]> = Vec::new();
-    for part in tail.split(|c| SEPARATORS.contains(c)) {
+    let mut parents = 0usize;
+    for part in tail.rsplit(|c| SEPARATORS.contains(c)) {
         match part {
             [] => {}
             [d] if *d == dot => {}
-            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
-            _ => parts.push(part),
+            [d, e] if [*d, *e] == [dot; 2] => parents += 1,
+            _ if parents != 0 => parents -= 1,
+            _ => {
+                out.extend(part.iter().rev().copied());
+                out.push(backslash);
+            }
         }
     }
-    let mut out = Vec::with_capacity(tail.len() + 1);
-    for part in &parts {
-        out.push(backslash);
-        out.extend_from_slice(part);
-    }
-    if out.is_empty() || (tail.last().is_some_and(|c| SEPARATORS.contains(c))) {
+    out[floor..].reverse();
+    if out.len() == floor || tail.last().is_some_and(|c| SEPARATORS.contains(c)) {
         out.push(backslash);
     }
+}
+
+#[cfg(test)]
+fn clean_tail(tail: &[u16]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(tail.len().saturating_add(1));
+    append_clean_tail(&mut out, tail);
     out
 }
 
-/// Rewrites the title's `tail` against the host `root`, returning a
-/// NUL-terminated UTF-16 host path. The tail is cleaned either way
-/// ([`clean_tail`], [`verbatim_clean`]): `X:\..\..` stays inside the folder the
-/// drive stands for.
+/// Rewrites the title's tail against the host root, returning a
+/// NUL-terminated UTF-16 host path. The short form stays short when the
+/// cleaned path is below LONG, even if its uncleaned tail was longer.
 fn rewrite_with_root(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> {
     let mut base = root;
     while let [rest @ .., last] = base
@@ -201,16 +201,29 @@ fn rewrite_with_root(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> 
     {
         base = rest;
     }
-    let clean = clean_tail(tail);
-    if is_verbatim || base.len() + clean.len() >= LONG {
-        let mut out = verbatim_clean(root, &clean);
-        out.push(0);
-        return out;
+    let upper = tail.len().saturating_add(1);
+    let known_short = !is_verbatim && base.len().saturating_add(upper) < LONG;
+    let prefix = if known_short { base.len() } else { root.len().saturating_add(VERBATIM.len() + 4) };
+    let mut out = Vec::with_capacity(prefix.saturating_add(upper).saturating_add(1));
+    if known_short {
+        out.extend_from_slice(base);
+        append_clean_tail(&mut out, tail);
+    } else if is_verbatim {
+        append_verbatim_root(&mut out, root);
+        append_clean_tail(&mut out, tail);
+    } else {
+        // Only ambiguous lengths need to put the cleaned tail first.
+        // Choose the exact root, append it, then rotate the two spans.
+        append_clean_tail(&mut out, tail);
+        let clean = out.len();
+        if base.len().saturating_add(clean) >= LONG {
+            append_verbatim_root(&mut out, root);
+        } else {
+            out.extend_from_slice(base);
+        }
+        let prefix = out.len() - clean;
+        out.rotate_right(prefix);
     }
-    let mut out = Vec::with_capacity(base.len() + clean.len() + 1);
-    out.extend_from_slice(base);
-    // `X:` and `X:name` are relative to the root, as `X:\name` is.
-    out.extend(clean);
     out.push(0);
     out
 }
@@ -325,6 +338,20 @@ type File = *mut c_void;
 
 // kernel32 and its file API sets.
 
+/// The host's `CreateFileW`, with no security attributes and no template.
+#[cfg(test)]
+fn host_create_file(path: *const u16, access: u32, share: u32, disposition: u32, flags: u32) -> Handle {
+    host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+        path, access, share, std::ptr::null(), disposition, flags, std::ptr::null_mut(),
+    )
+}
+
+/// The host's `ReadFile`, past [`read_again`], which finishes what it refuses.
+#[cfg(test)]
+extern "system" fn host_read_file(file: Handle, buffer: *mut u8, len: u32, read: *mut u32, overlapped: *mut c_void) -> i32 {
+    host!("kernel32.dll", "ReadFile": HostRead)(file, buffer, len, read, overlapped)
+}
+
 pub extern "system" fn CreateFileW(
     path: *const u16,
     access: u32,
@@ -335,15 +362,18 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
-        p.ptr(),
-        access,
-        share,
-        security,
-        disposition,
-        flags,
-        template,
-    )
+    let ask = archive_cache::Ask { access, share, security, disposition, flags };
+    archive_cache::open(ask, |flags| {
+        host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+            p.ptr(),
+            access,
+            share,
+            security,
+            disposition,
+            flags,
+            template,
+        )
+    })
 }
 
 pub extern "system" fn CreateFileA(
@@ -355,7 +385,9 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
-    match narrow(path) {
+    let p = narrow(path);
+    let ask = archive_cache::Ask { access, share, security, disposition, flags };
+    archive_cache::open(ask, |flags| match &p {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
@@ -378,7 +410,7 @@ pub extern "system" fn CreateFileA(
                 template,
             )
         }
-    }
+    })
 }
 
 /// Used by Bink.
@@ -592,13 +624,28 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
 // buffers read-only to see the title's next write, and the kernel's writes
 // fail there instead of faulting into its handler; the title's
 // synchronous reads (title+0x313fc0) read straight into 4 KiB-aligned
-// destinations and retry a failed `ReadFile` forever. So the destination
+// destinations and retry a `ReadFile` that failed this way forever (three
+// other answers end their loop, see `read_again`). So the destination
 // is opened first. A block guarded again before the kernel writes it (the
 // guard over all the views of a page protects other views from other
 // threads) fails that `ReadFile`, and the title's retry opens it again;
 // `fread` has no such retry and reads beside instead (see there).
 
+type HostRead = extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32;
+
 pub extern "system" fn ReadFile(
+    file: *mut c_void,
+    buffer: *mut u8,
+    len: u32,
+    read: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    read_file_by(host!("kernel32.dll", "ReadFile": HostRead), file, buffer, len, read, overlapped)
+}
+
+/// [`ReadFile`] where the host's own is `host_read`.
+fn read_file_by(
+    host_read: HostRead,
     file: *mut c_void,
     buffer: *mut u8,
     len: u32,
@@ -616,9 +663,7 @@ pub extern "system" fn ReadFile(
         // away whole and mapped again to change one page of it, `xmem.rs`).
         // A read that completes later (overlapped) is not held.
         let _held = larp_gpu::title_memory_reading(buffer as usize, len as usize);
-        let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
-            file, buffer, len, read, overlapped,
-        );
+        let done = host_read(file, buffer, len, read, overlapped);
         // SAFETY: plain call.
         (done, unsafe { GetLastError() })
     };
@@ -639,6 +684,8 @@ pub extern "system" fn ReadFile(
         }
     }
     larp_gpu::kernel_wrote(buffer as usize, len as usize);
+    // One that ended inside the file, which the title takes for the end.
+    let (done, error) = read_again::answer(&read_again::Read { file, buffer, len, read, overlapped }, done, error);
     // The title reads the read's own error, not one of the telling's.
     // SAFETY: plain call.
     unsafe { SetLastError(error) };
@@ -921,6 +968,86 @@ mod tests {
         let mut ansi_path = vec![b'x'; PATH_CAP];
         ansi_path.push(0);
         assert_eq!(narrow(ansi_path.as_ptr().cast()), None);
+    }
+
+    #[test]
+    fn one_buffer_rewrite_matches_the_original_component_stack() {
+        fn reference_tail(tail: &[u16]) -> Vec<u16> {
+            let mut parts = Vec::new();
+            for part in tail.split(|c| SEPARATORS.contains(c)) {
+                match part {
+                    [] | [46] => {}
+                    [46, 46] => { parts.pop(); }
+                    _ => parts.push(part),
+                }
+            }
+            let mut out = Vec::new();
+            for part in parts {
+                out.push(92);
+                out.extend_from_slice(part);
+            }
+            if out.is_empty() || tail.last().is_some_and(|c| SEPARATORS.contains(c)) { out.push(92); }
+            out
+        }
+        fn reference(root: &[u16], is_verbatim: bool, clean: &[u16]) -> Vec<u16> {
+            let mut base = root;
+            while let [rest @ .., last] = base && SEPARATORS.contains(last) { base = rest; }
+            let mut out = Vec::new();
+            if is_verbatim || base.len() + clean.len() >= LONG {
+                if root.starts_with(&VERBATIM) {
+                    out.extend_from_slice(root);
+                } else if let Some(unc) = root.strip_prefix(&[92, 92][..]) {
+                    out.extend_from_slice(&VERBATIM);
+                    out.extend("UNC\\".encode_utf16());
+                    out.extend_from_slice(unc);
+                } else {
+                    out.extend_from_slice(&VERBATIM);
+                    out.extend_from_slice(root);
+                }
+                while out.last() == Some(&92) { out.pop(); }
+            } else {
+                out.extend_from_slice(base);
+            }
+            out.extend_from_slice(clean);
+            out.push(0);
+            out
+        }
+        let roots = [
+            w(""), w("C:"), w(r"C:\"), w("C:/"), w(r"C:\title\\"),
+            w(r"\\server\share"), w(r"\\?\C:\title\"), w(r"\\?\UNC\server\share\"),
+            w(r"\\"), w(r"\\?\"), vec![0xd800, 92, 0, 47],
+        ];
+        let parts: [&[u16]; 10] = [&[], &[97], &[46], &[46, 46], &[46, 32], &[46, 46, 46],
+            &[0xd800], &[0xdc00, 98], &[0], &[32, 46]];
+        let check = |tail: &[u16]| {
+            let clean = reference_tail(tail);
+            assert_eq!(clean_tail(tail), clean);
+            for root in &roots {
+                for verbatim in [false, true] {
+                    assert_eq!(rewrite_with_root(root, verbatim, tail), reference(root, verbatim, &clean),
+                        "root={root:?} tail={tail:?} verbatim={verbatim}");
+                }
+            }
+        };
+        // Include malformed code units and embedded NULs without interpreting them.
+        for n in 0..10_000 {
+            let mut key = n;
+            let mut tail = Vec::new();
+            for i in 0..4 {
+                tail.extend_from_slice(parts[key % parts.len()]);
+                key /= parts.len();
+                if i < 3 || n % 2 == 0 { tail.push(if (n + i) % 2 == 0 { 92 } else { 47 }); }
+            }
+            check(&tail);
+        }
+        for len in 232..=264 {
+            let mut tail = vec![97; len];
+            check(&tail);
+            tail.extend(w(r"\..\b\"));
+            check(&tail);
+        }
+        check(&[]);
+        check(&vec![97; PATH_CAP]);
     }
 
     #[test]

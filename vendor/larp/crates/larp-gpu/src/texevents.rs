@@ -4196,6 +4196,23 @@ fn freed() -> std::sync::MutexGuard<'static, BTreeMap<u64, Freed>> {
     FREED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Read-only check: whether `handle`'s host slot currently shows a texture
+/// owned by the streaming registry (`by_handle` or `lingering`), without
+/// mutating registry state. Used by descriptor sweeps so UAV-capable streamed
+/// textures are never misclassified as host-written render targets.
+pub(crate) fn slot_owned(handle: u64) -> bool {
+    with_registry(|r| r.by_handle.contains_key(&handle) || r.lingering.contains_key(&handle))
+}
+
+/// Read-only check: whether `handle` currently has a pending streaming hold
+/// (`HELD`) or a freed-slot hold (`FREED`), without mutating either table.
+/// Used by descriptor sweeps so discovery never cancels a freed hold or
+/// discards a slot awaiting a streaming replacement.
+pub(crate) fn slot_held(handle: u64) -> bool {
+    (HOLDING.load(Relaxed) != 0 && held().contains_key(&handle))
+        || (FREED_COUNT.load(Relaxed) != 0 && freed().contains_key(&handle))
+}
+
 /// Whether the host slot of the title slot at `handle` keeps showing what
 /// it showed when the title freed the slot ([`slot_freed`]), instead of
 /// being made from the record there now, naming `view` (none: no view, as
@@ -9418,5 +9435,62 @@ mod video_set_cache_tests {
         assert!(objects.last_set.contains_key(&0));
         assert!(!objects.last_set.contains_key(&1));
         assert!(objects.last_set.contains_key(&MAX_VIDEO_SETS));
+    }
+}
+
+#[cfg(test)]
+mod slot_held_tests {
+    #[test]
+    fn slot_held_is_read_only_for_freed_and_streaming_holds() {
+        let _lock = super::HOLDS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let handle = 0x7e57_f2ee_0001u64;
+        assert!(!super::slot_held(handle));
+        let prev_freed = super::FREED_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut all = super::freed();
+            all.insert(
+                handle,
+                super::Freed { began: 0, frame: 0, showed: super::Hosted::never_made() },
+            );
+            super::FREED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        // Read-only probe must report held without removing the entry, even before
+        // slotfree::defer clears the record tag.
+        assert!(super::slot_held(handle));
+        assert!(super::slot_held(handle));
+        assert_eq!(
+            super::FREED_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+            prev_freed + 1
+        );
+        // Cleanup freed hold.
+        let mut all = super::freed();
+        if all.remove(&handle).is_some() {
+            super::FREED_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        drop(all);
+        assert!(!super::slot_held(handle));
+        // Pending streaming hold in `HELD` is also reported without mutating it.
+        super::test_holding(|| {
+            assert!(super::slot_held(0x7e57_0000));
+            assert!(super::test_hold(0x7e57_0000).is_some());
+        });
+        assert!(!super::slot_held(0x7e57_0000));
+
+        // Ready, unheld streaming registry slot (e.g. UAV-capable placed SRV)
+        // is reported by `slot_owned` without mutating registry state.
+        let owned_handle = 0x7e57_0001_f00du64;
+        assert!(!super::slot_owned(owned_handle));
+        super::with_registry(|r| {
+            r.by_handle.insert(
+                owned_handle,
+                super::Shown { address: 0x1000, key: [0; 14], view: [0; 10] },
+            );
+        });
+        assert!(super::slot_owned(owned_handle));
+        assert!(super::slot_owned(owned_handle));
+        super::with_registry(|r| {
+            r.by_handle.remove(&owned_handle);
+        });
+        assert!(!super::slot_owned(owned_handle));
     }
 }

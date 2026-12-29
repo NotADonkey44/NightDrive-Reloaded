@@ -119,8 +119,11 @@ fn title_output() -> String {
 
 /// Installs the handlers; call once before running title code.
 pub fn report_crashes() {
-    // `set LARP_STACKS_AT_KILL=1 && ...` in cmd stores `"1 "`.
-    STACKS_AT_KILL.store(larp_core::switch::on("LARP_STACKS_AT_KILL"), std::sync::atomic::Ordering::Relaxed);
+    // `set LARP_STACKS_AT_KILL=0 && ...` in cmd stores `"0 "`.
+    let stacks = larp_core::switch::asked("LARP_STACKS_AT_KILL").unwrap_or(true);
+    if stacks && !STACKS_AT_KILL.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        crate::stacks::prepare_at_kill();
+    }
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
         unsafe { report_unhandled(info) };
@@ -422,20 +425,41 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.
-    if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
+    let fatal = FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode });
+    if fatal && crate::stacks::writing_at_kill() {
+        crate::stacks::give_up_at_kill();
+    }
+    if fatal {
         // SAFETY: as above.
         unsafe { report("first-chance exception", info, false) };
         // SAFETY: as above.
-        if unsafe { writes_zero(&*(*info).ExceptionRecord) } && stacks_at_kill() {
-            crate::stacks::dump_stacks();
+        if unsafe { kills_itself(&*(*info).ExceptionRecord) } && stacks_at_kill() {
+            crate::stacks::dump_at_kill();
         }
     }
     EXCEPTION_CONTINUE_SEARCH
 }
 
-/// A write to address 0: how the title kills itself on purpose. Its
-/// watchdog (`hooks::HEARTBEAT`) writes there 30 s after the frame loop
-/// stops (`+0x23cf683`).
+/// `mov dword ptr [0], <number>`, without the number: how the title kills
+/// itself on purpose. Its watchdog (`hooks::HEARTBEAT`) does 30 s after the
+/// frame loop stops, at one of three places (`+0x23cf683` is one).
+const KILL_CODE: [u8; 7] = [0xc7, 0x04, 0x25, 0, 0, 0, 0];
+
+/// Whether the exception is such a kill, not a null pointer written through,
+/// which a handler of the title's or a driver's may still take.
+///
+/// # Safety
+/// `record` is of an exception being dispatched on this thread.
+unsafe fn kills_itself(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD) -> bool {
+    let at = record.ExceptionAddress as usize;
+    if !writes_zero(record) || !readable(at, KILL_CODE.len()) {
+        return false;
+    }
+    // SAFETY: committed readable memory, checked above: code this thread runs.
+    unsafe { (at as *const [u8; KILL_CODE.len()]).read_unaligned() == KILL_CODE }
+}
+
+/// A write to address 0.
 fn writes_zero(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD) -> bool {
     record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
         && record.NumberParameters >= 2
@@ -447,8 +471,8 @@ fn writes_zero(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTIO
 /// handlers are installed ([`report_crashes`]), not inside the handler.
 static STACKS_AT_KILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `LARP_STACKS_AT_KILL=1`: on the first such write, every other thread's
-/// stack, to name what the frame loop was stuck in.
+/// Whether to print every other thread's stack now, to name what the frame
+/// loop was stuck in: at the first such kill, unless `LARP_STACKS_AT_KILL=0`.
 fn stacks_at_kill() -> bool {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     STACKS_AT_KILL.load(std::sync::atomic::Ordering::Relaxed)
@@ -1124,12 +1148,15 @@ fn module_and_offset(address: usize) -> Option<(String, usize)> {
     if found == 0 {
         return None;
     }
+    // (Wine can name a module for an address below it, such as 0x10 off a
+    // broken stack. This runs in a crash report: no overflow here.)
+    let offset = address.checked_sub(module as usize)?;
     let mut path = [0u16; 260];
     // SAFETY: `module` is a loaded module; the buffer length is passed.
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
     let path = String::from_utf16_lossy(path_name(&path, len as usize));
     let name = path.rsplit('\\').next().unwrap_or(&path);
-    Some((name.to_owned(), address - module as usize))
+    Some((name.to_owned(), offset))
 }
 
 /// For an end of the title whose cause is known (`hooks::known_end`), the

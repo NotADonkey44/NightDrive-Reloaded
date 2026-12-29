@@ -133,13 +133,59 @@ fn last_error() -> HRESULT {
     (0x8007_0000 | (code & 0xffff)) as i32
 }
 
-// shortcut: screenshots fail as if capture were unavailable. Taking one needs
-// a hook in the GPU side: the last presented frame read back as BGRA8 (size,
-// row pitch, bytes) on request, e.g. `larp_gpu::last_frame() ->
-// Option<Frame>`, copied from the back buffer after `PresentX`.
-extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
-    tracing::debug!("screenshot: not taken");
-    NOT_SUPPORTED
+/// What the title gets back for a screenshot. Its own structure, often on
+/// its stack, is exactly this long: nothing may be written past it.
+#[repr(C)]
+struct Screenshot {
+    /// The screenshot's name, ending in a NUL.
+    local_id: [u8; 250],
+    /// The formats it can be read in: 1 SDR, 2 HDR.
+    formats: u16,
+}
+
+const _: () = assert!(size_of::<Screenshot>() == 252);
+const _: () = assert!(std::mem::offset_of!(Screenshot, formats) == 250);
+
+impl Screenshot {
+    /// The SDR screenshot `id`, cut to what its field holds.
+    fn sdr(id: &str) -> Self {
+        let mut local_id = [0; 250];
+        let len = id.len().min(local_id.len() - 1);
+        local_id[..len].copy_from_slice(&id.as_bytes()[..len]);
+        Self { local_id, formats: 1 }
+    }
+}
+
+/// A screenshot as if the player had pressed the console's button: photo
+/// mode's shutter. The next picture shown is saved on the PC (`super::photos`).
+///
+/// The console answers once it has the picture. This answers once the file is
+/// made and the picture is asked for: the title may call on the thread its
+/// next frame needs, so nothing here waits for a present. The title gets the
+/// name only; reading the picture back is `missing`.
+extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut c_void) -> HRESULT {
+    screenshot(result.cast(), super::photos::take)
+}
+
+/// [`take_screenshot`] with `take` in place of the photos' folder. `result`
+/// is written only if a photo is taken.
+fn screenshot(
+    result: *mut Screenshot,
+    take: impl FnOnce() -> Result<String, super::photos::Refusal>,
+) -> HRESULT {
+    if result.is_null() {
+        return super::xasync::E_INVALIDARG;
+    }
+    match take() {
+        Ok(id) => {
+            tracing::debug!(id, "screenshot: the next picture is saved");
+            put(result, Screenshot::sdr(&id))
+        }
+        Err(why) => {
+            tracing::debug!(?why, "screenshot: not taken");
+            why.hresult()
+        }
+    }
 }
 
 static HDR_VTABLE: Methods<5> = Methods([
@@ -159,11 +205,66 @@ static SHELL_VTABLE: Methods<6> = Methods([
     close_deferral as *const (),   // 0x28
 ]);
 
-static CAPTURE_VTABLE: Methods<6> = Methods([
+static CAPTURE_VTABLE: Methods<14> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
     missing::<3> as *const (),    // 0x18 diagnostic screenshot
     missing::<4> as *const (),    // 0x20 diagnostic clip
     take_screenshot as *const (), // 0x28
+    // Named in the log if the title goes on to read a screenshot back.
+    missing::<6> as *const (),
+    missing::<7> as *const (),
+    missing::<8> as *const (),
+    missing::<9> as *const (),
+    missing::<10> as *const (),
+    missing::<11> as *const (),
+    missing::<12> as *const (),
+    missing::<13> as *const (),
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::super::photos::Refusal;
+    use super::super::xgameruntime::S_OK;
+    use super::*;
+
+    const GUARD: u8 = 0xa5;
+
+    /// The title's 252 bytes with others behind them, and the answer.
+    fn answered(take: impl FnOnce() -> Result<String, Refusal>) -> (HRESULT, [u8; 252 + 16]) {
+        #[repr(align(8))]
+        struct Stack([u8; 252 + 16]);
+        let mut stack = Stack([GUARD; 252 + 16]);
+        let hr = screenshot(stack.0.as_mut_ptr().cast(), take);
+        (hr, stack.0)
+    }
+
+    #[test]
+    fn a_screenshots_answer_fills_the_titles_252_bytes_and_no_more() {
+        let (hr, bytes) = answered(|| Ok("LarpCity 2026-02-03 04-05-06".to_owned()));
+        assert_eq!(hr, S_OK);
+        assert_eq!(&bytes[..29], b"LarpCity 2026-02-03 04-05-06\0");
+        assert!(bytes[29..250].iter().all(|&b| b == 0), "nothing of ours leaks behind the name");
+        assert_eq!(bytes[250..252], [1, 0], "SDR, 16 bits right behind the name");
+        assert_eq!(bytes[252..], [GUARD; 16], "written past the title's structure");
+    }
+
+    #[test]
+    fn a_name_too_long_for_its_field_is_cut_and_still_ends() {
+        let (hr, bytes) = answered(|| Ok("x".repeat(400)));
+        assert_eq!((hr, bytes[248], bytes[249]), (S_OK, b'x', 0));
+        assert_eq!(bytes[250..252], [1, 0]);
+        assert_eq!(bytes[252..], [GUARD; 16]);
+    }
+
+    #[test]
+    fn a_refused_screenshot_writes_nothing_and_gives_the_reason() {
+        for why in [Refusal::Off, Refusal::TooSoon, Refusal::DiskFull, Refusal::NoFile] {
+            let (hr, bytes) = answered(|| Err(why));
+            assert_eq!((hr, bytes), (why.hresult(), [GUARD; 252 + 16]), "{why:?}");
+        }
+        let no_room = screenshot(std::ptr::null_mut(), || panic!("a photo nobody can be told of"));
+        assert_eq!(no_room, super::super::xasync::E_INVALIDARG);
+    }
+}

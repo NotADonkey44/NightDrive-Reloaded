@@ -117,20 +117,24 @@ fn explain(log: &str, build: &str, redactor: &Redactor) -> Option<String> {
     }
     let message = with_causes(&line["Error: ".len()..], &lines[at + 1..]);
     if message.contains("no replacement shaders: none of these folders exists") {
-        return Some(missing_shaders(build));
+        return Some(missing_shaders(build, "is missing from LARP's bin folder"));
+    }
+    if message.contains("no replacement shaders: this folder holds none of them") {
+        return Some(missing_shaders(build, "in LARP's bin folder is empty"));
     }
     Some(shown(&message))
 }
 
-/// The folder is part of every package, so it is gone because somebody deleted it. LARP
-/// starts with an empty one too, and then has no ray traced shadows and reflections.
-fn missing_shaders(build: &str) -> String {
+/// The folder and what is in it are part of every package, so it is gone or empty because
+/// somebody deleted it, often for an update and after the update was unpacked. `how` says
+/// which of the two.
+fn missing_shaders(build: &str, how: &str) -> String {
     let yours = match (super::larp::version_of(build), releases::flavor_of(build)) {
         (Some(version), Some(flavor)) => format!(" ({version}, {})", flavor.label()),
         _ => String::new(),
     };
     format!(
-        "The folder shader-replace is missing from LARP's bin folder. Unpack the UPDATE zip of the version and platform you have{yours} over your Larp folder again. An empty folder with that name is not enough."
+        "The folder shader-replace {how}. Unpack the UPDATE zip of the version and platform you have{yours} over your Larp folder again. An empty folder with that name is not enough."
     )
 }
 
@@ -194,7 +198,7 @@ fn logged_error(line: &str) -> Option<&str> {
 
 /// `text` for the screen: one line, not too long, with recognized personal paths shortened.
 fn shown(text: &str, redactor: &Redactor) -> String {
-    let text = without_folders(&redactor.apply(text));
+    let text = without_folders(&redactor.apply(text), redactor);
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     match line.char_indices().nth(LONGEST) {
         Some((end, _)) => format!("{}…", line[..end].trim_end()),
@@ -204,7 +208,7 @@ fn shown(text: &str, redactor: &Redactor) -> String {
 
 /// `text` with recognized full paths cut to their last name. A folder can have a space
 /// in it, so an unquoted path goes on to its last separator before the next path or URL.
-fn without_folders(text: &str) -> String {
+fn without_folders(text: &str, redactor: &Redactor) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = 0;
     while let Some(start) = path_start(text, rest) {
@@ -216,30 +220,72 @@ fn without_folders(text: &str) -> String {
             rest = end;
             continue;
         }
-        let file = file_scheme(&text.as_bytes()[start..]);
-        let from = start + if file { "file://".len() } else { 1 };
-        let end = quoted_path_end(text, start)
-            .unwrap_or_else(|| path_start(text, from).unwrap_or(text.len()));
-        let last = text[start..end]
-            .rfind(['\\', '/'])
-            .map_or(start, |i| start + i);
-        if file {
+        if file_scheme(&text.as_bytes()[start..]) {
+            let (path_end, end) = file_address(text, start);
+            let path = &text[start + "file://".len()..path_end];
             out.push_str(&text[start..start + "file:".len()]);
+            out.push('…');
+            // An encoded path can hold a name the redactor does not know, and one with
+            // another scheme in it does not say where it begins: nothing of them is kept.
+            if !encoded(path)
+                && !path.contains("://")
+                && let Some(last) = path.rfind(['/', '\\'])
+            {
+                out.push_str(&redactor.hide_user(&path[last..]));
+            }
+            rest = end;
+            continue;
         }
+        let end = quoted_path_end(text, start)
+            .unwrap_or_else(|| path_start(text, start + 1).unwrap_or(text.len()));
+        let last = text[start..end].rfind(['\\', '/']).map_or(start, |i| start + i);
         if let Some(root) = redacted_root(&text[start..]) {
             out.push_str(root);
         } else {
             out.push('…');
         }
-        // The redactor does not know a home folder written with `%20` and the like: the last
-        // name of such an address can be the user's, so nothing of it is kept.
-        if !(file && text[start..end].contains('%')) {
-            out.push_str(&text[last..end]);
-        }
+        out.push_str(&redactor.hide_user(&text[last..end]));
         rest = end;
     }
     out.push_str(&text[rest..]);
     out
+}
+
+/// Where the path of the file address at `start` ends, and where the address itself does,
+/// with its query and fragment. An address has no space in it. A path written into one as it
+/// is can have some: it goes on as other paths do, unless its first word tells its end.
+fn file_address(text: &str, start: usize) -> (usize, usize) {
+    let from = start + "file://".len();
+    if let Some(end) = quoted_path_end(text, start) {
+        return (text[from..end].find(['?', '#']).map_or(end, |i| from + i), end);
+    }
+    let word_end = |at: usize| text[at..].find(char::is_whitespace).map_or(text.len(), |i| at + i);
+    let first = word_end(from);
+    let word = &text[from..first];
+    if !word.contains(['/', '\\']) || word.contains(['%', '?', '#']) || word.contains("://") {
+        return (word.find(['?', '#']).map_or(first, |i| from + i), first);
+    }
+    let end = path_start(text, from).unwrap_or(text.len()).max(first);
+    // Behind a space these are the message's: `(error #5)`.
+    let query = text[from..end]
+        .match_indices(['?', '#'])
+        .map(|(i, _)| from + i)
+        .find(|&at| !text[..at].ends_with(char::is_whitespace));
+    let Some(query) = query else {
+        return (end, end);
+    };
+    let query_end = word_end(query);
+    if query_end < end && text[query_end..end].contains(['/', '\\']) {
+        // It can as well be in a folder's name, and the last name is then not known.
+        (from, end)
+    } else {
+        (query, query_end)
+    }
+}
+
+/// Whether `path` has a character written as `%20` and the like. `100% full` has none.
+fn encoded(path: &str) -> bool {
+    path.split('%').skip(1).any(|rest| rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
 }
 
 /// A root already replaced by the redactor, followed by a path separator.
@@ -252,7 +298,7 @@ fn redacted_root(text: &str) -> Option<&'static str> {
 
 /// Length of an HTTP(S) scheme at the start of a web address. Other schemes,
 /// in particular a local file URI, do not exempt its folders from redaction.
-fn web_scheme(bytes: &[u8]) -> Option<usize> {
+pub(super) fn web_scheme(bytes: &[u8]) -> Option<usize> {
     [b"http://".as_slice(), b"https://".as_slice()]
         .into_iter()
         .find(|scheme| bytes.get(..scheme.len()).is_some_and(|p| p.eq_ignore_ascii_case(scheme)))
@@ -278,7 +324,7 @@ fn quoted_path_end(text: &str, start: usize) -> Option<usize> {
 
 /// Where the first full path or HTTP(S) address at or after `from` starts:
 /// not in the middle of a word or of another path.
-fn path_start(text: &str, from: usize) -> Option<usize> {
+pub(super) fn path_start(text: &str, from: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let separator = |i: usize| matches!(bytes.get(i), Some(b'\\' | b'/'));
     let boundary = |i: usize| {
@@ -320,6 +366,92 @@ mod tests {
     const BUILD: &str = "LarpCity v1.4-rc.4 - Windows AMD (UPDATE)";
 
     #[test]
+    fn file_addresses_keep_neither_private_suffixes_nor_bare_names() {
+        let redactor = alex();
+        for (text, want) in [
+            ("file:///tmp/Alex%20Doe", "file:…/<user>."),
+            ("file://host/Alex%20Doe", "file:…/<user>."),
+            ("file:///tmp/Alex Doe", "file:…/<user>."),
+            ("file://host/ALEX DOE", "file:…/<user>."),
+            ("file://private:https://secret.test/token https://example.org/help", "file:… https://example.org/help."),
+            ("file:///C:/Users/Alex%20Doe?x=https://private.test/token https://example.org/help", "file:…/<home> https://example.org/help."),
+            ("file:///C:/Users/Alex%20Doe?secret=/Private/File#part https://example.org/help", "file:…/<home> https://example.org/help."),
+            ("file:///opt/larp/settings.xml?token=PRIVATE#FRAG", "file:…/settings.xml."),
+            ("file:///opt/larp/settings.xml https://example.org/help", "file:…/settings.xml https://example.org/help."),
+            ("file://private-host", "file:…."),
+            ("file:///tmp/note.txt#https://secret.test/token https://example.org/help", "file:…/note.txt https://example.org/help."),
+            ("file:///tmp/note%20name.txt https://example.org/help", "file:… https://example.org/help."),
+            (r#"cannot open "file:///tmp/Alex Doe?private=SECRET" or https://example.org/help"#, r#"cannot open "file:…/<user>" or https://example.org/help."#),
+        ] {
+            assert_eq!(shown(text, &redactor), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn raw_paths_outside_home_keep_no_bare_user_name() {
+        let redactor = alex();
+        for (text, want) in [
+            ("cannot open /mnt/private/alex doe", "cannot open …/<user>."),
+            ("cannot open /mnt/private/ALEX DOE", "cannot open …/<user>."),
+            (r"cannot open D:\Private\Alex Doe", r"cannot open …\<user>."),
+            ("cannot open /opt/larp/settings.xml", "cannot open …/settings.xml."),
+        ] {
+            assert_eq!(shown(text, &redactor), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn what_failed_is_still_said_behind_a_file_address() {
+        for (text, want) in [
+            ("file:///tmp/Alex Doe: access denied", "file:…/<user>: access denied."),
+            ("file:///opt/my larp/a.xml?x=1: access denied", "file:…/a.xml access denied."),
+            ("file:///opt/my larp#2/Private Project/a.xml", "file:…."),
+            ("file:///opt/larp/a.xml (error #5)", "file:…/a.xml (error #5)."),
+            ("file:///opt/larp/a.xml: the disk is 100% full", "file:…/a.xml: the disk is 100% full."),
+            ("file://private-host does not answer", "file:… does not answer."),
+        ] {
+            assert_eq!(shown(text, &alex()), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_last_name_of_a_path_is_not_the_users() {
+        let linux = Redactor::new("/home/max", "max", "", "");
+        for (redactor, text, want) in [
+            (&alex(), r"cannot open E:\Backup\Alex Doe", r"cannot open …\<user>."),
+            (&alex(), r"cannot open E:\Backup\Alex Doe: gone", r"cannot open …\<user>: gone."),
+            (&linux, "cannot open /run/media/max", "cannot open …/<user>."),
+            (&linux, "cannot open /mnt/maxbackup.zip", "cannot open …/<user>backup.zip."),
+            (&linux, "cannot open file:///mnt/old-max.zip", "cannot open file:…/old-<user>.zip."),
+            (&alex(), "cannot open /mnt/private/ALEX DOE", "cannot open …/<user>."),
+            (&linux, "cannot open /mnt/private/max", "cannot open …/<user>."),
+            (&linux, "cannot open /mnt/private/Max: gone", "cannot open …/<user>: gone."),
+            (&linux, r#"cannot open "D:\private\MAX": gone"#, r#"cannot open "…\<user>": gone."#),
+            // The words of the message are not the name.
+            (&linux, "/mnt/x.ini: max is not a valid value", "…/x.ini: max is not a valid value."),
+            (&linux, "/mnt/x.ini: the maximum is 5", "…/x.ini: the maximum is 5."),
+        ] {
+            assert_eq!(shown(text, redactor), want, "{text}");
+        }
+    }
+
+    /// A user or a PC with the name of a word the redactor puts in: the folders below it
+    /// are still found.
+    #[test]
+    fn a_user_named_home_hides_folders_too() {
+        let redactor = Redactor::new(r"C:\Users\home", "home", "GAME", r"D:\Games\My Game");
+        assert_eq!(
+            shown(
+                r"cannot copy D:\Games\My Game\Private Project\a.ini to C:\Users\home\Private Project\b.ini",
+                &redactor
+            ),
+            r"cannot copy <game-folder>\a.ini to <home>\b.ini."
+        );
+        let user = Redactor::new(r"C:\Users\user", "user", "", "");
+        assert_eq!(shown(r"cannot open E:\Users\user", &user), r"cannot open …\<user>.");
+    }
+
+    #[test]
     fn an_encoded_file_address_keeps_no_name() {
         for address in [
             "file:///C:/Users/Alex%20Doe",
@@ -331,20 +463,20 @@ mod tests {
         ] {
             let scheme = &address[.."file:".len()];
             assert_eq!(
-                without_folders(&format!("cannot open {address}")),
+                without_folders(&format!("cannot open {address}"), &Redactor::default()),
                 format!("cannot open {scheme}…")
             );
             // The text after a quoted one stays.
             let quoted = format!("cannot open \"{address}\": access denied");
             assert_eq!(
-                without_folders(&quoted),
+                without_folders(&quoted, &Redactor::default()),
                 format!("cannot open \"{scheme}…\": access denied")
             );
         }
         // Without an encoded character the last name helps and is not a home folder's.
-        assert_eq!(without_folders("cannot open file:///opt/larp/settings.xml"), "cannot open file:…/settings.xml");
+        assert_eq!(without_folders("cannot open file:///opt/larp/settings.xml", &Redactor::default()), "cannot open file:…/settings.xml");
         // A web address is no folder.
-        assert_eq!(without_folders("see https://example.org/a%20b"), "see https://example.org/a%20b");
+        assert_eq!(without_folders("see https://example.org/a%20b", &Redactor::default()), "see https://example.org/a%20b");
     }
 
     #[test]
@@ -422,6 +554,19 @@ mod tests {
         let deeper = "Error: could not start\n\nCaused by:\n    0: the shaders\n    1: no replacement shaders: none of these folders exists: /opt/larp\n";
         let said = explain(deeper, "", &alex()).unwrap();
         assert!(said.contains("platform you have over your Larp"), "{said}");
+    }
+
+    /// The line as `emptied_folder` in `crates/larp-gpu/src/shader_replace.rs` writes it.
+    #[test]
+    fn an_empty_shader_folder_says_which_zip_to_unpack() {
+        let log = "larp           build v1.4-rc.4\r\nError: no replacement shaders: this folder holds none of them: C:\\Users\\Alex Doe\\Larp\\bin\\shader-replace (unpack the UPDATE zip of this version over the Larp folder again)\r\n";
+        let said = why(log).unwrap();
+        assert!(said.contains("shader-replace in LARP's bin folder is empty"), "{said}");
+        assert!(
+            said.contains("UPDATE zip") && said.contains("(v1.4-rc.4, Windows, AMD)"),
+            "{said}"
+        );
+        assert!(!said.contains("Alex") && !said.contains('\\'), "{said}");
     }
 
     #[test]

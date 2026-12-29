@@ -1096,6 +1096,24 @@ impl<'a> DecoderContext<'a> {
         // decoding changes its input-valid bits or loop count.
         self.live.set_field(word, shift, bits, value);
     }
+
+    /// Hands the used-up input `current` back to the title. The title may
+    /// fill it again the moment its valid bit is clear, long before the next
+    /// frame is decoded, so the read position and the current input move on
+    /// first: an input that waits is then read before the one filled after
+    /// it. Whether one waits is asked of the live word, as the title fills
+    /// inputs while a frame is decoded; the view is taken anew for that
+    /// input's address and size.
+    fn hand_back(&mut self, current: u32) {
+        let ring = lock(self.ring);
+        let other = 1 - current;
+        self.live.set_field(2, 0, 26, 0);
+        if self.live.field(0, 20 + other, 1) != 0 {
+            self.live.set_field(4, 31, 1, other);
+        }
+        self.live.set_field(0, 20 + current, 1, 0);
+        self.words = self.live.snapshot(&ring);
+    }
 }
 
 impl Xma {
@@ -1222,18 +1240,26 @@ impl Xma {
     /// lock between blocks. Reuse the worker's list between passes.
     #[cfg(test)]
     fn pump(&self, busy: &mut Vec<u32>, scratch: &mut DecodeScratch) {
-        self.pump_partition(busy, scratch, 0, 1);
+        self.pump_partition(busy, scratch, 0, 1, || false);
     }
 
     /// Fill the enabled contexts belonging to `worker_id` out of `workers`
     /// (`index % workers == worker_id`), releasing each voice's lock between
     /// blocks so concurrent workers never contend on the same slot.
+    ///
+    /// `woken` is asked after each round: whether one of these voices was
+    /// enabled or read from since the pass began. The pass then ends with
+    /// that round, for the next one to list every enabled voice. Such a voice
+    /// used to wait until the listed ones had their whole rings full, which
+    /// takes long behind a burst of new voices; now it waits one round, of at
+    /// most one block a voice.
     fn pump_partition(
         &self,
         busy: &mut Vec<u32>,
         scratch: &mut DecodeScratch,
         worker_id: usize,
         workers: usize,
+        woken: impl Fn() -> bool,
     ) -> bool {
         if self.array == 0 {
             return false;
@@ -1278,6 +1304,9 @@ impl Xma {
                 more
             });
             first = false;
+            if woken() {
+                break;
+            }
         }
         let took = start.elapsed();
         if took.as_millis() >= 4 {
@@ -1440,7 +1469,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice, scratch: &mut Dec
     };
     let Some(data_slice) = heap_slice(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
         reset_packet_cursor(voice);
-        context.set_field(0, 20 + current, 1, 0);
+        context.hand_back(current);
         return true;
     };
     let data = data_slice.as_bytes();
@@ -1456,7 +1485,8 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice, scratch: &mut Dec
         // A truncated frame may have copied a partial payload. Never
         // carry its logical contents into another voice's turn.
         scratch.frame.clear();
-        context.set_field(0, 20 + current, 1, 0);
+        reset_packet_cursor(voice);
+        context.hand_back(current);
         return true;
     };
     let decoder = voice.decoder.get_or_insert_with(|| {
@@ -1503,9 +1533,11 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice, scratch: &mut Dec
         voice.skip = context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES;
     }
     if next == 0 {
-        context.set_field(0, 20 + current, 1, 0);
+        reset_packet_cursor(voice);
+        context.hand_back(current);
+    } else {
+        context.set_field(2, 0, 26, next as u32);
     }
-    context.set_field(2, 0, 26, next as u32);
     true
 }
 
@@ -2099,6 +2131,14 @@ impl WorkerWake {
         self.flags[worker_id].dirty.swap(false, Ordering::SeqCst)
     }
 
+    /// Whether one of the worker's voices was woken since [`Self::take_dirty`].
+    /// Leaves the flag set: the pass that follows takes it, and until then it
+    /// keeps the worker from parking.
+    fn is_dirty(&self, worker_id: usize) -> bool {
+        // Acquire: pairs with wake_target_protocol's dirty publication.
+        self.flags[worker_id].dirty.load(Ordering::Acquire)
+    }
+
     fn park_if_clean(&self, worker_id: usize, timeout: Option<std::time::Duration>) {
         let flags = &self.flags[worker_id];
         park_if_clean_protocol(&flags.parked, &flags.dirty, || {
@@ -2124,6 +2164,23 @@ impl WorkerWake {
             }
         }
     }
+}
+
+/// One pass of a decoder worker over its voices, cut short after the round in
+/// which `wake` names one of them ([`Xma::pump_partition`]). Whether any of
+/// them is enabled.
+///
+/// After trustno1-coder's change in Darner (d08434fdde, GPL-3.0-or-later).
+fn decoder_pass(
+    xma: &Xma,
+    wake: &WorkerWake,
+    busy: &mut Vec<u32>,
+    scratch: &mut DecodeScratch,
+    worker_id: usize,
+    workers: usize,
+) -> bool {
+    let _ = wake.take_dirty(worker_id);
+    xma.pump_partition(busy, scratch, worker_id, workers, || wake.is_dirty(worker_id))
 }
 
 /// Starts the decoder workers on the first enabled voice. Production defaults
@@ -2175,12 +2232,12 @@ fn wake_decoder_impl(slot_index: Option<usize>) {
                     let workers = ACTIVE_WORKERS.load(Ordering::Acquire).max(1);
                     let mut busy = Vec::new();
                     loop {
-                        let _ = WAKE.take_dirty(worker_id);
                         #[cfg(feature = "diagnostics")]
                         if worker_id == 0 {
                             voice_log(&xma());
                         }
-                        let has_active_slots = xma().pump_partition(&mut busy, &mut scratch, worker_id, workers);
+                        let has_active_slots =
+                            decoder_pass(&xma(), &WAKE, &mut busy, &mut scratch, worker_id, workers);
                         // Active/drained contexts can receive refills through title words.
                         let timeout = has_active_slots.then_some(std::time::Duration::from_millis(2));
                         WAKE.park_if_clean(worker_id, timeout);
@@ -3389,6 +3446,74 @@ mod tests {
         xma_probe_percentiles("valid-carry re-enable overlap attempt", &mut samples.carry_reenable);
     }
 
+    /// How long a voice waits for its first block when it is enabled while
+    /// the decoder fills a burst of new ones: with the pass that ends after
+    /// the round, and with one that goes on until every ring is full.
+    /// `cargo test --release -p larp-hle --lib xma_woken_voice_latency -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "component latency benchmark; quiet host only"]
+    fn xma_woken_voice_latency() {
+        const RING: u32 = 16;
+        let _serial = lock(&CONTEXT_TESTS);
+        for burst in [8u32, 32, 64] {
+            let _pool = XmaProbePool::new(burst as usize + 1);
+            let fixture = XmaActivationProbe::new(burst as usize + 1);
+            let rings: Vec<_> = (0..=burst)
+                .map(|_| XmaProbeAllocation::new(RING * BLOCK_BYTES as u32, 0x100, 2))
+                .collect();
+            let enable = |index: u32| {
+                fixture.enable_fresh(index);
+                let context = fixture.state.context(index).unwrap();
+                let _ring = lock(&fixture.state.slots[index as usize].ring);
+                context.set_field(0, 22, 5, RING);
+                context.set(7, rings[index as usize].address);
+            };
+            let mut waits = [Vec::new(), Vec::new()];
+            for round in 0..80 {
+                let cut_short = round % 2 == 1;
+                (0..burst).for_each(&enable);
+                let wake = WorkerWake::new();
+                let stop = AtomicBool::new(false);
+                let state = &fixture.state;
+                let wait = std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        let (mut busy, mut scratch) = (Vec::new(), DecodeScratch::new());
+                        while !stop.load(Ordering::Acquire) {
+                            if cut_short {
+                                decoder_pass(state, &wake, &mut busy, &mut scratch, 0, 1);
+                            } else {
+                                state.pump(&mut busy, &mut scratch);
+                            }
+                        }
+                    });
+                    // A block is written, or all of them (the write block is 0 again).
+                    let written = |index| {
+                        let context = state.context(index).unwrap();
+                        context.field(0, 27, 5) != 0 || context.field(1, 31, 1) == 0
+                    };
+                    while !written(0) {
+                        std::hint::spin_loop();
+                    }
+                    enable(burst);
+                    let since = Instant::now();
+                    wake.wake_target(&[(0, std::thread::current())], Some(burst as usize));
+                    while !written(burst) && since.elapsed() < Duration::from_secs(5) {
+                        std::hint::spin_loop();
+                    }
+                    let wait = since.elapsed();
+                    stop.store(true, Ordering::Release);
+                    wait
+                });
+                waits[usize::from(cut_short)].push(wait.as_nanos());
+                (0..=burst).for_each(|index| fixture.state.disable(index));
+            }
+            println!("a voice enabled during a burst of {burst}, rings of {RING} blocks");
+            let [whole, cut_short] = &mut waits;
+            xma_probe_percentiles("pass goes on until every ring is full", whole);
+            xma_probe_percentiles("pass ends after the round", cut_short);
+        }
+    }
+
     #[test]
     fn trace_input_end_keeps_millisecond_log_and_compact_cursor_slot() {
         let mut trace = Trace {
@@ -3928,6 +4053,95 @@ mod tests {
         assert_eq!(first, Some(SAMPLES_PER_BLOCK), "one voice filled before the next got a turn");
     }
 
+    /// Voices with four blocks of sound each, `enabled` or not, and rings of
+    /// four blocks. The rings' memory is the caller's to free.
+    fn voices_with_empty_rings(words: &mut [u32], enabled: &[bool]) -> (std::sync::Arc<Xma>, Vec<*mut c_void>) {
+        let state = std::sync::Arc::new(Xma {
+            array: words.as_mut_ptr() as usize,
+            slots: enabled.iter().map(|&enabled| Slot {
+                voice: Mutex::new(Some(queued_voice(4))),
+                ring: Mutex::new(Taken::default()),
+                state: AtomicU8::new(if enabled { SLOT_ACTIVE } else { SLOT_INACTIVE }),
+            }).collect(),
+        });
+        let rings = (0..enabled.len() as u32).map(|i| {
+            let (mut output, mut apu) = (std::ptr::null_mut(), 0);
+            assert_eq!(ApuAlloc(&mut output, &mut apu, 4 * BLOCK_BYTES as u32, 256, 2), S_OK);
+            let context = state.context(i).unwrap();
+            context.set(0, 4 << 22);
+            context.set(1, 1 << 31);
+            context.set(7, apu);
+            output
+        }).collect();
+        (state, rings)
+    }
+
+    fn blocks_of(state: &Xma) -> Vec<usize> {
+        state.slots.iter()
+            .map(|slot| lock(&slot.voice).as_ref().unwrap().trace.produced / SAMPLES_PER_BLOCK)
+            .collect()
+    }
+
+    /// The decoder's own pass, with the flag that enabling a voice sets: a
+    /// voice enabled while two others are filled gets its first block in the
+    /// next round, not after both rings are full.
+    #[test]
+    fn xma_a_voice_woken_during_a_pass_waits_one_round() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut words = [0u32; 48];
+        let (state, rings) = voices_with_empty_rings(&mut words, &[true, true, false]);
+        let wake = std::sync::Arc::new(WorkerWake::new());
+        // Voice 1 holds the worker in its first round, regardless of CPU timing.
+        let second = lock(&state.slots[1].voice);
+        let (decoder, flags) = (state.clone(), wake.clone());
+        let worker = std::thread::spawn(move || {
+            decoder_pass(&decoder, &flags, &mut Vec::new(), &mut DecodeScratch::new(), 0, 1)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && !state.slots[0].voice.try_lock().is_ok_and(|v| v.as_ref().is_some_and(|v| v.trace.produced > 0))
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        state.slots[2].state.store(SLOT_ACTIVE, Ordering::Release);
+        wake.wake_target(&[(0, std::thread::current())], Some(2));
+        drop(second);
+        assert!(worker.join().unwrap());
+        let after_the_round = blocks_of(&state);
+        // The flag is still set, so the worker does not park: its next pass
+        // takes it and fills all three.
+        let still_dirty = wake.is_dirty(0);
+        decoder_pass(&state, &wake, &mut Vec::new(), &mut DecodeScratch::new(), 0, 1);
+        let filled = blocks_of(&state);
+        rings.into_iter().for_each(|p| ApuFree(p));
+        assert_eq!(after_the_round, [1, 1, 0], "the pass went on past the round in which a voice was woken");
+        assert!(still_dirty);
+        assert_eq!(filled, [4, 4, 4]);
+        assert!(!wake.is_dirty(0));
+    }
+
+    /// With two workers a wake cuts short the pass of the voice's own one only.
+    #[test]
+    fn xma_a_wake_leaves_the_other_workers_pass_alone() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut words = [0u32; 32];
+        let (state, rings) = voices_with_empty_rings(&mut words, &[true, true]);
+        let wake = WorkerWake::new();
+        let threads = [0, 1].map(|id| (id, std::thread::current()));
+        let mut scratch = DecodeScratch::new();
+        // A wake before the pass is what the pass answers; it does not end it.
+        wake.wake_target(&threads, Some(0));
+        decoder_pass(&state, &wake, &mut Vec::new(), &mut scratch, 0, 2);
+        let first = blocks_of(&state);
+        wake.wake_target(&threads, Some(0));
+        decoder_pass(&state, &wake, &mut Vec::new(), &mut scratch, 1, 2);
+        let second = blocks_of(&state);
+        rings.into_iter().for_each(|p| ApuFree(p));
+        assert_eq!(first, [4, 0]);
+        assert_eq!(second, [4, 4]);
+        assert!(wake.is_dirty(0) && !wake.is_dirty(1));
+    }
+
     /// A read block past the end of the ring (6 on a ring of four) is block
     /// 2 of it: a stream that loops forever fills blocks 0 and 1 and the
     /// pass ends. It used to fill the ring for good, holding the voice.
@@ -4215,7 +4429,7 @@ mod tests {
                     let mut busy = Vec::new();
                     let mut scratch = DecodeScratch::new();
                     loop {
-                        worker_state.pump_partition(&mut busy, &mut scratch, worker_id, workers);
+                        worker_state.pump_partition(&mut busy, &mut scratch, worker_id, workers, || false);
                         let done =
                             (worker_id..worker_state.slots.len())
                                 .step_by(workers)
@@ -4628,6 +4842,78 @@ mod tests {
         ApuFree(input);
     }
 
+    /// The title fills a used-up input again while the ring is full, so
+    /// before the decoder looks at the inputs once more: the piece that was
+    /// already waiting in the other one is still played first.
+    #[test]
+    fn xma_an_input_filled_again_waits_behind_the_one_already_there() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut input, mut apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut apu, 0x1000, 0x800, 1), S_OK);
+        // Input 0: three frames, at bits 32, 63 and 94. Input 1: one frame
+        // and padding, so one decoded frame tells which of the two was read.
+        let packets = heap_slice(apu, 2 * xma::PACKET_BYTES).unwrap();
+        packets.write_at(0, &silent_stream()[..xma::PACKET_BYTES]);
+        packets.write_at(xma::PACKET_BYTES, &[0xff; xma::PACKET_BYTES]);
+        packets.write_at(xma::PACKET_BYTES, &(1u32 << 26).to_be_bytes());
+        packets.write_at(xma::PACKET_BYTES + 4, &silent_stream()[4..8]);
+        for (first, second) in [(0, 1), (1, 0)] {
+            let mut words = [0u32; 16];
+            let context = Context(words.as_mut_ptr());
+            context.set(0, 1 | 1 << 20 | 1 << 21);
+            context.set(1, 1 | 3 << 27);
+            context.set(4, first << 31);
+            context.set(5 + first as usize, apu);
+            context.set(5 + second as usize, apu + xma::PACKET_BYTES as u32);
+            let ring = Mutex::new(Taken::default());
+            let mut scratch = DecodeScratch::new();
+            let mut voice = queued_voice(0);
+            voice.ended = false;
+            for at in [63, 94, 0] {
+                let mut decoding = DecoderContext::new(context, &ring);
+                assert!(decode(&mut decoding, &mut voice, &mut scratch));
+                assert_eq!(context.field(2, 0, 26), at);
+            }
+            assert_eq!(context.field(0, 20, 2), 1 << second, "only the waiting input is left");
+            assert_eq!(context.field(4, 31, 1), second, "and it is the current one");
+
+            context.set_field(0, 20 + first, 1, 1);
+            let mut decoding = DecoderContext::new(context, &ring);
+            assert!(decode(&mut decoding, &mut voice, &mut scratch));
+            assert_eq!(context.field(0, 20, 2), 1 << first, "the waiting input was read first");
+            assert_eq!(context.field(4, 31, 1), first);
+            let mut decoding = DecoderContext::new(context, &ring);
+            assert!(decode(&mut decoding, &mut voice, &mut scratch));
+            assert_eq!(context.field(2, 0, 26), 63, "then the one filled after it");
+            assert_eq!((voice.trace.frames, voice.trace.bad_frames), (5, 0));
+        }
+        ApuFree(input);
+    }
+
+    /// An input the title fills while a frame is being decoded counts as
+    /// waiting when that frame was the current input's last, and is read with
+    /// its own address and size. An input that is not there is not named.
+    #[test]
+    fn xma_handing_an_input_back_looks_at_the_live_words() {
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        context.set(0, 1 | 1 << 20);
+        context.set(2, 94);
+        let ring = Mutex::new(Taken::default());
+        let mut decoding = DecoderContext::new(context, &ring);
+        context.set(6, 0x1234_0800);
+        context.set_field(1, 0, 12, 7);
+        context.set_field(0, 21, 1, 1);
+        decoding.hand_back(0);
+        assert_eq!((context.field(0, 20, 2), context.field(4, 31, 1)), (0b10, 1));
+        assert_eq!(context.field(2, 0, 26), 0);
+        assert_eq!((decoding.field(0, 20, 2), decoding.field(4, 31, 1)), (0b10, 1));
+        assert_eq!((decoding.get(6), decoding.field(1, 0, 12)), (0x1234_0800, 7));
+
+        decoding.hand_back(1);
+        assert_eq!((context.field(0, 20, 2), context.field(4, 31, 1)), (0, 1));
+    }
+
     /// A loop over the first two frames, which ends after the second
     /// frame's second subframe and starts two subframes into the first.
     /// Each end of the loop is cut in its own frame.
@@ -4872,7 +5158,7 @@ mod tests {
             let mut scratch = DecodeScratch::new();
             for _ in 0..ROUNDS {
                 in0.wait();
-                p0.pump_partition(&mut b0, &mut scratch, 0, 2);
+                p0.pump_partition(&mut b0, &mut scratch, 0, 2, || false);
                 out0.wait();
             }
         });
@@ -4883,7 +5169,7 @@ mod tests {
             let mut scratch = DecodeScratch::new();
             for _ in 0..ROUNDS {
                 in1.wait();
-                p1.pump_partition(&mut b1, &mut scratch, 1, 2);
+                p1.pump_partition(&mut b1, &mut scratch, 1, 2, || false);
                 out1.wait();
             }
         });
@@ -4894,7 +5180,7 @@ mod tests {
                 assert!(serial_xma.advance_read_no_wake(slot, 1));
                 assert!(par_xma.advance_read_no_wake(slot, 1));
             }
-            serial_xma.pump_partition(&mut busy, &mut scratch, 0, 1);
+            serial_xma.pump_partition(&mut busy, &mut scratch, 0, 1, || false);
             step_in.wait();
             step_out.wait();
             // The ring wraps every four blocks. Check before the next overwrite,
@@ -5309,6 +5595,10 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "audio_class_bench.rs"]
+mod class_bench;
 
 /// Sizes and offsets as the console lays them out.
 #[cfg(test)]

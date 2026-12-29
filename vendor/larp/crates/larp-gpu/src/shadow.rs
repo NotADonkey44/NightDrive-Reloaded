@@ -3668,6 +3668,7 @@ fn emit_memory_line() {
         census_text(copy_census())
     );
     crate::memdiag::log_after_memory_line(proc_mem);
+    crate::movedoff::line();
 }
 
 /// Logs the allocation route and padded-size distribution of owned copies once a minute.
@@ -13406,10 +13407,15 @@ mod wide_dispatch_tests {
             let _ = tx.send(handle.join().is_ok());
         });
         assert!(
-            rx.recv_timeout(Duration::from_secs(10))
+            rx.recv_timeout(PATIENCE)
                 .expect("wide call did not finish")
         );
     }
+
+    /// How long a test waits for a call before it says that it hangs. A call with a
+    /// panic in it ends in one of the dispatcher's own, whose backtrace alone can take
+    /// longer than ten seconds under Wine.
+    const PATIENCE: Duration = Duration::from_secs(60);
 
     #[test]
     fn chunk_size_is_bounded_and_scales_with_batch() {
@@ -13424,7 +13430,7 @@ mod wide_dispatch_tests {
     fn worker_panics_requeue_siblings_and_restart_workers() {
         let workers = workers();
         let target = wide_worker_target();
-        let startup_deadline = Instant::now() + Duration::from_secs(10);
+        let startup_deadline = Instant::now() + PATIENCE;
         while WIDE_WORKER_STARTS.load(Ordering::Relaxed) < target
             && Instant::now() < startup_deadline
         {
@@ -13473,13 +13479,13 @@ mod wide_dispatch_tests {
             }
             let _ = tx.send(());
         });
-        rx.recv_timeout(Duration::from_secs(10))
+        rx.recv_timeout(PATIENCE)
             .expect("wide worker batch did not drain");
 
         assert!(state.panicked.load(Ordering::Acquire));
         assert!(seen.iter().all(|count| count.load(Ordering::Relaxed) == 1));
 
-        let restart_deadline = Instant::now() + Duration::from_secs(10);
+        let restart_deadline = Instant::now() + PATIENCE;
         while WIDE_WORKER_STARTS.load(Ordering::Relaxed) <= starts_before
             && Instant::now() < restart_deadline
         {
@@ -13587,7 +13593,7 @@ mod wide_dispatch_tests {
             let _ = tx.send(submitter.join().is_err());
         });
         assert!(
-            rx.recv_timeout(Duration::from_secs(10))
+            rx.recv_timeout(PATIENCE)
                 .expect("submitting thread did not drain its batch")
         );
         // The submitter may have run the last chunk itself while the drain
@@ -13632,19 +13638,19 @@ mod wide_dispatch_tests {
         drop(tx);
 
         for _ in 0..CALLERS {
-            rx.recv_timeout(Duration::from_secs(10))
+            rx.recv_timeout(PATIENCE)
                 .expect("concurrent wide caller stalled");
         }
         assert!(seen.iter().all(|count| count.load(Ordering::Relaxed) == 1));
     }
 
-    /// Joins `handle` within 10 s; whether it panicked.
+    /// Joins `handle` within [`PATIENCE`]; whether it panicked.
     fn panicked_within(handle: std::thread::JoinHandle<()>, what: &str) -> bool {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(handle.join().is_err());
         });
-        rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("{what} did not finish"))
+        rx.recv_timeout(PATIENCE).unwrap_or_else(|_| panic!("{what} did not finish"))
     }
 
     /// Unwinds without the panic hook: a backtrace for each of them can take
@@ -13780,7 +13786,7 @@ mod wide_dispatch_tests {
         assert!(panicked_within(failing, "call A"), "call A reports its own panic");
         assert_eq!(seen.load(Ordering::Relaxed), 0, "call B is still running");
         for _ in 0..2 {
-            let name = kept.recv_timeout(Duration::from_secs(10)).expect("both jobs ran");
+            let name = kept.recv_timeout(PATIENCE).expect("both jobs ran");
             assert!(name.is_some_and(|name| name.starts_with("larp-wide-")));
         }
         b_done.open();

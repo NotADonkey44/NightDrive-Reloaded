@@ -71,7 +71,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -211,9 +211,44 @@ const NONE: u8 = u8::MAX;
 // mode even when the menu selection stays On.
 const MARKERS_ONLY: u8 = 3;
 
-/// Asks for `mode`, from any thread at any time.
+/// Asks for `mode`, from any thread at any time. Another mode than before
+/// also tries a sleep given up for its length ([`Stalls`]) again.
 pub fn set(mode: Mode) {
-    WANTED.store(mode as u8, Relaxed);
+    if WANTED.swap(mode as u8, Relaxed) != mode as u8 {
+        STALLS.clear();
+    }
+}
+
+/// A driver's sleep over this holds the title instead of pacing it, and this
+/// many of them in a row are no single hitch.
+const LONG_SLEEP_US: u64 = 250_000;
+const LONG_SLEEPS: u32 = 5;
+
+/// The driver's long sleeps in a row. After [`LONG_SLEEPS`] of them the sleep
+/// is given up: a driver that holds every tick that long leaves the title a
+/// few frames a second.
+struct Stalls(AtomicU32);
+
+static STALLS: Stalls = Stalls(AtomicU32::new(0));
+
+impl Stalls {
+    /// Counts a sleep of `us` microseconds. Whether the sleep is given up
+    /// with this one.
+    fn note(&self, us: u64) -> bool {
+        if us <= LONG_SLEEP_US {
+            self.clear();
+            return false;
+        }
+        self.0.fetch_add(1, Relaxed) + 1 == LONG_SLEEPS
+    }
+
+    fn given_up(&self) -> bool {
+        self.0.load(Relaxed) >= LONG_SLEEPS
+    }
+
+    fn clear(&self) {
+        self.0.store(0, Relaxed);
+    }
 }
 
 /// For the settings menu: how the mode stands now.
@@ -235,10 +270,11 @@ pub fn status() -> String {
 /// which needs Reflex.
 fn wanted_now() -> u8 {
     let wanted = WANTED.load(Relaxed);
-    if wanted == Mode::On as u8 {
+    if wanted == Mode::On as u8 || wanted == Mode::Boost as u8 {
         static FORCED: OnceLock<bool> = OnceLock::new();
-        return on_mode(sleep_enabled(), || {
-            *FORCED.get_or_init(|| forced_on(std::env::var("LARP_REFLEX").ok().as_deref()))
+        let given_up = STALLS.given_up();
+        return on_mode(wanted, sleep_enabled() && !given_up, || {
+            !given_up && *FORCED.get_or_init(|| forced_on(std::env::var("LARP_REFLEX").ok().as_deref()))
                 || needs_low_latency()
         });
     }
@@ -252,8 +288,17 @@ fn needs_low_latency() -> bool {
         || crate::dlssfg::asked_count() != 0 || crate::dlssfg::generated_each() != 0
 }
 
-fn on_mode(sleep: bool, requires_low_latency: impl FnOnce() -> bool) -> u8 {
-    if sleep || requires_low_latency() { Mode::On as u8 } else { MARKERS_ONLY }
+/// What the driver is given for `wanted`, On or Boost. Boost only while its
+/// sleep is called: a driver with boost on and no sleep to pace by can hold
+/// the title at a fixed low frame rate.
+fn on_mode(wanted: u8, sleep: bool, requires_low_latency: impl FnOnce() -> bool) -> u8 {
+    if sleep {
+        wanted
+    } else if requires_low_latency() {
+        Mode::On as u8
+    } else {
+        MARKERS_ONLY
+    }
 }
 
 fn forced_on(value: Option<&str>) -> bool {
@@ -329,7 +374,7 @@ fn give() {
                 tracing::info!(
                     boost,
                     min_queue = !api.streamline && min_queue_enabled(),
-                    pre_tick_sleep = sleep_enabled(),
+                    pre_tick_sleep = sleeps(),
                     "Reflex: low latency mode on"
                 );
                 true
@@ -698,6 +743,12 @@ fn sleep_enabled() -> bool {
     })
 }
 
+/// Whether the driver's sleep is called: it is not turned off and was not
+/// given up for its length.
+fn sleeps() -> bool {
+    sleep_enabled() && !STALLS.given_up()
+}
+
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
@@ -709,14 +760,14 @@ pub fn tick_begin() {
     mark(token.frame, Kind::SimulationStart);
 }
 
-/// The driver's sleep, unless it is turned off; `frame`: the tick's number,
-/// which Streamline's takes.
+/// The driver's sleep, unless it is turned off or given up; `frame`: the
+/// tick's number, which Streamline's takes.
 fn driver_sleep(frame: u64) {
     if cpu_limit::paused() {
         cpu_limit::unslept();
         return;
     }
-    if sleep_enabled() && let Some(Ok(api)) = API.get() {
+    if sleeps() && let Some(Ok(api)) = API.get() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
@@ -728,13 +779,21 @@ fn driver_sleep(frame: u64) {
         if refused {
             REFUSED.fetch_add(1, Relaxed);
         }
-        slept(before.elapsed().as_micros() as u64);
+        let us = before.elapsed().as_micros() as u64;
+        slept(us);
+        if STALLS.note(us) {
+            tracing::warn!(
+                "Reflex: the driver's sleep held the game for more than {} ms {LONG_SLEEPS} times in a row, the last time {} ms; it is not called again until Reflex is changed in F10 or the game starts again",
+                LONG_SLEEP_US / 1_000,
+                us / 1_000,
+            );
+        }
     }
 }
 
 /// Counts a sleep before a game tick of `us` microseconds, for [`line`].
 fn slept(us: u64) {
-    crate::overlay::waits::waited(us);
+    crate::overlay::waits::waited(crate::overlay::waits::Cause::Sleep, us);
     SLEEPS.fetch_add(1, Relaxed);
     SLEPT_US.fetch_add(us, Relaxed);
     LONGEST_US.fetch_max(us, Relaxed);
@@ -2457,7 +2516,7 @@ mod tests {
             (Some("0"), None, true, false, 1),
             (Some("0"), None, false, true, 1),
         ] {
-            let wanted = on_mode(parse_sleep_enabled(sleep), || forced_on(setting) || fg);
+            let wanted = on_mode(Mode::On as u8, parse_sleep_enabled(sleep), || forced_on(setting) || fg);
             let mode = sleep_mode(wanted, streamline, true);
             assert_eq!(mode.low_latency, expected, "{sleep:?} {setting:?} {fg} {streamline}");
             assert_eq!(mode.use_min_queue_time, expected);
@@ -2466,6 +2525,35 @@ mod tests {
         let boost = sleep_mode(Mode::Boost as u8, false, false);
         assert_eq!((boost.low_latency, boost.boost), (1, 1));
         assert_eq!(sleep_mode(Mode::Off as u8, false, false).low_latency, 0);
+    }
+
+    #[test]
+    fn reflex_boost_is_given_only_with_the_drivers_sleep() {
+        for (sleep, needed, low_latency, boost) in
+            [(true, false, 1, 1), (true, true, 1, 1), (false, true, 1, 0), (false, false, 0, 0)]
+        {
+            let mode = sleep_mode(on_mode(Mode::Boost as u8, sleep, || needed), false, false);
+            assert_eq!((mode.low_latency, mode.boost), (low_latency, boost), "sleep {sleep}, needed {needed}");
+            assert_eq!(mode.use_markers, 1);
+        }
+    }
+
+    #[test]
+    fn reflex_gives_the_sleep_up_after_five_long_ones_in_a_row() {
+        let stalls = Stalls(AtomicU32::new(0));
+        let long = 250_001;
+        // A loading hitch or two, then four in a row, never five.
+        for us in [long, 9_000, long, long, long, long, 250_000, long, long, long, long] {
+            assert!(!stalls.note(us));
+            assert!(!stalls.given_up());
+        }
+        assert!(stalls.note(long), "the fifth in a row");
+        assert!(stalls.given_up());
+        // A sleep under way on another path does not say it a second time.
+        assert!(!stalls.note(long));
+        assert!(stalls.given_up());
+        stalls.clear();
+        assert!(!stalls.given_up() && !stalls.note(long), "counted from the start again");
     }
 
     #[test]

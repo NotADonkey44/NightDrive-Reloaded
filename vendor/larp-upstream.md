@@ -1,10 +1,10 @@
 # Vendored larp runtime
 
-Night Drive uses larp [`fec7a1f62`](https://git.larpcity.xyz/larpcity/larp/src/commit/fec7a1f62f8092cc26a54912a2a9f4bc97dcab17) with local integration and carried patches. The committed `vendor/larp` tree is the corresponding source; the [reconstruction recipe](../tools/launcher/larp-reconstruction/recipe.json) records the pinned upstream tree, separately applied changes, and the cumulative layer with the remaining ports and Night Drive integration.
+Night Drive uses larp [`3d150012`](https://git.larpcity.xyz/larpcity/larp/src/commit/3d15001203879cc6f1ae937abed35acd9471e407) with local integration and carried patches. The committed `vendor/larp` tree is the corresponding source; the [reconstruction recipe](../tools/launcher/larp-reconstruction/recipe.json) records the pinned upstream tree, separately applied changes, and the cumulative layer with the remaining ports and Night Drive integration.
 
 ## Changes at this pin
 
-This pin includes upstream's newer freed-memory retirement (`#1365`, `#1530`), allocation-free descriptor copies (`#1379`), ray-tracing snapshot trimming under pressure (`#1319`), and DirectStorage file-cache bypass on PCs short of RAM (`#1371`). It also includes the corresponding shader, frame-generation and input fixes from upstream `main`, the upstream launcher's first-start PC recommendations (`#1524`), and the placed-heap refund regression (`#1337`). Night Drive continues to use its own WPF launcher and preset selection.
+This pin includes upstream's XMA input-order repair (`#1683`), reserved audio-clock scheduling slots (`#1688`), and decoder wake responsiveness (`#1615`), alongside both earlier audio changes. It also brings shader and sun-shadow corrections, updated descriptor handling, ray-tracing copies, memory-retirement scheduling, and pipeline admission changes. Night Drive continues to use its own WPF launcher and preset selection.
 
 Night Drive retains its pipeline preparation and early-queue paths, descriptor slabs and memoization, mip-worker count and configurable byte budgets, reused-texture eviction preference, and optional asynchronous texture residency. New submission paths use the same residency ordering as existing ones. Upstream's renamed draw helpers and new mip records share these customizations rather than duplicating them.
 

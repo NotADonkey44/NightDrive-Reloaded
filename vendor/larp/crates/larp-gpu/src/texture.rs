@@ -11,7 +11,8 @@
 //! such a texture that neither has reached ([`used`]).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -42,6 +43,10 @@ struct Through {
     written: D3D12_RESOURCE_DESC,
     read: D3D12_RESOURCE_DESC,
     parts: Vec<AliasPart>,
+    /// The committed buffer's 64 KiB-aligned footprint, not a DXGI sample.
+    bytes: u64,
+    last_used: AtomicU64,
+    idle: ThroughIdle,
 }
 
 impl Through {
@@ -93,6 +98,108 @@ static THROUGH: RwLock<Option<HashMap<usize, Arc<Through>>>> = RwLock::new(None)
 // release conservatively skips caching a newly made buffer.
 static THROUGH_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+const THROUGH_IDLE_MS: u64 = 5_000;
+// Host sweep runs no more often than once a second. A skipped sweep or a
+// long frame must not count as a continuous observation of exclusive idle.
+const THROUGH_IDLE_GAP_MS: u64 = 2_000;
+
+#[derive(Default)]
+struct ThroughIdle {
+    // First/last exclusive observations and the last use at those looks.
+    run: Option<(u64, u64, u64)>,
+}
+
+impl ThroughIdle {
+    fn observed(&mut self, now: u64, used: u64, old: bool) -> bool {
+        if !old {
+            self.run = None;
+            return false;
+        }
+        let since = match self.run {
+            Some((since, last, seen)) if used == seen && now >= last && now - last < THROUGH_IDLE_GAP_MS => since,
+            _ => now,
+        };
+        self.run = Some((since, now, used));
+        now - since >= THROUGH_IDLE_MS
+    }
+}
+
+fn through_trim_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_ALIAS_THROUGH_IDLE_TRIM").unwrap_or(false))
+}
+
+fn through_trim_debt(figures: Option<crate::cardmem::Figures>) -> u64 {
+    figures
+        .filter(|f| f.budget != 0 && f.budget < crate::cardmem::SMALL_CARD)
+        .map_or(0, |f| f.used.saturating_sub(f.target()))
+}
+
+/// Select one oldest idle, solely cache-owned scratch allocation. Readers
+/// clone under the map lock and a recording holds the same Arc until the
+/// list's final reset; Arc::get_mut excludes either kind of owner. A skipped
+/// observation leaves a gap so it cannot make the idle interval mature.
+fn take_idle_through<T>(
+    cache: &RwLock<Option<HashMap<usize, Arc<T>>>>,
+    now: u64,
+    debt: u64,
+    fields: impl Fn(&mut T) -> (&mut ThroughIdle, u64, u64),
+    old: impl Fn(u64) -> bool,
+) -> Option<(Arc<T>, u64)> {
+    if debt == 0 {
+        return None;
+    }
+    let mut guard = cache.try_write().ok()?;
+    let map = guard.as_mut()?;
+    let mut chosen = None;
+    for (&key, cached) in map.iter_mut() {
+        let Some(cached) = Arc::get_mut(cached) else { continue };
+        let (idle, used, bytes) = fields(cached);
+        if bytes != 0 && idle.observed(now, used, old(used)) {
+            // Oldest use first, then stable key on ties.
+            let order = (used, key);
+            if chosen.is_none_or(|(best, _)| order < best) {
+                chosen = Some((order, bytes));
+            }
+        }
+    }
+    let ((_, key), bytes) = chosen?;
+    map.remove(&key).map(|retired| (retired, bytes))
+}
+
+/// Existing one-second host sweep: under known pressure on a small card,
+/// give back one idle committed through-buffer. Its texture contents never
+/// live in scratch between copies; the next use makes scratch again. The
+/// cache lock is no longer held when releasing the object on the reaper.
+pub(crate) fn reclaim_idle_through(now: u64) {
+    if !through_trim_on() {
+        return;
+    }
+    let debt = through_trim_debt(crate::cardmem::last_figures());
+    if let Some((retired, bytes)) = take_idle_through(
+        &THROUGH,
+        now,
+        debt,
+        |t| (&mut t.idle, t.last_used.load(Relaxed), t.bytes),
+        |used| crate::host::long_ago(used, THROUGH_IDLE_MS, 4),
+    ) {
+        crate::host::retire_release(usize::try_from(bytes).unwrap_or(usize::MAX), retired);
+        tracing::debug!(logical_bytes = bytes, "alias copies: idle committed through-buffer retired under pressure");
+    }
+}
+
+/// In the experiment the list owns the scratch Arc, not just its committed
+/// COM resource. The live Arc address stays unique until the final reset;
+/// first() deduplicates that owner (as for other held Arc objects).
+fn keep_through(list: &HostList, through: &Arc<Through>, trim: bool) {
+    if trim {
+        if list.first(Arc::as_ptr(through) as usize) {
+            list.hold(Box::new(through.clone()));
+        }
+    } else {
+        list.keep(&through.buffer);
+    }
+}
 fn cache_created<T>(
     map: &mut HashMap<usize, Arc<T>>,
     key: usize,
@@ -269,6 +376,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     written: of_from,
                     read: of_to,
                     parts: of_written.into_iter().zip(of_read).collect(),
+                    bytes: crate::admission::committed_buffer_bytes(bytes[0]).unwrap_or(0),
+                    last_used: AtomicU64::new(0),
+                    idle: ThroughIdle::default(),
                 });
                 // Keep our own Arc until after unlocking so a concurrent
                 // winner cannot cause a final COM release under THROUGH.
@@ -291,6 +401,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             }
         }
     };
+    let trim = through_trim_on();
+    if trim {
+        crate::host::note_used(&through.last_used);
+    }
     let first = list.first_use(placed as usize);
     // Refresh on first use and whenever the source's write generation changes.
     // A source SRV read between a write and this alias copy must not hide it.
@@ -313,6 +427,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     crate::formatviews::add(crate::formatviews::N::Copies, 1);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
+    #[cfg(feature = "diagnostics")]
     let buffer = &through.buffer;
     // The timing run's slowest programs: what this copy moves.
     #[cfg(feature = "diagnostics")]
@@ -349,7 +464,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     }
     record_alias_copy(list, &through, from, to);
     list.alias_refreshed(&to_copy, &from_copy, write_epoch);
-    list.keep(buffer);
+    keep_through(list, &through, trim);
     true
 }
 
@@ -400,6 +515,307 @@ fn record_alias_copy(list: &HostList, through: &Through, from: &ID3D12Resource, 
             .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
     }
     crate::barriers::mark_dirty(list, crate::barriers::DIRTY_COPY);
+}
+
+#[cfg(test)]
+mod through_idle_tests {
+    use super::*;
+
+    struct Scratch {
+        used: u64,
+        bytes: u64,
+        idle: ThroughIdle,
+    }
+
+    fn scratch(used: u64, bytes: u64) -> Arc<Scratch> {
+        Arc::new(Scratch { used, bytes, idle: ThroughIdle::default() })
+    }
+
+    fn trim(
+        cache: &RwLock<Option<HashMap<usize, Arc<Scratch>>>>,
+        now: u64,
+        debt: u64,
+    ) -> Option<(Arc<Scratch>, u64)> {
+        take_idle_through(cache, now, debt, |t| (&mut t.idle, t.used, t.bytes), |_| true)
+    }
+
+    #[test]
+    fn only_known_positive_small_card_debt_qualifies() {
+        let gib = 1 << 30;
+        let f = |budget, used| Some(crate::cardmem::Figures { budget, system: budget, used });
+        assert_eq!(through_trim_debt(None), 0);
+        assert_eq!(through_trim_debt(f(0, gib)), 0);
+        assert_eq!(through_trim_debt(f(4 * gib, 0)), 0);
+        assert_eq!(through_trim_debt(f(10 * gib, 20 * gib)), 0);
+        assert!(through_trim_debt(f(4 * gib, 4 * gib)) > 0);
+    }
+
+    #[test]
+    fn through_trim_chooses_one_oldest_and_can_rebuild_after_removal() {
+        let cache = RwLock::new(Some(HashMap::from([(1, scratch(2, 64)), (2, scratch(1, 128))])));
+        for now in (0..5_000).step_by(1_000) {
+            assert!(trim(&cache, now, 1).is_none());
+        }
+        let (retired, bytes) = trim(&cache, 5_000, 1).unwrap();
+        assert_eq!(bytes, 128, "one indivisible allocation may exceed debt");
+        assert_eq!(cache.read().unwrap().as_ref().unwrap().len(), 1);
+        assert!(cache_lookup(&cache, 2, |_| true).0.is_none());
+        let replacement = scratch(6, 128);
+        let (selected, displaced) = cache_created(cache.write().unwrap().as_mut().unwrap(), 2, replacement.clone(), 0, 0, |_| true);
+        assert!(displaced.is_none() && Arc::ptr_eq(&selected, &replacement));
+        assert!(!Arc::ptr_eq(&retired, &replacement));
+        assert_eq!(trim(&cache, 6_000, 1).unwrap().1, 64);
+    }
+
+    #[test]
+    fn a_mature_buffer_is_not_retired_without_pressure() {
+        let cache = RwLock::new(Some(HashMap::from([(1, scratch(1, 64))])));
+        for now in (0..5_000).step_by(1_000) {
+            assert!(trim(&cache, now, 1).is_none());
+        }
+        assert!(trim(&cache, 5_000, 0).is_none());
+        assert!(cache.read().unwrap().as_ref().unwrap().contains_key(&1));
+        for now in (6_000..11_000).step_by(1_000) {
+            assert!(trim(&cache, now, 1).is_none());
+        }
+        assert_eq!(trim(&cache, 11_000, 1).unwrap().1, 64);
+    }
+
+    #[test]
+    fn skipped_pressure_busy_and_recent_use_each_break_through_idle_run() {
+        let cache = RwLock::new(Some(HashMap::from([(1, scratch(1, 64))])));
+        assert!(trim(&cache, 0, 1).is_none());
+        assert!(trim(&cache, 1_000, 1).is_none());
+        assert!(trim(&cache, 2_000, 0).is_none()); // Unknown/calm debt.
+        assert!(trim(&cache, 3_000, 1).is_none());
+        let guard = cache.read().unwrap();
+        assert!(trim(&cache, 4_000, 1).is_none()); // Contended writer.
+        let recorder = guard.as_ref().unwrap()[&1].clone();
+        drop(guard);
+        assert!(trim(&cache, 5_000, 1).is_none()); // Recorder/list owner.
+        drop(recorder);
+        for now in (6_000..10_000).step_by(1_000) {
+            assert!(trim(&cache, now, 1).is_none());
+        }
+        // A new use was observed between sweeps, even with no owner left.
+        Arc::get_mut(cache.write().unwrap().as_mut().unwrap().get_mut(&1).unwrap()).unwrap().used = 2;
+        for now in (10_000..15_000).step_by(1_000) {
+            assert!(trim(&cache, now, 1).is_none());
+        }
+        assert_eq!(trim(&cache, 15_000, 1).unwrap().1, 64);
+    }
+
+    #[test]
+    fn through_idle_observations_do_not_cross_backward_time_or_recent_frames() {
+        let mut idle = ThroughIdle::default();
+        for now in (0..5_000).step_by(1_000) {
+            assert!(!idle.observed(now, 1, true));
+        }
+        assert!(!idle.observed(5_000, 1, false));
+        assert!(!idle.observed(6_000, 1, true));
+        assert!(!idle.observed(5_500, 1, true));
+        for now in (6_500..10_500).step_by(1_000) {
+            assert!(!idle.observed(now, 1, true));
+        }
+        assert!(idle.observed(10_500, 1, true));
+    }
+
+    #[test]
+    fn recorded_through_owner_is_deduplicated_and_kept_until_final_release() {
+        use crate::host::pix_test_support::{mock_host_list, mock_resource};
+
+        let through = Arc::new(Through {
+            buffer: mock_resource(),
+            written: Default::default(),
+            read: Default::default(),
+            parts: Vec::new(),
+            bytes: 64 << 10,
+            last_used: AtomicU64::new(0),
+            idle: ThroughIdle::default(),
+        });
+        let (list, _) = mock_host_list();
+        keep_through(&list, &through, false);
+        assert!(list.kept_for_test(&through.buffer));
+        assert_eq!(Arc::strong_count(&through), 1);
+        keep_through(&list, &through, true);
+        keep_through(&list, &through, true);
+        assert_eq!(Arc::strong_count(&through), 2, "one owner per recorded list");
+        let (replay, _) = mock_host_list();
+        keep_through(&replay, &through, true);
+        assert_eq!(Arc::strong_count(&through), 3);
+        let cache = RwLock::new(Some(HashMap::from([(1, through)])));
+        let trim = |now| take_idle_through(&cache, now, 1, |t| (&mut t.idle, 0, t.bytes), |_| true);
+        assert!(trim(0).is_none());
+        list.release_collecting(&mut crate::host::RecycledBindBuffers::default());
+        assert!(trim(7_000).is_none(), "another recording still holds it");
+        replay.release_collecting(&mut crate::host::RecycledBindBuffers::default());
+        for now in (8_000..13_000).step_by(1_000) {
+            assert!(trim(now).is_none());
+        }
+        assert_eq!(trim(13_000).unwrap().1, 64 << 10);
+    }
+}
+
+/// One real committed alias copy buffer, but no title resources, actual GPU
+/// command or submission. The receipt separates observed COM/tag release
+/// and physical DXGI accounting from synthetic pressure/clock/lists.
+#[cfg(test)]
+#[test]
+#[ignore = "requires a known discrete D3D12 adapter with at least 1 GiB local headroom"]
+fn pressure_alias_through_refunds_committed_buffer_on_hardware() {
+    use crate::host::pix_test_support::mock_host_list;
+    use crate::hostmem::{Place, Pool};
+    use std::time::{Duration, Instant};
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    const TEST: &str = "texture::pressure_alias_through_refunds_committed_buffer_on_hardware";
+    const CHILD: &str = "LARP_TEST_ALIAS_THROUGH_REFUND_CHILD";
+    if std::env::var_os(CHILD).as_deref() != Some(std::ffi::OsStr::new(TEST)) {
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", TEST, "--ignored", "--nocapture", "--test-threads=1"])
+            .env(CHILD, TEST)
+            .output()
+            .expect("the test binary started again");
+        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        let report = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && report.contains("test result: ok. 1 passed;"), "{report}");
+        return;
+    }
+    const LIMIT: u64 = 64 << 20;
+    const FREE: u64 = 1 << 30;
+    let Some(host) = host() else {
+        eprintln!("alias-through INCONCLUSIVE: no host GPU here");
+        return;
+    };
+    let Some([local, nonlocal]) = host.video_memory_groups() else {
+        eprintln!("alias-through INCONCLUSIVE: no DXGI samples");
+        return;
+    };
+    if host.uma_classification() != Some(false) || host.adapter_memory() < FREE
+        || local[0].saturating_sub(local[1]) < FREE || nonlocal[0] == 0
+        || crate::host::submissions() != (0, 0)
+    {
+        eprintln!("alias-through INCONCLUSIVE: no known idle discrete adapter or insufficient headroom");
+        return;
+    }
+    // SAFETY: ordinary query on the live D3D12 device.
+    let luid = unsafe { host.device.GetAdapterLuid() };
+    eprintln!(
+        "alias-through adapter={:08x}:{:08x} dedicated={} allocation_limit={LIMIT}",
+        luid.HighPart as u32, luid.LowPart, host.adapter_memory()
+    );
+    let tags = || crate::hostmem::now().pools[Pool::Textures as usize];
+    let before = tags();
+    let mut allocated = before;
+    allocated[Place::Card as usize] += LIMIT;
+    let sample = |stage: &str, expected| {
+        for i in 0..5 {
+            let current = tags();
+            assert_eq!(current, expected, "{stage}: texture tags");
+            assert_eq!(crate::host::submissions(), (0, 0), "fixture does not submit");
+            eprintln!("alias-through stage={stage} sample={i} tags={current:?} dxgi={:?}", host.video_memory_groups());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    sample("baseline", before);
+    if !host.video_memory_groups().is_some_and(|[own, shared]| {
+        own[0].saturating_sub(own[1]) >= FREE && shared[0] != 0
+    }) {
+        eprintln!("alias-through INCONCLUSIVE: preflight changed after baseline");
+        return;
+    }
+
+    // Same-size two-copy footprints of a 4096x2048 eight-byte format pair,
+    // a pure descriptor query. Only scratch is allocated, not either texture.
+    let desc = |format| D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 4096,
+        Height: 2048,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        ..Default::default()
+    };
+    let written = desc(DXGI_FORMAT_R16G16B16A16_FLOAT);
+    let read = desc(DXGI_FORMAT_R16G16B16A16_UINT);
+    let mut rows = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
+    let mut sizes = [0; 2];
+    for (i, d) in [written, read].iter().enumerate() {
+        // SAFETY: live device and our two single-subresource descriptor/output arrays.
+        unsafe {
+            host.device.GetCopyableFootprints(
+                d, 0, 1, 0, Some(&mut rows[i]), None, None, Some(&mut sizes[i]),
+            );
+        }
+    }
+    if sizes != [LIMIT; 2] || rows[0].Offset != rows[1].Offset
+        || (rows[0].Footprint.Width, rows[0].Footprint.Height, rows[0].Footprint.Depth, rows[0].Footprint.RowPitch)
+            != (rows[1].Footprint.Width, rows[1].Footprint.Height, rows[1].Footprint.Depth, rows[1].Footprint.RowPitch)
+    {
+        eprintln!("alias-through INCONCLUSIVE: incompatible or unexpected copyable footprints");
+        return;
+    }
+    let Some(buffer) = host.uav_buffer(Pool::Textures, LIMIT) else {
+        eprintln!("alias-through INCONCLUSIVE: committed allocation refused");
+        return;
+    };
+    // SAFETY: plain allocation size queries on the just-created live buffer.
+    let buffer_desc = unsafe { buffer.GetDesc() };
+    let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[buffer_desc]) }.SizeInBytes;
+    if bytes != LIMIT || crate::admission::committed_buffer_bytes(sizes[0]) != Some(LIMIT) {
+        eprintln!("alias-through INCONCLUSIVE: unexpected allocation size {bytes}");
+        return;
+    }
+    eprintln!("alias-through committed_allocation={bytes}");
+    let through = Arc::new(Through {
+        buffer,
+        written,
+        read,
+        parts: vec![(rows[0], rows[1])],
+        bytes,
+        last_used: AtomicU64::new(0),
+        idle: ThroughIdle::default(),
+    });
+    let (first, _) = mock_host_list();
+    let (second, _) = mock_host_list();
+    sample("allocated", allocated);
+    keep_through(&first, &through, true);
+    keep_through(&first, &through, true);
+    keep_through(&second, &through, true);
+    assert_eq!(Arc::strong_count(&through), 3);
+    let cache = RwLock::new(Some(HashMap::from([(1, through)])));
+    // No false real fence claim: injected time/debt and mock list owner
+    // releases use the exact cache eligibility path.
+    let trim = |now, debt| take_idle_through(&cache, now, debt, |t| (&mut t.idle, 0, t.bytes), |_| true);
+    for now in (0..=6_000).step_by(1_000) {
+        assert!(trim(now, LIMIT).is_none());
+    }
+    sample("recorded_owners", allocated);
+    first.release_collecting(&mut crate::host::RecycledBindBuffers::default());
+    assert!(trim(7_000, LIMIT).is_none());
+    sample("one_owner", allocated);
+    second.release_collecting(&mut crate::host::RecycledBindBuffers::default());
+
+    for now in (8_000..13_000).step_by(1_000) {
+        assert!(trim(now, LIMIT).is_none());
+    }
+    assert!(trim(13_000, 0).is_none(), "pressure disappeared before eligibility matured");
+    sample("calm", allocated);
+    for now in (14_000..19_000).step_by(1_000) {
+        assert!(trim(now, LIMIT).is_none());
+    }
+    let (retired, logical) = trim(19_000, LIMIT).expect("one matured idle owner");
+    assert_eq!(logical, LIMIT);
+    assert!(cache.read().unwrap().as_ref().unwrap().is_empty());
+    crate::host::retire_release(usize::try_from(logical).expect("bounded by 64MiB"), retired);
+    let began = Instant::now();
+    while tags() != before && began.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    sample("refunded", before);
+    eprintln!("alias-through TAG_REFUND_OK; controlled mock owner/pressure, no actual GPU dispatch or fence");
 }
 
 #[cfg(test)]
@@ -468,6 +884,9 @@ mod alias_layout_tests {
             read: Default::default(),
             // The mock records barriers but has no CopyTextureRegion slot.
             parts: Vec::new(),
+            bytes: 0,
+            last_used: std::sync::atomic::AtomicU64::new(0),
+            idle: super::ThroughIdle::default(),
         };
         let buffer = through.buffer.as_raw() as usize;
         let common = D3D12_RESOURCE_STATE_COMMON.0;

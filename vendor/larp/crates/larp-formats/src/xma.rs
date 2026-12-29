@@ -1734,6 +1734,23 @@ fn window_overlap(block: &mut [f32], window: &[f32]) {
     let len = block.len() / 2;
     let (b0, b1) = block[..len * 2].split_at_mut(len);
     let (w0, w1) = window[..len * 2].split_at(len);
+    #[cfg(target_arch = "x86_64")]
+    if len >= 8 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: CPU feature check verified AVX2; `b0`, `b1`, `w0`, `w1` all have length `len`.
+        unsafe { window_overlap_avx2(b0, b1, w0, w1) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 4 {
+        // SAFETY: SSE2 is baseline on x86_64; all four slices have length `len`.
+        unsafe { window_overlap_sse2(b0, b1, w0, w1) };
+        return;
+    }
+    window_overlap_scalar(b0, b1, w0, w1);
+}
+
+#[inline]
+fn window_overlap_scalar(b0: &mut [f32], b1: &mut [f32], w0: &[f32], w1: &[f32]) {
     for (((s0, s1), &wi), &wj) in b0
         .iter_mut()
         .zip(b1.iter_mut().rev())
@@ -1746,6 +1763,62 @@ fn window_overlap(block: &mut [f32], window: &[f32]) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn window_overlap_avx2(b0: &mut [f32], b1: &mut [f32], w0: &[f32], w1: &[f32]) {
+    use std::arch::x86_64::*;
+    let len = b0.len();
+    let rev = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+    let mut i = 0;
+    while i + 8 <= len {
+        let j = len - 8 - i;
+        // SAFETY: `i + 8 <= len` and `j + 8 <= len`, and `b0`/`b1` are disjoint.
+        unsafe {
+            let a = _mm256_loadu_ps(b0.as_ptr().add(i));
+            let b = _mm256_permutevar8x32_ps(_mm256_loadu_ps(b1.as_ptr().add(j)), rev);
+            let wi = _mm256_loadu_ps(w0.as_ptr().add(i));
+            let wj = _mm256_permutevar8x32_ps(_mm256_loadu_ps(w1.as_ptr().add(j)), rev);
+            let r0 = _mm256_sub_ps(_mm256_mul_ps(a, wj), _mm256_mul_ps(b, wi));
+            let r1 = _mm256_add_ps(_mm256_mul_ps(a, wi), _mm256_mul_ps(b, wj));
+            _mm256_storeu_ps(b0.as_mut_ptr().add(i), r0);
+            _mm256_storeu_ps(b1.as_mut_ptr().add(j), _mm256_permutevar8x32_ps(r1, rev));
+        }
+        i += 8;
+    }
+    if i < len {
+        let rem = len - i;
+        window_overlap_scalar(&mut b0[i..], &mut b1[..rem], &w0[i..], &w1[..rem]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn window_overlap_sse2(b0: &mut [f32], b1: &mut [f32], w0: &[f32], w1: &[f32]) {
+    use std::arch::x86_64::*;
+    let len = b0.len();
+    let mut i = 0;
+    while i + 4 <= len {
+        let j = len - 4 - i;
+        // SAFETY: `i + 4 <= len` and `j + 4 <= len`, and `b0`/`b1` are disjoint.
+        unsafe {
+            let a = _mm_loadu_ps(b0.as_ptr().add(i));
+            let b_raw = _mm_loadu_ps(b1.as_ptr().add(j));
+            let b = _mm_shuffle_ps::<0x1B>(b_raw, b_raw);
+            let wi = _mm_loadu_ps(w0.as_ptr().add(i));
+            let wj_raw = _mm_loadu_ps(w1.as_ptr().add(j));
+            let wj = _mm_shuffle_ps::<0x1B>(wj_raw, wj_raw);
+            let r0 = _mm_sub_ps(_mm_mul_ps(a, wj), _mm_mul_ps(b, wi));
+            let r1 = _mm_add_ps(_mm_mul_ps(a, wi), _mm_mul_ps(b, wj));
+            _mm_storeu_ps(b0.as_mut_ptr().add(i), r0);
+            _mm_storeu_ps(b1.as_mut_ptr().add(j), _mm_shuffle_ps::<0x1B>(r1, r1));
+        }
+        i += 4;
+    }
+    if i < len {
+        let rem = len - i;
+        window_overlap_scalar(&mut b0[i..], &mut b1[..rem], &w0[i..], &w1[..rem]);
+    }
+}
+
 fn to_i16(v: f32) -> i16 {
     (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
 }
@@ -1753,6 +1826,30 @@ fn to_i16(v: f32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_overlap_simd_matches_scalar_bits() {
+        for n in (0..25).chain([64, 128, 256]) {
+            let window = (0..n * 2).map(|i| ((i as f32 + 0.5) * 0.013).sin()).collect::<Vec<_>>();
+            let init = (0..n * 2).map(|i| ((i as f32) * 0.037).cos() * 0.9).collect::<Vec<_>>();
+            let mut want = init.clone();
+            let len = want.len() / 2;
+            let (b0, b1) = want[..len * 2].split_at_mut(len);
+            let (w0, w1) = window[..len * 2].split_at(len);
+            window_overlap_scalar(b0, b1, w0, w1);
+            let mut got = init.clone();
+            window_overlap(&mut got, &window);
+            assert!(want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()), "n={n}");
+            #[cfg(target_arch = "x86_64")]
+            if len >= 4 {
+                let mut sse = init.clone();
+                let (sb0, sb1) = sse[..len * 2].split_at_mut(len);
+                unsafe { window_overlap_sse2(sb0, sb1, w0, w1) };
+                assert!(want.iter().zip(&sse).all(|(a, b)| a.to_bits() == b.to_bits()), "sse n={n}");
+            }
+        }
+    }
+
 
     /// A decoder resumed from another's carry goes on as that one would:
     /// the same overlap and block lengths, so the same tail; other channel

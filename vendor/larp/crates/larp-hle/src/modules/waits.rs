@@ -25,8 +25,16 @@ use crate::{HleModule, hle_export, runtime};
 const PACER_SAMPLE_AT: u32 = 100;
 const PACER_PROMOTE_AT: u32 = 600;
 const PACER_MAX_BUSY_PERCENT: u64 = 30;
-/// Places in the sound class for pacer threads, unless `LARP_SOUND_PACERS` says another number.
-const MAX_PACER_THREADS: u32 = 3;
+/// Places in the sound class for pacer threads, unless `LARP_SOUND_PACERS` says another number:
+/// the first [`OPEN_PACER_PLACES`] for any pacer, the others for one that hardly works. Threads
+/// from the title's start ask before its sound's own clocks do, and its job workers sleep the
+/// same way while they have nothing to do. Those work a fifth of the time, the clocks next to
+/// none of it. A worker in the class would run the title's jobs there as well, before its other
+/// threads.
+const MAX_PACER_THREADS: u32 = 6;
+const OPEN_PACER_PLACES: u32 = 3;
+/// What a pacer for the other places works under.
+const IDLE_PACER_BUSY_PERCENT: u64 = 5;
 /// The most `LARP_SOUND_PACERS` gives.
 const MOST_PACER_THREADS: u32 = 16;
 
@@ -37,26 +45,72 @@ thread_local! {
         const { std::cell::Cell::new((0, 0, None)) };
 }
 
-/// Lifetime count of short-sleep audio pacer threads promoted to `"Pro Audio"`
-/// (capped at [`pacer_threads`] per process).
+/// Short-sleep audio pacer threads in `"Pro Audio"` now (at most [`pacer_places`]).
 static PACERS: AtomicU32 = AtomicU32::new(0);
 
-/// The places for pacer threads: `LARP_SOUND_PACERS`, 1 to 16. More threads than the default's
-/// places ask for one in a usual run, first come, first served.
-fn pacer_threads() -> u32 {
-    static MOST: OnceLock<u32> = OnceLock::new();
-    *MOST.get_or_init(|| {
-        let most = pacer_threads_of(std::env::var_os("LARP_SOUND_PACERS").as_deref());
-        if most != MAX_PACER_THREADS {
-            tracing::info!(most, "audio: places in the sound class for threads that sleep 1 and 2 ms (LARP_SOUND_PACERS)");
+/// How many pacer threads get into the sound class, and for how many of them any pacer will do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PacerPlaces {
+    most: u32,
+    open: u32,
+}
+
+impl PacerPlaces {
+    /// Whether a thread that works `busy` percent of the time may have a place with `taken` taken.
+    fn admits(self, taken: u32, busy: u64) -> bool {
+        taken < self.most && busy < if taken < self.open { PACER_MAX_BUSY_PERCENT } else { IDLE_PACER_BUSY_PERCENT }
+    }
+}
+
+/// The places for pacer threads. `LARP_SOUND_PACERS`, 1 to 16, gives so many to any pacer, first
+/// come, first served.
+fn pacer_places() -> PacerPlaces {
+    static PLACES: OnceLock<PacerPlaces> = OnceLock::new();
+    *PLACES.get_or_init(|| {
+        let places = pacer_places_of(std::env::var_os("LARP_SOUND_PACERS").as_deref());
+        if places.open == places.most {
+            tracing::info!(
+                most = places.most,
+                "audio: places in the sound class for threads that sleep 1 and 2 ms (LARP_SOUND_PACERS)"
+            );
         }
-        most
+        places
     })
 }
 
-fn pacer_threads_of(value: Option<&std::ffi::OsStr>) -> u32 {
-    larp_core::switch::number_in::<u32>("LARP_SOUND_PACERS", value)
-        .map_or(MAX_PACER_THREADS, |n| n.clamp(1, MOST_PACER_THREADS))
+fn pacer_places_of(value: Option<&std::ffi::OsStr>) -> PacerPlaces {
+    match larp_core::switch::number_in::<u32>("LARP_SOUND_PACERS", value) {
+        Some(n) => {
+            let most = n.clamp(1, MOST_PACER_THREADS);
+            PacerPlaces { most, open: most }
+        }
+        None => PacerPlaces { most: MAX_PACER_THREADS, open: OPEN_PACER_PLACES },
+    }
+}
+
+/// A place taken in a count of them, given back when it is dropped.
+struct PacerPlace(&'static AtomicU32);
+
+impl PacerPlace {
+    /// A place in `counter` for a thread that works `busy` percent of the time, if there is one.
+    fn take(counter: &'static AtomicU32, places: PacerPlaces, busy: u64) -> Option<PacerPlace> {
+        // Relaxed: the count orders nothing else.
+        counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| places.admits(n, busy).then_some(n + 1))
+            .ok()
+            .map(|_| PacerPlace(counter))
+    }
+}
+
+impl Drop for PacerPlace {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+thread_local! {
+    /// The place of this thread, to its end.
+    static PLACE: std::cell::OnceCell<PacerPlace> = const { std::cell::OnceCell::new() };
 }
 
 /// The calling thread as the pacer line names it: its name (empty: none given), its priority within
@@ -97,13 +151,6 @@ fn start_text(at: usize, title: Option<(usize, usize)>) -> String {
     }
 }
 
-/// Atomically claims one pacer promotion slot without exceeding `limit`.
-fn try_claim_pacer_slot(counter: &AtomicU32, limit: u32) -> bool {
-    counter
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < limit).then_some(n + 1))
-        .is_ok()
-}
-
 /// Computes `(cpu_delta * 100) / wall` in 100 ns units using `u128` to prevent
 /// multiplication overflow, returning `None` when elapsed wall time is zero.
 fn pacer_busy_percent(cpu_delta_100ns: u64, wall_100ns: u64) -> Option<u64> {
@@ -135,7 +182,7 @@ fn thread_cpu() -> Option<u64> {
 }
 
 /// Detects low-CPU audio timer threads that repeatedly sleep `1..=2 ms` and
-/// promotes up to [`pacer_threads`] into `"Pro Audio"` MMCSS (`LARP_SOUND_THREADS=0` disables).
+/// promotes those [`pacer_places`] admits into `"Pro Audio"` MMCSS (`LARP_SOUND_THREADS=0` disables).
 fn pacer() {
     let (n, cpu, at) = SHORT.get();
     if n >= PACER_PROMOTE_AT {
@@ -167,14 +214,9 @@ fn pacer() {
     };
     // (before the class, which raises the priority)
     let (name, priority, start) = who();
-    let mut class = false;
-    if busy < PACER_MAX_BUSY_PERCENT && try_claim_pacer_slot(&PACERS, pacer_threads()) {
-        if super::audio::register_sound_thread() {
-            class = true;
-        } else {
-            PACERS.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
+    let class = PacerPlace::take(&PACERS, pacer_places(), busy)
+        .filter(|_| super::audio::register_sound_thread())
+        .is_some_and(|place| PLACE.try_with(|own| own.set(place).is_ok()).unwrap_or(false));
     #[cfg(windows)]
     // SAFETY: queries the calling thread's OS id.
     let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
@@ -187,7 +229,7 @@ fn pacer() {
         priority,
         busy_percent = busy,
         class,
-        places = pacer_threads(),
+        places = pacer_places().most,
         "a thread of the title sleeps 1 and 2 ms over and over (sound class if `class`)"
     );
 }
@@ -554,12 +596,37 @@ mod tests {
     }
 
     #[test]
-    fn the_pacer_places_are_three_unless_one_to_sixteen_is_asked_for() {
-        let of = |v: &str| pacer_threads_of(Some(std::ffi::OsStr::new(v)));
-        assert_eq!(pacer_threads_of(None), 3);
-        for (asked, given) in [("", 3), ("many", 3), ("-1", 3), ("0", 1), ("1", 1), ("8", 8), ("16", 16), ("99", 16)] {
-            assert_eq!(of(asked), given, "{asked:?}");
+    fn the_pacer_places_are_three_and_three_unless_one_to_sixteen_is_asked_for() {
+        let of = |v: &str| pacer_places_of(Some(std::ffi::OsStr::new(v)));
+        let default = PacerPlaces { most: 6, open: 3 };
+        assert_eq!(pacer_places_of(None), default);
+        for asked in ["", "many", "-1"] {
+            assert_eq!(of(asked), default, "{asked:?}");
         }
+        for (asked, given) in [("0", 1), ("1", 1), ("8", 8), ("16", 16), ("99", 16)] {
+            assert_eq!(of(asked), PacerPlaces { most: given, open: given }, "{asked:?}");
+        }
+    }
+
+    #[test]
+    fn job_workers_do_not_get_the_places_kept_for_sound_clocks() {
+        static TAKEN: AtomicU32 = AtomicU32::new(0);
+        let places = pacer_places_of(None);
+        // The busy shares of a run's pacers in the order they asked: the last eight are workers.
+        let asked = [0, 8, 1, 0, 0, 23, 22, 24, 24, 24, 19, 21, 19];
+        let held = asked.map(|busy| PacerPlace::take(&TAKEN, places, busy));
+        let got: Vec<u64> = asked.into_iter().zip(&held).filter(|(_, p)| p.is_some()).map(|(b, _)| b).collect();
+        assert_eq!(got, [0, 8, 1, 0, 0]);
+        assert_eq!(TAKEN.load(Ordering::Relaxed), 5);
+        drop(held);
+        assert_eq!(TAKEN.load(Ordering::Relaxed), 0, "a thread that ends leaves its place");
+        // The first places are for any pacer, the others for an idle one, up to the last.
+        assert!(places.admits(2, 29) && !places.admits(2, 30));
+        assert!(places.admits(3, 4) && !places.admits(3, 5));
+        assert!(places.admits(5, 0) && !places.admits(6, 0));
+        // A number that was asked for is for any pacer.
+        let asked_for = pacer_places_of(Some("8".as_ref()));
+        assert!(asked_for.admits(7, 29) && !asked_for.admits(8, 0));
     }
 
     #[test]
@@ -578,35 +645,22 @@ mod tests {
     }
 
     #[test]
-    fn try_claim_pacer_slot_caps_concurrently_at_limit_and_allows_rollback() {
-        let counter = AtomicU32::new(0);
-        assert!(try_claim_pacer_slot(&counter, MAX_PACER_THREADS));
-        assert!(try_claim_pacer_slot(&counter, MAX_PACER_THREADS));
-        assert!(try_claim_pacer_slot(&counter, MAX_PACER_THREADS));
-        assert!(!try_claim_pacer_slot(&counter, MAX_PACER_THREADS));
-        assert_eq!(counter.load(Ordering::Acquire), MAX_PACER_THREADS);
-
-        counter.fetch_sub(1, Ordering::AcqRel);
-        assert!(try_claim_pacer_slot(&counter, MAX_PACER_THREADS));
-        assert!(!try_claim_pacer_slot(&counter, MAX_PACER_THREADS));
-
-        let concurrent = std::sync::Arc::new(AtomicU32::new(0));
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
-        let mut wins = 0u32;
-        let handles: Vec<_> = (0..8)
-            .map(|_| {
-                let c = std::sync::Arc::clone(&concurrent);
-                let b = std::sync::Arc::clone(&barrier);
-                std::thread::spawn(move || {
-                    b.wait();
-                    u32::from(try_claim_pacer_slot(&c, MAX_PACER_THREADS))
+    fn threads_that_ask_at_once_get_no_more_than_the_places() {
+        static TAKEN: AtomicU32 = AtomicU32::new(0);
+        let places = pacer_places_of(None);
+        let start = std::sync::Barrier::new(12);
+        std::thread::scope(|s| {
+            let asked: Vec<_> = (0..12)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        PacerPlace::take(&TAKEN, places, 0)
+                    })
                 })
-            })
-            .collect();
-        for h in handles {
-            wins += h.join().expect("pacer slot claim thread panicked");
-        }
-        assert_eq!(wins, MAX_PACER_THREADS);
-        assert_eq!(concurrent.load(Ordering::Acquire), MAX_PACER_THREADS);
+                .collect();
+            let held: Vec<_> = asked.into_iter().filter_map(|t| t.join().expect("it ends")).collect();
+            assert_eq!(held.len() as u32, places.most);
+        });
+        assert_eq!(TAKEN.load(Ordering::Relaxed), 0);
     }
 }

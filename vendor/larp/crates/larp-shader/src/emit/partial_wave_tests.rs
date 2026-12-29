@@ -332,7 +332,7 @@ fn a_mask_parked_in_lanes_that_hold_other_scalars_translates_on_a_64_lane_host()
 /// The wave size range `PSV0` declares (its info block, offsets 16 and 20): the wave size the
 /// shader requires of the host's waves, or 0 and the maximum where it requires none. Unlike the
 /// debug assert in the cross-lane lowering, a release build keeps this.
-fn wave_size_range(dxil: &[u8]) -> (u32, u32) {
+pub(super) fn wave_size_range(dxil: &[u8]) -> (u32, u32) {
     let psv = Container::parse(dxil)
         .expect("the translation emits a DXBC container")
         .part(FourCC::PSV0)

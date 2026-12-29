@@ -6,6 +6,7 @@ pub mod app;
 pub mod theme;
 pub mod views;
 pub mod widgets;
+pub mod window_fit;
 
 pub use app::App;
 pub use views::Shell;

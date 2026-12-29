@@ -14,13 +14,15 @@
 //! is made, or after a reset, has no frame before: the generated frames are the title's picture.
 //!
 //! The passes are recorded on [`crate::dlssfg`]'s list, with root signatures, pipelines and a shader-visible heap of
-//! their own; the shaders are compiled by `D3DCompile` when the first context is made (`crate::host::compile`,
-//! cs_5_1). A failure there makes no context, and [`crate::dlssfg`] says why.
+//! their own; the shaders are compiled by `D3DCompile` (`crate::host::compile`, cs_5_1) on a worker of their own,
+//! from the first present with MVFG as the player's generator ([`warm`]): that takes about a second, and the
+//! thread that presents the title's frames does not wait for it ([`ready`]). A failure there makes no context, and
+//! [`crate::dlssfg`] says why.
 //!
 //! [`interface`] is a pass of the same shader for any generator given the title's picture without its interface
 //! ([`crate::hudless`]): it puts the interface back, unmoved, over the frames generated from such pictures.
 
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 #[cfg(feature = "diagnostics")]
 use std::sync::atomic::AtomicU64;
 use std::sync::{Mutex, OnceLock};
@@ -427,9 +429,109 @@ unsafe impl Send for Shared {}
 // SAFETY: as above.
 unsafe impl Sync for Shared {}
 
+/// A value made once, on a worker of its own where a caller asks for that, so that no thread a frame waits on stands
+/// still for the making.
+struct Behind<T> {
+    value: OnceLock<T>,
+    /// A worker was started for it.
+    started: AtomicBool,
+}
+
+impl<T: Send + Sync + 'static> Behind<T> {
+    const fn new() -> Self {
+        Self { value: OnceLock::new(), started: AtomicBool::new(false) }
+    }
+
+    /// The value, once it is made. Never waits.
+    fn get(&self) -> Option<&T> {
+        self.value.get()
+    }
+
+    /// The value, made here with `make` unless it is there. A caller that comes while it is made, here or on the
+    /// worker, waits for that.
+    fn get_or_make(&self, make: impl FnOnce() -> T) -> &T {
+        self.value.get_or_init(make)
+    }
+
+    /// Has `make` run on a worker named `name`, unless the value is there or a worker has it; returns at once.
+    /// False: no worker could be started, and the value is made where it is first needed.
+    fn start(&'static self, name: &str, make: impl FnOnce() -> T + Send + 'static) -> bool {
+        if self.value.get().is_some() || self.started.swap(true, Relaxed) {
+            return true;
+        }
+        let work = move || {
+            self.value.get_or_init(make);
+        };
+        let started = std::thread::Builder::new().name(name.to_owned()).spawn(work).is_ok();
+        if !started {
+            self.started.store(false, Relaxed);
+        }
+        started
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn what_a_worker_makes_is_waited_for_by_nobody_who_asks_whether_it_is_there() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    static MADE: Behind<u32> = Behind::new();
+    static MAKES: AtomicU32 = AtomicU32::new(0);
+    let (begun, has_begun) = mpsc::channel::<()>();
+    let (go, may_go) = mpsc::channel::<()>();
+    assert!(MADE.get().is_none());
+    // The making takes as long as the test lets it.
+    assert!(MADE.start("larp-test-behind", move || {
+        MAKES.fetch_add(1, Relaxed);
+        begun.send(()).expect("the test listens");
+        may_go.recv().expect("the test lets it go");
+        7
+    }));
+    has_begun.recv_timeout(Duration::from_secs(20)).expect("the worker began");
+    // While it is made: it is not there for one who asks, who does not wait; and no second worker starts.
+    assert!(MADE.get().is_none());
+    assert!(MADE.start("larp-test-behind", || {
+        MAKES.fetch_add(1, Relaxed);
+        8
+    }));
+    assert!(MADE.get().is_none());
+    go.send(()).expect("the worker waits for it");
+    // It comes without being asked for again.
+    let waited = Instant::now();
+    while MADE.get().is_none() {
+        assert!(waited.elapsed() < Duration::from_secs(20), "the worker never finished");
+        std::thread::yield_now();
+    }
+    assert_eq!(MADE.get(), Some(&7));
+    // There: nothing is started or made again.
+    assert!(MADE.start("larp-test-behind", || 9));
+    assert_eq!(*MADE.get_or_make(|| 9), 7);
+    assert_eq!(MAKES.load(Relaxed), 1);
+}
+
+static SHARED: Behind<Result<Shared, String>> = Behind::new();
+
 fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
-    static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
-    SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
+    SHARED.get_or_make(|| Shared::new(device)).as_ref().map_err(Clone::clone)
+}
+
+/// Has the passes compiled on a worker of their own, unless they are compiled or a worker has them; returns at
+/// once. Call with the host device made. False: no worker could be started, and they are compiled where they are
+/// first needed, as before.
+pub(crate) fn warm() -> bool {
+    SHARED.start("larp-mvfg-compile", || match crate::host::host() {
+        Some(host) => Shared::new(&host.device),
+        None => Err("no host device".to_owned()),
+    })
+}
+
+/// Whether a context can be made, or the interface put back, without waiting for the passes: they are compiled (or
+/// did not compile: [`Context::make`] says why), or no worker compiles them. False while a worker has them, about a
+/// second (`D3DCompile` of each pass): the caller presents the title's frames as they are meanwhile. Call with the
+/// host device made.
+pub(crate) fn ready() -> bool {
+    // (The tests make their contexts at once, on their own thread.)
+    cfg!(test) || SHARED.get().is_some() || !warm()
 }
 
 const fn ranges(srvs: u32, uavs: u32) -> [D3D12_DESCRIPTOR_RANGE; 2] {
@@ -1661,7 +1763,8 @@ impl Context {
 
 /// Whether [`interface`] can run: its shader compiled (the first call compiles it).
 pub(crate) fn interface_ready() -> bool {
-    crate::host::host().is_some_and(|host| shared(&host.device).is_ok())
+    // Not waited for: while a worker compiles the passes the interface is not put back ([`ready`]).
+    crate::host::host().is_some_and(|host| ready() && shared(&host.device).is_ok())
 }
 
 /// Records on `list` the title's interface put back over `outputs`, frames generated from its pictures without it:

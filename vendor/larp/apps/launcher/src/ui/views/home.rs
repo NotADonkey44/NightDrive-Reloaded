@@ -2,6 +2,7 @@
 //! Home: the banner, the current game, PLAY, statistics and the achievements strip.
 
 use super::{WIDE, game_icon, game_title, padded};
+use crate::core::benchmark::{self, Outcome};
 use crate::core::config::{ConsoleProfile, Theme};
 use crate::core::{achievements, timefmt};
 use crate::ui::app::sync::Dialog;
@@ -88,6 +89,7 @@ pub fn home(ui: &mut Ui, app: &mut App, art: &mut Art, p: &Palette) {
                 }
             });
         }
+        benchmark_panel(ui, app, p);
         statistics(ui, app, p);
         achievement_strip(ui, app, p);
     });
@@ -162,11 +164,11 @@ fn banner(ui: &mut Ui, app: &mut App, art: &mut Art, p: &Palette) {
 }
 
 fn setup_guide(ui: &mut Ui, app: &mut App) {
-    if ui
+    let resp = ui
         .button("Open Setup Guide ↗")
-        .on_hover_text(crate::SETUP_GUIDE_URL)
-        .clicked()
-    {
+        .on_hover_text(crate::SETUP_GUIDE_URL);
+    w::scroll_into_view_on_focus(&resp);
+    if resp.clicked() {
         app.open_url(crate::SETUP_GUIDE_URL);
     }
 }
@@ -184,7 +186,9 @@ fn version_chip(ui: &mut Ui, app: &mut App) {
         (None, Some(larp)) => format!("LARP {larp}"),
         (None, None) => "LARP not installed".to_owned(),
     };
-    if ui.button(chip).on_hover_text("Open Versions").clicked() {
+    let resp = ui.button(chip).on_hover_text("Open Versions");
+    w::scroll_into_view_on_focus(&resp);
+    if resp.clicked() {
         app.run_action(Action::Go(Page::Versions));
     }
 }
@@ -265,7 +269,7 @@ fn console_choice(ui: &mut Ui, app: &mut App) -> egui::Response {
                 "Set by the small graphics card profile. Switch it off in Settings, under Performance, to choose here.",
             );
     }
-    egui::ComboBox::from_id_salt("profile")
+    let resp = egui::ComboBox::from_id_salt("profile")
         .width(128.0)
         .selected_text(app.cfg.profile.label())
         .show_ui(ui, |ui| {
@@ -279,7 +283,9 @@ fn console_choice(ui: &mut Ui, app: &mut App) -> egui::Response {
             }
         })
         .response
-        .on_hover_text("The console profile the game is started with")
+        .on_hover_text("The console profile the game is started with");
+    w::scroll_into_view_on_focus(&resp);
+    resp
 }
 
 fn mods_shortcut(ui: &mut Ui, app: &mut App) {
@@ -294,87 +300,308 @@ fn settings_shortcut(ui: &mut Ui, app: &mut App) {
     }
 }
 
-fn play_row(ui: &mut Ui, app: &mut App, p: &Palette, wide: bool) {
-    ui.horizontal(|ui| {
-        if app.running.is_some() {
-            if w::primary_pill(ui, p, "■  STOP", 140.0).clicked() {
-                app.stop();
-            }
-        } else if app.copies.starting() {
-            ui.add_enabled_ui(false, |ui| w::primary_pill(ui, p, "Copying saves…", 140.0));
-        } else if app.sync.starting() {
-            ui.add_enabled_ui(false, |ui| {
-                w::primary_pill(ui, p, "Checking saves…", 140.0)
-            });
-            if w::text_button(ui, "Start without waiting")
-                .on_hover_text("Starts with the saves on this PC")
-                .clicked()
-            {
-                app.start_without_sync();
-            }
-        } else if app.larp_installed() {
-            let ready = app.can_play();
-            let resp = ui
-                .add_enabled_ui(ready.is_ok(), |ui| w::primary_pill(ui, p, "▶  PLAY", 140.0))
-                .inner;
-            if let Err(why) = &ready {
-                resp.clone().on_disabled_hover_text(why);
-            }
-            if resp.clicked() {
-                app.play();
-            }
-        } else if w::primary_pill(ui, p, "⬇  INSTALL LARP", 190.0).clicked() {
-            app.run_action(Action::Go(Page::Versions));
+fn play_controls_and_stats(ui: &mut Ui, app: &mut App, p: &Palette, wide: bool) {
+    if app.running.is_some() {
+        if w::primary_pill(ui, p, "■  STOP", 140.0).clicked() {
+            app.stop();
         }
-        ui.add_space(16.0);
-        let now = timefmt::now_unix();
-        let playtime = cached_playtime(ui.ctx(), Instant::now(), || {
-            crate::core::stats::playtime_seconds(&app.data_dir(), &app.stats)
+    } else if app.copies.starting() {
+        ui.add_enabled_ui(false, |ui| w::primary_pill(ui, p, "Copying saves…", 140.0));
+    } else if app.sync.starting() {
+        ui.add_enabled_ui(false, |ui| {
+            w::primary_pill(ui, p, "Checking saves…", 140.0)
         });
-        let (unlocked, total) = achievements::summary(&app.achievements);
-        w::stat(ui, p, "Playtime", &timefmt::duration(playtime));
-        ui.add_space(16.0);
-        w::stat(
-            ui,
-            p,
-            "Last Played",
-            &if app.running.is_some() {
-                "Now".to_owned()
-            } else {
-                timefmt::relative_day(app.stats.last_played(), now)
-            },
-        );
-        ui.add_space(16.0);
-        w::stat(
-            ui,
-            p,
-            "Achievements",
-            &if total == 0 {
-                "—".to_owned()
-            } else {
-                format!("{unlocked} of {total}")
-            },
-        );
-        if wide {
-            // Right-to-left: what is added first sits furthest right.
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                settings_shortcut(ui, app);
-                mods_shortcut(ui, app);
-                ui.add_space(8.0);
-                let choice = console_choice(ui, app);
-                let label = ui.label("Console");
-                choice.labelled_by(label.id);
-            });
+        if w::text_button(ui, "Start without waiting")
+            .on_hover_text("Starts with the saves on this PC")
+            .clicked()
+        {
+            app.start_without_sync();
         }
+    } else if app.larp_installed() {
+        let ready = app.can_play();
+        let resp = ui
+            .add_enabled_ui(ready.is_ok(), |ui| w::primary_pill(ui, p, "▶  PLAY", 140.0))
+            .inner;
+        if let Err(why) = &ready {
+            resp.clone().on_disabled_hover_text(why);
+        }
+        if resp.clicked() {
+            app.play();
+        }
+        if wide {
+            ui.add_space(6.0);
+            benchmark_button(ui, app, &ready);
+        }
+    } else if w::primary_pill(ui, p, "⬇  INSTALL LARP", 190.0).clicked() {
+        app.run_action(Action::Go(Page::Versions));
+    }
+    ui.add_space(16.0);
+    let now = timefmt::now_unix();
+    let playtime = cached_playtime(ui.ctx(), Instant::now(), || {
+        crate::core::stats::playtime_seconds(&app.data_dir(), &app.stats)
     });
-    if !wide {
-        ui.horizontal(|ui| {
+    let (unlocked, total) = achievements::summary(&app.achievements);
+    w::stat(ui, p, "Playtime", &timefmt::duration(playtime));
+    ui.add_space(16.0);
+    w::stat(
+        ui,
+        p,
+        "Last Played",
+        &if app.running.is_some() {
+            "Now".to_owned()
+        } else {
+            timefmt::relative_day(app.stats.last_played(), now)
+        },
+    );
+    ui.add_space(16.0);
+    w::stat(
+        ui,
+        p,
+        "Achievements",
+        &if total == 0 {
+            "—".to_owned()
+        } else {
+            format!("{unlocked} of {total}")
+        },
+    );
+    if wide {
+        // Right-to-left: what is added first sits furthest right.
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            settings_shortcut(ui, app);
+            mods_shortcut(ui, app);
+            ui.add_space(8.0);
+            let choice = console_choice(ui, app);
+            let label = ui.label("Console");
+            choice.labelled_by(label.id);
+        });
+    }
+}
+
+fn play_row(ui: &mut Ui, app: &mut App, p: &Palette, wide: bool) {
+    if wide {
+        ui.horizontal(|ui| play_controls_and_stats(ui, app, p, true));
+    } else {
+        // Wrap stats beneath the launch pill on narrow viewports so nothing clips sideways.
+        ui.horizontal_wrapped(|ui| play_controls_and_stats(ui, app, p, false));
+        ui.horizontal_wrapped(|ui| {
+            if app.running.is_none()
+                && !app.copies.starting()
+                && !app.sync.starting()
+                && app.larp_installed()
+            {
+                let ready = app.can_play();
+                benchmark_button(ui, app, &ready);
+            }
             let label = ui.label("Console");
             console_choice(ui, app).labelled_by(label.id);
             mods_shortcut(ui, app);
             settings_shortcut(ui, app);
         });
     }
+}
+
+fn benchmark_button(ui: &mut Ui, app: &mut App, ready: &Result<(), String>) {
+    let tip = "Run the downtown benchmark route (build 1.0.2.1; lap 1 warm-up, laps 2-3 scored) on a copy of your save. Does not automatically change settings or saves (in-game F10 key-binding edits still write controls.ini).";
+    let resp = ui
+        .add_enabled_ui(ready.is_ok(), |ui| w::secondary_pill(ui, "Benchmark"))
+        .inner;
+    let resp = match ready {
+        Ok(()) => resp.on_hover_text(tip),
+        Err(why) => resp.on_disabled_hover_text(why),
+    };
+    if resp.clicked() {
+        app.benchmark();
+    }
+}
+
+fn completed_result_card(
+    ui: &mut Ui,
+    app: &mut App,
+    p: &Palette,
+    res: &benchmark::BenchResult,
+    still_running: bool,
+) {
+    let status = if still_running {
+        "Status: Completed (result locked; game is still running, press STOP to close) · game presents only (generated frames excluded)"
+    } else {
+        "Status: Completed · game presents only (generated frames excluded)"
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(theme::strong("Benchmark complete: downtown"));
+        w::muted(ui, p, status);
+    });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        w::stat(ui, p, "FPS", &format!("{:.2}", res.fps));
+        ui.add_space(12.0);
+        w::stat(ui, p, "1% Low", &format!("{:.2}", res.low1_fps));
+        ui.add_space(12.0);
+        w::stat(ui, p, "p99 ms", &format!("{:.2}", res.p99_ms));
+        ui.add_space(12.0);
+        w::stat(ui, p, "Median ms", &format!("{:.2}", res.median_ms));
+        ui.add_space(12.0);
+        w::stat(ui, p, "p95 ms", &format!("{:.2}", res.p95_ms));
+        ui.add_space(12.0);
+        w::stat(ui, p, "Longest ms", &format!("{:.1}", res.longest_ms));
+        ui.add_space(12.0);
+        w::stat(ui, p, ">50 ms", &res.over_50ms.to_string());
+    });
+    ui.add_space(4.0);
+    let save = if res.save_id.is_empty() {
+        "unknown"
+    } else {
+        &res.save_id
+    };
+    let build = if res.build.is_empty() {
+        "unknown"
+    } else {
+        &res.build
+    };
+    let mut meta = format!(
+        "Save {save} · {} frames · {:.1} s · {} · {build} · Log {}",
+        res.frames, res.seconds, res.profile, res.log_name
+    );
+    if let Some(gap) = res.route_update_gap_s {
+        meta.push_str(&format!(" · Route update gap {gap:.1} s"));
+    }
+    w::muted(ui, p, meta);
+    w::muted(ui, p, res.fg_shown.note());
+    ui.horizontal_wrapped(|ui| {
+        if w::text_button(ui, "Copy result")
+            .on_hover_text("Copy a plain-text benchmark summary")
+            .clicked()
+        {
+            ui.ctx().copy_text(benchmark::result_card(res));
+        }
+        if !still_running && w::text_button(ui, "Dismiss").clicked() {
+            app.benchmark.dismiss();
+        }
+    });
+}
+
+fn benchmark_panel(ui: &mut Ui, app: &mut App, p: &Palette) {
+    if app.benchmark.active {
+        if let Some(res) = app.benchmark.completed_result().cloned() {
+            ui.add_space(10.0);
+            w::card(ui, p, |ui| {
+                ui.set_width(ui.available_width());
+                completed_result_card(ui, app, p, &res, true);
+            });
+            return;
+        }
+        if let Some(phase) = app.benchmark.phase() {
+            ui.add_space(10.0);
+            w::card(ui, p, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(theme::strong("Benchmark running: downtown"));
+                    w::muted(ui, p, format!("Status: {}", phase.label()));
+                });
+                if let Some(detail) = app.benchmark.detail() {
+                    ui.label(RichText::new(detail).color(p.text));
+                }
+                let mut meta = vec![
+                    "Game presents only (generated frames excluded).".to_owned(),
+                    "Does not automatically change settings or saves (F10 key-binding edits still write controls.ini).".to_owned(),
+                ];
+                if let Some(save) = app.benchmark.save_id() {
+                    meta.push(format!("Save {save}"));
+                }
+                if let Some(log_name) = app.benchmark.log_name() {
+                    meta.push(format!("Log {log_name}"));
+                }
+                w::muted(ui, p, meta.join(" · "));
+                if !phase.is_terminal() && app.benchmark.frame_gen_seen() {
+                    w::muted(
+                        ui,
+                        p,
+                        "Note: frame generation is active; generated frames are not counted.",
+                    );
+                }
+                if app.benchmark.user_ps1_note {
+                    w::muted(
+                        ui,
+                        p,
+                        "Note: user.ps1 is not executed during benchmark launches.",
+                    );
+                }
+            });
+        }
+        return;
+    }
+    let Some(last) = app.benchmark.last.clone() else {
+        return;
+    };
+    ui.add_space(10.0);
+    w::card(ui, p, |ui| {
+        ui.set_width(ui.available_width());
+        match &last {
+            Outcome::Completed(res) => completed_result_card(ui, app, p, res, false),
+            Outcome::NoResult {
+                reason,
+                save_id,
+                profile,
+                log_name,
+                frame_gen_seen,
+                ..
+            } => {
+                ui.label(theme::strong("Benchmark: no result (downtown)"));
+                ui.label(RichText::new(reason).color(p.text));
+                let mut meta = vec![
+                    "Game presents only (generated frames excluded).".to_owned(),
+                    profile.clone(),
+                    format!("Log {log_name}"),
+                ];
+                if let Some(save) = save_id.as_deref().filter(|s| !s.is_empty()) {
+                    meta.push(format!("Save {save}"));
+                }
+                w::muted(ui, p, meta.join(" · "));
+                if *frame_gen_seen {
+                    w::muted(
+                        ui,
+                        p,
+                        "Note: frame generation log line seen before exit; generated frames were not counted.",
+                    );
+                }
+                if w::text_button(ui, "Dismiss").clicked() {
+                    app.benchmark.dismiss();
+                }
+            }
+            Outcome::Interrupted {
+                reason,
+                last_phase,
+                save_id,
+                profile,
+                log_name,
+                frame_gen_seen,
+                ..
+            } => {
+                ui.label(theme::strong("Benchmark interrupted: downtown"));
+                w::muted(ui, p, format!("Stopped during: {}", last_phase.label()));
+                ui.label(RichText::new(reason).color(p.text));
+                let mut meta = vec![profile.clone(), format!("Log {log_name}")];
+                if let Some(save) = save_id.as_deref().filter(|s| !s.is_empty()) {
+                    meta.push(format!("Save {save}"));
+                }
+                w::muted(ui, p, meta.join(" · "));
+                if *frame_gen_seen {
+                    w::muted(
+                        ui,
+                        p,
+                        "Note: frame generation log line seen before exit; generated frames were not counted.",
+                    );
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if w::text_button(ui, "Collect logs").clicked() {
+                        app.run_action(Action::CollectLogs);
+                    }
+                    if w::text_button(ui, "Dismiss").clicked() {
+                        app.benchmark.dismiss();
+                    }
+                });
+            }
+        }
+    });
 }
 
 fn statistics(ui: &mut Ui, app: &mut App, p: &Palette) {

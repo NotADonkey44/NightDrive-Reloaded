@@ -13,14 +13,29 @@ import subprocess
 import sys
 import time
 
-from frame_report import _UNKNOWN_BUSY, _logical_lines, _starts_new_line, log_encoding, summarize, timestamp, windows
+from frame_report import DstorageWaits, _UNKNOWN_BUSY, _logical_lines, _starts_new_line, log_encoding, summarize, timestamp, windows
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 ORDER = ("baseline", "candidate", "candidate", "baseline")
 BOUNDARY_SLACK = timedelta(seconds=6)
 SHUTDOWN_TIMEOUT = 8
+DSTORAGE_METRICS = {
+    f"dstorage_{phase}_{stat}": (phase, stat)
+    for phase in ("queue", "submit_to_status")
+    for stat in ("median_of_window_medians_ms", "median_of_window_p99_ms", "max_window_worst_ms")
+}
 METRICS = ("fps", "median_window_p95", "median_window_p99", "worst", "draws", "dropped",
-           "peak_vram_used_mb", "peak_shared_used_mb")
+           "peak_vram_used_mb", "peak_shared_used_mb", *DSTORAGE_METRICS)
+
+
+def metric_value(run, key):
+    if key not in DSTORAGE_METRICS:
+        return run.get(key)
+    waits = run.get("dstorage_waits", {})
+    if waits.get("status") != "sampled_only":
+        return None
+    phase, stat = DSTORAGE_METRICS[key]
+    return waits.get(phase, {}).get(stat)
 
 
 def seconds(scene, key, default=None, minimum=0):
@@ -225,9 +240,12 @@ def run_trial(command, scene, binary, folder):
             start, end = await_capture(process, log, scene)
         finally:
             stop(process, scene.get("shutdown_timeout", SHUTDOWN_TIMEOUT))
+    dstorage = DstorageWaits(start, end)
     with log.open(encoding=log_encoding(log), errors="replace") as source:
-        rows = complete_rows(windows(source), start, end, scene["min_draws"])
+        rows = complete_rows(windows(source, dstorage=dstorage), start, end, scene["min_draws"])
     result = summarize(rows)
+    if (waits := dstorage.summary()) is not None:
+        result["dstorage_waits"] = waits
     result["capture_start"] = start.isoformat()
     result["capture_end"] = end.isoformat()
     (folder / "summary.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
@@ -265,7 +283,7 @@ def benchmark(command, scenes, binaries, hashes, output, blocks):
             if complete:
                 included.extend(block_runs)
                 for key in METRICS:
-                    values = [run[key] for run in block_runs]
+                    values = [metric_value(run, key) for run in block_runs]
                     if all(value is not None for value in values):
                         first_baseline, first_candidate, second_candidate, second_baseline = values
                         baseline_total = first_baseline + second_baseline
@@ -277,7 +295,10 @@ def benchmark(command, scenes, binaries, hashes, output, blocks):
         for arm in binaries:
             means[arm] = {}
             for key in METRICS:
-                values = [run[key] for run in included if run["arm"] == arm and run[key] is not None]
+                paired = {pair["block"] for pair in pairs if key in pair["delta"]}
+                values = [value for run in included if run["arm"] == arm
+                          and (key not in DSTORAGE_METRICS or run["block"] in paired)
+                          and (value := metric_value(run, key)) is not None]
                 means[arm][key] = round(statistics.mean(values), 3) if values else None
         result["means"] = means
         spread = result["delta_range"] = {}

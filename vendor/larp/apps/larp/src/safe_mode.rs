@@ -612,6 +612,24 @@ impl LastRun {
     }
 }
 
+/// Optional launcher-supplied crash-marker run identifier so STOP can remove
+/// only the marker belonging to the stopped run.
+const RUN_ID_ENV: &str = "LARP_SAFE_MODE_RUN_ID";
+const MAX_RUN_ID_BYTES: usize = 128;
+
+fn validated_run_id(raw: &str) -> Option<String> {
+    (!raw.is_empty()
+        && raw.len() <= MAX_RUN_ID_BYTES
+        && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    .then(|| raw.to_owned())
+}
+
+fn chosen_run_id(env_value: Option<&str>) -> String {
+    env_value
+        .and_then(validated_run_id)
+        .unwrap_or_else(next_marker_id)
+}
+
 static NEXT_MARKER_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Unique across simultaneous processes and repeated arms in one process.
@@ -832,7 +850,7 @@ impl CrashMarker {
     /// launch. If the write fails, the claimed incident is still resolved and
     /// the lock is released: the run goes on without a marker.
     fn arm(&self) {
-        let run_id = next_marker_id();
+        let run_id = chosen_run_id(std::env::var(RUN_ID_ENV).ok().as_deref());
         let text = marker_text(&self.exe, &run_id, self.after_crash);
         let mut state = self
             .state
@@ -1005,11 +1023,26 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             value: "0".to_owned(),
             why: "keep the ordinary spare-pool retention policy",
         },
+        Override {
+            var: "LARP_RELAY_EACH",
+            value: "0".to_owned(),
+            why: "submissions the card has run land all at once, as before",
+        },
         // It only saves card memory, so it is off while recovering.
         Override {
             var: "LARP_RT_LIVE_IDLE_TRIM",
             value: "0".to_owned(),
             why: "keep the ordinary ray tracing BLAS snapshot cache policy",
+        },
+        Override {
+            var: "LARP_JOB_WAKE_REPAIR",
+            value: "0".to_owned(),
+            why: "the title's job worker goes to sleep as the title wrote it",
+        },
+        Override {
+            var: "LARP_ALIAS_THROUGH_IDLE_TRIM",
+            value: "0".to_owned(),
+            why: "keep the ordinary alias-copy scratch lifetime",
         },
         Override {
             var: "LARP_OVERLAY_CARD_IDLE_TRIM",
@@ -1058,6 +1091,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "restore ordinary empty heap retirement while recovering",
         },
         Override {
+            var: "LARP_GEOMETRY_EMPTY_TRIM",
+            value: "0".to_owned(),
+            why: "restore ordinary committed geometry retirement while recovering",
+        },
+        Override {
             var: "LARP_STABILISE_LAZY_HISTORY",
             value: "0".to_owned(),
             why: "experimental stabiliser history allocation off",
@@ -1098,6 +1136,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             var: "LARP_FG_PARKED_MVFG_TRIM",
             value: "0".to_owned(),
             why: "keep the ordinary manual MVFG context lifetime",
+        },
+        Override {
+            var: "LARP_LOD_GOVERNOR",
+            value: "0".to_owned(),
+            why: "keep the chosen object-detail distance fixed while recovering",
         },
         Override {
             var: "LARP_STAGING_CARD_CAP",
@@ -1354,6 +1397,18 @@ mod tests {
     }
 
     #[test]
+    fn safe_mode_forces_alias_through_idle_trim_off() {
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_ALIAS_THROUGH_IDLE_TRIM"), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, "LARP_ALIAS_THROUGH_IDLE_TRIM"), Some("0"));
+                assert_eq!(p.overrides.iter().filter(|o| o.var == "LARP_ALIAS_THROUGH_IDLE_TRIM").count(), 1);
+            }
+        }
+    }
+
+    #[test]
     fn without_safe_mode_nothing_is_overridden() {
         let given = Given {
             console: Some(Console::SeriesX),
@@ -1368,6 +1423,32 @@ mod tests {
         assert_eq!(plan.stream_budget, Some(3000));
         assert_eq!(plan.card_budget, Some(5000));
         assert_eq!(banner(&plan), "");
+    }
+
+    #[test]
+    fn safe_mode_keeps_object_detail_distance_fixed() {
+        let normal = plan(false, false, &cache(), Given::default());
+        assert_eq!(value(&normal, "LARP_LOD_GOVERNOR"), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(p.console, Some(Console::SeriesS));
+            assert_eq!(p.stream_budget, Some(2000));
+            assert_eq!(p.card_budget, Some(4096));
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, "LARP_LOD_GOVERNOR"), Some("0"));
+                assert_eq!(p.overrides.iter().filter(|o| o.var == "LARP_LOD_GOVERNOR").count(), 1);
+            }
+        }
+        let given = Given {
+            console: Some(Console::SeriesX),
+            stream_budget: Some(3000),
+            card_budget: Some(5000),
+        };
+        let p = plan(true, false, &cache(), given).from_previous_crash(false);
+        assert_eq!(value(&p, "LARP_LOD_GOVERNOR"), Some("0"));
+        assert_eq!(p.console, given.console);
+        assert_eq!(p.stream_budget, given.stream_budget);
+        assert_eq!(p.card_budget, given.card_budget);
     }
 
     #[test]
@@ -1431,12 +1512,15 @@ mod tests {
     fn safe_mode_forces_local_spare_pressure_trim_off() {
         let normal = plan(false, false, &cache(), Given::default());
         assert_eq!(value(&normal, "LARP_LOCAL_SPARE_PRESSURE_TRIM"), None);
+        assert_eq!(value(&normal, "LARP_GEOMETRY_EMPTY_TRIM"), None);
         for (safe, strict) in [(true, false), (true, true), (false, true)] {
             let mode = plan(safe, strict, &cache(), Given::default());
             assert_eq!(value(&mode, "LARP_LOCAL_SPARE_PRESSURE_TRIM"), Some("0"));
+            assert_eq!(value(&mode, "LARP_GEOMETRY_EMPTY_TRIM"), Some("0"));
         }
         let marker = plan(true, false, &cache(), Given::default()).from_previous_crash(false);
         assert_eq!(value(&marker, "LARP_LOCAL_SPARE_PRESSURE_TRIM"), Some("0"));
+        assert_eq!(value(&marker, "LARP_GEOMETRY_EMPTY_TRIM"), Some("0"));
     }
 
     #[test]
@@ -1643,17 +1727,21 @@ mod tests {
         for important in [
             "SAFE MODE",
             "LARP_BIND_SPARE_TRIM=0",
+            "LARP_RELAY_EACH=0",
             "LARP_NO_MODS=1",
+            "LARP_JOB_WAKE_REPAIR=0",
             "LARP_MFG_UNLOCKER=0",
             "LARP_STABILISE_LAZY_HISTORY=0",
             "LARP_ADAPTIVE_CARD_HEAPS=0",
             "LARP_LOCAL_SPARE_PRESSURE_TRIM=0",
+            "LARP_GEOMETRY_EMPTY_TRIM=0",
             "LARP_FRAME_GENERATION=off",
             "LARP_MVFG_HISTORY_MEMBER_REUSE=0",
             "LARP_FG_PICTURE_REUSE=0",
             "LARP_FG_HUDLESS_LAZY=0",
             "LARP_SL_INPUT_IDLE_TRIM=0",
             "LARP_DISPLAY_MODE=windowed",
+            "LARP_LOD_GOVERNOR=0",
             "LARP_STAGING_CARD_CAP=0",
             "safe-pipelines",
             "2000 MB",
@@ -2976,5 +3064,21 @@ mod tests {
             "{}",
             banner(&env)
         );
+    }
+
+    #[test]
+    fn launcher_supplied_marker_run_id_is_validated_before_use() {
+        assert_eq!(chosen_run_id(Some("bench-42-1700000000-0")), "bench-42-1700000000-0");
+        for bad in [None, Some(""), Some("has space"), Some("a=b"), Some("a\nb")] {
+            let id = chosen_run_id(bad);
+            assert!(validated_run_id(&id).is_some(), "fallback must be valid: {id:?}");
+            if let Some(raw) = bad {
+                assert_ne!(id, raw);
+            }
+        }
+        let too_long = "a".repeat(MAX_RUN_ID_BYTES + 1);
+        let fallback = chosen_run_id(Some(&too_long));
+        assert_ne!(fallback, too_long);
+        assert!(validated_run_id(&fallback).is_some());
     }
 }

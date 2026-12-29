@@ -40,20 +40,24 @@ fn append_blocks(
     left: &[f32],
     right: Option<&[f32]>,
     out: &mut Vec<i16>,
-    pack: impl FnOnce(&mut [i16]) -> usize,
+    pack: impl FnOnce(&mut [std::mem::MaybeUninit<i16>]) -> usize,
 ) {
     let channels = 1 + usize::from(right.is_some());
+    let total = left.len() * channels;
     let start = out.len();
-    // The decoder supplies 256 or 512 samples for each of at most two channels.
-    out.resize(start + left.len() * channels, 0);
-    let dst = &mut out[start..];
+    // Reserve without zero-filling; every slot is initialized below before set_len.
+    out.reserve(total);
+    let dst = &mut out.spare_capacity_mut()[..total];
     let done = pack(dst);
     for (i, dst) in dst.chunks_exact_mut(channels).enumerate().skip(done) {
-        dst[0] = to_i16(left[i]);
+        dst[0].write(to_i16(left[i]));
         if let Some(r) = right {
-            dst[1] = to_i16(r[i]);
+            dst[1].write(to_i16(r[i]));
         }
     }
+    // SAFETY: `pack` initializes the first `done * channels` elements and the loop
+    // above initializes every remaining element up to `total`.
+    unsafe { out.set_len(start + total) };
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -61,7 +65,7 @@ fn append_blocks(
 fn pcm_blocks(
     left: &[f32],
     right: Option<&[f32]>,
-    out: &mut [i16],
+    out: &mut [std::mem::MaybeUninit<i16>],
     pack: impl Fn(&[f32; 8]) -> __m128i,
 ) -> usize {
     let (left, _) = left.as_chunks::<8>();
@@ -72,7 +76,7 @@ fn pcm_blocks(
             .zip(out.as_chunks_mut::<16>().0)
         {
             let (l, r) = (pack(l), pack(r));
-            // SAFETY: the two unaligned stores cover exactly 16 samples.
+            // SAFETY: the two unaligned stores fully initialize all 16 samples.
             unsafe {
                 _mm_storeu_si128(dst.as_mut_ptr().cast(), _mm_unpacklo_epi16(l, r));
                 _mm_storeu_si128(dst.as_mut_ptr().add(8).cast(), _mm_unpackhi_epi16(l, r));
@@ -80,7 +84,7 @@ fn pcm_blocks(
         }
     } else {
         for (src, dst) in left.iter().zip(out.as_chunks_mut::<8>().0) {
-            // SAFETY: dst contains eight samples, no alignment required.
+            // SAFETY: dst contains eight samples, fully initialized, no alignment required.
             unsafe { _mm_storeu_si128(dst.as_mut_ptr().cast(), pack(src)) };
         }
     }
@@ -113,7 +117,7 @@ fn pack_sse2(src: &[f32; 8]) -> __m128i {
 #[target_feature(enable = "avx2")]
 /// # Safety
 /// The CPU must support AVX2.
-unsafe fn pcm_avx2(left: &[f32], right: Option<&[f32]>, out: &mut [i16]) -> usize {
+unsafe fn pcm_avx2(left: &[f32], right: Option<&[f32]>, out: &mut [std::mem::MaybeUninit<i16>]) -> usize {
     pcm_blocks(left, right, out, |src| {
         // SAFETY: src contains eight floats, no alignment required.
         let x = unsafe { _mm256_loadu_ps(src.as_ptr()) };
@@ -184,4 +188,5 @@ mod tests {
             }
         }
     }
+
 }

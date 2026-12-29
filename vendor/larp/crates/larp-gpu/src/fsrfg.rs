@@ -401,17 +401,19 @@ pub(crate) struct Frame<'a> {
 /// generation goes on on a removed device: it makes objects there, gets none
 /// and calls them, an access violation in
 /// `amd_fidelityfx_framegeneration_dx12.dll` that ends the run before the
-/// removal is reported (vodka-rdna and larp-amd).
-fn runtime(library: ffx::Library) -> Result<&'static ffx::Api, String> {
+/// removal is reported (vodka-rdna and larp-amd). Its upscaler hands the
+/// missing object to the driver, which faults in `amdxc64.dll`
+/// ([`crate::fsr`] asks here too).
+pub(crate) fn runtime(library: ffx::Library) -> Result<&'static ffx::Api, String> {
     if device_removed() {
         return Err(REMOVED.to_owned());
     }
     ffx::api(library).ok_or_else(|| "no FidelityFX runtime".to_owned())
 }
 
-const REMOVED: &str = "the host device was removed";
+pub(crate) const REMOVED: &str = "the host device was removed";
 
-fn device_removed() -> bool {
+pub(crate) fn device_removed() -> bool {
     #[cfg(test)]
     if REMOVED_FOR_TEST.get() {
         return true;
@@ -421,7 +423,7 @@ fn device_removed() -> bool {
 
 #[cfg(test)]
 thread_local! {
-    static REMOVED_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static REMOVED_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Context {

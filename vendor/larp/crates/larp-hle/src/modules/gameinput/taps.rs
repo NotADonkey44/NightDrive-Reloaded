@@ -1,6 +1,7 @@
-//! Keep every sampled digital KB/M press for the title, however its reads
-//! fall: the poll samples every 8 ms, the title reads a pad's current
-//! reading once a frame, and a busy scene stalls it for hundreds of ms.
+//! Keep every sampled digital KB/M press ([`Taps`]) and every pad press
+//! ([`PadTaps`]) for the title, however its reads fall: the poll samples
+//! every 8 ms, the title reads a pad's current reading once a frame, and a
+//! busy scene stalls it for hundreds of ms.
 //! A press and release between two reads still reaches one read with the
 //! button down; two presses reach three reads as down, up, down. A press
 //! waits [`KEEP`] for a read. Never replay taps on a later device, after
@@ -40,27 +41,7 @@ impl Taps {
             *self = Taps::default();
             return keys;
         }
-        let down = bits(keys);
-        let rising = down & !std::mem::replace(&mut self.previous, down);
-        let (mut press, mut lift) = (0u16, 0u16);
-        for (i, (unread, expires)) in self.unread.iter_mut().zip(&mut self.expires).enumerate() {
-            let bit = 1u16 << i;
-            if rising & bit != 0 {
-                *unread = (*unread + 1).min(MOST);
-                *expires = now.saturating_add(KEEP);
-            } else if *unread != 0 && now >= *expires {
-                *unread = 0;
-            }
-            if *unread != 0 {
-                // The title last saw it down: the next press needs an up first.
-                if self.shown & bit != 0 {
-                    lift |= bit
-                } else {
-                    press |= bit
-                }
-            }
-        }
-        self.lifted = lift;
+        let (press, lift) = self.edges(bits(keys), MOST, now);
         keys.buttons = (keys.buttons | u32::from(press & 0x3fff)) & !u32::from(lift & 0x3fff);
         if press & (1 << 14) != 0 {
             keys.left_trigger = 1.0;
@@ -75,6 +56,33 @@ impl Taps {
             keys.right_trigger = 0.0;
         }
         keys
+    }
+
+    /// One poll that finds `down` held: the bits to show down for a press the
+    /// title has not read, and those to show up first, as it last saw them
+    /// down. At most `most` presses wait per bit.
+    fn edges(&mut self, down: u16, most: u8, now: u64) -> (u16, u16) {
+        let rising = down & !std::mem::replace(&mut self.previous, down);
+        let (mut press, mut lift) = (0u16, 0u16);
+        for (i, (unread, expires)) in self.unread.iter_mut().zip(&mut self.expires).enumerate() {
+            let bit = 1u16 << i;
+            if rising & bit != 0 {
+                *unread = (*unread + 1).min(most);
+                *expires = now.saturating_add(KEEP);
+            } else if *unread != 0 && now >= *expires {
+                *unread = 0;
+            }
+            if *unread != 0 {
+                // The title last saw it down: the next press needs an up first.
+                if self.shown & bit != 0 {
+                    lift |= bit
+                } else {
+                    press |= bit
+                }
+            }
+        }
+        self.lifted = lift;
+        (press, lift)
     }
 
     pub(super) fn preserve_analog_triggers(&mut self, source: PadState, output: &mut PadState) {
@@ -92,7 +100,10 @@ impl Taps {
     /// is held by another device (a physical pad): the press went into that
     /// hold, and kept it would come after the hold ends, as a press of its own.
     pub(super) fn read(&mut self, pad: PadState) {
-        let seen = bits(pad);
+        self.saw(bits(pad));
+    }
+
+    fn saw(&mut self, seen: u16) {
         let mut held = seen & self.lifted;
         while held != 0 {
             self.unread[held.trailing_zeros() as usize] = 0;
@@ -105,6 +116,92 @@ impl Taps {
             self.unread[i] = self.unread[i].saturating_sub(1);
         }
         self.shown = seen;
+    }
+}
+
+/// A pad's trigger from here on is pulled. Low: a level the title acts on
+/// must not count as let go.
+const PULLED: f32 = 0.25;
+/// Under this a pulled trigger is let go. A finger that rests around
+/// [`PULLED`] is one press.
+const LET_GO: f32 = 0.12;
+/// The most unread presses kept per pad button: the one the next read takes
+/// and one more. With more, a mashed button would go on after the finger.
+const MOST_PAD: u8 = 2;
+
+/// `LARP_PAD_TAPS`: on unless an off word. Read once.
+pub(super) fn pads_kept() -> bool {
+    static KEPT: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| larp_core::switch::asked("LARP_PAD_TAPS").unwrap_or(true));
+    *KEPT
+}
+
+/// [`Taps`] for the pad behind one device of the title's. What is held shows
+/// as it is; only a press the title has not read, or the release between two
+/// presses, shows in its place. A trigger shows at a level it had: the
+/// furthest of the press, or the least since it was let go.
+#[derive(Default)]
+pub(super) struct PadTaps {
+    taps: Taps,
+    /// The host slot whose pad this is.
+    source: Option<usize>,
+    /// The triggers pulled at the last poll ([`PULLED`], [`LET_GO`]).
+    pulled: [bool; 2],
+    furthest: [f32; 2],
+    least: [f32; 2],
+}
+
+fn trigger_bit(trigger: usize) -> u16 {
+    1 << (14 + trigger)
+}
+
+impl PadTaps {
+    /// The state to show for `pad`, the pad in host slot `source`. While not
+    /// `active` it shows as it is and what waited is dropped, as it is when
+    /// another pad takes the device over.
+    pub(super) fn poll(&mut self, mut pad: PadState, source: Option<usize>, active: bool, now: u64) -> PadState {
+        if !active || self.source != source {
+            // What the title saw last stays true.
+            let shown = self.taps.shown;
+            *self = Self { source, ..Self::default() };
+            self.taps.shown = shown;
+        }
+        if !active {
+            return pad;
+        }
+        let mut down = (pad.buttons & 0x3fff) as u16;
+        for (i, level) in [pad.left_trigger, pad.right_trigger].into_iter().enumerate() {
+            let was = self.pulled[i];
+            let is = level >= if was { LET_GO } else { PULLED };
+            self.pulled[i] = is;
+            if is {
+                self.furthest[i] = if was { self.furthest[i].max(level) } else { level };
+                down |= trigger_bit(i);
+            } else {
+                self.least[i] = if was { level } else { self.least[i].min(level) };
+            }
+        }
+        let (press, lift) = self.taps.edges(down, MOST_PAD, now);
+        pad.buttons = (pad.buttons | u32::from(press & 0x3fff)) & !u32::from(lift & 0x3fff);
+        for (i, level) in [&mut pad.left_trigger, &mut pad.right_trigger].into_iter().enumerate() {
+            if press & trigger_bit(i) != 0 && *level < PULLED {
+                *level = self.furthest[i];
+            } else if lift & trigger_bit(i) != 0 {
+                *level = level.min(self.least[i]);
+            }
+        }
+        pad
+    }
+
+    /// The title read `pad` ([`Taps::read`]).
+    pub(super) fn read(&mut self, pad: PadState) {
+        let mut seen = (pad.buttons & 0x3fff) as u16;
+        for (i, level) in [pad.left_trigger, pad.right_trigger].into_iter().enumerate() {
+            if level >= PULLED {
+                seen |= trigger_bit(i);
+            }
+        }
+        self.taps.saw(seen);
     }
 }
 
@@ -265,5 +362,87 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn trigger(right_trigger: f32) -> PadState {
+        PadState { right_trigger, ..PadState::default() }
+    }
+
+    /// The title reads after a poll that finds `physical` on the pad of slot 0.
+    fn read_pad(t: &mut PadTaps, physical: PadState, now: u64) -> PadState {
+        let shown = t.poll(physical, Some(0), true, now * 1000);
+        t.read(shown);
+        shown
+    }
+
+    #[test]
+    fn a_pad_press_inside_a_long_frame_reaches_one_read() {
+        for (tap, rest) in [(pad(A), pad(0)), (trigger(0.8), trigger(0.0)), (trigger(0.3), trigger(0.05))] {
+            let mut t = PadTaps::default();
+            assert_eq!(read_pad(&mut t, rest, 0), rest);
+            for now in (8..160).step_by(8) {
+                let held = if (40..96).contains(&now) { tap } else { rest };
+                t.poll(held, Some(0), true, now * 1000);
+            }
+            assert_eq!(read_pad(&mut t, rest, 160), tap);
+            assert_eq!(read_pad(&mut t, rest, 193), rest);
+        }
+    }
+
+    #[test]
+    fn a_held_pad_button_and_a_moving_trigger_pass_as_they_are() {
+        let mut t = PadTaps::default();
+        for now in (0..400).step_by(8) {
+            assert_eq!(read_pad(&mut t, pad(A), now), pad(A));
+        }
+        assert_eq!(read_pad(&mut t, pad(0), 400), pad(0));
+        // Read at every second poll, around both limits.
+        for (n, level) in [0.1, 0.2, 0.7, 0.9, 0.4, 0.3, 0.2, 0.15, 0.26, 0.2, 0.6, 0.1, 0.0].into_iter().enumerate() {
+            let shown = t.poll(trigger(level), Some(0), true, (408 + 8 * n as u64) * 1000);
+            assert_eq!(shown, trigger(level), "sample {n}");
+            if n % 2 == 0 {
+                t.read(shown);
+            }
+        }
+    }
+
+    #[test]
+    fn two_pad_presses_between_reads_show_the_release_between_them() {
+        for (first, up, second) in [(pad(A), pad(0), pad(A)), (trigger(0.9), trigger(0.05), trigger(0.7))] {
+            let mut t = PadTaps::default();
+            assert_eq!(read_pad(&mut t, first, 0), first);
+            t.poll(up, Some(0), true, 8_000);
+            assert_eq!(read_pad(&mut t, second, 33), up);
+            assert_eq!(read_pad(&mut t, second, 66), second);
+            assert_eq!(read_pad(&mut t, up, 99), up);
+        }
+    }
+
+    #[test]
+    fn a_mashed_pad_button_ends_with_the_finger() {
+        let mut t = PadTaps::default();
+        for n in 0..10 {
+            t.poll(pad(A), Some(0), true, (8 + 16 * n) * 1000);
+            t.poll(pad(0), Some(0), true, (16 + 16 * n) * 1000);
+        }
+        let seen: Vec<bool> = (0..6).map(|n| read_pad(&mut t, pad(0), 200 + 33 * n).buttons & A != 0).collect();
+        assert_eq!(seen, [true, false, true, false, false, false]);
+    }
+
+    #[test]
+    fn a_pad_press_is_dropped_by_a_menu_another_pad_and_a_long_stall() {
+        let waiting = || {
+            let mut t = PadTaps::default();
+            t.poll(pad(A), Some(0), true, 0);
+            assert_eq!(t.poll(pad(0), Some(0), true, 8_000), pad(A));
+            t
+        };
+        let mut t = waiting();
+        assert_eq!(t.poll(pad(0), Some(0), false, 16_000), pad(0));
+        assert_eq!(t.poll(pad(0), Some(0), true, 24_000), pad(0));
+        let mut t = waiting();
+        assert_eq!(t.poll(pad(B), Some(1), true, 16_000), pad(B));
+        let mut t = waiting();
+        assert_eq!(t.poll(pad(0), Some(0), true, KEEP + 1), pad(0));
     }
 }

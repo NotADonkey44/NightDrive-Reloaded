@@ -51,6 +51,7 @@ macro_rules! eprint {
 mod console_insn;
 mod crash;
 mod crash_dump;
+pub mod detail_points;
 mod detour;
 pub mod empty_reads;
 pub mod entry_type;
@@ -71,6 +72,7 @@ mod thunks;
 mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
+pub mod torn_down;
 pub mod vehicle_notch;
 mod windows;
 pub mod zeroloops;

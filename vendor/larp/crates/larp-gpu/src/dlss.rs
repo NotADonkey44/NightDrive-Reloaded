@@ -177,7 +177,7 @@ fn upscaler_of(taken: u64) -> u32 {
 /// The upscaler asked for, as it can answer: the default is DLSS where it
 /// is ready, else FSR where it is, else the title's own; one asked that is
 /// not ready leaves the title's own ([`status`] says why).
-fn asked_upscaler() -> u32 {
+pub fn asked_upscaler() -> u32 {
     answering(ASKED_UPSCALER.load(Relaxed), ready)
 }
 
@@ -442,9 +442,10 @@ pub fn external_requested_if(ready: impl Fn(u32) -> bool) -> bool {
 /// The render size on the path DLSS or FSR answers for an output of `width` x
 /// `height`: the scale taken of it ([`larp_core::upscale::lit_scale`]).
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let asked = f64::from(f32::from_bits(taken() as u32));
+    let choice = taken();
+    let asked = f64::from(f32::from_bits(choice as u32));
     let scale = larp_core::upscale::lit_scale(width, height, asked);
-    let size = larp_core::upscale::scaled_size(width, height, scale);
+    let size = render_size_for_mode(upscaler_of(choice), width, height, scale);
     if scale < asked {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -459,6 +460,21 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
         }
     }
     size
+}
+
+/// NGX's Ultra Performance input is the nearest third of the output, not a
+/// 16-pixel lighting tile. In particular, snapping 640x360 to 640x368 at
+/// 1080p makes NGX reject the dispatch. Other upscalers keep the tile grid.
+/// Pass the scale after the lighting limit ([`larp_core::upscale::lit_scale`]).
+pub fn render_size_for_mode(mode: u32, width: i32, height: i32, scale: f64) -> (i32, i32) {
+    if mode == DLSS && scale as f32 == 1.0 / 3.0 {
+        let third = |side: i32| {
+            let side = side.max(1);
+            (side / 3 + if side % 3 == 2 { 1 } else { 0 }).max(1)
+        };
+        return (third(width), third(height));
+    }
+    larp_core::upscale::scaled_size(width, height, scale)
 }
 
 /// The title's render scale as the settings set it, for its own temporal
@@ -2467,6 +2483,51 @@ struct Inputs {
     render: [u32; 2],
     pre_exposure: f32,
     frame_ms: f32,
+    camera: Option<Lens>,
+}
+
+/// The camera's plane distances and vertical field of view (radians), named
+/// as OptiScaler takes them from FidelityFX titles. It answers for NGX on
+/// AMD and Intel cards and makes frame generation's projection of them;
+/// without them it takes 60 degrees and planes of its own, and a generated
+/// frame then places the background beside a moving outline by the wrong
+/// lens. NVIDIA's NGX has no parameters of these names.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Lens {
+    near: f32,
+    far: f32,
+    fov: f32,
+}
+
+impl Lens {
+    /// Of a dispatch's two planes and field of view. The larger plane comes
+    /// first where the depth is inverted, as the title and OptiScaler have
+    /// it; an infinite one is a finite stand-in, as the feature is not made
+    /// for an infinite far plane. `None` for values that are no camera's.
+    fn of_dispatch(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<Self> {
+        let (planes, odd_planes) = crate::ffx::sanitize_camera_planes(planes, crate::ffx::FarPlane::Finite);
+        let (fov, odd_fov) = crate::ffx::sanitize_fov(fov);
+        if odd_planes || odd_fov || fov >= std::f32::consts::PI {
+            return None;
+        }
+        let (least, most) = (planes[0].min(planes[1]), planes[0].max(planes[1]));
+        let (near, far) = if depth_inverted { (most, least) } else { (least, most) };
+        Some(Self { near, far, fov })
+    }
+}
+
+/// Whether the upscaler is given the title's camera ([`Lens`]):
+/// on unless `LARP_UPSCALER_CAMERA` says off. Read once on first use;
+/// runtime only (`crate::pipeline::manifest`).
+fn camera_given() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::asked("LARP_UPSCALER_CAMERA").unwrap_or(true);
+        if !on {
+            tracing::info!("DLSS: the title's camera planes and field of view are not given to the upscaler (LARP_UPSCALER_CAMERA)");
+        }
+        on
+    })
 }
 
 /// Consecutive dispatches can straddle a pause even when the title reports
@@ -2505,7 +2566,7 @@ fn evaluate(
     let now_us = ngx.evaluation_us.unwrap_or(now_us);
     let reset = feature.history.needs_reset(dispatch, asked_reset)
         || now_us.saturating_sub(feature.last_evaluation_us.load(Relaxed)) > MAX_HISTORY_GAP_US;
-    let Inputs { color, depth, vectors, exposure, out, jitter, scale, render, pre_exposure, frame_ms } = *inputs;
+    let Inputs { color, depth, vectors, exposure, out, jitter, scale, render, pre_exposure, frame_ms, camera } = *inputs;
     map.set_resource(c"Color", color);
     map.set_resource(c"Output", out);
     map.set_resource(c"Depth", depth);
@@ -2522,6 +2583,13 @@ fn evaluate(
     map.set_f32(c"DLSS.Pre.Exposure", pre_exposure);
     map.set_f32(c"DLSS.Exposure.Scale", 1.0);
     map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+    // The map is kept from frame to frame. A frame without a sound camera
+    // leaves the last sound one in it: a lens rarely changes in one frame.
+    if let Some(Lens { near, far, fov }) = camera {
+        map.set_f32(c"FSR.cameraNear", near);
+        map.set_f32(c"FSR.cameraFar", far);
+        map.set_f32(c"FSR.cameraFovAngleVertical", fov);
+    }
     extra(&map);
     // SAFETY: an open host list, a live feature and its map; what `extra` set
     // points at what its caller keeps alive past this call.
@@ -3048,6 +3116,28 @@ fn retire(ctx: &Context, holders: &AtomicUsize, contexts: &AtomicUsize) {
     }
 }
 
+/// Upscales `pass`: ray reconstruction where it runs (`rr`), super resolution
+/// where it does not or the frame goes without it. Whether it was ray
+/// reconstruction. Nothing on a removed device: NGX records through the
+/// driver as AMD's upscaler does, which faults there ([`crate::fsrfg::runtime`])
+/// and hides the removal.
+fn upscale_pass(pass: &Pass, state: &mut crate::draw::State, rr: Option<&RrInputs>, mask: &Mask) -> (Upscaled, bool) {
+    if crate::fsrfg::device_removed() {
+        SKIPPED.fetch_add(1, Relaxed);
+        return (Upscaled::default(), false);
+    }
+    let by_rr = rr.map_or(Upscaled::default(), |rr| ray_reconstruct(pass, state, rr, mask));
+    if by_rr.reset.is_some() {
+        crate::rr::note_used();
+        after_ray_reconstruction(pass.ctx, rr.and_then(|rr| rr.headroom));
+        return (by_rr, true);
+    }
+    pass.ctx.rr_streak.store(0, Relaxed);
+    let mut done = super_resolve(pass, state, mask);
+    done.recorded |= by_rr.recorded;
+    (done, false)
+}
+
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
 /// title's list stands.
@@ -3183,6 +3273,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let planes: [f32; 2] = [read(desc, 0x19C), read(desc, 0x1A0)];
     let fov: f32 = read(desc, 0x1A4);
     let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
+    let camera = camera_given().then(|| Lens::of_dispatch(planes, fov, depth_inverted)).flatten();
     // Read before the title's list is locked: the card's room is a system
     // query under a lock of its own.
     let rr = crate::rr::active().then(|| RrInputs {
@@ -3236,24 +3327,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             list,
             dispatch,
             title_reset: reset,
-            inputs: Inputs { color, depth, vectors, exposure, out, jitter, scale, render, pre_exposure, frame_ms },
+            inputs: Inputs { color, depth, vectors, exposure, out, jitter, scale, render, pre_exposure, frame_ms, camera },
             upscale,
             auto_exposure: ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none(),
         };
         let mask = Mask::of(list, &Reactive { mask: reactive, stated: reactive_state, title_inputs, title_out });
-        // Ray reconstruction where it runs; super resolution where it does
-        // not, or the frame goes without it.
-        let mut done = rr.as_ref().map_or(Upscaled::default(), |rr| ray_reconstruct(&pass, state, rr, &mask));
-        let by_rr = done.reset.is_some();
-        if by_rr {
-            crate::rr::note_used();
-            after_ray_reconstruction(ctx, rr.as_ref().and_then(|rr| rr.headroom));
-        } else {
-            ctx.rr_streak.store(0, Relaxed);
-            let recorded = done.recorded;
-            done = super_resolve(&pass, state, &mask);
-            done.recorded |= recorded;
-        }
+        let (done, by_rr) = upscale_pass(&pass, state, rr.as_ref(), &mask);
         if let Some(reset) = done.reset {
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
@@ -3344,6 +3423,7 @@ mod tests {
         hold_ray_reconstruction, leave_ray_reconstruction, bind_mask, mask_use, parse_negate_jitter, parse_preset, perf_quality,
         prepare_mask, preset_for_mode, retire, should_release_sr, stabilises, with_mask_moved,
     };
+    use super::{render_size_for_mode, DLSS, DITTO, FSR};
     use crate::ffx::History;
     use crate::mfg::Arch;
     use crate::object::This;
@@ -3360,6 +3440,32 @@ mod tests {
     const K: u32 = 11;
     const L: u32 = 12;
     const M: u32 = 13;
+
+    #[test]
+    fn dlss_ultra_performance_uses_the_nearest_third_of_the_output() {
+        let scale = f64::from(1.0f32 / 3.0);
+        assert_eq!(render_size_for_mode(DLSS, 1920, 1080, scale), (640, 360));
+        assert_eq!(render_size_for_mode(DLSS, 3440, 1440, scale), (1147, 480));
+        assert_eq!(render_size_for_mode(DLSS, 1, 1, scale), (1, 1));
+        assert_eq!(render_size_for_mode(DLSS, 1922, 1082, scale), (641, 361));
+    }
+
+    #[test]
+    fn other_upscalers_and_dlss_modes_keep_the_tile_grid() {
+        let ultra_performance = f64::from(1.0f32 / 3.0);
+        assert_eq!(
+            render_size_for_mode(FSR, 1920, 1080, ultra_performance),
+            (640, 368)
+        );
+        assert_eq!(
+            render_size_for_mode(DITTO, 1920, 1080, ultra_performance),
+            (640, 368)
+        );
+        assert_eq!(
+            render_size_for_mode(DLSS, 1920, 1080, 2.0 / 3.0),
+            (1280, 720)
+        );
+    }
 
     #[test]
     fn a_lone_super_resolution_frame_after_ray_reconstruction_is_stabilised() {
@@ -3916,6 +4022,7 @@ mod tests {
                 render: RENDER,
                 pre_exposure: 1.0,
                 frame_ms: 16.0,
+                camera: None,
             },
             upscale: [2560, 1440],
             auto_exposure: true,
@@ -3928,6 +4035,49 @@ mod tests {
 
     const NO_MASK: super::Mask =
         super::Mask { resource: std::ptr::null(), placed: Placed::No, host: None, usage: MaskUse::Left };
+
+    #[test]
+    fn the_upscaler_is_given_the_titles_lens() {
+        use super::Lens;
+        // Inverted depth: the title and OptiScaler both have the far one first.
+        let inverted = Lens::of_dispatch([5000.0, 0.15], 0.8, true).unwrap();
+        assert_eq!(inverted, Lens { near: 5000.0, far: 0.15, fov: 0.8 });
+        assert_eq!(Lens::of_dispatch([0.15, 5000.0], 0.8, true), Some(inverted));
+        assert_eq!(Lens::of_dispatch([0.15, 5000.0], 0.8, false), Some(Lens { near: 0.15, far: 5000.0, fov: 0.8 }));
+        let endless = Lens::of_dispatch([f32::INFINITY, 0.15], 0.8, true).unwrap();
+        assert!(endless.near.is_finite() && endless.near > 100_000.0 && endless.far == 0.15, "{endless:?}");
+        for (planes, fov) in [([0.0, 0.0], 0.8), ([5000.0, 0.15], 0.0), ([5000.0, 0.15], f32::NAN), ([5000.0, 0.15], 4.0), ([f32::NAN, 0.15], 0.8)] {
+            assert_eq!(Lens::of_dispatch(planes, fov, true), None, "{planes:?} {fov}");
+        }
+
+        let ngx = fake::ngx();
+        let feature = super::Feature {
+            handle: 1,
+            params: fake::params() as usize,
+            history: crate::ffx::History::default(),
+            last_evaluation_us: super::AtomicU64::new(0),
+            rr_history: crate::rr::HistoryToken::new(),
+        };
+        let null = std::ptr::null_mut();
+        let inputs = |camera| super::Inputs {
+            color: null,
+            depth: null,
+            vectors: null,
+            exposure: None,
+            out: null,
+            jitter: [0.0; 2],
+            scale: [1.0; 2],
+            render: RENDER,
+            pre_exposure: 1.0,
+            frame_ms: 16.0,
+            camera,
+        };
+        let names = ["FSR.cameraNear", "FSR.cameraFar", "FSR.cameraFovAngleVertical"];
+        super::evaluate(&ngx, &feature, null, 1, false, &inputs(None), |_| {});
+        assert_eq!(names.map(fake::given), [None; 3], "without a camera the upscaler's own values stand");
+        super::evaluate(&ngx, &feature, null, 2, false, &inputs(Some(inverted)), |_| {});
+        assert_eq!(names.map(fake::given), [5000.0f32, 0.15, 0.8].map(|v| Some(u64::from(v.to_bits()))));
+    }
 
     #[test]
     fn a_gap_over_one_second_resets_only_the_next_dlss_evaluation() {
@@ -3947,6 +4097,24 @@ mod tests {
         check(&ctx, 4, 2_016_001, true);
         check(&ctx, 5, 2_032_001, false);
         check(&other, 2, 2_048_001, false);
+    }
+
+    #[test]
+    fn a_removed_device_is_not_given_to_ngx() {
+        use crate::fsrfg::REMOVED_FOR_TEST;
+        let (ngx, ctx) = (fake::ngx(), context());
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let mut state = crate::draw::State::default();
+        REMOVED_FOR_TEST.set(true);
+        let done = super::upscale_pass(&pass(&ngx, &ctx, &list, 1), &mut state, None, &NO_MASK);
+        REMOVED_FOR_TEST.set(false);
+        assert_eq!(done, (super::Upscaled { reset: None, recorded: false }, false));
+        assert!(fake::created().is_empty(), "a feature was made on a removed device");
+        assert_eq!(fake::evaluated(), 0);
+        // The control: with the device there it upscales, with its history begun anew.
+        let (done, by_rr) = super::upscale_pass(&pass(&ngx, &ctx, &list, 2), &mut state, None, &NO_MASK);
+        assert_eq!((done.reset, by_rr), (Some(true), false));
+        assert_eq!((fake::created(), fake::evaluated()), (vec![SR], 1));
     }
 
     #[test]

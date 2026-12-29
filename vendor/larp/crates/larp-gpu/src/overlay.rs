@@ -18,6 +18,7 @@
 
 mod card;
 mod font;
+mod limit;
 pub mod perf;
 mod painted;
 pub mod panels;

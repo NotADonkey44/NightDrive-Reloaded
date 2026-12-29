@@ -15,6 +15,7 @@ enum Rule {
     ConsoleBranches,
     WaveWideMade,
     LocalWaves,
+    PairsOrLocalWaves,
 }
 
 const WHOLE: &[(u64, Rule)] = include!("../src/emit/by_hash/whole.rs");

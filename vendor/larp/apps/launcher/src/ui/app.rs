@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
+pub mod benchmark;
 pub mod copies;
 pub mod sync;
 mod unfinished;
@@ -112,6 +113,7 @@ pub enum Msg {
     Folder(Pick, Option<String>),
     ShaderHeap(PathBuf, u64, Result<crate::core::shaderheap::ShaderHeap, String>),
     ShaderCache(PathBuf, u64, crate::core::shaderheap::CacheLimit),
+    LargePages(Result<crate::core::large_pages::Outcome, String>),
     /// What the PC checks asked the system for, and which asking it answers.
     PcRead(u64, crate::core::pccheck::Reading),
     /// Something started in the background went wrong: a link or folder that was
@@ -130,6 +132,7 @@ pub struct Task {
     pub cancel: Arc<AtomicBool>,
 }
 
+pub mod large_pages;
 pub mod own_folder;
 mod own_settings;
 pub mod pc_checks;
@@ -163,6 +166,7 @@ pub enum Confirm {
 pub enum Action {
     Go(Page),
     Play,
+    Benchmark,
     Stop,
     CollectLogs,
     BackupSaves,
@@ -222,6 +226,8 @@ pub struct App {
     /// What the folders that grow take.
     pub disk: disk::State,
     pub running: Option<Running>,
+    /// Live state and latest result of the built-in `downtown` benchmark route.
+    pub benchmark: benchmark::BenchmarkState,
     /// The launcher's window during that run.
     pub window: window::WindowForGame,
     /// What the last "Check game files" found.
@@ -231,6 +237,7 @@ pub struct App {
     /// NVIDIA's shader heap, as larp.exe last read it.
     pub shader_heap: Option<shader_heap::Look>,
     shader_heap_request: u64,
+    pub large_pages: large_pages::LargePages,
     pub pc: pc_checks::PcChecks,
     pub console: ConsoleBuffer,
     pub notices: Vec<Notice>,
@@ -384,6 +391,7 @@ impl App {
             dirs,
             cfg,
             os,
+            large_pages: large_pages::LargePages::new(user.is_real()),
             user,
             net,
             gpu,
@@ -405,6 +413,7 @@ impl App {
             carry: Default::default(),
             disk: Default::default(),
             running: None,
+            benchmark: Default::default(),
             window: Default::default(),
             checked: None,
             shader_heap_started: std::time::Instant::now(),
@@ -1138,7 +1147,7 @@ impl App {
         if self.small_card_on() {
             self.notify(
                 NoticeKind::Success,
-                "The small graphics card profile is on from the next start. You can switch it off in Settings under Performance, or in the F10 menu under Memory.",
+                "The small graphics card profile is on from the next start. You can switch it off in Settings under Performance, or in the F10 menu under Graphics.",
             );
         }
     }
@@ -1507,17 +1516,19 @@ impl App {
             install::recover(&root)?;
             larp::write_game_dir(&root, &game.dir)
                 .map_err(|e| format!("Could not write game-dir.txt: {e}"))?;
-            let plan = larp::launch_plan(
+            let mut plan = larp::launch_plan(
                 &root,
                 self.os,
                 self.console_profile(),
                 self.cfg.keep_intro,
                 &game.exe,
             )?;
+            plan.large_pages = self.uses_large_pages();
             self.console.push(format!(
-                "[launcher] starting {} as {}",
+                "[launcher] starting {} as {}{}",
                 self.larp_version().unwrap_or_else(|| "LARP".into()),
-                self.console_profile().label()
+                self.console_profile().label(),
+                if plan.large_pages { ", with large memory pages" } else { "" }
             ));
             Running::start(&plan, &self.console, self.wake.clone())
         })();
@@ -1569,13 +1580,22 @@ impl App {
         if self.safe_mode.is_some() {
             return;
         }
-        if let Some(mode) = safemode::of_run(&self.places().play_log, since) {
+        let log_path = self
+            .benchmark
+            .live_log_path()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.places().play_log);
+        if let Some(mode) = safemode::of_run(&log_path, since) {
             self.safe_mode = Some(mode);
             self.notify(NoticeKind::Info, mode.message());
         }
     }
 
     fn session_ended(&mut self, run: Running, ended: Ended) {
+        if self.benchmark.active {
+            self.benchmark_ended(run, ended);
+            return;
+        }
         let seconds = run.started.elapsed().as_secs();
         self.look_for_safe_mode(run.began);
         // STOP leaves the sign of a crash behind, and the next start would ask about it.
@@ -1930,6 +1950,19 @@ impl App {
                 extra.push(("linux/linux.env".to_owned(), file.clone()));
             }
         }
+        if let Some(bench_log) = self.benchmark.current_log_path() {
+            let name = bench_log
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "bench.log".to_owned());
+            if self.os == Os::Linux {
+                extra.push((format!("linux/{name}"), bench_log.to_path_buf()));
+            } else if !bench_log.starts_with(root.join("logs"))
+                && !bench_log.starts_with(root.join("bin").join("logs"))
+            {
+                extra.push((format!("logs/{name}"), bench_log.to_path_buf()));
+            }
+        }
         let system_info = sysinfo::report(
             &self.sys,
             &self.gpu,
@@ -2078,6 +2111,7 @@ impl App {
                 Msg::Folder(_, None) => {}
                 Msg::ShaderHeap(exe, request, answer) => self.shader_heap_read(exe, request, answer),
                 Msg::ShaderCache(exe, request, cache) => self.shader_cache_read(exe, request, cache),
+                Msg::LargePages(result) => self.large_pages_changed(result),
                 Msg::PcRead(request, reading) => self.pc_read(request, reading),
                 Msg::Problem(why) => self.notify(NoticeKind::Error, why),
             }
@@ -2095,6 +2129,9 @@ impl App {
         {
             self.reread_variables();
             self.reload_game_settings();
+        }
+        if self.benchmark.active {
+            self.poll_benchmark();
         }
         if let Some(ended) = self.running.as_mut().and_then(|r| r.poll()) {
             if let Some(run) = self.running.take() {
@@ -2306,6 +2343,17 @@ impl App {
                 Action::OpenUrl(crate::WEBSITE_URL.to_owned()),
             ),
         ];
+        if self.running.is_none() {
+            out.insert(
+                1,
+                e(
+                    "Run downtown benchmark",
+                    "benchmark fps downtown route measure",
+                    "Action",
+                    Action::Benchmark,
+                ),
+            );
+        }
         if !self.cfg.update_url.trim().is_empty() {
             out.push(e(
                 "Check for launcher updates",
@@ -2337,6 +2385,7 @@ impl App {
                 }
             }
             Action::Play => self.play(),
+            Action::Benchmark => self.benchmark(),
             Action::Stop => self.stop(),
             Action::CollectLogs => self.collect_logs(),
             Action::BackupSaves => self.backup_saves(),

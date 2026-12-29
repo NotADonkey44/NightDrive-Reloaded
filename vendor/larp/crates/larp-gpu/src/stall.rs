@@ -90,7 +90,7 @@ struct Slot {
     arg: AtomicU64,
     /// Milliseconds since the process's clock began, as [`COARSE`] had it.
     since: AtomicU64,
-    /// Notes made ([`doing`]) and locks taken ([`took`]) by the thread
+    /// Notes made ([`doing`]) and locks taken ([`NotedLock::took`]) by the thread
     /// (diagnostics; only the thread itself counts, with a plain store).
     #[cfg(feature = "diagnostics")]
     counts: [AtomicU64; 2],
@@ -271,7 +271,7 @@ impl Removal {
     }
 }
 
-/// Diagnostics: notes made ([`doing`]) and locks taken ([`took`]) since
+/// Diagnostics: notes made ([`doing`]) and locks taken ([`NotedLock::took`]) since
 /// the last call, all threads: summed from the slots.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn notes() -> [u64; 2] {
@@ -283,24 +283,43 @@ pub(crate) fn notes() -> [u64; 2] {
     })
 }
 
-/// The thread that last took a lock of [`crate::watch`] (0 the guards', 1
-/// the journal's), and when ([`COARSE`]).
-pub(crate) static TAKER: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+/// A lock and, for the stall report, the thread that last took it and when
+/// ([`COARSE`]). The notes lie before the lock's own word in one cache line: a
+/// thread that has just taken the lock owns that line, so that they cost it
+/// two plain stores, where a line of their own would come over from the
+/// processor of the taker before.
+#[repr(C, align(64))]
+pub(crate) struct NotedLock<L> {
+    thread: AtomicU64,
+    at: AtomicU64,
+    lock: L,
+}
 
-/// This thread took lock `which` of [`TAKER`]. Stored only where it
-/// changes: a thread that takes the lock again and again within the same
-/// tenth of a second reads the line and leaves it shared.
-pub(crate) fn took(which: usize) {
-    #[cfg(feature = "diagnostics")]
-    if let Some(s) = slot() {
-        s.counts[1].store(s.counts[1].load(Relaxed) + 1, Relaxed);
+impl<L> NotedLock<L> {
+    pub(crate) const fn new(lock: L) -> Self {
+        Self { thread: AtomicU64::new(0), at: AtomicU64::new(0), lock }
     }
-    let (thread, at) = (u64::from(thread_id()), coarse());
-    if TAKER[which][0].load(Relaxed) != thread {
-        TAKER[which][0].store(thread, Relaxed);
+
+    /// This thread took the lock.
+    pub(crate) fn took(&self) {
+        #[cfg(feature = "diagnostics")]
+        if let Some(s) = slot() {
+            s.counts[1].store(s.counts[1].load(Relaxed) + 1, Relaxed);
+        }
+        self.thread.store(u64::from(thread_id()), Relaxed);
+        self.at.store(coarse(), Relaxed);
     }
-    if TAKER[which][1].load(Relaxed) != at {
-        TAKER[which][1].store(at, Relaxed);
+
+    /// The thread that last took it (0: none yet), and when.
+    pub(crate) fn taker(&self) -> (u64, u64) {
+        (self.thread.load(Relaxed), self.at.load(Relaxed))
+    }
+}
+
+impl<L> std::ops::Deref for NotedLock<L> {
+    type Target = L;
+    fn deref(&self) -> &L {
+        &self.lock
     }
 }
 
@@ -334,7 +353,81 @@ fn parse_stall_s(value: Option<&str>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Doing, Removal, at_text, card_wait_names, number_of, parse_stall_s, stack_reason};
+    use super::{Doing, NotedLock, Removal, at_text, card_wait_names, number_of, parse_stall_s, stack_reason, still_s};
+
+    #[test]
+    fn a_lock_says_who_took_it_last() {
+        let lock = NotedLock::new(std::sync::Mutex::new(0));
+        assert_eq!(lock.taker(), (0, 0));
+        let other = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _g = lock.lock().unwrap();
+                lock.took();
+                u64::from(super::thread_id())
+            })
+            .join()
+            .unwrap()
+        });
+        assert_eq!(lock.taker().0, other);
+        lock.took();
+        assert_eq!(lock.taker().0, u64::from(super::thread_id()));
+        assert_ne!(lock.taker().0, other);
+        // The notes and the lock's own word are of one cache line.
+        assert_eq!(std::mem::align_of_val(&lock), 64);
+        let word = std::ptr::from_ref(&lock.lock).addr() - std::ptr::from_ref(&lock).addr();
+        assert_eq!(word, 16);
+    }
+
+    /// What a short stretch under a lock costs each of some threads that
+    /// share it: without notes of who took it, with them beside the lock,
+    /// and with them in a line of their own.
+    /// `cargo test -p larp-gpu --release what_a_locks_notes_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn what_a_locks_notes_cost() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        #[repr(align(64))]
+        struct Apart([AtomicU64; 2]);
+        const TAKEN: u64 = 1_000_000;
+        let lock = NotedLock::new(std::sync::Mutex::new(0u64));
+        let apart = Apart([const { AtomicU64::new(0) }; 2]);
+        let cost = |threads: u64, note: &(dyn Fn() + Sync)| {
+            let from = std::time::Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| {
+                        for _ in 0..TAKEN {
+                            let mut g = lock.lock().unwrap();
+                            note();
+                            *g += 1;
+                            drop(g);
+                            for _ in 0..20 {
+                                std::hint::spin_loop();
+                            }
+                        }
+                    });
+                }
+            });
+            from.elapsed().as_nanos() as f64 / TAKEN as f64
+        };
+        for threads in [1, 2, 4, 6] {
+            let none = cost(threads, &|| {});
+            let beside = cost(threads, &|| lock.took());
+            let own_line = cost(threads, &|| {
+                let (thread, at) = (u64::from(super::thread_id()), super::coarse());
+                if apart.0[0].load(Relaxed) != thread {
+                    apart.0[0].store(thread, Relaxed);
+                }
+                if apart.0[1].load(Relaxed) != at {
+                    apart.0[1].store(at, Relaxed);
+                }
+            });
+            println!(
+                "{threads} threads: no notes {none:.0} ns, beside the lock {beside:.0} ns, in a line of their own {own_line:.0} ns \
+                 for each thread's turn"
+            );
+        }
+    }
 
     #[test]
     fn a_wait_for_the_card_is_reported_by_its_name() {
@@ -395,6 +488,14 @@ mod tests {
     }
 
     #[test]
+    fn time_in_which_the_player_holds_the_window_is_no_stall() {
+        assert_eq!(still_s(25, 90_000, 0), 25, "never held");
+        assert_eq!(still_s(25, 90_000, 89_500), 0, "held now");
+        assert_eq!(still_s(60, 90_000, 69_000), 21, "let go 21 s ago, and still no frame");
+        assert_eq!(still_s(5, 90_000, 20_000), 5, "held long before the last frame");
+    }
+
+    #[test]
     fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
         assert_eq!(parse_stall_s(None), 20);
         assert_eq!(parse_stall_s(Some("30")), 30);
@@ -415,6 +516,28 @@ mod tests {
         assert_eq!(stack_reason(3), None);
         assert_eq!(stack_reason(0), None);
     }
+}
+
+/// When the player last held the title's window ([`title_window_held`]), by
+/// [`now_ms`]; 0 for never.
+static HELD: AtomicU64 = AtomicU64::new(0);
+
+/// The player holds the title's window by its title bar, its border or its menu:
+/// Windows then runs a loop of its own on the window's thread, and the title
+/// begins no frame until the player lets go. That is no freeze, neither for the
+/// title's 30-second watchdog nor for the stall reports. To be called about once
+/// a second from that loop, so that a thread which really hangs in it is not
+/// covered.
+pub fn title_window_held() {
+    crate::drivercache::beat();
+    HELD.store(now_ms().max(1), Relaxed);
+}
+
+/// How long the title stands still by itself, of `s` seconds without a frame:
+/// only the time since the player let go of the window counts (`held` as
+/// [`HELD`] has it, at `now`).
+fn still_s(s: u64, now: u64, held: u64) -> u64 {
+    if held == 0 { s } else { s.min(now.saturating_sub(held) / 1000) }
 }
 
 /// Starts the thread that watches for stalls, once.
@@ -452,6 +575,7 @@ pub(crate) fn start() {
                         ));
                     }
                 }
+                let s = still_s(s, now_ms(), HELD.load(Relaxed));
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     let waits = crate::pager::streaming_wait().map_or_else(String::new, |w| format!("; {w}"));
@@ -549,8 +673,9 @@ pub(crate) fn say(why: &str) {
     // signal a queue holds behind a wait (`crate::queue::held_report`).
     let queues = crate::queue::held_report();
     let locks = crate::watch::locks_state();
+    let takers = crate::watch::lock_takers();
     let taker = |w: usize| {
-        let (t, at) = (TAKER[w][0].load(Relaxed), TAKER[w][1].load(Relaxed));
+        let (t, at) = takers[w];
         format!("last taken by thread {t} \"{}\" {} ms ago", name_of(t as u32), now.saturating_sub(at))
     };
     let head = format!(

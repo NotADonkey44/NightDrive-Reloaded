@@ -946,7 +946,7 @@ pub(super) mod gpu {
         run_and_read(host, shader, &[case], None, words)
     }
 
-    fn run_and_read(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>, words: usize) -> Result<Vec<u32>, String> {
+    pub(in crate::emit) fn run_and_read(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>, words: usize) -> Result<Vec<u32>, String> {
         run_with_promoted(host, shader, cases, typed, words, &Promoted::default())
     }
 
@@ -1931,6 +1931,23 @@ pub(super) mod gpu {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// `s_ff1_i32_b32`: the lowest set bit, and for a number without one -1, but 0 in a program
+    /// `by_hash::ROUNDS_OF_NOTHING` names (the test stands in for one).
+    #[test]
+    fn a_number_without_a_bit_has_its_lowest_at_0_where_named() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+        let body = [0xBE80_0000 | 26 << 16 | 0x13 << 8, vop1(0x001, 0, sgpr(26))]; // s_ff1_i32_b32 s26, s0
+        for (named, none) in [(false, u32::MAX), (true, 0)] {
+            let _lowering = enter_lowering(Lowering { rounds_of_nothing: named, ..Lowering::default() });
+            let shader = build_cs(&body, false);
+            for (number, want) in [(0, none), (1, 0), (0x400, 10), (0x600, 9), (1 << 31, 31), (u32::MAX, 0)] {
+                run_cases(&shader, &[[number, 0, 0, 0]], |backend, _, got| {
+                    assert_eq!(got, want, "{backend}: of {number:#x}, named: {named}");
+                });
+            }
+        }
+    }
+
     /// The one `image_sample_lz` a program's entry of `by_hash::CUBE_ARRAYS` names (the test
     /// stands in for one with an override) reads the cube its layer names, the face plus 8
     /// times the cube, at the texel the face coordinates name (1 to 2 across a face). At any
@@ -2619,6 +2636,50 @@ pub(super) mod gpu {
             assert_eq!(at, defaults.len());
         }
 
+        /// `LARP_MED3_BITS`' form of `v_med3_f32` (an Intel card's under Windows): the choice
+        /// between the least and the median is a select between their bits, which the
+        /// optimiser leaves so. On the hardware and WARP it gives what the default form gives,
+        /// to the bit, for every triple of [`EDGE_F32`], a NaN in any place included.
+        #[test]
+        fn med3_by_its_bits_gives_what_the_default_form_gives() {
+            use crate::emit::lower::{INTEL_MED3_BITS, TEST_INTEL_FORMS};
+            let body = vop3_med3(0, vgpr(1), vgpr(2), vgpr(3));
+            let build = |forms: u8| {
+                let was = TEST_INTEL_FORMS.replace(Some(forms));
+                let built = crate::emit::shader::recording(|| {
+                    with_float_bits(0, || crate::emit::lower::with_fast_med3(false, || build_valu_cs(&body)))
+                });
+                TEST_INTEL_FORMS.set(was);
+                built
+            };
+            let ((default, default_ops), (bits, bits_ops)) = (build(0), build(INTEL_MED3_BITS));
+            assert_eq!(default_ops, bits_ops, "the same calls, in the same order");
+            assert_ne!(default.dxil, bits.dxil, "the form reaches v_med3_f32, and the optimiser keeps it");
+            validate_dxil(&bits.dxil, "v_med3_f32 chosen by its bits");
+            let mut cases = Vec::new();
+            for &a in &EDGE_F32 {
+                for &b in &EDGE_F32 {
+                    for &c in &EDGE_F32 {
+                        cases.push([a, b, c, 0]);
+                    }
+                }
+            }
+            let nan = |w: u32| w & 0x7FFF_FFFF > 0x7F80_0000;
+            let mut defaults = Vec::new();
+            run_cases(&default, &cases, |backend, case, got| defaults.push((backend.to_owned(), case, got)));
+            let mut at = 0;
+            run_cases(&bits, &cases, |backend, case, got| {
+                let (ref label, at_case, base) = defaults[at];
+                assert_eq!((label.as_str(), at_case), (backend, case));
+                assert!(
+                    got == base || (nan(got) && nan(base)),
+                    "{backend} med3{case:08x?}: by its bits {got:#010x}, default {base:#010x}"
+                );
+                at += 1;
+            });
+            assert_eq!(at, defaults.len());
+        }
+
         /// `v_med3_f16` takes `LARP_FAST_MED3`'s form too (in f32, as without it): the console's
         /// median for every triple of halves, a NaN in any place included, on the hardware and WARP.
         #[test]
@@ -3162,6 +3223,81 @@ pub(super) mod gpu {
             eprintln!("reflection texels read back on {adapter}");
         }
         lower::TEST_HOST_WAVE32.set(was);
+    }
+
+    /// The two shadow mask builders with the hair looked up in the picture have the rules of
+    /// the three they stand in for: the wave-wide form (`by_hash::WHOLE`) and LDS reads kept
+    /// inside the group's memory in the lanes outside EXEC, and no other rule by hash.
+    #[test]
+    fn the_hair_shadow_mask_builders_have_their_sisters_rules() {
+        use super::super::by_hash;
+        let sisters = [0x0a5e_cfee_6b79_e13b, 0xbc76_c37f_9fa3_672b, 0x12b0_005a_30bc_18a9];
+        let from_the_picture = [0x888a_f37a_584a_cf98, 0x2889_c213_28c6_9e58];
+        for h in sisters.into_iter().chain(from_the_picture) {
+            assert_eq!(by_hash::rule_of(h), Some(by_hash::Rule::WaveWide), "{h:#018x}");
+            assert!(by_hash::idle_lds_reads_of(h), "{h:#018x}");
+            assert_eq!(by_hash::stripped_gone_of(h), by_hash::stripped_gone_of(sisters[0]), "{h:#018x}");
+            assert_eq!(by_hash::lowering_of(h), by_hash::lowering_of(sisters[0]), "{h:#018x}");
+        }
+        // (a neighbour of each hash: no table names it)
+        for h in from_the_picture {
+            assert_eq!(by_hash::rule_of(h + 1), None, "{h:#018x}");
+            assert!(!by_hash::idle_lds_reads_of(h + 1), "{h:#018x}");
+        }
+    }
+
+    /// A made-up program under the hashes of the two shadow mask builders with the hair looked
+    /// up in the picture (`by_hash::WHOLE`, `Rule::WaveWide`): a read of the console wave's
+    /// lane 0 behind a per-lane skip, whose result nothing after the skip reads. On a host of
+    /// 32-lane waves, in a group of one console wave, a hash no table names gets it in a form
+    /// that takes no branch wave-wide (the skip left out, or each half-wave on its own); under
+    /// either builder's hash the skip stays and the whole wave takes it. In a group of two
+    /// console waves, and on a host of 64-lane waves, the rule changes nothing: the
+    /// translation is the one of the hash no table names.
+    #[test]
+    fn a_hair_shadow_mask_builders_hash_keeps_a_skip_and_takes_it_wave_wide() {
+        const UNLISTED: u64 = 0x888a_f37a_584a_cf99;
+        const LISTED: [u64; 2] = [0x888a_f37a_584a_cf98, 0x2889_c213_28c6_9e58];
+        let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc64(20), s_cbranch_execz(3)];
+        // v_readlane_b32 s22, v0, 0
+        body.extend_from_slice(&vop3(0x360, 22, vgpr(0), 128, 0));
+        // v_mov_b32 v0, s22
+        body.extend([vop1(0x001, 0, sgpr(22)), s_or_exec64(20)]);
+        // The translation under `hash`, or its refusal, and how many branches went wave-wide.
+        let emitted_as = |hash: u64, threads: u32, host_wave32: bool| {
+            let native = cs_native(&body, false, test_cs_io([threads, 1, 1]), true, None, 0);
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+            let io = io::raise(&p, &native).expect("io::raise");
+            let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+            super::super::WIDENED.set(0);
+            let shader = super::super::emit_hashed(&no_container(), hash, &native, &p, &st, &io, &res);
+            lower::TEST_HOST_WAVE32.set(was);
+            if let Ok(shader) = &shader {
+                validate_dxil(&shader.dxil, "the made-up shadow mask program");
+            }
+            (shader.map(|shader| shader.dxil), super::super::WIDENED.get())
+        };
+        assert_eq!(super::super::by_hash::rule_of(UNLISTED), None);
+
+        let (plain, plain_wide) = emitted_as(UNLISTED, 64, true);
+        let plain = plain.expect("the made-up program under a hash no table names");
+        assert_eq!(plain_wide, 0, "a hash no table names: a branch taken wave-wide");
+        let (two_plain, _) = emitted_as(UNLISTED, 128, true);
+        let (wide_host_plain, _) = emitted_as(UNLISTED, 64, false);
+        for hash in LISTED {
+            let (ruled, ruled_wide) = emitted_as(hash, 64, true);
+            let ruled = ruled.unwrap_or_else(|e| panic!("{hash:#018x}: {e:?}"));
+            assert_eq!(ruled_wide, 1, "{hash:#018x}: the skip is not the whole wave's");
+            assert!(ruled != plain, "{hash:#018x}: the form of a hash no table names");
+            // two console waves to a group, and a host that runs the console's waves: not the
+            // rule's pattern
+            let (two, _) = emitted_as(hash, 128, true);
+            assert!(two == two_plain, "{hash:#018x}: two console waves: {:?}", two.err());
+            let (wide_host, _) = emitted_as(hash, 64, false);
+            assert!(wide_host == wide_host_plain, "{hash:#018x}: a host of 64-lane waves: {:?}", wide_host.err());
+        }
     }
 
     /// The heap handles (`(sampler, nonuniform)`) that translating `body` (a wave64 program
@@ -3903,6 +4039,59 @@ pub(super) mod gpu {
         assert_eq!(paired(true), Ok(off));
     }
 
+    /// The rule of the water tile list builder (`by_hash::WHOLE`, `Rule::PairsOrLocalWaves`)
+    /// with a made-up program under its hash: each thread stores its number at its own place.
+    /// On a host of 32-lane waves a group of one console wave is the paired form
+    /// [`super::super::lane_pairs`] gives, which a hash no table names does not get. A group of
+    /// two console waves is not paired by the rule, and on a host of 64-lane waves the
+    /// translation is the one of a hash no table names.
+    #[test]
+    fn the_water_tile_builders_hash_takes_one_console_wave_as_lane_pairs() {
+        const TILES: u64 = 0x1aa2_47ed_3653_b616;
+        const UNLISTED: u64 = 0x1aa2_47ed_3653_b617;
+        // v5 = v0, v6 = v0 * 4, buffer[4 + v6] = v5
+        let mut body = vec![vop1(0x001, 5, vgpr(0)), 0x340c_0082];
+        let mut store = mubuf(0x1c, 5, 6, 8, false, 4);
+        store[0] |= 1 << 12;
+        body.extend(store);
+        // The program under `hash` as `emit` gives it, and as lane pairs.
+        let forms = |hash: u64, threads: u32, host_wave32: bool| {
+            let native = cs_native(&body, false, test_cs_io([threads, 1, 1]), true, None, 0);
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+            let io = io::raise(&p, &native).expect("io::raise");
+            let c = no_container();
+            let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+            let emitted = super::super::emit_hashed(&c, hash, &native, &p, &st, &io, &res);
+            let paired = super::super::lane_pairs(&c, hash, &native, &p);
+            lower::TEST_HOST_WAVE32.set(was);
+            let emitted = emitted.unwrap_or_else(|e| panic!("{hash:#018x}, {threads} threads: {e:?}"));
+            validate_dxil(&emitted.dxil, "the made-up tile program");
+            (emitted.dxil, paired.map(|(shader, wave)| (shader.dxil, wave)))
+        };
+        assert_eq!(
+            super::super::by_hash::rule_of(TILES),
+            Some(super::super::by_hash::Rule::PairsOrLocalWaves)
+        );
+        assert_eq!(super::super::by_hash::rule_of(UNLISTED), None);
+
+        let (ruled, paired) = forms(TILES, 64, true);
+        let (paired, wave) = paired.expect("lane pairs of one console wave");
+        assert_eq!(wave, Some(32));
+        assert!(ruled == paired, "the builder's hash: not the paired form");
+        let (plain, _) = forms(UNLISTED, 64, true);
+        assert!(plain != paired, "a hash no table names: the paired form");
+
+        let (two, paired) = forms(TILES, 128, true);
+        let (paired, _) = paired.expect("lane pairs of two console waves");
+        assert!(two != paired, "two console waves: paired by the rule");
+
+        let (ruled, _) = forms(TILES, 64, false);
+        let (plain, _) = forms(UNLISTED, 64, false);
+        assert!(ruled == plain, "a host of 64-lane waves: not the form of a hash no table names");
+    }
+
     /// [`rank_loop`] with the program's own `s_barrier` at the top of the loop's head, a block of
     /// the loop other than its test. Lowered as two host waves, the barrier waits there while
     /// lanes 32..63 go around 32 rounds after lanes 0..31 have left; `emit` takes the program as
@@ -4311,6 +4500,58 @@ pub(super) mod gpu {
         ];
         let (split_mv, emitted_mv) = counter_forms_for(masked_move, [1, 64, 1], true);
         assert_ne!(emitted_mv.dxil, split_mv.dxil, "masked address move must pair");
+    }
+
+    /// The rule of `by_hash::IDLE_LDS_READS` with a made-up program under the hashes the list
+    /// gained together: every lane reads group memory at four times its number, the lanes but
+    /// lane 0 outside EXEC. Under a listed hash the translation is another than under a hash
+    /// no table names (the idle lanes read dword 0), and the same for every listed hash. With
+    /// every lane in EXEC at the read the rule does nothing: the translation is the one of the
+    /// hash no table names.
+    #[test]
+    fn a_listed_programs_idle_lanes_read_inside_the_groups_memory() {
+        const UNLISTED: u64 = 0x070a_5e1b_3f1b_d671;
+        const LISTED: [u64; 23] = [
+            0x070a_5e1b_3f1b_d670, 0x9b0e_0aa2_2013_6c9b, 0x407d_9e8a_4dae_72e5, 0x1e39_de85_388c_6540,
+            0xb208_a056_b297_b48d, 0x95ef_e597_345a_9e17, 0x24a8_3bd1_f400_880f, 0xc41e_e784_53b1_eed8,
+            0x6b1e_c09d_ad51_d662, 0x3931_481a_3e2f_f49f, 0x7031_554d_409c_394f, 0x3eed_5349_5087_63fb,
+            0x38a6_5783_327c_30b6, 0x4031_c6c0_5fa7_ec48, 0x0ffd_3b91_1e35_e7d0, 0x3c9d_23fa_83d6_3d43,
+            0x1127_6d0c_8bbe_180a, 0x2da4_beb3_8650_9b77, 0x5c62_24a6_bc3a_4066, 0x5787_51e8_c166_1b17,
+            0x98fe_f92f_7a6d_825e, 0x105a_79da_d3c5_dfbf, 0x926c_46ba_b3b8_6bd6,
+        ];
+        let read = [
+            0xd8d8_0000, 0x0800_0006, // ds_read_b32 v8, v6
+            0xbf8c_c07f,              // s_waitcnt lgkmcnt(0)
+            vop1(0x001, 0, vgpr(8)),  // v_mov_b32 v0, v8
+        ];
+        // v6 = v0 * 4, then the read: under the mask of lane 0, or with every lane in EXEC.
+        let mut guarded = vec![0x340c_0082, v_cmp_eq_v0(0), s_and_saveexec_vcc(20)];
+        guarded.extend(read);
+        guarded.push(s_or_exec(20));
+        let mut open = vec![0x340c_0082];
+        open.extend(read);
+        let emitted_as = |hash: u64, body: &[u32]| {
+            let native = cs_native(body, false, test_cs_io([32, 1, 1]), false, None, 128);
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+            let io = io::raise(&p, &native).expect("io::raise");
+            let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+            let shader = super::super::emit_hashed(&no_container(), hash, &native, &p, &st, &io, &res);
+            lower::TEST_HOST_WAVE32.set(was);
+            let shader = shader.unwrap_or_else(|e| panic!("{hash:#018x}: {e:?}"));
+            validate_dxil(&shader.dxil, "the made-up program with an LDS read");
+            shader.dxil
+        };
+        assert!(!super::super::by_hash::idle_lds_reads_of(UNLISTED));
+        let (plain, plain_open) = (emitted_as(UNLISTED, &guarded), emitted_as(UNLISTED, &open));
+        let first = emitted_as(LISTED[0], &guarded);
+        assert!(first != plain, "the idle lanes' read is where it was");
+        for hash in LISTED {
+            assert!(super::super::by_hash::idle_lds_reads_of(hash), "{hash:#018x}");
+            assert!(emitted_as(hash, &guarded) == first, "{hash:#018x}: a read under a mask");
+            assert!(emitted_as(hash, &open) == plain_open, "{hash:#018x}: a read with every lane in EXEC");
+        }
     }
 
     /// Lane `n` of a console wave writes `n + v2` to its dword of group memory under a mask, and
@@ -7843,6 +8084,15 @@ pub(super) mod gpu {
     /// The words lowered as a mesh program of 128 threads with `LARP_LOOP_EXIT` as given, and
     /// the `dx.op` calls in the order they were made.
     fn lower_mesh_loop(words: &[u32], loop_exit: bool) -> (lower::Lowered, Vec<String>) {
+        let (lowered, ops) = lower_mesh_group(words, loop_exit, 128);
+        (lowered.expect("lower mesh"), ops)
+    }
+
+    fn lower_mesh_group(
+        words: &[u32],
+        loop_exit: bool,
+        threads: u32,
+    ) -> (Result<lower::Lowered, crate::ShaderError>, Vec<String>) {
         let native = NativeProgram {
             stage: HwStage::Ms,
             wave64: false,
@@ -7859,7 +8109,7 @@ pub(super) mod gpu {
             io: StageIo::Ms(crate::native::MeshIo {
                 outputs: Vec::new(),
                 clip_cntl: 0,
-                threads: 128,
+                threads,
                 max_vertices: 128,
                 max_primitives: 128,
                 topology: 2,
@@ -7898,7 +8148,23 @@ pub(super) mod gpu {
             })
         });
         super::super::LOOP_EXIT_FOR_TEST.set(None);
-        (lowered.expect("lower mesh"), ops)
+        (lowered, ops)
+    }
+
+    #[test]
+    fn a_mesh_group_needs_lanes_before_it_can_set_output_counts() {
+        let words = mesh_alloc_and_exports(8);
+        for once in [false, true] {
+            crate::scope::with_cell(&super::super::TEST_MESH_OUTPUTS_ONCE, Some(once), || {
+                let (valid, ops) = lower_mesh_group(&words, false, 128);
+                valid.expect("a group of 128 lanes");
+                assert!(ops.iter().any(|op| op == "setMeshOutputCounts"));
+                let (empty, ops) = lower_mesh_group(&words, false, 0);
+                assert!(matches!(empty, Err(crate::ShaderError::Unsupported { what, .. })
+                    if what.contains("no threads")), "zero lanes, outputs once {once}");
+                assert!(!ops.iter().any(|op| op == "setMeshOutputCounts"));
+            });
+        }
     }
 
     /// Wave 0 alone asks for the vertices in s`verts` and the primitives in s9, then every
@@ -7990,13 +8256,27 @@ pub(super) mod gpu {
             0xBF82_FFFC, // s_branch loop (a latch of its own)
         ]);
         words.extend(&alloc[6..]);
-        let (off, ops) = lower_mesh_loop(&words, false);
-        let (on, _) = lower_mesh_loop(&words, true);
+        // (whatever `LARP_MESH_OUTPUTS_ONCE` says: the program before is the one to compare with)
+        let as_before = |fold| {
+            crate::scope::with_cell(&super::super::TEST_MESH_OUTPUTS_ONCE, Some(false), || {
+                lower_mesh_loop(&words, fold)
+            })
+        };
+        let (on, _) = as_before(true);
+        let (off, ops) = as_before(false);
         let at = |name: &str| ops.iter().position(|o| o == name).unwrap_or_else(|| panic!("{name}: {ops:?}"));
         assert!(at("setMeshOutputCounts") > at("cbufferLoadLegacy.i32"), "the counts are not the prologue's: {ops:?}");
         assert_eq!(off.returns_without_counts, 0);
         assert!(off.dxil != on.dxil, "the loop is folded by the switch alone");
         validate_dxil(&off.dxil, "a mesh loop behind its counts");
+        // The stopped lane's primitive is written once too, where the others' is.
+        assert_eq!(emits_written_out(), 2);
+        let (once, _) = crate::scope::with_cell(&super::super::TEST_MESH_OUTPUTS_ONCE, Some(true), || {
+            lower_mesh_loop(&words, false)
+        });
+        assert_eq!(once.returns_without_counts, 0);
+        assert_eq!(emits_written_out(), 1);
+        validate_dxil(&once.dxil, "a mesh loop behind its counts, its outputs written once");
     }
 
     #[test]
@@ -8398,6 +8678,24 @@ pub(super) mod gpu {
             inst_emits, 3,
             "LDS-broadcast M1 must keep Phase-A emitIndices pre-init (Phase A + BB_oob + BB_real): {inst_ops:?}"
         );
+
+        // 3. Both again with every output written in one place (`LARP_MESH_OUTPUTS_ONCE`).
+        for non_uniform in [false, true] {
+            crate::scope::with_cell(&super::super::TEST_MESH_OUTPUTS_ONCE, Some(false), || {
+                lower_title_mesh(non_uniform)
+            });
+            assert!(emits_written_out() > 1, "non-uniform counts {non_uniform}: the program before");
+            let (once, _) = crate::scope::with_cell(&super::super::TEST_MESH_OUTPUTS_ONCE, Some(true), || {
+                lower_title_mesh(non_uniform)
+            });
+            validate_dxil(&once.dxil, "a mesh shader with its outputs written once");
+            assert_eq!(emits_written_out(), 1, "non-uniform counts {non_uniform}");
+        }
+    }
+
+    /// The `emitIndices` calls of the program finished last on this thread.
+    fn emits_written_out() -> usize {
+        super::super::shader::LISTING.with(|l| l.borrow().matches("[Int(169), ").count())
     }
 
     #[test]
@@ -9821,6 +10119,134 @@ pub(super) mod gpu {
         );
     }
 
+    /// What the order of the structurisation's table costs: the nodes of the table, the time
+    /// of the structurisation and of a whole translation, with the latest atom at the root
+    /// (as it is) and with the earliest there (as it was), and whether the two translations
+    /// are the same bytes. On made-up compute programs of lane branches inside one another;
+    /// each order in turn, seven times, the medians. Run alone:
+    /// `cargo test --release -p larp-shader --lib -- --ignored --exact --nocapture
+    /// emit::buffer_tests::gpu::benchmark_lane_condition_order`
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_lane_condition_order() {
+        // (with room for shapes nested far deeper than a program is)
+        let run = std::thread::Builder::new().stack_size(64 << 20).spawn(lane_condition_orders);
+        run.expect("starts").join().expect("ends");
+    }
+
+    fn lane_condition_orders() {
+        use crate::structure::TEST_EARLIEST_FIRST;
+        use std::time::{Duration, Instant};
+
+        // `depth` lane branches, each inside the one before and each with `siblings` small
+        // ones in a row in its block, every one on a compare of its own; `looped`: all of it
+        // eight times, in a scalar loop. Each block writes v5, which every lane stores last.
+        fn program(depth: u8, siblings: u8, looped: bool) -> NativeProgram {
+            // s_and_saveexec_b32 s0, vcc_lo
+            const SAVEEXEC: u32 = 0xBE80_0000 | 0x3C << 8 | 106;
+            // v_cmp_<lt, eq, le, gt, lg, ge>_u32 vcc_lo, <0 to 64>, v0: the `n`th differs from
+            // the 389 before it
+            let compare = |n: &mut u32| {
+                *n += 1;
+                0x7C00_0000 | (0xC1 + *n / 65 % 6) << 17 | (128 + *n % 65)
+            };
+            // s_or_b32 exec_lo, exec_lo, s
+            let restore = |s: u8| sop2(0x10, 126, 126, s);
+            // v_mov_b32 v5, v
+            let write = |v: u8| vop1(0x001, 5, vgpr(v));
+            let per_level = 4 + 5 * i32::from(siblings);
+            let mut n = 0;
+            let mut body = vec![s_mov_b32(12, 128), write(1)];
+            let start = body.len();
+            for level in 0..depth {
+                // the lanes that pass go on; past the inner levels to this level's restore
+                // where no lane is left
+                let over = i32::from(depth - level) * (per_level + 1) - 4;
+                body.extend([compare(&mut n), SAVEEXEC | u32::from(16 + level) << 16, sopp(0x08, over as i16)]);
+                body.push(write(1 + level % 4));
+                for _ in 0..siblings {
+                    body.extend([compare(&mut n), SAVEEXEC | 14 << 16, sopp(0x08, 1)]);
+                    body.extend([write(2), restore(14)]);
+                }
+            }
+            body.extend((0..depth).rev().map(|level| restore(16 + level)));
+            if looped {
+                // s12 += 1; again while s12 < 8
+                body.extend([sop2(0x02, 12, 12, 129), sopc(0x04, 12, 136)]);
+                let back = start as i32 - (body.len() as i32 + 1);
+                body.push(sopp(0x05, back as i16));
+            }
+            // v_mov_b32 v0, v5
+            body.push(vop1(0x001, 0, vgpr(5)));
+            cs_native(&body, false, test_cs_io([32, 1, 1]), false, None, 0)
+        }
+
+        // One whole translation: the table's nodes, the time of the structurisation and of
+        // all of it, and the code.
+        let translate = |native: &NativeProgram| -> Result<(usize, Duration, Duration, Vec<u8>), String> {
+            let all = Instant::now();
+            let p = ir::build(&native.code, native.wave64, native.vgprs).map_err(|e| format!("{e:?}"))?;
+            let first = Instant::now();
+            let st = structure::structure(&p).map_err(|e| format!("{e:?}"))?;
+            let structured = first.elapsed();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).map_err(|e| format!("{e:?}"))?;
+            let io = io::raise(&p, native).map_err(|e| format!("{e:?}"))?;
+            let shader = super::super::emit(&no_container(), native, &p, &st, &io, &res).map_err(|e| format!("{e:?}"))?;
+            Ok((st.bools.node_count(), structured, all.elapsed(), shader.dxil))
+        };
+        let median = |mut times: Vec<Duration>| {
+            times.sort_unstable();
+            times[times.len() / 2].as_secs_f64() * 1e3
+        };
+        let shapes: [(u8, u8, bool); 7] = [
+            (16, 0, false),
+            (48, 0, false),
+            (80, 0, false),
+            (48, 0, true),
+            (24, 4, false),
+            (40, 8, false),
+            (60, 12, false),
+        ];
+        for (depth, siblings, looped) in shapes {
+            let native = program(depth, siblings, looped);
+            // (the earliest atom at the root, the latest)
+            let mut made = [Vec::new(), Vec::new()];
+            let mut failed = [None, None];
+            for _ in 0..7 {
+                for (n, earliest) in [true, false].into_iter().enumerate() {
+                    if failed[n].is_some() {
+                        continue;
+                    }
+                    match crate::scope::with_cell(&TEST_EARLIEST_FIRST, earliest, || translate(&native)) {
+                        Ok(t) => made[n].push(t),
+                        Err(why) => failed[n] = Some(why),
+                    }
+                }
+            }
+            let shape = format!(
+                "LANE_ORDER depth {depth} siblings {siblings} looped {looped} ({} words)",
+                native.code.len() / 4
+            );
+            let of = |n: usize| match &failed[n] {
+                Some(why) => format!("fails: {why}"),
+                None => format!(
+                    "table {} nodes, structurise {:.3} ms, translate {:.3} ms, code {} bytes",
+                    made[n][0].0,
+                    median(made[n].iter().map(|t| t.1).collect()),
+                    median(made[n].iter().map(|t| t.2).collect()),
+                    made[n][0].3.len(),
+                ),
+            };
+            let code = match (made[0].first(), made[1].first()) {
+                (Some(old), Some(new)) if old.3 == new.3 => "the same code",
+                (Some(_), Some(_)) => "the code differs",
+                _ => "",
+            };
+            println!("{shape}: the earliest atom at the root: {}", of(0));
+            println!("{shape}: the latest atom at the root: {}; {code}", of(1));
+        }
+    }
+
     /// Whether `host`'s card is AMD's: its Windows driver removed the device in a program whose
     /// wave counter is branched around, so that form is not run there.
     fn is_amd_card(host: &Host) -> bool {
@@ -9872,6 +10298,70 @@ pub(super) mod gpu {
                 assert_eq!(got[1..], expected, "{adapter}, plain counter {plain}");
             }
         });
+    }
+
+    /// A console compute program of `threads` a group in which each thread stores the place it is
+    /// told it has, `x | y << 10 | z << 20`, at the dword of that place, counted row by row.
+    fn stores_its_place(threads: [u32; 3]) -> HostShader {
+        let vop2 = |op: u32, dst: u32, src0: u32, src1: u32| op << 25 | dst << 17 | src1 << 9 | src0;
+        let (mul_u24, shl, or, add) = (0x0B, 0x1A, 0x1C, 0x25);
+        const V: u32 = 256;
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend(s_load_dwordx4(8, 4));
+        words.push(vop2(shl, 3, 128 + 10, 1)); // v3 = v1 << 10
+        words.push(vop2(or, 3, V, 3)); // v3 |= v0
+        words.push(vop2(shl, 4, 128 + 20, 2)); // v4 = v2 << 20
+        words.push(vop2(or, 3, V + 4, 3)); // v3 |= v4
+        words.extend([vop2(mul_u24, 5, 255, 1), threads[0]]); // v5 = v1 * X
+        words.extend([vop2(mul_u24, 6, 255, 2), threads[0] * threads[1]]); // v6 = v2 * X * Y
+        words.push(vop2(add, 5, V, 5)); // v5 += v0
+        words.push(vop2(add, 5, V + 6, 5)); // v5 += v6
+        words.push(vop2(shl, 5, 128 + 2, 5)); // v5 *= 4
+        let mut store = mubuf(0x1c, 3, 5, 8, false, 0);
+        store[0] |= 1 << 12; // offen
+        words.extend(store);
+        words.push(S_ENDPGM);
+        // (All three of the thread's numbers are asked for: bits 11 and 12.)
+        let io = ComputeIo { rsrc2: test_cs_io(threads).rsrc2 | 2 << 11, threads };
+        let native = NativeProgram {
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            ..cs_native(&[], false, io, false, None, 0)
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        super::super::emit(&no_container(), &native, &p, &st, &io, &res).expect("emit")
+    }
+
+    /// Declared as one row or with its rows, a group's threads are told the same places, each of
+    /// them one thread: run on the card and on WARP. (`LARP_ROW_GROUPS`)
+    #[test]
+    fn a_group_declared_as_one_row_gives_every_thread_its_place() {
+        let lacking = larp_core::agility::tests_lack_shader_model_6_6();
+        for threads in [[8, 8, 1], [3, 5, 2], [6, 4, 3], [16, 16, 4]] {
+            let [rows, row] = [false, true].map(|on| {
+                let shader = crate::scope::with_cell(&super::super::TEST_ROW_GROUPS, Some(on), || stores_its_place(threads));
+                let asks = super::super::shader::LISTING.with(|l| l.borrow().contains("[Int(95), "));
+                assert_eq!(asks, !on, "{threads:?}: the place in the group is worked out where asked for");
+                validate_dxil(&shader.dxil, "a compute group");
+                shader
+            });
+            if lacking {
+                continue;
+            }
+            let [x, y, z] = threads;
+            let expected: Vec<u32> = (0..x * y * z).map(|n| n % x | n / x % y << 10 | n / (x * y) << 20).collect();
+            super::run_on_capable_backends(checked_device, |label, host| {
+                let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                for (form, shader) in [("rows", &rows), ("one row", &row)] {
+                    let got = run_words(host, shader, [0; 4], expected.len())?;
+                    assert_eq!(got, expected, "{label}, {threads:?}, {form}");
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{threads:?}: {e}"));
+        }
     }
 
     #[test]

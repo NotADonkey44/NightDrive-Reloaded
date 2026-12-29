@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, VecDeque};
 type Address = Option<(usize, usize)>;
 
 /// A lane's running reads. Starts normally append in order, and completion
-/// can remove any sequence. A worker runs one job at a time (at most 64
-/// workers), so this keeps a small allocation warm across empty intervals
+/// can remove any sequence. A worker holds a few jobs at most (`joined::MOST`,
+/// and at most 64 workers), so this keeps a small allocation warm across empty intervals
 /// instead of allocating and freeing tree nodes on each burst.
 #[derive(Default)]
 pub(super) struct RunningReads {

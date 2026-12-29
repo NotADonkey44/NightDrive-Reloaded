@@ -14,7 +14,7 @@ pub fn settings_row(ui: &mut Ui, app: &mut App, p: &Palette) {
         p,
         "Game files",
         "",
-        "Looks for .rpf files that are missing, cut off or partly empty after an interrupted copy; the game crashes on those. The files are only read.",
+        "Looks for .rpf files that are missing, cut off or partly empty after an interrupted copy, and for a missing MicrosoftGame.config; the game crashes on those. The files are only read.",
         "",
         |ui, _| {
             let mut mode = None;

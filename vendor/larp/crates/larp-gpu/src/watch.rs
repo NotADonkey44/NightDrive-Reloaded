@@ -22,6 +22,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Mutex, OnceLock, RwLock};
 
+use crate::stall::NotedLock;
+
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
 /// big buffers cost more than the copies they saved.
@@ -47,14 +49,14 @@ struct Journal {
     kept: bool,
 }
 
-static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
+static JOURNAL: NotedLock<RwLock<Journal>> = NotedLock::new(RwLock::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
     found: Vec::new(),
     ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
-});
+}));
 
 /// Mirrors `Journal::kept` so callers can skip redundant `ask_ahead` /
 /// `ask_ahead_done` work without acquiring `GUARDS` or `JOURNAL`.
@@ -699,7 +701,7 @@ fn hot() -> Option<std::time::Duration> {
     }
 }
 
-static GUARDS: Mutex<Guards> = Mutex::new(Guards {
+static GUARDS: NotedLock<Mutex<Guards>> = NotedLock::new(Mutex::new(Guards {
     protected: BTreeSet::new(),
     clean: BTreeSet::new(),
     absent: BTreeSet::new(),
@@ -708,7 +710,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     views: BTreeSet::new(),
     guarded_at: BTreeMap::new(),
     hot: BTreeMap::new(),
-});
+}));
 
 // The other addresses of a guarded block's bytes. The title shows some
 // physical pages at more than one address and writes them through one the
@@ -781,7 +783,7 @@ fn journal_read() -> std::sync::RwLockReadGuard<'static, Journal> {
             g
         }
     };
-    crate::stall::took(1);
+    JOURNAL.took();
     g
 }
 
@@ -802,7 +804,7 @@ fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
             g
         }
     };
-    crate::stall::took(1);
+    JOURNAL.took();
     g
 }
 
@@ -813,7 +815,7 @@ pub(crate) static LOCK_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::
 
 /// `lock`'s guard, the wait counted in [`LOCK_WAITS`] (`which`: 0 the
 /// guards, 1 the journal) when it is not free at once.
-fn locked<T>(lock: &'static Mutex<T>, which: usize) -> std::sync::MutexGuard<'static, T> {
+fn locked<T>(lock: &'static NotedLock<Mutex<T>>, which: usize) -> std::sync::MutexGuard<'static, T> {
     let g = match lock.try_lock() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -830,8 +832,13 @@ fn locked<T>(lock: &'static Mutex<T>, which: usize) -> std::sync::MutexGuard<'st
             g
         }
     };
-    crate::stall::took(which);
+    lock.took();
     g
+}
+
+/// For [`crate::stall`]: who last took the guards' lock and the journal's.
+pub(crate) fn lock_takers() -> [(u64, u64); 2] {
+    [GUARDS.taker(), JOURNAL.taker()]
 }
 
 /// For [`crate::stall`]: whether the guards' lock and the journal's are
@@ -2133,11 +2140,69 @@ pub fn title_memory_view_again(at: usize, len: usize) {
     unguarded(at, len);
 }
 
+/// The view over title memory `[at, at + len)` has just been taken away, and
+/// a placeholder is left. Told of before it went ([`title_memory_remapped`],
+/// [`title_memory_view_again`]), it stayed mapped a moment longer, in which a
+/// refresh on another thread can have guarded it again: that note would say
+/// of the read-write view mapped next that nothing writes it. A guard tried
+/// from here on fails, and notes the block absent, to be looked at again.
+/// Not to be called once the next view is mapped: a guard on that one is
+/// right.
+pub fn title_memory_unmapped(at: usize, len: usize) {
+    forget_guards(at, len, Shown::Nothing);
+}
+
+/// [`title_memory_remapped`] for new contents that are mapped already, but
+/// not told of yet (`title_memory_view`). A block a refresh on another
+/// thread guarded since gets its write access back before the note goes:
+/// read-only without a note, the title's next write to it would be a fault
+/// nothing takes.
+pub fn title_memory_mapped(at: usize, len: usize) {
+    crate::finals::remapped(at, len);
+    #[cfg(feature = "diagnostics")]
+    let _counted = crate::vmcalls::remapped(len);
+    crate::titleviews::views_gone(at, len);
+    forget_guards(at, len, Shown::NewView);
+}
+
+/// The system refused to take away the view over `[at, at + len)`, whose
+/// guards were given up for that: it stays, so its pages get back the write
+/// access the guards took.
+pub fn title_memory_view_stays(at: usize, len: usize) {
+    forget_guards(at, len, Shown::OldView);
+}
+
+/// The pages of title memory `[at, at + len)` a refresh takes for written,
+/// guarding them again, as [`guard`] gives them to a copy: for the tests of
+/// the runtime's mapping calls, which are in another crate.
+#[doc(hidden)]
+pub fn title_memory_refreshed(at: usize, len: usize) -> Option<Vec<usize>> {
+    guard(at, at.saturating_add(len))
+}
+
 /// [`title_memory_remapped`] and [`title_memory_view_again`]: the views
 /// told of `[at, at + len)` are forgotten and its guards given up.
 fn unguarded(at: usize, len: usize) {
     // The views the runtime told us of there are no longer what it shows.
     crate::titleviews::views_gone(at, len);
+    forget_guards(at, len, Shown::Nothing);
+}
+
+/// What a range shows when its guards are forgotten, and so whose
+/// protections are left on it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// Nothing, or a view about to go: protections go with it.
+    Nothing,
+    /// A view mapped read-write, and guarded since where a note says so.
+    NewView,
+    /// The view it showed before, read-only where a guard was given up.
+    OldView,
+}
+
+/// Gives up the guards of `[at, at + len)`.
+fn forget_guards(at: usize, len: usize, shown: Shown) {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
     if len == 0 {
         return;
     }
@@ -2151,6 +2216,23 @@ fn unguarded(at: usize, len: usize) {
             .for_each(drop);
     }
     let mut g = guards();
+    // Write access before the notes go, under the lock guards are armed
+    // under, so that no block is read-only without one.
+    match shown {
+        Shown::Nothing => {}
+        Shown::NewView => {
+            for &block in g.protected.range(range.clone()) {
+                set_block(block, PAGE_READWRITE);
+            }
+        }
+        Shown::OldView => {
+            let mut old = 0;
+            // SAFETY: one view of title memory; only its protection changes.
+            unsafe {
+                VirtualProtect((first * BLOCK) as *const _, (last - first) * BLOCK, PAGE_READWRITE, &mut old)
+            };
+        }
+    }
     // Single-block fast path (common for `XMemMapPhysicalPagesScatter`
     // single-page remaps): zero `Vec` allocations under `GUARDS`.
     if first + 1 == last {

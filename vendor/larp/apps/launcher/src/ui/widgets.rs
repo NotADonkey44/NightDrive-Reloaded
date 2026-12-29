@@ -90,6 +90,14 @@ impl Art {
     }
 }
 
+/// Keeps a control reached by keyboard focus visible inside an enclosing scroll area.
+/// `scroll_to_me(None)` is a no-op when the control is already fully inside the viewport.
+pub fn scroll_into_view_on_focus(resp: &Response) {
+    if resp.gained_focus() && theme::focus_visible(&resp.ctx) {
+        resp.scroll_to_me(None);
+    }
+}
+
 /// A 2 px outline outside the control, drawn only while the keyboard is in use.
 pub fn focus_ring(ui: &Ui, resp: &Response, p: &Palette, radius: u8) {
     if resp.has_focus() && theme::focus_visible(ui.ctx()) {
@@ -117,6 +125,7 @@ fn filled(ui: &mut Ui, p: &Palette, text: &str, size: Vec2, radius: u8, font: f3
             .min_size(size),
     );
     focus_ring(ui, &resp, p, radius + 2);
+    scroll_into_view_on_focus(&resp);
     resp
 }
 
@@ -132,16 +141,20 @@ pub fn primary(ui: &mut Ui, p: &Palette, text: &str) -> Response {
 
 /// Secondary action beside a primary pill (Back).
 pub fn secondary_pill(ui: &mut Ui, text: &str) -> Response {
-    ui.add(
+    let resp = ui.add(
         egui::Button::new(text)
             .corner_radius(CornerRadius::same(22))
             .min_size(Vec2::new(84.0, 44.0)),
-    )
+    );
+    scroll_into_view_on_focus(&resp);
+    resp
 }
 
 /// Tertiary action: words only, with a background under the pointer or the focus.
 pub fn text_button(ui: &mut Ui, text: &str) -> Response {
-    ui.add(egui::Button::new(text).frame_when_inactive(false))
+    let resp = ui.add(egui::Button::new(text).frame_when_inactive(false));
+    scroll_into_view_on_focus(&resp);
+    resp
 }
 
 /// A square button showing a glyph, with a spoken name and a tooltip.
@@ -150,6 +163,7 @@ pub fn icon_button(ui: &mut Ui, glyph: &str, name: &str) -> Response {
         .add(egui::Button::new(RichText::new(glyph).size(16.0)).min_size(Vec2::splat(34.0)))
         .on_hover_text(name);
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, name));
+    scroll_into_view_on_focus(&resp);
     resp
 }
 
@@ -240,6 +254,7 @@ pub fn nav_tab(
     let at = egui::pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(at, galley, p.text);
     focus_ring(ui, &resp, p, 10);
+    scroll_into_view_on_focus(&resp);
     resp
 }
 
@@ -301,6 +316,7 @@ pub fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool, name: &str, caption: &str
     );
     ui.painter().galley(at, galley, p.text);
     focus_ring(ui, &resp, p, 8);
+    scroll_into_view_on_focus(&resp);
     resp
 }
 
@@ -350,8 +366,11 @@ pub fn labelled_edit(
     width: f32,
 ) -> Response {
     let l = ui.label(label);
-    ui.add(edit(text, width).hint_text(self::hint(p, hint)))
-        .labelled_by(l.id)
+    let resp = ui
+        .add(edit(text, width).hint_text(self::hint(p, hint)))
+        .labelled_by(l.id);
+    scroll_into_view_on_focus(&resp);
+    resp
 }
 
 /// A one-line text field as tall as the buttons beside it, `width` wide over all.
@@ -487,6 +506,7 @@ pub fn nav_row(ui: &mut Ui, p: &Palette, label: &str, value: &str, action: &str)
     );
     ui.painter().galley(at, galley, p.text_muted);
     focus_ring(ui, &resp, p, 10);
+    scroll_into_view_on_focus(&resp);
     resp.on_hover_text(action)
 }
 
@@ -551,6 +571,7 @@ pub fn search_row(ui: &mut Ui, p: &Palette, selected: bool, title: &str, tag: &s
     let at = egui::pos2(rect.left() + 30.0, rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(at, galley, p.text);
     focus_ring(ui, &resp, p, 10);
+    scroll_into_view_on_focus(&resp);
     resp
 }
 
@@ -770,6 +791,7 @@ fn choice_card(
         );
     }
     focus_ring(ui, &resp, p, 16);
+    scroll_into_view_on_focus(&resp);
     resp
 }
 

@@ -18,7 +18,7 @@ use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
-use crate::structure::{Atom, Bool, LaneExit, Reordered, Structured};
+use crate::structure::{Atom, Bool, LaneExit, Reordered, Structured, Word};
 
 /// The ray-tracing node test (`image_bvh_intersect_ray`), a child module so
 /// it shares the emitter's state.
@@ -2517,7 +2517,8 @@ struct Lower<'a> {
     /// The code of lane booleans by DXIL block, by node of [`Self::reordered`] (`true`)
     /// or of the structurisation's table ([`Self::lowered`]).
     bools: HashMap<(usize, bool, Bool), V>,
-    /// The lane booleans as they are lowered ([`Self::boolean`]).
+    /// The lane booleans in the other order than the structurisation's table has
+    /// ([`Self::boolean`]).
     reordered: Reordered,
     lane_bits: FxHashMap<Value, V>,
     /// IR phi location by value.
@@ -2529,6 +2530,11 @@ struct Lower<'a> {
     stale: HashSet<Value>,
     mask_phis: FxHashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
+    /// [`Self::number`] of the joins in [`Structured::mixed`], those of them that still take
+    /// their edges, and of what is made of them, by the DXIL block it was worked out in.
+    number_phis: FxHashMap<Value, (V, V)>,
+    pending_numbers: Vec<((V, V), usize, usize)>,
+    number_ops: FxHashMap<(usize, Value), (V, V)>,
     data_phis: Vec<(V, usize, usize)>,
     read_phis: HashSet<Value>,
     params: &'a FxHashMap<Value, (usize, u32)>,
@@ -3541,7 +3547,7 @@ fn bool_is_group_uniform(
                     (false, false)
                 }
             }
-            Atom::Quad(_) | Atom::QuadLive(_) | Atom::Opaque(..) | Atom::Constant(_) => {
+            Atom::Quad(_) | Atom::QuadLive(_) | Atom::Opaque(..) | Atom::Constant(_) | Atom::Same(..) => {
                 (false, false)
             }
         };
@@ -3991,6 +3997,9 @@ struct MeshConeBuilder<'a> {
     exprs: Vec<MeshExprNode>,
     bools: Vec<MeshBoolNode>,
     val_memo: HashMap<Value, usize>,
+    /// The lane booleans as the cone tests them, the earliest atom first.
+    earliest: crate::structure::EarliestFirst<'a>,
+    /// By node of [`Self::earliest`].
     bool_memo: HashMap<Bool, usize>,
     atom_memo: HashMap<Atom, usize>,
     visiting: HashSet<Value>,
@@ -4016,6 +4025,7 @@ impl<'a> MeshConeBuilder<'a> {
             exprs: Vec::new(),
             bools: Vec::new(),
             val_memo: HashMap::new(),
+            earliest: crate::structure::EarliestFirst::new(&st.bools),
             bool_memo: HashMap::new(),
             atom_memo: HashMap::new(),
             visiting: HashSet::new(),
@@ -4269,7 +4279,15 @@ impl<'a> MeshConeBuilder<'a> {
         }
     }
 
+    /// The cone of `b`, a lane boolean of the structurisation: its tests from the earliest
+    /// atom on, whichever atom is at the root of the structurisation's table.
     fn build_bool(&mut self, b: Bool, depth: u8) -> Option<usize> {
+        let b = self.earliest.import(b)?;
+        self.build_node(b, depth)
+    }
+
+    /// [`Self::build_bool`] of a node of [`Self::earliest`].
+    fn build_node(&mut self, b: Bool, depth: u8) -> Option<usize> {
         if b == Bool::FALSE {
             return Some(self.push_bool(MeshBoolNode::Const(false)));
         }
@@ -4279,7 +4297,7 @@ impl<'a> MeshConeBuilder<'a> {
         if let Some(&id) = self.bool_memo.get(&b) {
             return Some(id);
         }
-        let (atom, lo, hi) = self.st.bools.node(b)?;
+        let (atom, lo, hi) = self.earliest.node(b)?;
         let cond = self.build_atom(atom, depth)?;
         if (lo, hi) == (Bool::FALSE, Bool::TRUE) {
             self.bool_memo.insert(b, cond);
@@ -4289,8 +4307,8 @@ impl<'a> MeshConeBuilder<'a> {
             return None;
         }
         self.ops += 1;
-        let lo_id = self.build_bool(lo, depth)?;
-        let hi_id = self.build_bool(hi, depth)?;
+        let lo_id = self.build_node(lo, depth)?;
+        let hi_id = self.build_node(hi, depth)?;
         let id = self.push_bool(MeshBoolNode::Ite(cond, lo_id, hi_id));
         self.bool_memo.insert(b, id);
         Some(id)
@@ -4426,7 +4444,7 @@ impl<'a> MeshConeBuilder<'a> {
                 self.push_bool(MeshBoolNode::AtomLeaf(atom))
             }
             Atom::Constant(_) => self.push_bool(MeshBoolNode::AtomLeaf(atom)),
-            Atom::Quad(_) | Atom::QuadLive(_) | Atom::Opaque(..) => return None,
+            Atom::Quad(_) | Atom::QuadLive(_) | Atom::Opaque(..) | Atom::Same(..) => return None,
         };
         self.atom_memo.insert(atom, id);
         Some(id)
@@ -4814,7 +4832,7 @@ fn find_mesh_alloc(
         st.bools.support(b).iter().all(|atom| match *atom {
             Atom::Uniform(v) | Atom::Lane(v) | Atom::Phi(v) => val_available(v),
             Atom::Constant(_) => true,
-            Atom::Quad(_) | Atom::QuadLive(_) | Atom::Opaque(..) => false,
+            Atom::Quad(_) | Atom::QuadLive(_) | Atom::Opaque(..) | Atom::Same(..) => false,
         })
     };
     // Detect Xbox DXC's `oob` `(1, 1)` + null-prim (`0x80000000`) workaround:
@@ -7117,6 +7135,8 @@ pub const INTEL_LDS_WAVE_FENCE: u8 = 4;
 pub const INTEL_LIGHT_FORMS: u8 = 8;
 /// See [`lds_any_width`].
 pub const INTEL_LDS_ANY_WIDTH: u8 = 16;
+/// See [`med3_bits`].
+pub const INTEL_MED3_BITS: u8 = 32;
 
 /// What is asked of an Intel form by its variable: `1` on whatever the host, `0` off, unset
 /// by the host (an Intel card, not under Wine).
@@ -7134,15 +7154,22 @@ fn intel_form_for(asked: Option<bool>, intel: bool, wine: bool) -> bool {
 }
 
 /// [`intel_forms`] of a host: `asked` for the committed guard, the table atomics, the LDS
-/// wave fence, the light forms and the free lane width (the last two no card's by default),
-/// in that order; whether its card is Intel's; whether it is an AMD card in a build with
+/// wave fence, the light forms, the free lane width (these two no card's by default) and the
+/// median chosen by its bits, in that order; whether its card is Intel's; whether it is an AMD card in a build with
 /// AMD's Windows defaults
 /// ([`super::WINDOWS_AMD_DEFAULTS`]), which takes the committed guard and none of the others:
 /// AMD's Windows driver hangs the device at an unguarded read of the committed instance after
 /// a miss (#6320).
-fn forms_for(asked: [Option<bool>; 5], intel: bool, amd_defaults: bool, wine: bool) -> u8 {
-    let hosts = [intel || amd_defaults, intel, intel, false, false];
-    let bits = [INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, INTEL_LIGHT_FORMS, INTEL_LDS_ANY_WIDTH];
+fn forms_for(asked: [Option<bool>; 6], intel: bool, amd_defaults: bool, wine: bool) -> u8 {
+    let hosts = [intel || amd_defaults, intel, intel, false, false, intel];
+    let bits = [
+        INTEL_COMMITTED_GUARD,
+        INTEL_TABLE_ATOMICS,
+        INTEL_LDS_WAVE_FENCE,
+        INTEL_LIGHT_FORMS,
+        INTEL_LDS_ANY_WIDTH,
+        INTEL_MED3_BITS,
+    ];
     bits.into_iter()
         .zip(asked.into_iter().zip(hosts))
         .filter(|&(_, (asked, host))| intel_form_for(asked, host, wine))
@@ -7186,7 +7213,7 @@ pub fn intel_forms() -> u8 {
     if let Some(forms) = TEST_INTEL_FORMS.get() {
         return forms;
     }
-    static ASKED: std::sync::OnceLock<[Option<bool>; 5]> = std::sync::OnceLock::new();
+    static ASKED: std::sync::OnceLock<[Option<bool>; 6]> = std::sync::OnceLock::new();
     let asked = ASKED.get_or_init(|| {
         [
             intel_form_asked("LARP_COMMITTED_GUARD"),
@@ -7195,6 +7222,7 @@ pub fn intel_forms() -> u8 {
             // (only where asked for: no card has it by default)
             Some(intel_form_asked("LARP_LIGHT_WAVE_FORMS") == Some(true)),
             Some(intel_form_asked("LARP_LDS_ANY_WIDTH") == Some(true)),
+            intel_form_asked("LARP_MED3_BITS"),
         ]
     });
     forms_for(*asked, host_is_intel(), super::WINDOWS_AMD_DEFAULTS && host_is_amd(), super::on_wine())
@@ -7210,6 +7238,19 @@ pub fn intel_forms() -> u8 {
 /// second too, where the committed instance is read after a miss (#6320).
 pub(super) fn committed_guard() -> bool {
     intel_forms() & INTEL_COMMITTED_GUARD != 0
+}
+
+/// `LARP_MED3_BITS` ([`INTEL_MED3_BITS`]): where a float median of three has a NaN among its
+/// operands the console gives the least of them, which the default form picks with a select
+/// between two floats ([`Lower::med3`]). With this form the select is between their bits, and
+/// the optimiser leaves it so (`bitcode/opt.rs`). The value is the same to the bit on every
+/// host. Battlemage Unified has it on Intel cards under Windows (Fuad, `c80bb985`): there
+/// Intel's compiler joins the float select and the minimums and maximums before it into one
+/// of its own minimum and maximum instructions, which does not give the least for a NaN, so a
+/// NaN the console clamps away can reach a target. Here it is one of [`intel_forms`]: an
+/// Intel card under Windows, or as the variable asks.
+pub(crate) fn med3_bits() -> bool {
+    intel_forms() & INTEL_MED3_BITS != 0
 }
 
 /// `LARP_TABLE_ATOMICS` ([`INTEL_TABLE_ATOMICS`]): a `buffer_atomic_*` through a view bound
@@ -7351,6 +7392,14 @@ fn has_plain_back_jump(p: &Program, st: &Structured, mut relevant: impl FnMut(us
         }
         _ => false,
     })
+}
+
+/// The most primitives a mesh program of `threads` lanes asks the host for. Lane n writes
+/// primitive n alone, so those past the lanes only ever reach the host culled; where outputs are
+/// written once ([`super::mesh_outputs_once`]) they are not asked for, since culling them takes a
+/// write at another lane's index.
+fn mesh_primitives(mesh: super::shader::Mesh, threads: u32) -> u32 {
+    if super::mesh_outputs_once() { mesh.max_primitives.min(threads) } else { mesh.max_primitives }
 }
 
 /// A loop counted by the title itself has no synthetic iteration-limit
@@ -9521,6 +9570,9 @@ impl<'a> Lower<'a> {
             readers: &fixed.readers,
             mask_phis: FxHashMap::default(),
             pending_masks: Vec::new(),
+            number_phis: FxHashMap::default(),
+            pending_numbers: Vec::new(),
+            number_ops: FxHashMap::default(),
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
             stale: HashSet::new(),
@@ -10787,6 +10839,7 @@ impl<'a> Lower<'a> {
         // A join made after the joins were filled would go out with no edge, which the host's
         // converter faults on: the program is refused instead.
         if !(self.pending_masks.is_empty()
+            && self.pending_numbers.is_empty()
             && self.made_phis.is_empty()
             && self.data_phis.is_empty()
             && self.free_phis.is_empty()
@@ -12928,6 +12981,12 @@ impl<'a> Lower<'a> {
         let nan_3 = self.is_nan_f32(third);
         let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
         let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
+        if med3_bits() {
+            // Chosen by its bits, so that the host's compiler keeps the choice ([`med3_bits`]).
+            let (least, median) = (self.as_int(least), self.as_int(median));
+            let bits = self.s.m.select(c, nan, least, median);
+            return self.as_float(bits);
+        }
         self.s.m.select(c, nan, least, median)
     }
 
@@ -13205,8 +13264,9 @@ impl<'a> Lower<'a> {
 
     /// The code of lane boolean `b` in DXIL block `at`: compares the exact number of
     /// uncached BDD nodes in `st.bools` vs [`Reordered`] for block `at`, choosing the
-    /// smaller DAG (preferring [`Reordered`] on ties) so exponential reversal blowups
-    /// never bloat emitted DXIL. `self.bools` stays strictly per-block `(at, reordered, b)`.
+    /// smaller DAG (on ties the one with the latest atom at the root, whichever of the two
+    /// tables has that order) so exponential reversal blowups never bloat emitted DXIL.
+    /// `self.bools` stays strictly per-block `(at, reordered, b)`.
     fn boolean(&mut self, b: Bool, at: usize) -> Result<V, Why> {
         if b == Bool::TRUE || b == Bool::FALSE {
             return Ok(self.s.m.bool(b == Bool::TRUE));
@@ -13224,7 +13284,7 @@ impl<'a> Lower<'a> {
                 orig_ops.saturating_add(1),
                 |n| self.bools.contains_key(&(at, true, n)),
             );
-            if reordered_ops <= orig_ops {
+            if reordered_ops < orig_ops || (reordered_ops == orig_ops && !st.bools.latest_first()) {
                 return self.lowered(r, true, at);
             }
         }
@@ -13338,7 +13398,131 @@ impl<'a> Lower<'a> {
             }
             Atom::Opaque(..) => Err("an opaque lane mask"),
             Atom::Constant(_) => Err("a constant lane mask"),
+            Atom::Same(lo, hi, word) => {
+                let mut halves = vec![(lo, word)];
+                if self.x.native.wave64 {
+                    halves.push(match word {
+                        Word::Constant(k) => (hi, Word::Constant(k >> 32)),
+                        Word::Register(_, h) => (hi, Word::Register(h, h)),
+                    });
+                }
+                let (mut same, mut mask) = (self.s.m.bool(true), self.s.m.bool(false));
+                for (v, word) in halves {
+                    let (x, came) = self.number(v, at);
+                    let (y, other) = match word {
+                        Word::Constant(k) => (self.s.m.i32(k as u32), self.s.m.bool(false)),
+                        Word::Register(w, _) => self.number(w, at),
+                    };
+                    let equal = self.s.m.cmp(at, pred::EQ, x, y);
+                    same = self.both(at, Bin::And, same, equal);
+                    mask = self.both(at, Bin::Or, mask, came);
+                    mask = self.both(at, Bin::Or, mask, other);
+                }
+                Ok(self.both(at, Bin::Or, mask, same))
+            }
         }
+    }
+
+    /// `a op b` of two i1, without an instruction where one is a constant.
+    fn both(&mut self, at: usize, op: Bin, a: V, b: V) -> V {
+        let (yes, no) = (self.s.m.bool(true), self.s.m.bool(false));
+        let (keeps, decides) = if op == Bin::And { (yes, no) } else { (no, yes) };
+        if a == keeps || b == decides {
+            b
+        } else if b == keeps || a == decides {
+            a
+        } else {
+            self.s.m.bin(at, op, a, b)
+        }
+    }
+
+    /// The dword `v` as the number it holds, and whether it holds none here but a half of a lane
+    /// mask ([`Structured::mixed`]; the number is then 0). A dword the lowering has no number
+    /// for counts as a mask: the lane's own bit then decides alone.
+    fn number(&mut self, v: Value, at: usize) -> (V, V) {
+        let st = self.x.st;
+        let none = (self.s.m.i32(0), self.s.m.bool(true));
+        if !st.mixed.contains(&v) {
+            // (of a mask no number is asked: that would be a ballot of the lanes)
+            if st.masks.contains_key(&v) || st.highs.contains_key(&v) {
+                return none;
+            }
+            return match self.get(v) {
+                Ok(Val::I32(x)) => (x, self.s.m.bool(false)),
+                _ => none,
+            };
+        }
+        if let Some(&(b, i)) = self.phi_at.get(&v) {
+            if let Some(&made) = self.number_phis.get(&v) {
+                return made;
+            }
+            let Some(block) = self.block[b] else { return none };
+            let made = (self.s.m.phi(block, self.s.t.i32), self.s.m.phi(block, self.s.t.i1));
+            self.number_phis.insert(v, made);
+            self.pending_numbers.push((made, b, i));
+            return made;
+        }
+        if let Some(&made) = self.number_ops.get(&(at, v)) {
+            return made;
+        }
+        let made = self.number_again(v, at).unwrap_or(none);
+        self.number_ops.insert((at, v), made);
+        made
+    }
+
+    /// [`Self::number`] of a dword a move or a mask operation made, worked out again from the
+    /// numbers of its operands.
+    fn number_again(&mut self, v: Value, at: usize) -> Option<(V, V)> {
+        let p = self.x.p;
+        let &b = self.def_block.get(&v)?;
+        let inst = p.blocks[b].insts.iter().find(|i| i.writes.iter().any(|w| w.1 == v))?;
+        let Fields::Sop { dst: Some(Operand::Scalar { code: dst, .. }), src, .. } = &inst.fields else {
+            return None;
+        };
+        let high = inst.write(Reg::S(*dst)) != Some(v);
+        let operand = |l: &mut Self, n: usize| match *src.get(n)? {
+            Operand::Scalar { code, .. } if code != NULL => {
+                Some(l.number(inst.read(Reg::S(code + u8::from(high)))?, at))
+            }
+            ref op => {
+                let k = crate::structure::constant(op, p.wave64)? >> (32 * u32::from(high));
+                Some((l.s.m.i32(k as u32), l.s.m.bool(false)))
+            }
+        };
+        let name = inst.name().strip_prefix("s_")?;
+        let op = name.strip_suffix(if p.wave64 { "_b64" } else { "_b32" })?;
+        let (a, a_mask) = operand(self, 0)?;
+        if op == "mov" {
+            return Some((a, a_mask));
+        }
+        let ones = self.s.m.i32(u32::MAX);
+        if op == "not" {
+            return Some((self.s.m.bin(at, Bin::Xor, a, ones), a_mask));
+        }
+        let (c, c_mask) = operand(self, 1)?;
+        if op == "cselect" {
+            let scc = self.atom(Atom::Uniform(inst.read(Reg::Scc)?), at).ok()?;
+            let m = &mut self.s.m;
+            return Some((m.select(at, scc, a, c), m.select(at, scc, a_mask, c_mask)));
+        }
+        if !crate::structure::MASK_OPERATIONS.contains(&op) {
+            return None;
+        }
+        let c = match op {
+            "andn2" | "orn2" => self.s.m.bin(at, Bin::Xor, c, ones),
+            _ => c,
+        };
+        let bin = match op {
+            "and" | "andn2" | "nand" => Bin::And,
+            "or" | "orn2" | "nor" => Bin::Or,
+            _ => Bin::Xor,
+        };
+        let r = self.s.m.bin(at, bin, a, c);
+        let r = match op {
+            "nand" | "nor" | "xnor" => self.s.m.bin(at, Bin::Xor, r, ones),
+            _ => r,
+        };
+        Some((r, self.both(at, Bin::Or, a_mask, c_mask)))
     }
 
     /// A console wave64 program in host waves of 32: the first console thread of this host wave
@@ -14430,6 +14614,9 @@ impl<'a> Lower<'a> {
         if mesh.topology != 2 {
             return Err("a mesh shader not drawing triangles");
         }
+        if threads == 0 {
+            return Err("a mesh group with no threads");
+        }
         if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
         }
@@ -14459,10 +14646,8 @@ impl<'a> Lower<'a> {
         let threads = self.s.threads.expect("mesh")[0];
         let e = self.s.entry;
         let void = self.s.t.void;
-        let (v, p) = (
-            self.s.m.i32(mesh.max_vertices),
-            self.s.m.i32(mesh.max_primitives),
-        );
+        let primitives = mesh_primitives(mesh, threads);
+        let (v, p) = (self.s.m.i32(mesh.max_vertices), self.s.m.i32(primitives));
         self.s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
         let flat = self.mesh_thread();
@@ -14472,7 +14657,7 @@ impl<'a> Lower<'a> {
         // primitives n, n + lanes, ... The host draws all it was promised,
         // and one never written has whatever indices its memory held: long
         // triangles over the whole target, each pixel of them shaded.
-        let passes = mesh.max_primitives.div_ceil(threads.max(1));
+        let passes = primitives.div_ceil(threads.max(1));
         for pass in 0..passes {
             let index = if pass == 0 {
                 flat
@@ -14480,7 +14665,7 @@ impl<'a> Lower<'a> {
                 let past = self.s.m.i32(pass * threads);
                 self.s.m.bin(self.cur, Bin::Add, flat, past)
             };
-            let guard = ((pass + 1) * threads > mesh.max_primitives)
+            let guard = ((pass + 1) * threads > primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
             self.s.op(
@@ -14647,7 +14832,8 @@ impl<'a> Lower<'a> {
         let void = self.s.t.void;
         let zero = self.s.m.i32(0);
         let max_v = self.s.m.i32(mesh.max_vertices);
-        let max_p = self.s.m.i32(mesh.max_primitives);
+        let primitives = mesh_primitives(mesh, threads);
+        let max_p = self.s.m.i32(primitives);
         // Normalize empty / OOB meshlets so `(0, p > 0)` / `(v > 0, 0)` is never emitted.
         let v_zero = self.s.m.cmp(c, pred::EQ, actual_v, zero);
         let p_zero = self.s.m.cmp(c, pred::EQ, actual_p, zero);
@@ -14704,7 +14890,7 @@ impl<'a> Lower<'a> {
             // Phase A (100% safe against conditional / wave-skipped `exp prim`):
             // initialize only the dynamically allocated primitives `0..out_p`.
             let flat = self.mesh_thread();
-            let passes = mesh.max_primitives.div_ceil(threads.max(1));
+            let passes = primitives.div_ceil(threads.max(1));
             for pass in 0..passes {
                 let index = if pass == 0 {
                     flat
@@ -16671,11 +16857,20 @@ impl<'a> Lower<'a> {
             "s_ff1_i32_b32" | "s_bcnt1_i32_b32" => {
                 // First set bit (-1 for zero, as DXIL's), or the bit count.
                 let a = src32(self, 0)?;
-                let op = if name == "s_ff1_i32_b32" { 32 } else { 31 };
+                let first = name == "s_ff1_i32_b32";
+                let op = if first { 32 } else { 31 };
                 let r = self
                     .s
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, op, &[a]);
-                (r, None)
+                if first && super::by_hash::current_lowering().rounds_of_nothing {
+                    // -1 is the one answer with a sign: 0 for it, the others as they are.
+                    let (k31, ones) = (self.s.m.i32(31), self.s.m.i32(u32::MAX));
+                    let sign = self.s.m.bin(c, Bin::AShr, r, k31);
+                    let keep = self.s.m.bin(c, Bin::Xor, sign, ones);
+                    (self.s.m.bin(c, Bin::And, r, keep), None)
+                } else {
+                    (r, None)
+                }
             }
             "s_bfe_u32" | "s_bfe_i32" => {
                 // src1: offset in bits 0-4, width in bits 16-22.
@@ -25719,6 +25914,7 @@ impl<'a> Lower<'a> {
         loop {
             self.fill_round(&mut zeroed, &mut marked)?;
             if self.pending_masks.is_empty()
+                && self.pending_numbers.is_empty()
                 && self.made_phis.is_empty()
                 && self.data_phis.is_empty()
                 && self.free_phis.is_empty()
@@ -25782,6 +25978,19 @@ impl<'a> Lower<'a> {
                 incoming.push((x, qb));
             }
             self.s.m.set_phi(v, incoming);
+        }
+        // (before the joins read are looked at: these read numbers, and ask for no masks)
+        while let Some(((number, mask), b, i)) = self.pending_numbers.pop() {
+            let (mut numbers, mut masks) = (Vec::new(), Vec::new());
+            for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                let Some(qb) = self.tail[q] else { continue };
+                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                let (x, m) = self.number(p.blocks[b].phis[i].args[n], qb);
+                numbers.push((x, qb));
+                masks.push((m, qb));
+            }
+            self.s.m.set_phi(number, numbers);
+            self.s.m.set_phi(mask, masks);
         }
         for (m, b, i) in std::mem::take(&mut self.made_phis) {
             let phi = &p.blocks[b].phis[i];
@@ -31814,8 +32023,8 @@ mod post_dominators_tests {
 #[cfg(test)]
 mod intel_form_tests {
     use super::{
-        INTEL_COMMITTED_GUARD, INTEL_LDS_ANY_WIDTH, INTEL_LDS_WAVE_FENCE, INTEL_LIGHT_FORMS, INTEL_TABLE_ATOMICS,
-        TEST_INTEL_FORMS, committed_guard, forms_for, intel_form_for,
+        INTEL_COMMITTED_GUARD, INTEL_LDS_ANY_WIDTH, INTEL_LDS_WAVE_FENCE, INTEL_LIGHT_FORMS, INTEL_MED3_BITS,
+        INTEL_TABLE_ATOMICS, TEST_INTEL_FORMS, committed_guard, forms_for, intel_form_for,
     };
 
     /// A build with AMD's Windows defaults takes the committed guard on an AMD card under
@@ -31823,26 +32032,34 @@ mod intel_form_tests {
     /// forms do not depend on it, and a variable decides on any host.
     #[test]
     fn amd_windows_defaults_take_the_committed_guard_alone() {
-        const UNSET: [Option<bool>; 5] = [None; 5];
-        let all = INTEL_COMMITTED_GUARD | INTEL_TABLE_ATOMICS | INTEL_LDS_WAVE_FENCE;
+        const UNSET: [Option<bool>; 6] = [None; 6];
+        let all = INTEL_COMMITTED_GUARD | INTEL_TABLE_ATOMICS | INTEL_LDS_WAVE_FENCE | INTEL_MED3_BITS;
         assert_eq!(forms_for(UNSET, false, true, false), INTEL_COMMITTED_GUARD);
         assert_eq!(forms_for(UNSET, false, true, true), 0, "not under Wine");
         assert_eq!(forms_for(UNSET, false, false, false), 0, "not without the defaults");
         assert_eq!(forms_for(UNSET, true, false, false), all);
         assert_eq!(forms_for(UNSET, true, false, true), 0);
-        assert_eq!(forms_for([Some(false), None, None, None, None], false, true, false), 0);
-        assert_eq!(forms_for([Some(true), None, None, None, None], false, false, true), INTEL_COMMITTED_GUARD);
+        assert_eq!(forms_for([Some(false), None, None, None, None, None], false, true, false), 0);
+        assert_eq!(forms_for([Some(true), None, None, None, None, None], false, false, true), INTEL_COMMITTED_GUARD);
         let light = INTEL_COMMITTED_GUARD | INTEL_LIGHT_FORMS;
-        assert_eq!(forms_for([None, None, None, Some(true), None], false, true, false), light);
+        assert_eq!(forms_for([None, None, None, Some(true), None, None], false, true, false), light);
         let any_width = INTEL_COMMITTED_GUARD | INTEL_LDS_ANY_WIDTH;
-        assert_eq!(forms_for([None, None, None, None, Some(true)], false, true, false), any_width);
+        assert_eq!(forms_for([None, None, None, None, Some(true), None], false, true, false), any_width);
         // (asked for, the free lane width comes beside an Intel card's own forms, and alone elsewhere)
-        const WIDTH: [Option<bool>; 5] = [None, None, None, None, Some(true)];
+        const WIDTH: [Option<bool>; 6] = [None, None, None, None, Some(true), None];
         assert_eq!(forms_for(WIDTH, true, false, false), all | INTEL_LDS_ANY_WIDTH);
         assert_eq!(forms_for(WIDTH, false, false, false), INTEL_LDS_ANY_WIDTH);
         for (intel, amd_defaults) in [(true, false), (false, true), (false, false)] {
             assert_eq!(forms_for(WIDTH, intel, amd_defaults, true), INTEL_LDS_ANY_WIDTH, "under Wine");
         }
+        // The median by its bits: an Intel card's under Windows, not AMD's with its defaults,
+        // not under Wine; its variable turns it off there and on anywhere.
+        const MED3_OFF: [Option<bool>; 6] = [None, None, None, None, None, Some(false)];
+        const MED3_ON: [Option<bool>; 6] = [None, None, None, None, None, Some(true)];
+        assert_eq!(forms_for(MED3_OFF, true, false, false), all & !INTEL_MED3_BITS);
+        assert_eq!(forms_for(MED3_ON, false, false, false), INTEL_MED3_BITS);
+        assert_eq!(forms_for(MED3_ON, false, false, true), INTEL_MED3_BITS, "asked for under Wine");
+        assert_eq!(forms_for(MED3_ON, false, true, false), INTEL_COMMITTED_GUARD | INTEL_MED3_BITS);
     }
 
     /// An Intel form is on by default on an Intel card under Windows only, and its variable

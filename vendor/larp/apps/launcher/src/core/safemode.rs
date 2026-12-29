@@ -15,6 +15,8 @@ use std::time::SystemTime;
 
 /// `MARKER_FILE` in LARP's `safe_mode.rs`.
 const MARKER: &str = "safe-mode.marker";
+const MARKER_HEADER: &str = "larp-safe-mode-marker=1";
+const MAX_RUN_ID_BYTES: usize = 128;
 /// The banner is printed before the game starts, so it is near the top of the log.
 const HEAD: u64 = 128 * 1024;
 
@@ -72,6 +74,63 @@ pub fn of_run(play_log: &Path, since: SystemTime) -> Option<SafeMode> {
     } else {
         SafeMode::Asked
     })
+}
+
+fn is_valid_run_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_RUN_ID_BYTES
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// Extracts `run=<id>` from a version-1 `safe-mode.marker`, mirroring LARP's
+/// `parse_marker` rules (single valid `run=` field under the v1 header).
+pub fn marker_run_id(text: &str) -> Option<&str> {
+    let mut lines = text.lines();
+    if lines.next()? != MARKER_HEADER {
+        return None;
+    }
+    let mut run_id = None;
+    for line in lines.filter(|line| !line.is_empty()) {
+        let (key, value) = line.split_once('=')?;
+        if key == "run" {
+            if run_id.is_some() || !is_valid_run_id(value) {
+                return None;
+            }
+            run_id = Some(value);
+        }
+    }
+    run_id
+}
+
+/// After STOP on a benchmark run: acquires `safe-mode.marker.lock` without
+/// waiting (when present) and deletes `safe-mode.marker` only if its `run=<id>`
+/// matches `expected_run_id`. A marker from another run, a locked marker, or an
+/// older marker without `run=` is left untouched.
+pub fn forget_stopped_run_by_id(cache: &Path, expected_run_id: &str) -> bool {
+    if !is_valid_run_id(expected_run_id) {
+        return false;
+    }
+    let lock_path = cache.join(format!("{MARKER}.lock"));
+    let _lock = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(false)
+        .open(&lock_path)
+    {
+        Ok(file) => match file.try_lock() {
+            Ok(()) => Some(file),
+            Err(_) => return false,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return false,
+    };
+    let marker = cache.join(MARKER);
+    let Ok(text) = std::fs::read_to_string(&marker) else {
+        return false;
+    };
+    marker_run_id(&text) == Some(expected_run_id) && std::fs::remove_file(&marker).is_ok()
 }
 
 /// After STOP: removes the marker that the stopped run left. One from before `since`
@@ -152,6 +211,51 @@ mod tests {
         write(&log, banner, after);
         assert_eq!(of_run(&log, began), Some(SafeMode::AfterCrash));
         assert!(forget_stopped_run(&dir, began));
+        assert!(!marker.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stopped_benchmark_only_removes_its_own_unlocked_run_id_marker() {
+        let dir = temp_dir("marker-run-id");
+        let marker = dir.join(MARKER);
+        let lock_path = dir.join(format!("{MARKER}.lock"));
+        let text = |run_id: &str| {
+            format!("larp-safe-mode-marker=1\npath=C:\\Game\\title.exe\nsize=1\nmodified=none\nrun={run_id}\n")
+        };
+
+        // Run B replaced A's marker with a newer run id before A cleaned up.
+        std::fs::write(&marker, text("bench-b")).unwrap();
+        assert!(!forget_stopped_run_by_id(&dir, "bench-a"));
+        assert!(marker.is_file(), "another run's marker must stay");
+
+        // Older format without run= and duplicate/malformed run= are left untouched.
+        for raw in [
+            "larp-safe-mode-marker=1\npath=C:\\Game\\title.exe\nsize=1\nmodified=none\n".to_owned(),
+            format!("{}run=bench-a\n", text("bench-a")),
+            "x".to_owned(),
+        ] {
+            std::fs::write(&marker, raw).unwrap();
+            assert!(!forget_stopped_run_by_id(&dir, "bench-a"));
+            assert!(marker.is_file());
+        }
+
+        // A live lock blocks deletion even when run= matches.
+        std::fs::write(&marker, text("bench-a")).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        lock.try_lock().unwrap();
+        assert!(!forget_stopped_run_by_id(&dir, "bench-a"));
+        assert!(marker.is_file(), "locked marker must stay");
+        drop(lock);
+
+        // Once unlocked and matching, A's marker is removed.
+        assert!(forget_stopped_run_by_id(&dir, "bench-a"));
         assert!(!marker.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }

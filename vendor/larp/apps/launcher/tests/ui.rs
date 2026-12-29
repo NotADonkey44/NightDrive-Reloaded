@@ -97,9 +97,8 @@ fn onboarding_and_home_with_the_keyboard_only() {
     let home = scratch("ui-keys");
     let d = demo::build(&home.join("demo"));
     // A first start: nothing chosen yet, but a Larp folder is known (as when bundled in the zip).
-    let dirs = AppDirs {
-        root: home.join("first-start"),
-    };
+    // Keep the demo saves in view even where data lives under the user's home.
+    let dirs = d.dirs.clone();
     Config {
         larp_root: d.larp_root.to_string_lossy().into_owned(),
         ..Config::default()
@@ -1424,6 +1423,78 @@ fn browse_mods_links_each_have_a_name() {
     assert!(has(&h, "Open page: Kerosene"));
 }
 
+/// Off until the player turns them on; where they can't be used Settings says why and offers
+/// no change of the account.
+#[test]
+fn large_memory_pages_are_the_players_choice_and_offered_only_where_they_work() {
+    use larpcity_launcher::core::Os;
+    use larpcity_launcher::core::inifile::{Dialect, KeyValueFile};
+    use larpcity_launcher::core::large_pages::{LargePageStatus as Status, Outcome};
+    const GIVE: &str = "Give this account the right";
+    const TAKE: &str = "Take the right from this account";
+    let mut app = demo_app("ui-large-pages");
+    app.os = Os::Windows;
+    // The demo's own file is that of the system the test runs on; Linux' takes `LARP_*` only.
+    app.env = KeyValueFile::parse("", Dialect::Env);
+    app.page = Page::Settings;
+    app.sys.ram_mb = 32_694;
+    assert!(!app.cfg.large_pages);
+    let mut h = harness(app, [1400.0, 2400.0]);
+    let set = |h: &mut H, status, ram_mb| {
+        h.state_mut().app.large_pages.status = status;
+        h.state_mut().app.sys.ram_mb = ram_mb;
+        h.run_steps(3);
+        (has(h, GIVE), has(h, TAKE))
+    };
+    assert_eq!(set(&mut h, Status::NeedsPrivilege, 32_694), (true, false));
+    // Never a prompt for a made-up player.
+    click_in_view(&mut h, GIVE);
+    assert!(!h.state().app.large_pages.pending);
+
+    assert_eq!(set(&mut h, Status::NeedsPrivilege, 16_310), (false, false));
+    assert!(has(&h, "This PC has 16 GB of memory"));
+    assert_eq!(set(&mut h, Status::AdministratorAccount, 32_694), (false, false));
+    assert!(has(&h, "This Windows account is an administrator"));
+    assert_eq!(set(&mut h, Status::Unknown, 32_694), (false, false));
+
+    // The right alone changes nothing for the game.
+    assert_eq!(set(&mut h, Status::Available, 32_694), (false, true));
+    assert!(!h.state().app.uses_large_pages());
+    click_in_view(&mut h, "Use large memory pages");
+    assert!(h.state().app.cfg.large_pages && h.state().app.uses_large_pages());
+    // The player's own word decides, in user.env or in the environment.
+    const NAME: &str = "MIMALLOC_ALLOW_LARGE_OS_PAGES";
+    h.state_mut().app.env.set(NAME, "0");
+    assert!(!h.state().app.uses_large_pages());
+    h.state_mut().app.env.remove(NAME);
+    assert!(h.state().app.uses_large_pages());
+    let user = h.state().app.user.clone();
+    h.state_mut().app.user = user.clone().with(NAME, "0");
+    // A right the account has can be taken back here too.
+    assert_eq!(set(&mut h, Status::Available, 32_694), (false, true));
+    assert!(has(&h, "set to \"0\" by hand") && !h.state().app.uses_large_pages());
+    h.state_mut().app.user = user;
+    // Less memory turns them off as well.
+    assert_eq!(set(&mut h, Status::Available, 16_310), (false, true));
+    assert!(!h.state().app.uses_large_pages());
+
+    // Taken back: off at once, though Windows says so only after the next sign-in.
+    set(&mut h, Status::Available, 32_694);
+    h.state_mut().app.large_pages_changed(Ok(Outcome::Removed));
+    assert_eq!(set(&mut h, Status::Available, 32_694), (false, false));
+    assert!(!h.state().app.cfg.large_pages && !h.state().app.uses_large_pages());
+    // Given: on from the next sign-in, when the launcher's own token has it.
+    h.state_mut().app.large_pages_changed(Ok(Outcome::Granted));
+    assert_eq!(set(&mut h, Status::NeedsPrivilege, 32_694), (false, false));
+    assert!(has(&h, "On from your next sign-in to Windows."));
+    assert!(h.state().app.cfg.large_pages && !h.state().app.uses_large_pages());
+    // An error or a dismissed prompt changes nothing.
+    for result in [Ok(Outcome::Canceled), Ok(Outcome::FromAGroup), Err("Access denied".to_owned())] {
+        h.state_mut().app.large_pages_changed(result);
+        assert!(h.state().app.cfg.large_pages);
+    }
+}
+
 #[test]
 fn the_shader_heap_is_told_with_the_command_for_the_card() {
     use larpcity_launcher::core::Os;
@@ -1996,6 +2067,528 @@ fn the_recommended_settings_are_reviewed_before_they_are_set() {
     assert!(h.query_by_label("Put my settings back").is_none());
 }
 
+#[test]
+fn small_high_dpi_home_scrolls_and_reaches_play_by_keyboard() {
+    // 1366x768 at 150% DPI with a 48 logical-pt Win11 taskbar -> 910x464 native logical points.
+    for scale in [1.0, 1.5, 2.0] {
+        // Case 1: Installed game with an extra offer above PLAY so PLAY starts lower / below fold.
+        let mut app = demo_app(&format!("ui-small-dpi-play-{}", scale * 100.0));
+        app.cfg.text_scale = scale;
+        let new = app.dirs.root.join("New").join("Larp");
+        for marker in ["bin/larp.exe", "linux/run.sh"] {
+            std::fs::create_dir_all(new.join(marker).parent().unwrap()).unwrap();
+            std::fs::write(new.join(marker), "placeholder").unwrap();
+        }
+        std::fs::write(new.join("BUILD.txt"), "LarpCity v1.5 - Windows NVIDIA\r\n").unwrap();
+        app.own_folder.root = Some(new);
+        app.reload_files();
+        let mut h = harness(app, [910.0, 464.0]);
+        let ppp = h.ctx.pixels_per_point();
+        let window = h.ctx.content_rect() * ppp;
+        let top_bar_bottom = h
+            .get_all_by_label("Home")
+            .next()
+            .unwrap()
+            .rect()
+            .bottom();
+        let footer_top = h
+            .get_all_by_label_contains("Support on Ko-fi")
+            .next()
+            .unwrap()
+            .rect()
+            .top();
+
+        // Tab reaches PLAY and scrolls it cleanly into the visible band between top bar and footer.
+        tab_to(&mut h, "PLAY");
+        h.run_steps(24);
+        let play_rect = h
+            .get_by_role_and_label(egui::accesskit::Role::Button, "▶  PLAY")
+            .rect();
+        assert!(
+            play_rect.top() >= top_bar_bottom - 1.0
+                && play_rect.bottom() <= footer_top + 1.0
+                && play_rect.left() >= window.left() - 1.0
+                && play_rect.right() <= window.right() + 1.0,
+            "scale {scale}: PLAY {play_rect:?} not inside band top={top_bar_bottom:.0}..footer={footer_top:.0}, window={window:?}"
+        );
+
+        // No interactive control overflows horizontally.
+        for node in h.root().query_all_by(|n| {
+            matches!(
+                n.role(),
+                egui::accesskit::Role::Button
+                    | egui::accesskit::Role::ComboBox
+                    | egui::accesskit::Role::CheckBox
+                    | egui::accesskit::Role::TextInput
+            )
+        }) {
+            let r = node.rect();
+            assert!(
+                r.left() >= window.left() - 1.0 && r.right() <= window.right() + 1.0,
+                "Home scale {scale}: {:?} spans {:.0}..{:.0} of {:.0}",
+                node.accesskit_node().label(),
+                r.left(),
+                r.right(),
+                window.right()
+            );
+        }
+
+        // Scroll bar reaches bottom (View all).
+        tab_to(&mut h, "Page scroll bar");
+        press(&mut h, Key::End);
+        h.run_steps(12);
+        let view_all = h.get_by_label_contains("View all").rect();
+        assert!(
+            view_all.bottom() <= footer_top + 1.0,
+            "scale {scale}: View all {view_all:?} stayed below footer {footer_top:.0}"
+        );
+
+        // Case 2: No LARP installed shows the wider INSTALL LARP button, still without clipping.
+        let mut app = demo_app(&format!("ui-small-dpi-install-{}", scale * 100.0));
+        app.cfg.text_scale = scale;
+        let empty = app.dirs.root.join("EmptyLarp");
+        std::fs::create_dir_all(&empty).unwrap();
+        app.cfg.larp_root = empty.to_string_lossy().into_owned();
+        app.reload_files();
+        let mut h = harness(app, [910.0, 464.0]);
+        let ppp = h.ctx.pixels_per_point();
+        let window = h.ctx.content_rect() * ppp;
+        let top_bar_bottom = h
+            .get_all_by_label("Home")
+            .next()
+            .unwrap()
+            .rect()
+            .bottom();
+        let footer_top = h
+            .get_all_by_label_contains("Support on Ko-fi")
+            .next()
+            .unwrap()
+            .rect()
+            .top();
+        tab_to(&mut h, "INSTALL LARP");
+        h.run_steps(24);
+        let install_rect = h
+            .get_by_role_and_label(egui::accesskit::Role::Button, "⬇  INSTALL LARP")
+            .rect();
+        assert!(
+            install_rect.top() >= top_bar_bottom - 1.0
+                && install_rect.bottom() <= footer_top + 1.0
+                && install_rect.left() >= window.left() - 1.0
+                && install_rect.right() <= window.right() + 1.0,
+            "scale {scale}: INSTALL LARP {install_rect:?} not inside band top={top_bar_bottom:.0}..footer={footer_top:.0}, window={window:?}"
+        );
+    }
+}
+
+#[test]
+fn small_high_dpi_settings_keeps_scroll_area_usable() {
+    for scale in [1.0, 1.5, 2.0] {
+        let mut app = demo_app(&format!("ui-small-dpi-settings-{}", scale * 100.0));
+        app.cfg.text_scale = scale;
+        app.page = Page::Settings;
+        let mut h = harness(app, [910.0, 464.0]);
+        let ppp = h.ctx.pixels_per_point();
+        let top_bar_bottom = h
+            .get_all_by_label("Home")
+            .next()
+            .unwrap()
+            .rect()
+            .bottom();
+        let footer_top = h
+            .get_all_by_label_contains("Support on Ko-fi")
+            .next()
+            .unwrap()
+            .rect()
+            .top();
+        assert!(
+            footer_top - top_bar_bottom >= 80.0 * ppp,
+            "scale {scale}: central area collapsed ({top_bar_bottom:.0}..{footer_top:.0})"
+        );
+        tab_to(&mut h, "Reduce motion");
+        h.run_steps(24);
+        let toggle_rect = h
+            .get_by_role_and_label(egui::accesskit::Role::CheckBox, "Reduce motion")
+            .rect();
+        assert!(
+            toggle_rect.top() >= top_bar_bottom - 1.0 && toggle_rect.bottom() <= footer_top + 1.0,
+            "scale {scale}: Reduce motion {toggle_rect:?} not in band {top_bar_bottom:.0}..{footer_top:.0}"
+        );
+    }
+}
+
+#[test]
+fn small_high_dpi_search_modal_stays_inside_window() {
+    let ctrl = Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    for scale in [1.5, 2.0] {
+        let mut app = demo_app(&format!("ui-small-dpi-search-{}", scale * 100.0));
+        app.cfg.text_scale = scale;
+        let mut h = harness(app, [910.0, 464.0]);
+        let window = h.ctx.content_rect() * h.ctx.pixels_per_point();
+        h.key_press_modifiers(ctrl, Key::K);
+        h.run_steps(3);
+        h.event(egui::Event::Text("s".into()));
+        h.run_steps(4);
+        for _ in 0..8 {
+            press(&mut h, Key::ArrowDown);
+        }
+        h.run_steps(12);
+        let input = h.get_by_role(egui::accesskit::Role::TextInput).rect();
+        assert!(
+            window.contains_rect(input),
+            "scale {scale}: search input {input:?} outside {window:?}"
+        );
+        let hint = h.get_by_label_contains("Esc to close").rect();
+        assert!(
+            hint.bottom() <= window.bottom() + 1.0,
+            "scale {scale}: search footer hint {hint:?} clipped past {window:?}"
+        );
+    }
+}
+
+#[test]
+fn small_high_dpi_search_resets_scroll_on_query_change_and_reopen() {
+    use egui::accesskit::Role;
+    use larpcity_launcher::core::search;
+
+    let ctrl = Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    let scroll_value = |h: &H| {
+        h.get_by_role_and_label(Role::ScrollBar, "Search results scroll bar")
+            .accesskit_node()
+            .numeric_value()
+            .unwrap_or(0.0)
+    };
+    let assert_first_row_visible = |h: &H, step: &str| {
+        assert_eq!(h.state().app.search_selected, 0, "{step}: selection");
+        assert!(
+            scroll_value(h) < 1.0,
+            "{step}: scroll bar stayed at {}",
+            scroll_value(h)
+        );
+        let entries = h.state().app.search_entries();
+        let hits = search::search(&entries, &h.state().app.search_query, 9);
+        let first_label = format!("{}, {}", hits[0].title, hits[0].hint);
+        let first = h.get_by_label(&first_label).rect();
+        let input = h
+            .get_by_role_and_label(Role::TextInput, "Search Launcher")
+            .rect();
+        let hint = h.get_by_label_contains("Esc to close").rect();
+        assert!(
+            first.top() >= input.bottom() - 1.0 && first.bottom() <= hint.top() + 1.0,
+            "{step}: first hit {first:?} not visible between input={input:?} and hint={hint:?}"
+        );
+    };
+
+    let mut app = demo_app("ui-small-dpi-search-reset");
+    app.cfg.text_scale = 2.0;
+    let mut h = harness(app, [910.0, 464.0]);
+
+    // 1. Open Ctrl+K, scroll to bottom, then change query (also mid-animation) -> snaps back to top.
+    h.key_press_modifiers(ctrl, Key::K);
+    h.run_steps(3);
+    h.event(egui::Event::Text("s".into()));
+    h.run_steps(3);
+    for _ in 0..8 {
+        press(&mut h, Key::ArrowDown);
+    }
+    h.run_steps(12);
+    assert!(
+        scroll_value(&h) > 0.0,
+        "expected overflowed search list to scroll down"
+    );
+    h.event(egui::Event::Text("e".into()));
+    h.run_steps(24);
+    assert_first_row_visible(&h, "query change");
+
+    // Enter executes the visible first result (not a hidden stale row).
+    let expected_page = {
+        let entries = h.state().app.search_entries();
+        let hits = search::search(&entries, &h.state().app.search_query, 9);
+        hits[0].action.clone()
+    };
+    press(&mut h, Key::Enter);
+    assert!(!h.state().app.search_open);
+    if let larpcity_launcher::ui::app::Action::Go(page) = expected_page {
+        assert_eq!(h.state().app.page, page);
+    }
+
+    // 2. Scroll down again, close with Esc, reopen via Ctrl+K -> resets to top.
+    h.key_press_modifiers(ctrl, Key::K);
+    h.run_steps(3);
+    h.event(egui::Event::Text("s".into()));
+    h.run_steps(3);
+    for _ in 0..8 {
+        h.key_press(Key::ArrowDown);
+        h.run_steps(1);
+    }
+    h.run_steps(12);
+    assert!(scroll_value(&h) > 0.0);
+    press(&mut h, Key::Escape);
+    assert!(!h.state().app.search_open);
+
+    h.key_press_modifiers(ctrl, Key::K);
+    h.run_steps(24);
+    assert_first_row_visible(&h, "Ctrl+K reopen");
+
+    // 3. Scroll down again, close with Esc, reopen via top-bar search button -> resets selection and scroll.
+    for _ in 0..8 {
+        press(&mut h, Key::ArrowDown);
+    }
+    h.run_steps(12);
+    assert!(scroll_value(&h) > 0.0);
+    assert!(h.state().app.search_selected > 0);
+    press(&mut h, Key::Escape);
+    assert!(!h.state().app.search_open, "Esc closed search before button click");
+    let btn_rect = h.get_by_label("Search Launcher (Ctrl+K)").rect();
+    // `egui_kittest::Node::click` passes physical AccessKit coords directly to egui,
+    // which expects egui points when `text_scale` != 1.0.
+    let at = btn_rect.center() / h.ctx.pixels_per_point();
+    h.event(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        h.run_steps(2);
+    }
+    h.run_steps(24);
+    assert!(
+        h.state().app.search_open,
+        "top-bar button {btn_rect:?} did not reopen search"
+    );
+    assert_first_row_visible(&h, "top-bar search reopen");
+}
+
+#[test]
+fn keyboard_zoom_survives_focus_change_and_settings_reselect() {
+    use egui::accesskit::Role;
+
+    let ctrl = Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    let click_at = |h: &mut H, at: egui::Pos2| {
+        h.event(egui::Event::PointerMoved(at));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+            h.run_steps(2);
+        }
+    };
+
+    let mut app = demo_app("ui-keyboard-zoom");
+    app.page = Page::Settings;
+    let mut h = harness(app, [1200.0, 800.0]);
+    assert!((h.ctx.zoom_factor() - 1.0).abs() < 1e-4);
+
+    // Zoom with egui's built-in Ctrl+= shortcut twice (1.0 -> 1.1 -> 1.2) without touching cfg.text_scale.
+    h.key_press_modifiers(ctrl, Key::Equals);
+    h.run_steps(2);
+    h.key_press_modifiers(ctrl, Key::Equals);
+    h.run_steps(3);
+    assert!(
+        (h.ctx.zoom_factor() - 1.2).abs() < 1e-4,
+        "expected keyboard zoom 1.2, got {}",
+        h.ctx.zoom_factor()
+    );
+    assert!((h.state().app.cfg.text_scale - 1.0).abs() < 1e-4);
+
+    // Toggling keyboard_focus on (Tab) and off (mouse click) must not wipe out keyboard zoom.
+    press(&mut h, Key::Tab);
+    h.run_steps(3);
+    assert!(h.state().app.keyboard_focus);
+    assert!(
+        (h.ctx.zoom_factor() - 1.2).abs() < 1e-4,
+        "Tab reset keyboard zoom to {}",
+        h.ctx.zoom_factor()
+    );
+
+    click_at(&mut h, egui::pos2(8.0, 8.0));
+    h.run_steps(3);
+    assert!(!h.state().app.keyboard_focus);
+    assert!(
+        (h.ctx.zoom_factor() - 1.2).abs() < 1e-4,
+        "mouse click reset keyboard zoom to {}",
+        h.ctx.zoom_factor()
+    );
+
+    // Re-selecting the already saved 100 % option in Settings restores zoom to 1.0.
+    let combo_rect = h
+        .get_by_role_and_label(Role::ComboBox, "Text size")
+        .rect();
+    let combo_at = combo_rect.center() / h.ctx.pixels_per_point();
+    click_at(&mut h, combo_at);
+    h.run_steps(2);
+    let option_rect = h
+        .get_all_by_label("100 %")
+        .find(|n| n.accesskit_node().role() != Role::ComboBox)
+        .expect("100 % popup option")
+        .rect();
+    let option_at = option_rect.center() / h.ctx.pixels_per_point();
+    click_at(&mut h, option_at);
+    h.run_steps(3);
+    assert!(
+        (h.ctx.zoom_factor() - 1.0).abs() < 1e-4,
+        "reselecting 100 % left zoom at {}",
+        h.ctx.zoom_factor()
+    );
+}
+
+#[test]
+fn benchmark_button_and_cards_render_in_all_states() {
+    use larpcity_launcher::core::benchmark::{BenchResult, BenchTracker, FgShown, Outcome, Phase};
+
+    let sample_result = BenchResult {
+        route: "downtown".into(),
+        profile: "Series X".into(),
+        build: "v1.4-rc.2".into(),
+        title: demo::TITLE.into(),
+        gpu: Some("Example Logged GPU".into()),
+        log_name: "bench-ui.log".into(),
+        save_id: "1a2b3c4d5e6f".into(),
+        frames: 38_000,
+        seconds: 640.0,
+        fps: 59.38,
+        low1_fps: 44.20,
+        median_ms: 16.75,
+        p95_ms: 18.50,
+        p99_ms: 22.90,
+        p999_ms: 33.00,
+        longest_ms: 54.2,
+        change_p95_ms: 2.25,
+        over_50ms: 3,
+        route_update_gap_s: Some(3.5),
+        fg_shown: FgShown::Yes,
+    };
+
+    for (theme, size) in [
+        (Theme::Dark, [1400.0, 800.0]),
+        (Theme::Light, [1024.0, 640.0]),
+    ] {
+        let mut app = demo_app("ui-benchmark");
+        app.cfg.theme = theme;
+        let mut h = harness(app, size);
+        assert!(has(&h, "Benchmark"));
+        tab_to(&mut h, "Benchmark");
+
+        let mut shown = std::collections::BTreeSet::new();
+        let mut capture = |h: &H| {
+            for n in h.root().query_all_by(|_| true) {
+                shown.extend(n.accesskit_node().label().unwrap_or_default().chars());
+            }
+        };
+
+        // Live warm-up state with frame-generation warning and user.ps1 note.
+        let mut live = BenchTracker::new("Series X", "v1.4-rc.2", demo::TITLE, "bench-ui.log");
+        live.feed_line("bench route: downtown: start (corner -2600 -1000, 2400 m square, 40 m up, 30 m/s, a lap about 320 s, save 1a2b3c4d5e6f)");
+        live.feed_line("frame generation shown: 118.4 pictures/s (100 generated, 100 the title's, 0 late and left out)");
+        h.state_mut().app.benchmark.set_live_for_test(live);
+        h.state_mut().app.benchmark.user_ps1_note = true;
+        h.run_steps(3);
+        capture(&h);
+        assert!(has(&h, "Benchmark running: downtown"));
+        assert!(has(&h, "Warm-up (Lap 1 of 3, not counted)"));
+        assert!(has(&h, "generated frames are not counted"));
+        assert!(has(&h, "controls.ini"));
+        assert!(has(&h, "bench-ui.log"));
+        assert!(has(&h, "user.ps1 is not executed"));
+
+        // Completed while still running: frozen card + Copy result shown immediately,
+        // without stale warm-up frame-generation notice or Dismiss button.
+        let mut live_done = BenchTracker::new("Series X", "v1.4-rc.2", demo::TITLE, "bench-ui.log");
+        live_done.feed_line("larp           build dev (a development build, not a release), commit 0123456");
+        live_done.feed_line("bench route: downtown: start (corner -2600 -1000, 2400 m square, 40 m up, 30 m/s, a lap about 320 s, save 1a2b3c4d5e6f)");
+        live_done.feed_line("frame generation shown: 118.4 pictures/s (100 generated, 100 the title's, 0 late and left out)");
+        live_done.feed_line("bench route: downtown: result of laps 2 to 3: frames=38000 seconds=640.0 fps=59.38 low1_fps=44.20 median_ms=16.75 p95_ms=18.50 p99_ms=22.90 p999_ms=33.00 longest_ms=54.2 change_p95_ms=2.25 over_50ms=3 fg_shown=no save=1a2b3c4d5e6f");
+        h.state_mut().app.benchmark.set_live_for_test(live_done);
+        h.run_steps(3);
+        capture(&h);
+        assert!(has(&h, "Benchmark complete: downtown"));
+        assert!(has(&h, "game is still running"));
+        assert!(has(&h, "dev / 0123456"));
+        assert!(has(&h, "Frame generation (laps 2-3): not shown."));
+        assert!(has(&h, "Copy result"));
+        assert!(!has(&h, "Note: frame generation is active"));
+        assert!(!has(&h, "Dismiss"));
+
+        // Completed state: shows native present FPS, all fg_shown states, and never interpolated FPS.
+        h.state_mut().app.benchmark.active = false;
+        for (fg, expected) in [
+            (FgShown::Yes, "Frame generation (laps 2-3): active (generated frames excluded)."),
+            (FgShown::No, "Frame generation (laps 2-3): not shown."),
+            (FgShown::Unknown, "Frame generation (laps 2-3): unknown."),
+        ] {
+            let mut r = sample_result.clone();
+            r.fg_shown = fg;
+            h.state_mut().app.benchmark.last = Some(Outcome::Completed(r));
+            h.run_steps(3);
+            capture(&h);
+            assert!(has(&h, "Benchmark complete: downtown"));
+            assert!(has(&h, "59.38"));
+            assert!(has(&h, expected));
+            assert!(has(&h, "Copy result"));
+            assert!(has(&h, "bench-ui.log"));
+            assert!(!has(&h, "118.4"));
+        }
+        click_in_view(&mut h, "Dismiss");
+        assert!(h.state().app.benchmark.last.is_none());
+
+        // No-result state.
+        h.state_mut().app.benchmark.last = Some(Outcome::NoResult {
+            reason: "a lap boundary was skipped.".into(),
+            save_id: Some("1a2b3c4d5e6f".into()),
+            profile: "Series X".into(),
+            build: "v1.4-rc.2".into(),
+            log_name: "bench-ui.log".into(),
+            frame_gen_seen: false,
+        });
+        h.run_steps(3);
+        capture(&h);
+        assert!(has(&h, "Benchmark: no result (downtown)"));
+        assert!(has(&h, "a lap boundary was skipped."));
+        click_in_view(&mut h, "Dismiss");
+
+        // Interrupted state.
+        h.state_mut().app.benchmark.last = Some(Outcome::Interrupted {
+            reason: "Stopped before laps 2-3 finished.".into(),
+            last_phase: Phase::Scoring { lap: 2 },
+            save_id: Some("1a2b3c4d5e6f".into()),
+            profile: "Series X".into(),
+            build: "v1.4-rc.2".into(),
+            log_name: "bench-ui.log".into(),
+            frame_gen_seen: false,
+        });
+        h.run_steps(3);
+        capture(&h);
+        assert!(has(&h, "Benchmark interrupted: downtown"));
+        assert!(has(&h, "Scoring (Lap 2 of 3)"));
+        assert!(has(&h, "Collect logs"));
+        click_in_view(&mut h, "Dismiss");
+
+        // Verify all rendered characters across every benchmark state exist in bundled fonts.
+        let font = egui::FontId::proportional(14.0);
+        let missing: String = shown
+            .iter()
+            .filter(|c| !c.is_control() && !h.ctx.fonts_mut(|f| f.has_glyph(&font, **c)))
+            .collect();
+        assert!(missing.is_empty(), "missing glyphs: {missing:?}");
+    }
+}
+
 /// Draws until `done`, for what goes on beside the launcher.
 fn wait_for(h: &mut H, done: impl Fn(&H) -> bool) {
     for _ in 0..600 {
@@ -2292,10 +2885,11 @@ fn the_setup_leaves_the_files_of_a_player_alone_without_a_yes() {
 
 #[test]
 fn a_card_the_launcher_does_not_know_gets_no_settings_and_no_blame() {
-    let (d, dirs, menu) = new_player("ui-setup-unknown");
+    let (d, dirs, _) = new_player("ui-setup-unknown");
     let mut h = first_start(&dirs, &d);
     let app = &mut h.state_mut().app;
     app.os = larpcity_launcher::core::Os::Windows;
+    let menu = app.data_dir().join(demo::PROFILE).join("menu_style.ini");
     app.sys = Default::default();
     app.pc.made_up = Some(Default::default());
     click(&mut h, "Use this folder");
@@ -2445,13 +3039,19 @@ fn what_was_agreed_to_stays_with_the_folder_it_was_shown_for() {
         std::fs::create_dir_all(menu.parent().unwrap()).unwrap();
         std::fs::write(&settings, SETTINGS).unwrap();
         // The folder of the setup: settings in it, and no LARP yet.
+        let linux_env = App::new(dirs.clone(), Net::new(false), GpuInfo::default()).places().linux_env;
         let away = d.home.join("LARP for later");
         if other {
             let mut cfg = Config::load(&dirs);
             cfg.larp_root = d.home.join("first folder").to_string_lossy().into_owned();
             cfg.save(&dirs).unwrap();
-            let at = settings.strip_prefix(&d.larp_root).unwrap();
-            let first = d.home.join("first folder").join(at);
+            let data = d.home.join("first folder/data");
+            // Linux shares data across installs unless a different folder is selected.
+            if let Some(env) = &linux_env {
+                std::fs::create_dir_all(env.parent().unwrap()).unwrap();
+                std::fs::write(env, format!("LARP_DATA_DIR='{}'\n", data.display())).unwrap();
+            }
+            let first = data.join(demo::PROFILE).join("settings.ini");
             std::fs::create_dir_all(first.parent().unwrap()).unwrap();
             std::fs::write(&first, SETTINGS).unwrap();
         } else {
@@ -2469,10 +3069,15 @@ fn what_was_agreed_to_stays_with_the_folder_it_was_shown_for() {
         assert!(kept.lines.iter().any(|(key, _, to)| key == "console" && to == "series-s"));
 
         if other {
+            if let Some(env) = &linux_env {
+                std::fs::remove_file(env).unwrap();
+            }
             cfg.larp_root = d.larp_root.to_string_lossy().into_owned();
             cfg.save(&dirs).unwrap();
         } else {
-            std::fs::remove_dir_all(&d.larp_root).unwrap();
+            if linux_env.is_none() {
+                std::fs::remove_dir_all(&d.larp_root).unwrap();
+            }
             std::fs::rename(&away, &d.larp_root).unwrap();
         }
         if saves {
@@ -2519,7 +3124,8 @@ fn what_was_agreed_to_for_one_game_is_not_set_for_another() {
         let first = menu.with_file_name("settings.ini");
         let other = first.parent().unwrap().with_file_name(OTHER).join("settings.ini");
         // LARP comes later: its folder is there, its program is not.
-        let exe = d.larp_root.join("bin/larp.exe");
+        let marker = larpcity_launcher::core::larp::package_markers(larpcity_launcher::core::Os::current())[0];
+        let exe = d.larp_root.join(marker);
         std::fs::rename(&exe, d.home.join("larp.exe")).unwrap();
         for file in [&first, &other] {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();

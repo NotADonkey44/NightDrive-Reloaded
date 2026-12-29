@@ -11,7 +11,7 @@ From v1.4-rc.2 the Windows NVIDIA package includes NVIDIA Streamline in `Larp\bi
 | Card | Frame generator | Multiplier |
 |---|---|---|
 | RTX 50 | DLSS | 2x–6x |
-| RTX 40 | DLSS | 2x; 3x–6x with F10 → Frames → **Multi frame generation unlock** on (under *Compatibility mods*) (built in, no extra file; needs DLSS-G 310.1 or newer) |
+| RTX 40 | DLSS | 2x; 3x–6x with F10 → Upscaling & FPS → **Multi frame generation unlock** on (with **Show advanced settings** on) (built in, no extra file; needs DLSS-G 310.1 or newer) |
 | RTX 20/30, GTX | FSR, or MVFG | FSR 2x; MVFG up to 6x |
 | AMD, Intel | FSR, or MVFG | FSR 2x; MVFG up to 6x |
 

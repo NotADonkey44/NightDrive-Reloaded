@@ -398,6 +398,29 @@ for s in range(0, 31, 5):
                         route_bench.run_trial(command, scene, Path(sys.executable), root / "trial")
             self.assertEqual(stop.call_args.args[1], 60)
 
+    def test_dstorage_deltas_and_means_use_only_complete_diagnostic_blocks(self):
+        def summary(wait, status="sampled_only"):
+            result = dict.fromkeys(route_bench.METRICS, None) | {"fps": 40}
+            result["dstorage_waits"] = {"status": status, "queue": {
+                "median_of_window_medians_ms": wait, "median_of_window_p99_ms": wait + 10,
+                "max_window_worst_ms": wait + 20}, "submit_to_status": {
+                "median_of_window_medians_ms": None, "median_of_window_p99_ms": None,
+                "max_window_worst_ms": None}}
+            return result
+        attempts = [summary(100), summary(90), summary(90, "incomplete"), summary(100)]
+        attempts.extend(summary(x) for x in (10, 4, 6, 12))
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "results"
+            with patch.object(route_bench, "run_trial", side_effect=attempts):
+                self.assertFalse(route_bench.benchmark([], [{"name": "fixture"}],
+                    dict(baseline=Path("baseline"), candidate=Path("candidate")), {}, output, 2))
+            result = json.loads((output / "comparison.json").read_text(encoding="utf-8"))["scenes"]["fixture"]
+        key = "dstorage_queue_median_of_window_p99_ms"
+        self.assertNotIn(key, result["blocks"][0]["delta"])
+        self.assertEqual(result["blocks"][1]["delta"][key], -6)
+        self.assertEqual(result["means"]["baseline"][key], 21)
+        self.assertEqual(result["means"]["candidate"][key], 15)
+
     def test_rejected_block_is_reported_and_later_blocks_are_paired(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "results"

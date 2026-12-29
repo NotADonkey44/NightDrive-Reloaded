@@ -38,9 +38,7 @@ pub fn slots(key: &str) -> Vec<Slot> {
         "frame_generation" => [row("LARP_FRAME_GENERATION"), None],
         "stream_budget" => [row("stream_budget"), line(Store::Menu)],
         "card_budget" => [line(Store::Menu), None],
-        "texture_detail" | "texture_level_bias" | "global_illumination_quality" => {
-            [line(Store::Settings), None]
-        }
+        "texture_detail" | "texture_level_bias" | "global_illumination_quality" => [line(Store::Settings), None],
         _ => [None, None],
     };
     found.into_iter().flatten().collect()

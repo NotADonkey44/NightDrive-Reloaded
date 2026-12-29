@@ -508,6 +508,11 @@ fn check_walk(hash: &str, helpers: &str, row: &str) {
     // These predicates have one final return after all nested branches.
     let end = body.find(" return ").unwrap();
     let body = &body[..end + body[end..].find(" }").unwrap() + 2];
+    // What is not from there: a card taken as solid is asked for its leaf (`sun_leaves.hlsli`).
+    let (before, after) = body.split_once(" != 0u && !leaf_covers(").expect("the body asks for the leaf");
+    let (before, decision) = before.rsplit_once(" if (").unwrap();
+    let after = after.split_once(&format!(", cand_t, a{})) {decision} = 0u;", params.split(", ").count())).unwrap().1;
+    let body = format!("{before}{after}");
     assert_eq!(
         blake3::hash(body.as_bytes()).to_hex().as_str(),
         digest,
@@ -548,6 +553,7 @@ bool trace_{name}(float ox, float oy, float oz, float tmin, float dx, float dy, 
             break;
         }}
         count = count + 1u;
+        leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics());
         if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && {candidate}(rq.CandidateTriangleRayT(),
             rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), {args}, _68))
         {{

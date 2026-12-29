@@ -357,6 +357,42 @@ fn detach_ime(hwnd: HWND) {
     }
 }
 
+/// The timer that runs while the player holds a title window ([`note_held`]).
+const HELD_TIMER: usize = 0x4c41_5250;
+/// The watchdog looks once a second and ends the title after 30 looks.
+const HELD_EVERY_MS: u32 = 1000;
+
+extern "system" fn held_beat(_: HWND, _: u32, _: usize, _: u32) {
+    larp_gpu::title_window_held();
+}
+
+/// While the player holds the window by its title bar or its border, or has
+/// its menu open with the mouse, Windows runs a loop of its own inside
+/// `DefWindowProc`, on the title's thread: the title does not go on, and its
+/// watchdog would end it after 30 s. That loop still serves timers, so one
+/// says meanwhile that this is no freeze; a thread that hangs serves none.
+fn note_held(hwnd: HWND, message: u32) {
+    match message {
+        wm::WM_ENTERSIZEMOVE | wm::WM_ENTERMENULOOP => {
+            larp_gpu::title_window_held();
+            // SAFETY: a timer of this thread's window, with a procedure that lives
+            // as long as the program. Windows ends it with the window.
+            if unsafe { wm::SetTimer(hwnd, HELD_TIMER, HELD_EVERY_MS, Some(held_beat)) } == 0 {
+                tracing::warn!(
+                    error = %std::io::Error::last_os_error(),
+                    "title window: no timer while it is held; held for 30 s, the title's watchdog ends the run"
+                );
+            }
+        }
+        wm::WM_EXITSIZEMOVE | wm::WM_EXITMENULOOP => {
+            // SAFETY: ends the timer above, if it runs.
+            unsafe { wm::KillTimer(hwnd, HELD_TIMER) };
+            larp_gpu::title_window_held();
+        }
+        _ => {}
+    }
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -382,13 +418,14 @@ extern "system" fn window_proc(
     // title then stops (no frames, no input) until a key ends the loop, and
     // nothing shows it, since the window has no menu bar;
     // the title aborts itself about half a minute later. A console has no window
-    // menu. The mouse still opens it from the title bar.
+    // menu. The mouse still opens it from the title bar ([`note_held`]).
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
     // Alt+Enter is the layer's (a console title has no such key): the
     // window the picture is shown in becomes a borderless one over its
     // monitor, or goes back.
+    note_held(hwnd, message);
     if message == wm::WM_SETTINGCHANGE {
         super::theme::apply_for_setting(hwnd, lparam);
     }
@@ -1528,6 +1565,135 @@ mod title_window_hook_tests {
             assert_ne!(wm::DestroyWindow(presentation), 0);
             assert!(!larp_gpu::is_noted_title_window(presentation));
         }
+    }
+}
+
+/// A title window the player holds by its title bar, border or menu.
+#[cfg(test)]
+mod held_window_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    use std::time::Instant;
+    use windows_sys::core::w;
+
+    /// Stands in for the title's heartbeat. Only ever counted up, here and by
+    /// whatever else feeds it.
+    fn heartbeat() -> &'static AtomicU64 {
+        static BEAT: AtomicU64 = AtomicU64::new(0);
+        larp_gpu::feed_watchdog_in_driver_at(&raw const BEAT as usize);
+        &BEAT
+    }
+
+    fn title_window(style: u32) -> HWND {
+        CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("larp-title-held-test"),
+            style,
+            0,
+            0,
+            320,
+            240,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    }
+
+    /// Whether the timer runs; it does not afterwards.
+    fn timer_ran(hwnd: HWND) -> bool {
+        // SAFETY: ends a timer of this thread's window, if there is one.
+        unsafe { wm::KillTimer(hwnd, HELD_TIMER) != 0 }
+    }
+
+    #[test]
+    fn a_held_window_beats_from_its_first_message_to_its_last() {
+        let _mouse_guard = crate::modules::gameinput::mouse::test_lock();
+        let beat = heartbeat();
+        let hwnd = title_window(wm::WS_OVERLAPPEDWINDOW);
+        assert!(!hwnd.is_null());
+        for (enter, exit) in
+            [(wm::WM_ENTERSIZEMOVE, wm::WM_EXITSIZEMOVE), (wm::WM_ENTERMENULOOP, wm::WM_EXITMENULOOP)]
+        {
+            let before = beat.load(Ordering::Relaxed);
+            // SAFETY: messages to this thread's own window.
+            unsafe { wm::SendMessageW(hwnd, enter, 0, 0) };
+            assert!(beat.load(Ordering::Relaxed) > before, "{enter:#x}");
+            assert!(timer_ran(hwnd), "{enter:#x}");
+            // SAFETY: as above.
+            unsafe {
+                wm::SendMessageW(hwnd, enter, 0, 0);
+                wm::SendMessageW(hwnd, exit, 0, 0);
+            }
+            assert!(!timer_ran(hwnd), "{exit:#x}");
+        }
+        // SAFETY: this thread's own window.
+        unsafe { wm::DestroyWindow(hwnd) };
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn CreateDesktopW(
+            name: PCWSTR,
+            device: PCWSTR,
+            mode: *const c_void,
+            flags: u32,
+            access: u32,
+            security: *const c_void,
+        ) -> *mut c_void;
+        fn SetThreadDesktop(desktop: *mut c_void) -> i32;
+        fn CloseDesktop(desktop: *mut c_void) -> i32;
+    }
+
+    /// Windows' own loop, as holding the title bar starts it: it keeps the
+    /// window's thread, and the heartbeat goes on. On a desktop of its own, so
+    /// that it takes neither the mouse nor the keyboard.
+    #[test]
+    fn windows_own_loop_keeps_the_thread_and_the_heartbeat_goes_on() {
+        if larp_core::wine::on_wine() {
+            return;
+        }
+        let _mouse_guard = crate::modules::gameinput::mouse::test_lock();
+        let beat = heartbeat();
+        let (made, window) = std::sync::mpsc::channel();
+        let held = std::thread::spawn(move || {
+            const GENERIC_ALL: u32 = 0x1000_0000;
+            // SAFETY: a desktop of this thread's own, before it has a window; the
+            // window is this thread's, and both are gone when it ends.
+            unsafe {
+                let name = w!("larp-test-held-window");
+                let desktop = CreateDesktopW(name, std::ptr::null(), std::ptr::null(), 0, GENERIC_ALL, std::ptr::null());
+                if desktop.is_null() || SetThreadDesktop(desktop) == 0 {
+                    let _ = made.send(None);
+                    return;
+                }
+                let hwnd = title_window(wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE);
+                let _ = made.send((!hwnd.is_null()).then_some(hwnd as usize));
+                // Returns when the loop ends.
+                wm::SendMessageW(hwnd, wm::WM_SYSCOMMAND, wm::SC_MOVE as usize, 0);
+                assert!(!timer_ran(hwnd), "the timer outlasts the loop");
+                wm::DestroyWindow(hwnd);
+                CloseDesktop(desktop);
+            }
+        });
+        let Some(hwnd) = window.recv().unwrap() else {
+            eprintln!("no desktop of its own here; skipped");
+            return;
+        };
+        let (before, since) = (beat.load(Ordering::Relaxed), Instant::now());
+        // The first beat comes with the loop's first message, the others by its timer.
+        while beat.load(Ordering::Relaxed) < before + 3 && since.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let beats = beat.load(Ordering::Relaxed) - before;
+        let kept = !held.is_finished();
+        // SAFETY: ends the loop; the window is alive while its thread is in it.
+        unsafe { wm::PostMessageW(hwnd as HWND, wm::WM_CANCELMODE, 0, 0) };
+        held.join().unwrap();
+        assert!(kept, "the loop did not keep the thread");
+        assert!(beats >= 3, "{beats} beats");
+        println!("{beats} beats in {} ms, the thread kept in Windows' loop", since.elapsed().as_millis());
     }
 }
 

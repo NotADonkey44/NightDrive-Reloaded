@@ -481,6 +481,20 @@ impl Shader {
         Some(if self.flat_group() { [t.iter().product(), 1, 1] } else { t })
     }
 
+    /// Declares the group of a compute program that has rows, and does not see its lanes, as one
+    /// row (`bitcode/one_row.rs`); whether it did.
+    fn declare_one_row(&mut self) -> bool {
+        let (Some(threads), None, None) = (self.threads, self.wave_size, self.mesh) else { return false };
+        if !self.m.one_row(threads) {
+            return false;
+        }
+        // (The place in the group is no longer asked for, and the validator refuses a declaration
+        // no call names.)
+        self.m.drop_unused_functions();
+        self.threads = Some([threads.iter().product(), 1, 1]);
+        true
+    }
+
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
         let void = m.void();
@@ -1073,6 +1087,13 @@ impl Shader {
     pub(super) fn finish_with_bindings(mut self, exits: Option<(bool, bool)>, srvs: Option<&mut Vec<u8>>) -> (Vec<u8>, usize) {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        // Ahead of the clean-up, which then sees the ways the writes leave empty.
+        if self.mesh.is_some()
+            && super::mesh_outputs_once()
+            && let Some([threads, ..]) = self.threads
+        {
+            self.m.write_mesh_outputs_once(threads);
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
@@ -1126,6 +1147,10 @@ impl Shader {
             && threads.iter().product::<u32>() > lanes
         {
             self.m.meet_before_the_closing_count();
+        }
+        // After the clean-up, which may take the last operation out that sees other lanes.
+        if super::row_groups() {
+            self.declare_one_row();
         }
         #[cfg(test)]
         {

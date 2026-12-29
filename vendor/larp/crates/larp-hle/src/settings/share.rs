@@ -19,7 +19,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use larp_game::settings::{SETTINGS, When};
+use larp_game::settings::{SETTINGS, When, retired_key};
 
 use crate::modules::gameinput::mouse::{self, AutoCenterMode, ControlsImport, PadLayout, Profile};
 
@@ -76,9 +76,9 @@ fn entry(section: &'static str, key: &str, value: impl Into<String>) -> Entry {
 }
 
 /// Start options of the menu that are an action or what shows right now, not
-/// a value the file keeps (the preset's two options are exported themselves).
+/// a value the file keeps (the options a preset sets are exported themselves).
 fn not_kept(key: &str) -> bool {
-    matches!(key, "graphics_preset" | "panel_shown")
+    key == "panel_shown" || extra::preset(key).is_some()
 }
 
 /// What the F10 menu has now, as entries, every excluded key left out.
@@ -90,7 +90,7 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     }
     out.push(entry(MENU_SECTION, "style", if menu::classic(s) { "classic" } else { "new" }));
     out.push(entry(MENU_SECTION, "see", menu::see(s).to_string()));
-    out.push(entry(MENU_SECTION, "text", look::text_name(s)));
+    out.push(entry(MENU_SECTION, "text", look::size(s).to_string()));
     // The console only when it was chosen in the menu: else it follows the host.
     if menu::value(s, "console").is_some() {
         out.push(entry(MENU_SECTION, "console", if menu::series_s(s) { "series-s" } else { "series-x" }));
@@ -190,7 +190,8 @@ pub(super) fn parse(text: &str) -> Result<Vec<Line>, String> {
 pub(super) enum MenuSet {
     Style { classic: bool },
     See(u8),
-    Text(&'static str),
+    /// The new look's size, in percent.
+    Text(u16),
     Console { series_s: bool },
 }
 
@@ -258,6 +259,8 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
         let bad = |plan: &mut Plan| not_a_value(plan, &name, &l.value);
         match l.section.as_str() {
             SETTINGS_SECTION => match SETTINGS.iter().position(|d| d.key == larp_game::settings::renamed_key(&l.key).unwrap_or(&l.key)) {
+                // An export of an earlier build: nothing is lost with it.
+                None if retired_key(&l.key) => {}
                 None => plan.ignored.push(name),
                 Some(i) => match parse_choice(&SETTINGS[i], &l.value) {
                     Some(pick) => plan.settings.push((i, pick)),
@@ -274,8 +277,8 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                     Some(v) => plan.menu.push(MenuSet::See(v)),
                     None => bad(&mut plan),
                 },
-                "text" => match look::text_names().iter().find(|t| t.eq_ignore_ascii_case(&l.value)) {
-                    Some(t) => plan.menu.push(MenuSet::Text(t)),
+                "text" => match look::size_in(&l.value) {
+                    Some(percent) => plan.menu.push(MenuSet::Text(percent)),
                     None => bad(&mut plan),
                 },
                 "console" => match l.value.to_ascii_lowercase().as_str() {
@@ -407,7 +410,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
                 }
             }
             MenuSet::See(v) => menu::set_see(s, v),
-            MenuSet::Text(name) => menu::set_value(s, "text", (name != look::text_names()[0]).then_some(name)),
+            MenuSet::Text(percent) => look::set_size(s, percent),
             MenuSet::Console { series_s } => {
                 if menu::console_fixed() {
                     plan.skipped.push((format!("{MENU_SECTION}.console"), format!("fixed by {}", if super::small_card::on() { "small_card" } else { "--console" })));
@@ -776,7 +779,7 @@ mod tests {
         let keys: Vec<&str> = plan.settings.iter().map(|&(i, _)| SETTINGS[i].key).collect();
         assert_eq!(keys, ["gamma", "upscaler"]);
         assert!(plan.settings.iter().all(|&(_, pick)| pick.is_none()), "default stays default");
-        assert_eq!(plan.menu, [MenuSet::Style { classic: false }, MenuSet::See(30), MenuSet::Text("large")]);
+        assert_eq!(plan.menu, [MenuSet::Style { classic: false }, MenuSet::See(30), MenuSet::Text(125)]);
         assert_eq!(plan.starts.len(), 1);
         let (i, v) = plan.starts[0];
         assert_eq!((STARTS[i].key, STARTS[i].values[v].0), ("advisor", "0"));
@@ -1005,6 +1008,17 @@ mod tests {
         assert_eq!(plan.settings.len(), 1);
         assert_eq!(SETTINGS[plan.settings[0].0].key, "texture_distance_all");
         assert!(plan.ignored.is_empty());
+    }
+
+    #[test]
+    fn an_export_with_a_retired_key_imports_without_a_word_about_it() {
+        let text = "[larp-settings]\nversion = 1\n[settings]\ntexture_quality = high\nasync_compute_enabled = off\n\
+                    no_such_option = 3\nreflection_quality = high\n[menu]\ntexture_quality = high\n";
+        let plan = plan(&parse(text).unwrap());
+        assert_eq!(plan.settings.iter().map(|&(i, _)| SETTINGS[i].key).collect::<Vec<_>>(), ["reflection_quality"]);
+        assert!(plan.skipped.is_empty());
+        // Retired in its own section only; a key nobody knows is still counted.
+        assert_eq!(plan.ignored, ["settings.no_such_option", "menu.texture_quality"]);
     }
 
     #[test]

@@ -31,10 +31,12 @@ pub fn run(
     }
 
     let title_dir = title_dir(exe);
-    // A missing manifest leaves id 0 and no storage quota.
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    let (title, fault) = title_of(title_dir);
+    if let Some(fault) = fault {
+        let [log, player] = manifest_lines(title_dir, &fault);
+        tracing::warn!("{log}");
+        eprintln!("{player}");
+    }
     let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
     let keep = larp_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
     let keep_env = std::env::var_os("LARP_KEEP_GRAPHICS_PIPELINES");
@@ -79,6 +81,10 @@ pub fn run(
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     // The benchmark route changes the player's place, the time and the weather,
     // and the title saves by itself: it gets a copy of the save, or nothing.
+    anyhow::ensure!(
+        execute || !larp_hle::benchroute::asked_cli(),
+        "--bench-route requires --execute"
+    );
     let bench = if execute && larp_hle::benchroute::asked() {
         anyhow::ensure!(
             larp_hle::benchroute::knows_build(&hash),
@@ -310,8 +316,10 @@ pub fn run(
     } else if matches!(console, Console::SeriesS) {
         larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
     }
+    crate::letterbox::install(&hash, image.base(), image.info().size_of_image as usize);
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(settings.with_file_name("crashes.log"));
+    larp_gpu::cardrecord::keep_after_loss(settings.with_file_name("card-lost.txt"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
@@ -320,6 +328,8 @@ pub fn run(
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    // SAFETY: the mapped title image, never unmapped; no title thread runs yet.
+    unsafe { crate::subrender::wait_for_ring_room(&hash, image.base()) };
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
@@ -329,6 +339,8 @@ pub fn run(
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
+    // SAFETY: the mapped title image, never unmapped; no title thread runs yet.
+    unsafe { larp_loader::torn_down::install(&hash, image.base(), image.info().size_of_image as usize) };
     if crate::hooks::record_set_guard_enabled(std::env::var_os("LARP_RECORD_SET_GUARD").as_deref()) {
         crate::hooks::record_set_guard(&hash, image.base(), image.info().size_of_image as usize);
     }
@@ -337,6 +349,8 @@ pub fn run(
     let sections = image.info().sections.iter().map(|s| (s.name.as_str(), s.rva, s.virtual_size));
     // SAFETY: the mapped title image, never unmapped; no title thread runs yet.
     unsafe { crate::stale_job::install(&hash, image.base(), crate::stale_job::constant_data(sections)) };
+    // SAFETY: the mapped title image of this hash, never unmapped; no title thread runs yet.
+    unsafe { crate::job_wake::install(&hash, image.base()) };
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     // SAFETY: the mapped title image, which is never unmapped.
@@ -349,6 +363,8 @@ pub fn run(
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
+    // SAFETY: the mapped title image, never unmapped; no title thread runs yet.
+    unsafe { larp_loader::detail_points::install(&hash, image.base()) };
     larp_loader::empty_reads::install(&hash, image.base(), image.info().size_of_image as usize);
     dlss(&hash, &image)?;
     if larp_hle::modules::d3d12x::virtual_hud()
@@ -383,6 +399,14 @@ pub fn run(
     // the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::reflection_size::install(&hash, image.base()) };
+    // The reflections' second list of tiles keeps its own buffers over a change of the global
+    // illumination setting (LARP_REFLECTION_TILE_LISTS, build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::reflection_tiles::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // Each global illumination setting's own spacing of the light probes, after Ultra too
+    // (LARP_GI_PROBE_LIMIT, build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::gi_probe_spacing::install(&hash, image.base(), image.info().size_of_image as usize) };
     // Hair in the sun shadowed as hair at every setting of the ray-traced local shadows
     // (LARP_HAIR_SUN_SHADOWS, build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -1282,11 +1306,15 @@ fn pick_console(small_card: bool, asked: Option<Console>, chosen: impl FnOnce() 
 /// does not give is taken from it. Run before the advisor, mods and title.
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
     let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
-    let title_dir = title_dir(exe);
-    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = larp_hle::runtime::Title::from_manifest(&manifest);
-    let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
-    let settings = storage.with_file_name("settings.ini");
+    menu_choices_in(&cfg.data_dir, exe, stream, card)
+}
+
+/// Reads `<data_dir>/<title_id>/menu_style.ini` without creating `<title_id>`
+/// or its `storage` subdirectory (important before `benchsave::prepare` checks
+/// whether the real save baseline exists).
+fn menu_choices_in(data_dir: &Path, exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
+    let (title, _) = title_of(title_dir(exe));
+    let settings = data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
     menu_choices_from_settings(&settings, stream, card)
 }
 
@@ -1296,6 +1324,7 @@ pub(crate) fn menu_choices_from_settings(
     stream: Option<u64>,
     card: Option<u64>,
 ) -> (Option<u64>, Option<u64>) {
+    let clean_launch = crate::mods::latch_clean_launch();
     let value = larp_hle::settings::menu_reader(settings);
     let vars: &[(&str, &'static str, fn(&str) -> Option<&'static str>)] = &[
         ("controls", "LARP_CONTROLS", |v| match v {
@@ -1337,17 +1366,9 @@ pub(crate) fn menu_choices_from_settings(
             "1" => Some("1"),
             _ => None,
         }),
-        ("haptics_gain", "LARP_HAPTICS_GAIN_DB", |v| match v {
-            "0" => Some("0"),
-            "4" => Some("4"),
-            "6" => Some("6"),
-            "8" => Some("8"),
-            "10" => Some("10"),
-            "12" => Some("12"),
-            "14" => Some("14"),
-            _ => None,
-        }),
+        ("haptics_gain", "LARP_HAPTICS_GAIN_DB", |v| larp_hle::settings::start_value("haptics_gain", v)),
         ("heat_haze", "LARP_HEAT_HAZE", |v| (v == "0").then_some("0")),
+        ("depth_of_field", "LARP_DEPTH_OF_FIELD", |v| (v == "0").then_some("0")),
         ("lamp_contact_shadows", LAMP_CONTACT_SHADOWS, |v| match v {
             "0" => Some("0"),
             "1" => Some("1"),
@@ -1393,27 +1414,9 @@ pub(crate) fn menu_choices_from_settings(
             "below-status-bars" => Some("below-status-bars"),
             _ => None,
         }),
-        ("panel_opacity", "LARP_PANEL_OPACITY", |v| match v {
-            "0" => Some("0"),
-            "25" => Some("25"),
-            "75" => Some("75"),
-            "100" => Some("100"),
-            _ => None,
-        }),
+        ("panel_opacity", "LARP_PANEL_OPACITY", |v| larp_hle::settings::start_value("panel_opacity", v)),
         ("panel_small_detail", "LARP_PANEL_SMALL_DETAIL", |v| (v == "0").then_some("0")),
-        ("panel_scale", "LARP_PANEL_SCALE", |v| match v {
-            "50" => Some("50"),
-            "60" => Some("60"),
-            "70" => Some("70"),
-            "80" => Some("80"),
-            "90" => Some("90"),
-            "110" => Some("110"),
-            "120" => Some("120"),
-            "130" => Some("130"),
-            "140" => Some("140"),
-            "150" => Some("150"),
-            _ => None,
-        }),
+        ("panel_scale", "LARP_PANEL_SCALE", |v| larp_hle::settings::start_value("panel_scale", v)),
         ("panel_color", "LARP_PANEL_COLOR", |v| match v {
             "plum" => Some("plum"),
             "graphite" => Some("graphite"),
@@ -1428,6 +1431,9 @@ pub(crate) fn menu_choices_from_settings(
         }),
     ];
     for &(key, var, to) in vars {
+        if clean_launch && crate::mods::clean_launch_owns(var) {
+            continue;
+        }
         if larp_hle::settings::env_chooses(std::env::var_os(var).as_deref()) {
             continue;
         }
@@ -1541,6 +1547,50 @@ fn title_dir(exe: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+/// The title's manifest, beside its program.
+const MANIFEST: &str = "MicrosoftGame.config";
+
+/// Why the title's manifest gave no title id. The run goes on without it.
+#[derive(Debug, PartialEq, Eq)]
+enum ManifestFault {
+    Missing,
+    Unreadable(String),
+    /// It is there and names none.
+    NoTitleId,
+}
+
+/// The title in `title_dir` by its manifest, and what is wrong with that. Without
+/// a manifest the title has id 0 and no storage quota.
+fn title_of(title_dir: &Path) -> (larp_hle::runtime::Title, Option<ManifestFault>) {
+    let (manifest, fault) = match std::fs::read_to_string(title_dir.join(MANIFEST)) {
+        Ok(manifest) => (manifest, None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), Some(ManifestFault::Missing)),
+        Err(e) => (String::new(), Some(ManifestFault::Unreadable(e.to_string()))),
+    };
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    let fault = fault.or_else(|| (title.id == 0).then_some(ManifestFault::NoTitleId));
+    (title, fault)
+}
+
+/// The log's line about `fault`, and the player's in their language.
+fn manifest_lines(title_dir: &Path, fault: &ManifestFault) -> [String; 2] {
+    let path = title_dir.join(MANIFEST);
+    let path = path.display();
+    let what = match fault {
+        ManifestFault::Missing => "is missing".to_owned(),
+        ManifestFault::Unreadable(why) => format!("could not be read ({why})"),
+        ManifestFault::NoTitleId => "names no title id".to_owned(),
+    };
+    [
+        format!(
+            "game folder: {path} {what}: the game has title id 0, its saves and settings are in data\\00000000\n  \
+             without that file it also has no storage and can end as it starts (title+0x2237178): copy it from your \
+             own copy of the game into the folder of the game's program"
+        ),
+        larp_core::i18n::format("advisor.game_config_missing", &[&path]),
+    ]
+}
+
 #[cfg(test)]
 mod menu_choices_tests {
     /// Each row's choice in the menu's file and what its variable is after the start's pass.
@@ -1554,6 +1604,8 @@ mod menu_choices_tests {
             ("dlss_preset", "LARP_DLSS_PRESET", "L", Some("L")),
             ("dlss_preset", "LARP_DLSS_PRESET", "auto", None),
             ("dlss_preset", "LARP_DLSS_PRESET", "E", None),
+            ("depth_of_field", "LARP_DEPTH_OF_FIELD", "0", Some("0")),
+            ("depth_of_field", "LARP_DEPTH_OF_FIELD", "1", None),
         ] {
             let before = std::env::var_os(var);
             // SAFETY: no other test of this program reads or sets these variables.
@@ -1571,6 +1623,60 @@ mod menu_choices_tests {
             assert_eq!(after.as_deref(), given, "{key} = {kept}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn menu_choices_does_not_create_data_or_storage_directories() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("a clock").as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-menu-no-mkdir-{}-{now}", std::process::id()));
+        let data = root.join("data");
+        let exe = root.join("game/title.exe");
+        assert_eq!(super::menu_choices_in(&data, &exe, Some(1024), Some(2048)), (Some(1024), Some(2048)));
+        assert!(!data.exists(), "data directory must not be created");
+        assert!(!data.join("00000000/storage").exists(), "storage directory must not be created");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::{MANIFEST, ManifestFault, manifest_lines, title_of};
+
+    /// What each state of the file gives the start, and what is said of it.
+    #[test]
+    fn a_start_without_a_whole_manifest_goes_on_and_names_the_file() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("a clock").as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-manifest-{}-{now}", std::process::id()));
+        std::fs::create_dir(&dir).expect("a new scratch folder");
+        let of = |bytes: Option<&[u8]>| {
+            if let Some(bytes) = bytes {
+                std::fs::write(dir.join(MANIFEST), bytes).expect("the manifest");
+            }
+            let (title, fault) = title_of(&dir);
+            ((title.id, title.storage_bytes >> 20), fault)
+        };
+        const STORAGE: &str = "<PersistentLocalStorage><SizeMB>64</SizeMB></PersistentLocalStorage>";
+        let whole = format!("<Game><TitleId>00001234</TitleId>{STORAGE}</Game>");
+        let no_id = format!("<Game>{STORAGE}</Game>");
+
+        assert_eq!(of(None), ((0, 0), Some(ManifestFault::Missing)));
+        assert_eq!(of(Some(whole.as_bytes())), ((0x1234, 64), None));
+        assert_eq!(of(Some(no_id.as_bytes())), ((0, 64), Some(ManifestFault::NoTitleId)));
+        let (title, unreadable) = of(Some(&[0xff, 0xfe, b'<', 0]));
+        assert_eq!(title, (0, 0));
+        let unreadable = unreadable.expect("no text");
+        assert!(matches!(unreadable, ManifestFault::Unreadable(_)), "{unreadable:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let path = dir.join(MANIFEST).display().to_string();
+        let mut logged = Vec::new();
+        for fault in [ManifestFault::Missing, unreadable, ManifestFault::NoTitleId] {
+            let [log, player] = manifest_lines(&dir, &fault);
+            assert!(log.contains(&path) && log.contains("0x2237178"), "{log}");
+            assert!(player.contains(&path), "{player}");
+            assert!(!logged.contains(&log), "each state is told apart: {log}");
+            logged.push(log);
+        }
     }
 }
 

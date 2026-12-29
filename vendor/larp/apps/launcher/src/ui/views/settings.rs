@@ -5,6 +5,7 @@
 use super::{folder_rows, recommend};
 use crate::core::Os;
 use crate::core::config::{Theme, WhilePlaying};
+use crate::core::large_pages::{Change, Choice, ENV_MIMALLOC_LARGE_PAGES, LEAST_RAM_GB, LargePageStatus};
 use crate::core::larp::InputPreset;
 use crate::core::settings_schema::{self, Kind, Setting};
 use crate::core::shaderheap;
@@ -302,6 +303,7 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
                             .clicked()
                         {
                             app.cfg.text_scale = size as f32 / 100.0;
+                            ui.ctx().set_zoom_factor(app.cfg.text_scale);
                             app.save_cfg();
                         }
                     }
@@ -369,7 +371,7 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
                 let edit = ui
                     .add(
                         w::edit(&mut app.path_input, width)
-                            .hint_text(w::hint(p, "D:\\Games\\MyGame")),
+                            .hint_text(w::hint(p, crate::core::game::example_dir(app.os))),
                     )
                     .labelled_by(label);
                 if !app.path_input.is_empty() {
@@ -506,6 +508,17 @@ pub fn page(ui: &mut Ui, app: &mut App, p: &Palette) {
                     w::muted(ui, p, "Right-click Start, choose Terminal (Admin) or PowerShell (Admin), paste the command and press Enter. It counts from the next start of the game.");
                 }
             },
+        );
+    }
+    if let Some(choice) = app.large_pages_choice() {
+        w::field(
+            ui,
+            p,
+            "Large memory pages",
+            "",
+            "Windows can give the game its own memory in pieces of 2 MB, not 4 KB, which saves the processor some work. The game takes that memory 1 GB and more at a time, Windows can't move it to the page file, and none of it is free for other programs before you close the game.",
+            "",
+            |ui, _| large_pages_field(ui, p, app, choice),
         );
     }
     w::field(
@@ -966,4 +979,62 @@ fn save_sync(ui: &mut Ui, app: &mut App, p: &Palette) {
             }
         },
     );
+}
+
+/// What can be done about large pages here, or why there is nothing to do.
+fn large_pages_field(ui: &mut Ui, p: &Palette, app: &mut App, choice: Choice) {
+    let waiting = app.large_pages.pending;
+    // Also where the pages can't be used now: the right stays with the account until it is taken.
+    let has_right = app.large_pages.status == LargePageStatus::Available;
+    let mut asked = None;
+    let mut button = |ui: &mut Ui, change, text: &str| {
+        let text = if waiting { "Waiting for Windows…" } else { text };
+        if ui.add_enabled(!waiting, egui::Button::new(text)).clicked() {
+            asked = Some(change);
+        }
+    };
+    // Windows tells the launcher of a change only after the next sign-in.
+    match app.large_pages.changed {
+        Some(Change::Grant) => {
+            ui.label("On from your next sign-in to Windows.");
+            button(ui, Change::Remove, "Take the right back");
+        }
+        Some(Change::Remove) => {
+            ui.label("Off. The right is gone from your next sign-in to Windows.");
+        }
+        None => match choice {
+            Choice::SetByHand(value) => {
+                ui.label(format!("{ENV_MIMALLOC_LARGE_PAGES} is set to \"{value}\" by hand, in user.env or in Windows, and that decides."));
+                if has_right {
+                    button(ui, Change::Remove, "Take the right from this account");
+                }
+            }
+            Choice::TooLittleMemory(gb) => {
+                ui.label(format!("Off. This PC has {gb} GB of memory, and large pages need {LEAST_RAM_GB} GB."));
+                if has_right {
+                    button(ui, Change::Remove, "Take the right from this account");
+                }
+            }
+            Choice::AdministratorAccount => {
+                ui.label("Off. This Windows account is an administrator, and Windows does not let the programs of such an account use large pages. There is nothing to set here.");
+            }
+            Choice::Unknown => {
+                ui.label("Off. Windows did not say whether this account may use large pages.");
+            }
+            Choice::NeedsRight => {
+                ui.label("Off. This Windows account needs the right \"Lock pages in memory\" first.");
+                button(ui, Change::Grant, "Give this account the right");
+                w::muted(ui, p, "Windows asks an administrator. Every program of this account can then keep memory for itself, from the next sign-in until you take the right back here.");
+            }
+            Choice::Ready => {
+                if w::toggle(ui, p, &mut app.cfg.large_pages, "Use large memory pages", "Use them from the next start of the game").changed() {
+                    app.save_cfg();
+                }
+                button(ui, Change::Remove, "Take the right from this account");
+            }
+        },
+    }
+    if let Some(change) = asked {
+        app.change_large_pages(change);
+    }
 }

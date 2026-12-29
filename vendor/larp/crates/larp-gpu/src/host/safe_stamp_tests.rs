@@ -474,6 +474,7 @@ mod mock_host {
                 #[cfg(feature = "diagnostics")]
                 object_repeat_interval: AtomicU64::default(),
                 graphics_turn: GraphicsTurn::default(),
+                stale_sweep: super::StaleSchedule::new(),
                 warm_pipeline_release: WarmPipelineRelease(None),
                 graphics_queues: Err("mock has no Vulkan queue information".into()),
                 signalled: [const { AtomicU64::new(0) }; 2],

@@ -6,7 +6,9 @@
 //!   Streamline initializes when present (picking Streamline automatically if external proxy +
 //!   Streamline files exist on RTX 30/20-series GPUs via `fg_choice`).
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<larp-root>\mods`, `<exe-dir>\mods`,
-//!   and `%LOCALAPPDATA%\larp\mods` (deduplicated by filename). Set `LARP_NO_MODS=1` to disable.
+//!   and `%LOCALAPPDATA%\larp\mods` (deduplicated by filename). `LARP_NO_MODS=1` disables all
+//!   LARP-managed directory mods and compatibility proxies, including MFG Unlocker and an adjacent
+//!   `winmm.dll`.
 //!   The `.asi` files beside `ViceHook.dll` are left to ViceHook, which loads them itself,
 //!   once it has loaded; if it fails to load, larp loads them as without it.
 //! - A `winmm.dll` proxy beside `larp.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
@@ -21,6 +23,53 @@ use std::sync::OnceLock;
 
 /// Non-system `winmm.dll` proxy loaded beside `larp.exe` by [`load_winmm`].
 static WINMM_PROXY: OnceLock<PathBuf> = OnceLock::new();
+
+/// Environment values owned by Clean Launch (LARP_NO_MODS=1).
+/// Keep every LARP-managed proxy enable/path variable in this list as loaders are added.
+const CLEAN_LAUNCH_ENV: [(&str, Option<&str>); 3] = [
+    ("LARP_NO_MODS", Some("1")),
+    ("LARP_MFG_UNLOCKER", Some("0")),
+    ("LARP_MFG_UNLOCKER_DLL", None),
+];
+
+static CLEAN_LAUNCH: OnceLock<bool> = OnceLock::new();
+
+fn no_mods_asked() -> bool {
+    std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1")
+}
+
+/// Latches Clean Launch for this process before any proxy loader can act.
+pub(crate) fn latch_clean_launch() -> bool {
+    *CLEAN_LAUNCH.get_or_init(|| {
+        let clean = no_mods_asked();
+        if clean {
+            for (var, value) in CLEAN_LAUNCH_ENV {
+                match value {
+                    Some(value) => {
+                        // SAFETY: startup is single-threaded before worker threads spawn.
+                        unsafe { std::env::set_var(var, value) };
+                    }
+                    None => {
+                        // SAFETY: startup is single-threaded before worker threads spawn.
+                        unsafe { std::env::remove_var(var) };
+                    }
+                }
+            }
+        }
+        clean
+    })
+}
+
+/// Whether Clean Launch owns a startup variable, case-insensitively.
+pub(crate) fn clean_launch_owns(var: &str) -> bool {
+    CLEAN_LAUNCH_ENV
+        .iter()
+        .any(|(owned, _)| owned.eq_ignore_ascii_case(var))
+}
+
+fn mods_disabled() -> bool {
+    CLEAN_LAUNCH.get().copied().unwrap_or_else(no_mods_asked)
+}
 
 #[cfg(windows)]
 fn load_library(path: &Path) -> Result<(), u32> {
@@ -206,7 +255,8 @@ fn should_use_builtin_unlocker(has_dll: bool, explicit_dll: bool, arch: larp_hle
 /// requested, and picks the frame generation backend it works with
 /// ([`fg_choice`]).
 pub fn load_mfg() {
-    if !mfg_asked() {
+    latch_clean_launch();
+    if mods_disabled() || !mfg_asked() {
         return;
     }
     let explicit_dll = larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL").is_some();
@@ -301,6 +351,9 @@ pub fn load_mfg() {
 /// and before the host device is made. Without OptiScaler and without an
 /// external unlocker nothing is done.
 fn note_fg_tools() {
+    if mods_disabled() {
+        return;
+    }
     let found = crate::fgtools::found();
     let unlocker = larp_hle::mfg::external_loaded();
     if found.optiscaler.is_none() && !unlocker {
@@ -439,7 +492,8 @@ fn load_folders(
 /// Loads `.dll` and `.asi` mods from `<larp-root>\mods`, `<exe-dir>\mods`, and
 /// `%LOCALAPPDATA%\larp\mods` ([`load_folders`]).
 pub fn load_mods() {
-    if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
+    latch_clean_launch();
+    if mods_disabled() {
         return;
     }
     let mut dirs = Vec::new();
@@ -497,6 +551,12 @@ pub fn load_mods() {
 /// called before anything else that can load a mod) is dropped, and the main
 /// module's real name back, when they are loaded.
 pub fn load_all(host: crate::host_name::Guard) {
+    let clean_launch = latch_clean_launch();
+    if clean_launch {
+        tracing::info!(
+            "mods: LARP_NO_MODS=1; compatibility proxies and directory mods are disabled"
+        );
+    }
     load_mfg();
     note_fg_tools();
     load_winmm(host.shown_as());
@@ -508,7 +568,12 @@ pub fn load_all(host: crate::host_name::Guard) {
 /// `system` (e.g. `GetSystemDirectoryW` failed) is unknown, so nothing
 /// is classified as a system path.
 fn is_system_path(path: &str, system: &str) -> bool {
-    !system.is_empty() && path.to_ascii_lowercase().starts_with(&system.to_ascii_lowercase())
+    let system = system.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    !system.is_empty()
+        && path
+            .to_ascii_lowercase()
+            .strip_prefix(&system)
+            .is_some_and(|tail| tail.starts_with(['\\', '/']))
 }
 
 /// Loads (or finds) `winmm.dll` and says which one it is: the proxy beside
@@ -517,9 +582,13 @@ fn is_system_path(path: &str, system: &str) -> bool {
 #[cfg(windows)]
 fn load_winmm(host_name: Option<&str>) {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleW, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW,
+    };
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
+    latch_clean_launch();
+    let skip_adjacent = mods_disabled();
     if larp_hle::mfg::external_loaded() {
         let name: Vec<u16> = "winmm.dll\0".encode_utf16().collect();
         // SAFETY: NUL-terminated name.
@@ -539,18 +608,36 @@ fn load_winmm(host_name: Option<&str>) {
     fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
         s.encode_wide().chain(Some(0)).collect()
     }
-    let beside = std::env::current_exe()
+    let adjacent = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|d| d.join("winmm.dll")))
         .filter(|p| p.is_file());
+    let beside = if skip_adjacent {
+        None
+    } else {
+        adjacent.clone()
+    };
     let name = wide("winmm.dll".as_ref());
     // SAFETY: NUL-terminated name.
     let mut module = unsafe { GetModuleHandleW(name.as_ptr()) };
     let already = !module.is_null();
+    if skip_adjacent && !already && let Some(proxy) = &adjacent {
+        tracing::info!(
+            path = %proxy.display(),
+            "mods: Clean Launch skipped adjacent winmm.dll proxy"
+        );
+    }
     if module.is_null() {
-        let target = beside.as_ref().map_or(name.clone(), |p| wide(p.as_os_str()));
-        // SAFETY: NUL-terminated path or name.
-        module = unsafe { LoadLibraryW(target.as_ptr()) };
+        if skip_adjacent {
+            // SAFETY: NUL-terminated name; System32 is the only directory searched.
+            module = unsafe {
+                LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+            };
+        } else {
+            let target = beside.as_ref().map_or(name.clone(), |p| wide(p.as_os_str()));
+            // SAFETY: NUL-terminated path or name.
+            module = unsafe { LoadLibraryW(target.as_ptr()) };
+        }
     }
     if module.is_null() {
         tracing::warn!("winmm.dll did not load");
@@ -563,7 +650,12 @@ fn load_winmm(host_name: Option<&str>) {
     // SAFETY: our own buffer and its length.
     let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };
     let system = String::from_utf16_lossy(&system[..n as usize]);
-    let is_system = is_system_path(&path, &system);
+    let is_system = (skip_adjacent && !already) || is_system_path(&path, &system);
+    if skip_adjacent && already && !is_system {
+        tracing::warn!(
+            "mods: Clean Launch found a winmm.dll proxy already loaded; restart without the non-system proxy (move it aside if adjacent) (said once)"
+        );
+    }
     if !is_system {
         let _ = WINMM_PROXY.set(PathBuf::from(&path));
     }
@@ -572,7 +664,7 @@ fn load_winmm(host_name: Option<&str>) {
     let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
     tracing::info!(path = %path, kind, when, host = %host, "winmm.dll");
     println!("mods           winmm.dll: {path} ({kind}, {when}); program {host} while it loaded");
-    if !is_system && !mfg_asked() {
+    if !skip_adjacent && !is_system && !mfg_asked() {
         tracing::info!(
             "if this winmm.dll is MFG Unlocker, enable F10 -> Frames -> MFG Unlocker, under Compatibility mods (or LARP_MFG_UNLOCKER=1) and place Streamline DLLs in bin\\streamline\\"
         );
@@ -920,6 +1012,16 @@ mod fg_choice_tests {
     }
 
     #[test]
+    fn system_path_requires_a_directory_boundary() {
+        let system = r"C:\Windows\System32";
+        assert!(is_system_path(r"c:\windows\SYSTEM32\winmm.dll", system));
+        assert!(is_system_path(r"C:\Windows\System32\winmm.dll", r"C:\Windows\System32\"));
+        assert!(!is_system_path(r"C:\Windows\System32-old\winmm.dll", system));
+        assert!(!is_system_path(r"C:\Windows\System32evil\winmm.dll", system));
+        assert!(!is_system_path(system, system));
+    }
+
+    #[test]
     fn an_empty_system_directory_classifies_nothing_as_a_system_path() {
         assert!(!is_system_path(r"c:\games\larp\bin\winmm.dll", ""));
     }
@@ -1047,5 +1149,74 @@ mod module_path_growing_tests {
         });
         assert_eq!(path, "xxxx");
         assert_eq!(calls, 2);
+    }
+}
+
+#[cfg(test)]
+mod clean_launch_tests {
+    use super::*;
+
+    const CHILD: &str = "LARP_TEST_CLEAN_LAUNCH_CASE";
+    const NAME: &str =
+        "mods::clean_launch_tests::latches_clean_launch_and_preserves_unrelated_overrides";
+
+    #[test]
+    fn latches_clean_launch_and_preserves_unrelated_overrides() {
+        if let Ok(case) = std::env::var(CHILD) {
+            check_child(&case);
+            return;
+        }
+
+        for case in ["clean", "normal"] {
+            let mut child = std::process::Command::new(std::env::current_exe().expect("test executable path"));
+            child.args(["--exact", NAME]).env(CHILD, case);
+            for (var, _) in CLEAN_LAUNCH_ENV {
+                child.env_remove(var);
+            }
+            child
+                .env("LARP_MFG_UNLOCKER_DLL", r"C:\mfg\winmm.dll")
+                .env("LARP_REFLEX", "boost");
+            child.env("LARP_NO_MODS", if case == "clean" { " 1 " } else { "0" });
+
+            let output = child.output().expect("run Clean Launch test child");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{case}: {stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    fn check_child(case: &str) {
+        let clean = case == "clean";
+        let dir = std::env::temp_dir().join(format!("larp-clean-launch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create Clean Launch test directory");
+        let settings = dir.join("settings.ini");
+        std::fs::write(dir.join("menu_style.ini"), "mfg_unlocker = 1\n")
+            .expect("write saved MFG menu override");
+        let _ = crate::run::menu_choices_from_settings(&settings, None, None);
+
+        assert_eq!(latch_clean_launch(), clean);
+        assert_eq!(mods_disabled(), clean);
+        assert_eq!(std::env::var("LARP_REFLEX").as_deref(), Ok("boost"));
+        assert!(clean_launch_owns("larp_mfg_unlocker"));
+        assert!(clean_launch_owns("LARP_MFG_UNLOCKER_DLL"));
+        assert!(!clean_launch_owns("LARP_REFLEX"));
+
+        if clean {
+            // The values by name: the saved menu choice had asked for the unlocker.
+            assert_eq!(std::env::var("LARP_NO_MODS").as_deref(), Ok("1"));
+            assert_eq!(std::env::var("LARP_MFG_UNLOCKER").as_deref(), Ok("0"));
+            assert!(std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_none());
+        } else {
+            assert_eq!(std::env::var("LARP_NO_MODS").as_deref(), Ok("0"));
+            assert_eq!(std::env::var("LARP_MFG_UNLOCKER").as_deref(), Ok("1"));
+            assert_eq!(
+                std::env::var("LARP_MFG_UNLOCKER_DLL").as_deref(),
+                Ok(r"C:\mfg\winmm.dll")
+            );
+        }
+        std::fs::remove_dir_all(&dir).expect("remove Clean Launch test directory");
     }
 }

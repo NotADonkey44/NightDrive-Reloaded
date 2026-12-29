@@ -278,6 +278,15 @@ pub const SETTINGS: &[Setting] = &[
         "150",
         "Brightness of the HUD and menus when HDR10 is on.",
     ),
+    x(s(
+        "LARP_DEPTH_OF_FIELD",
+        "Depth of field",
+        GROUP_DISPLAY,
+        Target::Env,
+        Kind::Choice(ON_OFF),
+        "on",
+        "The blur of what the camera is not focused on, in play and in cutscenes. Off keeps the whole picture in focus. A change counts from the next start of the game.",
+    )),
     s(
         "LARP_PERF_OVERLAY",
         "Performance panel",
@@ -793,7 +802,7 @@ mod tests {
             }
         }
         assert_eq!(groups().len(), 7);
-        assert_eq!(SETTINGS.len(), 41);
+        assert_eq!(SETTINGS.len(), 42);
         for key in [
             "LARP_UPSCALER",
             "LARP_FRAME_GENERATION",
@@ -833,6 +842,7 @@ mod tests {
             [
                 "LARP_HDR_MAX_NITS",
                 "LARP_HDR_PAPER_WHITE",
+                "LARP_DEPTH_OF_FIELD",
                 "LARP_PANEL_OPACITY",
                 "LARP_PANEL_COLOR",
                 "LARP_FG_BACKEND",

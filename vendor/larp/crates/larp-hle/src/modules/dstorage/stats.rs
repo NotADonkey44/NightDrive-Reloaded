@@ -165,6 +165,7 @@ mod off {
         f()
     }
     pub(crate) fn started(_: Stamp) {}
+    pub(crate) fn joined(_: usize, _: bool) {}
     pub(crate) fn finished(_: &super::super::Request, _: Served) {}
     pub(crate) fn status_written(_: Stamp) {}
     pub(crate) fn depth(_: usize) {}
@@ -213,6 +214,14 @@ mod on {
         [const { [const { AtomicU64::new(0) }; PHASES] }; SERVED];
     static REFUSED: AtomicU64 = AtomicU64::new(0);
     static DEPTH: AtomicU64 = AtomicU64::new(0);
+    /// Reads of the drive that had several requests' bytes, the requests in
+    /// them, and how many such reads failed (`joined`).
+    static JOINED: AtomicU64 = AtomicU64::new(0);
+    static JOINED_REQUESTS: AtomicU64 = AtomicU64::new(0);
+    static JOINED_FAILED: AtomicU64 = AtomicU64::new(0);
+    /// Requests that waited [`LATE`] or longer for a worker.
+    static WAITED_LATE: AtomicU64 = AtomicU64::new(0);
+    const LATE: std::time::Duration = std::time::Duration::from_millis(500);
 
     static QUEUE_US: Mutex<Samples> = Mutex::new(Samples::new(0x9e37_79b9_7f4a_7c15));
     static STATUS_US: Mutex<Samples> = Mutex::new(Samples::new(0xd1b5_4a32_d192_ed03));
@@ -283,7 +292,11 @@ mod on {
 
     /// A worker takes a request submitted at `queued`.
     pub(crate) fn started(queued: Stamp) {
-        push(&QUEUE_US, queued.0.elapsed().as_micros());
+        let waited = queued.0.elapsed();
+        push(&QUEUE_US, waited.as_micros());
+        if waited >= LATE {
+            WAITED_LATE.fetch_add(1, Relaxed);
+        }
         REPORTING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -334,6 +347,13 @@ mod on {
 
     pub(crate) fn status_written(submitted: Stamp) {
         push(&STATUS_US, submitted.0.elapsed().as_micros());
+    }
+
+    /// One read of the drive for `requests` of them; `ok`: it had them all.
+    pub(crate) fn joined(requests: usize, ok: bool) {
+        JOINED.fetch_add(1, Relaxed);
+        JOINED_REQUESTS.fetch_add(requests as u64, Relaxed);
+        JOINED_FAILED.fetch_add(u64::from(!ok), Relaxed);
     }
 
     /// Requests waiting for a worker after a submission.
@@ -459,6 +479,15 @@ mod on {
             spread(&STATUS_US),
             take(&DEPTH),
             take(&REFUSED)
+        );
+        tracing::debug!(
+            "dstorage joined reads: {} requests in {} reads of the drive, {} of these reads failed and their requests \
+             were read one by one; {} requests waited over {} ms for a worker",
+            take(&JOINED_REQUESTS),
+            take(&JOINED),
+            take(&JOINED_FAILED),
+            take(&WAITED_LATE),
+            LATE.as_millis()
         );
         super::super::io_tally::report();
         store::report();

@@ -473,6 +473,18 @@ pub fn feed_watchdog_at(at: usize) {
     HEARTBEAT.store(at, Ordering::Relaxed);
 }
 
+/// Changes the title's heartbeat once, as the title does when it advances;
+/// nothing for a build whose heartbeat is not known.
+pub(crate) fn beat() {
+    let at = HEARTBEAT.load(Ordering::Relaxed);
+    if at != 0 {
+        // SAFETY: the heartbeat of this build of the title
+        // (`larp_loader::watchdog_heartbeat`), an aligned 8-byte value in its
+        // mapped data; the title only stores times there and compares them.
+        unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
+    }
+}
+
 /// Feeds the title's 30-second watchdog from a thread of its own until dropped,
 /// [`FEEDS_MOST`] times at most.
 struct Feed(Arc<(Mutex<bool>, Condvar)>);
@@ -482,16 +494,7 @@ impl Feed {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let seen = Arc::clone(&stop);
         let spawned = std::thread::Builder::new().name("larp-driver-watchdog-feed".into()).spawn(move || {
-            feed_until(&seen, FEED_EVERY, FEEDS_MOST, || {
-                let at = HEARTBEAT.load(Ordering::Relaxed);
-                if at != 0 {
-                    // SAFETY: the heartbeat of this build of the title
-                    // (`larp_loader::watchdog_heartbeat`), an aligned 8-byte
-                    // value in its mapped data; the title only stores times
-                    // there and compares them.
-                    unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
-                }
-            });
+            feed_until(&seen, FEED_EVERY, FEEDS_MOST, beat);
         });
         if let Err(error) = spawned {
             tracing::warn!(%error, "driver shader cache: no thread to feed the title's watchdog");

@@ -4,6 +4,10 @@
 //! program has no console, so whatever holds the start up or ends it before that
 //! picture leaves a player with nothing but an entry in Task Manager. This writes
 //! every step to `start.log` and says so when there is no window after a while.
+//!
+//! The end is in the log as well ([`Startup::closes`], [`Startup::ends`]): for a
+//! launcher that stays in Task Manager without a window, it tells whether the window
+//! library, the launcher's own work or the system's end of the program holds it.
 
 use super::timefmt;
 use std::io::Write;
@@ -124,6 +128,16 @@ impl Startup {
         });
     }
 
+    /// The window closes: the launcher lets go of what it holds.
+    pub fn closes(&self) {
+        self.note("the window closes");
+    }
+
+    /// The last thing the launcher does. What comes after it is the system's.
+    pub fn ends(&self) {
+        self.note("the launcher ends");
+    }
+
     /// Waits until the start is over, `patience` at most. The step it is still at
     /// when that was not enough.
     pub fn wait(&self, patience: Duration) -> Option<Step> {
@@ -229,9 +243,14 @@ mod tests {
         // The watcher ends without a word: its end of the channel is dropped.
         assert!(rx.recv().is_err());
         assert_eq!(startup.wait(LONG), None);
+        let before = log(&dir.join("new folder"));
+        assert_eq!(before.lines().count(), 5, "{before}");
+        assert!(before.lines().last().unwrap().ends_with("the window is there"));
+        startup.closes();
+        startup.ends();
         let log = log(&dir.join("new folder"));
-        assert_eq!(log.lines().count(), 5, "{log}");
-        assert!(log.lines().last().unwrap().ends_with("the window is there"));
+        let end: Vec<&str> = log.lines().skip(5).collect();
+        assert!(matches!(end[..], [closes, ends] if closes.ends_with(": the window closes") && ends.ends_with(": the launcher ends")), "{log}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

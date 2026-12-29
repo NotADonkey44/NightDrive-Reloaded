@@ -239,14 +239,7 @@ pub enum Page {
     Untested,
 }
 
-/// One value offered: its text in the file and the menu, and the number
-/// stored (as the field's kind; for one of the layer's own options, as its
-/// [`Target`] says).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Choice {
-    pub text: &'static str,
-    pub value: f64,
-}
+include!("settings_values.rs");
 
 /// One option of the file and the menu.
 #[derive(Debug, Clone, Copy)]
@@ -265,10 +258,6 @@ pub struct Setting {
     pub env: Option<&'static str>,
 }
 
-const fn c(text: &'static str, value: f64) -> Choice {
-    Choice { text, value }
-}
-
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels offered in the file and menu. Its enum table
 /// (`0x146D70D18`) also has `Custom` (4) and `Special` (5), kept in
@@ -276,11 +265,120 @@ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// being offered as selectable choices.
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
 const QUALITY_EXTRA: &[Choice] = &[c("custom", 4.0), c("special", 5.0)];
+
+/// Off to 100% in steps of 5%.
+const PERCENT_OFF: &[Choice] = &[
+    c("off", 0.0), c("5%", 5.0), c("10%", 10.0), c("15%", 15.0), c("20%", 20.0), c("25%", 25.0), c("30%", 30.0),
+    c("35%", 35.0), c("40%", 40.0), c("45%", 45.0), c("50%", 50.0), c("55%", 55.0), c("60%", 60.0), c("65%", 65.0),
+    c("70%", 70.0), c("75%", 75.0), c("80%", 80.0), c("85%", 85.0), c("90%", 90.0), c("95%", 95.0), c("100%", 100.0),
+];
+/// Off to 1 in steps of 0.05.
+const STRENGTH: &[Choice] = &[
+    c("off", 0.0), c("0.05", 0.05), c("0.1", 0.1), c("0.15", 0.15), c("0.2", 0.2), c("0.25", 0.25), c("0.3", 0.3),
+    c("0.35", 0.35), c("0.4", 0.4), c("0.45", 0.45), c("0.5", 0.5), c("0.55", 0.55), c("0.6", 0.6), c("0.65", 0.65),
+    c("0.7", 0.7), c("0.75", 0.75), c("0.8", 0.8), c("0.85", 0.85), c("0.9", 0.9), c("0.95", 0.95), c("1", 1.0),
+];
+/// 20% to 150% in steps of 5%.
 const DRAW_SCALE: &[Choice] = &[
-    c("20%", 0.20), c("30%", 0.30), c("40%", 0.40), c("50%", 0.50),
-    c("60%", 0.60), c("70%", 0.70), c("80%", 0.80), c("90%", 0.90),
-    c("100%", 1.00), c("110%", 1.10), c("120%", 1.20), c("130%", 1.30),
-    c("140%", 1.40), c("150%", 1.50),
+    c("20%", 0.20), c("25%", 0.25), c("30%", 0.30), c("35%", 0.35), c("40%", 0.40), c("45%", 0.45), c("50%", 0.50),
+    c("55%", 0.55), c("60%", 0.60), c("65%", 0.65), c("70%", 0.70), c("75%", 0.75), c("80%", 0.80), c("85%", 0.85),
+    c("90%", 0.90), c("95%", 0.95), c("100%", 1.00), c("105%", 1.05), c("110%", 1.10), c("115%", 1.15),
+    c("120%", 1.20), c("125%", 1.25), c("130%", 1.30), c("135%", 1.35), c("140%", 1.40), c("145%", 1.45),
+    c("150%", 1.50),
+];
+/// 50% to 150% in steps of 5%.
+const HUD_SCALE: &[Choice] = &[
+    c("50%", 0.5), c("55%", 0.55), c("60%", 0.6), c("65%", 0.65), c("70%", 0.7), c("75%", 0.75), c("80%", 0.8),
+    c("85%", 0.85), c("90%", 0.9), c("95%", 0.95), c("100%", 1.0), c("105%", 1.05), c("110%", 1.1), c("115%", 1.15),
+    c("120%", 1.2), c("125%", 1.25), c("130%", 1.3), c("135%", 1.35), c("140%", 1.4), c("145%", 1.45),
+    c("150%", 1.5),
+];
+/// -2 to +2 EV in steps of 0.05.
+const EXPOSURE: &[Choice] = &[
+    c("-2.0", -2.0), c("-1.95", -1.95), c("-1.9", -1.9), c("-1.85", -1.85), c("-1.8", -1.8), c("-1.75", -1.75),
+    c("-1.7", -1.7), c("-1.65", -1.65), c("-1.6", -1.6), c("-1.55", -1.55), c("-1.5", -1.5), c("-1.45", -1.45),
+    c("-1.4", -1.4), c("-1.35", -1.35), c("-1.3", -1.3), c("-1.25", -1.25), c("-1.2", -1.2), c("-1.15", -1.15),
+    c("-1.1", -1.1), c("-1.05", -1.05), c("-1.0", -1.0), c("-0.95", -0.95), c("-0.9", -0.9), c("-0.85", -0.85),
+    c("-0.8", -0.8), c("-0.75", -0.75), c("-0.7", -0.7), c("-0.65", -0.65), c("-0.6", -0.6), c("-0.55", -0.55),
+    c("-0.5", -0.5), c("-0.45", -0.45), c("-0.4", -0.4), c("-0.35", -0.35), c("-0.3", -0.3), c("-0.25", -0.25),
+    c("-0.2", -0.2), c("-0.15", -0.15), c("-0.1", -0.1), c("-0.05", -0.05), c("0.0", 0.0), c("+0.05", 0.05),
+    c("+0.1", 0.1), c("+0.15", 0.15), c("+0.2", 0.2), c("+0.25", 0.25), c("+0.3", 0.3), c("+0.35", 0.35),
+    c("+0.4", 0.4), c("+0.45", 0.45), c("+0.5", 0.5), c("+0.55", 0.55), c("+0.6", 0.6), c("+0.65", 0.65),
+    c("+0.7", 0.7), c("+0.75", 0.75), c("+0.8", 0.8), c("+0.85", 0.85), c("+0.9", 0.9), c("+0.95", 0.95),
+    c("+1.0", 1.0), c("+1.05", 1.05), c("+1.1", 1.1), c("+1.15", 1.15), c("+1.2", 1.2), c("+1.25", 1.25),
+    c("+1.3", 1.3), c("+1.35", 1.35), c("+1.4", 1.4), c("+1.45", 1.45), c("+1.5", 1.5), c("+1.55", 1.55),
+    c("+1.6", 1.6), c("+1.65", 1.65), c("+1.7", 1.7), c("+1.75", 1.75), c("+1.8", 1.8), c("+1.85", 1.85),
+    c("+1.9", 1.9), c("+1.95", 1.95), c("+2.0", 2.0),
+];
+/// 80 to 500 nits in steps of 10, and the 203 of ITU-R BT.2408.
+const PAPER_WHITE: &[Choice] = &[
+    c("80", 80.0), c("90", 90.0), c("100", 100.0), c("110", 110.0), c("120", 120.0), c("130", 130.0),
+    c("140", 140.0), c("150", 150.0), c("160", 160.0), c("170", 170.0), c("180", 180.0), c("190", 190.0),
+    c("200", 200.0), c("203", 203.0), c("210", 210.0), c("220", 220.0), c("230", 230.0), c("240", 240.0),
+    c("250", 250.0), c("260", 260.0), c("270", 270.0), c("280", 280.0), c("290", 290.0), c("300", 300.0),
+    c("310", 310.0), c("320", 320.0), c("330", 330.0), c("340", 340.0), c("350", 350.0), c("360", 360.0),
+    c("370", 370.0), c("380", 380.0), c("390", 390.0), c("400", 400.0), c("410", 410.0), c("420", 420.0),
+    c("430", 430.0), c("440", 440.0), c("450", 450.0), c("460", 460.0), c("470", 470.0), c("480", 480.0),
+    c("490", 490.0), c("500", 500.0),
+];
+/// What displays are sold with, 400 to 10000 nits.
+const PEAK_NITS: &[Choice] = &[
+    c("400", 400.0), c("500", 500.0), c("600", 600.0), c("700", 700.0), c("800", 800.0), c("900", 900.0),
+    c("1000", 1000.0), c("1100", 1100.0), c("1200", 1200.0), c("1300", 1300.0), c("1400", 1400.0), c("1500", 1500.0),
+    c("1600", 1600.0), c("1700", 1700.0), c("1800", 1800.0), c("1900", 1900.0), c("2000", 2000.0), c("2500", 2500.0),
+    c("3000", 3000.0), c("4000", 4000.0), c("5000", 5000.0), c("10000", 10000.0),
+];
+/// 15 to 60 in steps of 5.
+const FRAME_RATE: &[Choice] = &[
+    c("15", 15.0), c("20", 20.0), c("25", 25.0), c("30", 30.0), c("35", 35.0), c("40", 40.0), c("45", 45.0),
+    c("50", 50.0), c("55", 55.0), c("60", 60.0),
+];
+/// 4 to 32 in steps of 2.
+const BLUR_LIMIT: &[Choice] = &[
+    c("4", 4.0), c("6", 6.0), c("8", 8.0), c("10", 10.0), c("12", 12.0), c("14", 14.0), c("16", 16.0), c("18", 18.0),
+    c("20", 20.0), c("22", 22.0), c("24", 24.0), c("26", 26.0), c("28", 28.0), c("30", 30.0), c("32", 32.0),
+];
+/// 0.05 to 2 in steps of 0.05.
+const BLUR_SCALE: &[Choice] = &[
+    c("0.05", 0.05), c("0.1", 0.1), c("0.15", 0.15), c("0.2", 0.2), c("0.25", 0.25), c("0.3", 0.3), c("0.35", 0.35),
+    c("0.4", 0.4), c("0.45", 0.45), c("0.5", 0.5), c("0.55", 0.55), c("0.6", 0.6), c("0.65", 0.65), c("0.7", 0.7),
+    c("0.75", 0.75), c("0.8", 0.8), c("0.85", 0.85), c("0.9", 0.9), c("0.95", 0.95), c("1", 1.0), c("1.05", 1.05),
+    c("1.1", 1.1), c("1.15", 1.15), c("1.2", 1.2), c("1.25", 1.25), c("1.3", 1.3), c("1.35", 1.35), c("1.4", 1.4),
+    c("1.45", 1.45), c("1.5", 1.5), c("1.55", 1.55), c("1.6", 1.6), c("1.65", 1.65), c("1.7", 1.7), c("1.75", 1.75),
+    c("1.8", 1.8), c("1.85", 1.85), c("1.9", 1.9), c("1.95", 1.95), c("2", 2.0),
+];
+/// 0.25 to 2 in steps of 0.05, then to 4 in steps of 0.25.
+const DISTANCE_SCALE: &[Choice] = &[
+    c("0.25", 0.25), c("0.3", 0.3), c("0.35", 0.35), c("0.4", 0.4), c("0.45", 0.45), c("0.5", 0.5), c("0.55", 0.55),
+    c("0.6", 0.6), c("0.65", 0.65), c("0.7", 0.7), c("0.75", 0.75), c("0.8", 0.8), c("0.85", 0.85), c("0.9", 0.9),
+    c("0.95", 0.95), c("1", 1.0), c("1.05", 1.05), c("1.1", 1.1), c("1.15", 1.15), c("1.2", 1.2), c("1.25", 1.25),
+    c("1.3", 1.3), c("1.35", 1.35), c("1.4", 1.4), c("1.45", 1.45), c("1.5", 1.5), c("1.55", 1.55), c("1.6", 1.6),
+    c("1.65", 1.65), c("1.7", 1.7), c("1.75", 1.75), c("1.8", 1.8), c("1.85", 1.85), c("1.9", 1.9), c("1.95", 1.95),
+    c("2", 2.0), c("2.25", 2.25), c("2.5", 2.5), c("2.75", 2.75), c("3", 3.0), c("3.25", 3.25), c("3.5", 3.5),
+    c("3.75", 3.75), c("4", 4.0),
+];
+/// 0 to 4 in steps of 0.25.
+const CULL_SIZE: &[Choice] = &[
+    c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5),
+    c("1.75", 1.75), c("2", 2.0), c("2.25", 2.25), c("2.5", 2.5), c("2.75", 2.75), c("3", 3.0), c("3.25", 3.25),
+    c("3.5", 3.5), c("3.75", 3.75), c("4", 4.0),
+];
+/// -1 to 1 in steps of 0.1.
+const VEHICLE_BIAS: &[Choice] = &[
+    c("-1", -1.0), c("-0.9", -0.9), c("-0.8", -0.8), c("-0.7", -0.7), c("-0.6", -0.6), c("-0.5", -0.5),
+    c("-0.4", -0.4), c("-0.3", -0.3), c("-0.2", -0.2), c("-0.1", -0.1), c("0", 0.0), c("0.1", 0.1), c("0.2", 0.2),
+    c("0.3", 0.3), c("0.4", 0.4), c("0.5", 0.5), c("0.6", 0.6), c("0.7", 0.7), c("0.8", 0.8), c("0.9", 0.9),
+    c("1", 1.0),
+];
+/// 0 to 8.
+const VEHICLE_COUNT: &[Choice] = &[
+    c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("5", 5.0), c("6", 6.0), c("7", 7.0),
+    c("8", 8.0),
+];
+/// 1 to 5 one by one, then to 40 in steps of 5.
+const UPGRADES: &[Choice] = &[
+    c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("5", 5.0), c("10", 10.0), c("15", 15.0), c("20", 20.0),
+    c("25", 25.0), c("30", 30.0), c("35", 35.0), c("40", 40.0),
 ];
 
 impl Setting {
@@ -301,15 +399,13 @@ impl Setting {
 /// Horizontal degrees at 16:9; `default` (the title's own, about 79) is the
 /// narrowest.
 const FOV: &[Choice] = &[
-    c("80", 80.0),
-    c("85", 85.0),
-    c("90", 90.0),
-    c("95", 95.0),
-    c("100", 100.0),
-    c("105", 105.0),
-    c("110", 110.0),
-    c("115", 115.0),
-    c("120", 120.0),
+    c("80", 80.0), c("81", 81.0), c("82", 82.0), c("83", 83.0), c("84", 84.0), c("85", 85.0), c("86", 86.0),
+    c("87", 87.0), c("88", 88.0), c("89", 89.0), c("90", 90.0), c("91", 91.0), c("92", 92.0), c("93", 93.0),
+    c("94", 94.0), c("95", 95.0), c("96", 96.0), c("97", 97.0), c("98", 98.0), c("99", 99.0), c("100", 100.0),
+    c("101", 101.0), c("102", 102.0), c("103", 103.0), c("104", 104.0), c("105", 105.0), c("106", 106.0),
+    c("107", 107.0), c("108", 108.0), c("109", 109.0), c("110", 110.0), c("111", 111.0), c("112", 112.0),
+    c("113", 113.0), c("114", 114.0), c("115", 115.0), c("116", 116.0), c("117", 117.0), c("118", 118.0),
+    c("119", 119.0), c("120", 120.0),
 ];
 
 const fn fov(key: &'static str, label: &'static str, about: &'static str, view: FovView) -> Setting {
@@ -362,36 +458,22 @@ const fn picture(
     Setting { key, page: Page::Picture, label, about, target: field(at, kind), choices, when, env: None }
 }
 
-/// Keys of options renamed so that the file's key spells the menu's label
-/// (old key, current key). A settings file with an old key still loads: the
-/// line is read, and saved again, under the current key.
-pub const RENAMED_KEYS: &[(&str, &str)] = &[
-    ("lod_scale", "object_detail_distance"),
-    ("tex_lod_scale_global", "texture_distance_all"),
-    ("tex_lod_scale_mat_high", "texture_distance_high_mat"),
-    ("tex_lod_scale_mat_med", "texture_distance_medium_mat"),
-    ("tex_lod_scale_mat_low", "texture_distance_low_mat"),
-    ("tex_lod_scale_buildings", "texture_distance_buildings"),
-    ("tex_lod_scale_objects", "texture_distance_objects"),
-    ("tex_lod_scale_hd", "texture_distance_hd_models"),
-    ("tex_lod_scale_orphan_hd", "texture_distance_lone_hd"),
-    ("tex_lod_scale_lod", "texture_distance_distant"),
-    ("tex_lod_scale_slod1", "texture_distance_far_1"),
-    ("tex_lod_scale_slod2", "texture_distance_far_2"),
-    ("tex_lod_scale_slod3", "texture_distance_far_3"),
-    ("tex_lod_scale_slod4", "texture_distance_far_4"),
-    ("max_tex_upgrades_per_frame", "texture_upgrades_a_frame"),
-    ("decoration_resolution_shift", "decoration_texture_shift"),
-    ("manual_mip_bias", "texture_level_bias"),
-    ("ped_max_texture_quality", "people_texture_limit"),
-    ("ped_prop_max_texture_quality", "people_props_texture_limit"),
-    ("vehicle_max_texture_quality", "vehicle_texture_limit"),
-    ("weapon_max_texture_quality", "weapon_texture_limit"),
-];
+// Also included by the standalone launcher, without pulling in the title runtime.
+include!("settings_aliases.rs");
 
-/// The current key of a renamed option's old key; none for any other key.
-pub fn renamed_key(key: &str) -> Option<&'static str> {
-    RENAMED_KEYS.iter().find(|(old, _)| *old == key).map(|&(_, new)| new)
+/// Keys of options that are gone, because a change of them did nothing: no code
+/// of the title was found to read their field while it runs. Of asynchronous
+/// compute the title's own switch is known, and a constant sets it
+/// (`crate::subrender`; `LARP_ASYNC_COMPUTE` is the way to turn it off).
+///
+/// A settings file or an export from before still has them. It loads without a
+/// word about them, and their lines stay in the file.
+pub const RETIRED_KEYS: [&str; 5] =
+    ["async_compute_enabled", "desired_fps", "graphics_quality_preset", "sharpen_intensity", "texture_quality"];
+
+/// Whether `key` is that of an option that is gone ([`RETIRED_KEYS`]).
+pub fn retired_key(key: &str) -> bool {
+    RETIRED_KEYS.contains(&key)
 }
 
 /// Every option, in the order of the file and the menu. Left out of the
@@ -462,14 +544,7 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[
-            c("15", 15.0),
-            c("20", 20.0),
-            c("25", 25.0),
-            c("30", 30.0),
-            c("40", 40.0),
-            c("60", 60.0),
-        ],
+        choices: FRAME_RATE,
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
@@ -506,19 +581,7 @@ pub const SETTINGS: &[Setting] = &[
         label: "Upscaler sharpening",
         about: "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
         target: Target::Sharpening,
-        choices: &[
-            c("off", 0.0),
-            c("0.1", 0.1),
-            c("0.2", 0.2),
-            c("0.3", 0.3),
-            c("0.4", 0.4),
-            c("0.5", 0.5),
-            c("0.6", 0.6),
-            c("0.7", 0.7),
-            c("0.8", 0.8),
-            c("0.9", 0.9),
-            c("1", 1.0),
-        ],
+        choices: STRENGTH,
         when: When::Now,
         env: Some("LARP_SHARPENING"),
     },
@@ -528,19 +591,7 @@ pub const SETTINGS: &[Setting] = &[
         label: "Shadow sharpness",
         about: "Narrows the sun's angular reach for Cascade 0 shadows on an exponential 1x-100x curve (off = stock 1x, 50% = 10x, 100% = 100x) to remove the close-up soft-edge shadow aura. Zero GPU cost; off leaves shadows unchanged.",
         target: Target::ShadowSharpness,
-        choices: &[
-            c("off", 0.0),
-            c("10%", 10.0),
-            c("20%", 20.0),
-            c("30%", 30.0),
-            c("40%", 40.0),
-            c("50%", 50.0),
-            c("60%", 60.0),
-            c("70%", 70.0),
-            c("80%", 80.0),
-            c("90%", 90.0),
-            c("100%", 100.0),
-        ],
+        choices: PERCENT_OFF,
         when: When::Now,
         env: Some("LARP_SHADOW_SHARPNESS"),
     },
@@ -580,7 +631,7 @@ pub const SETTINGS: &[Setting] = &[
         label: "HUD scale",
         about: "Experimental radar size, anchored at the bottom left.",
         target: Target::HudScale,
-        choices: &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
+        choices: HUD_SCALE,
         when: When::Now,
         env: Some("LARP_HUD_SCALE"),
     },
@@ -590,21 +641,7 @@ pub const SETTINGS: &[Setting] = &[
         label: "Exposure (EV)",
         about: "Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV). Works immediately without restarting.",
         target: Target::Exposure,
-        choices: &[
-            c("-2.0", -2.0),
-            c("-1.5", -1.5),
-            c("-1.0", -1.0),
-            c("-0.75", -0.75),
-            c("-0.5", -0.5),
-            c("-0.25", -0.25),
-            c("0.0", 0.0),
-            c("+0.25", 0.25),
-            c("+0.5", 0.5),
-            c("+0.75", 0.75),
-            c("+1.0", 1.0),
-            c("+1.5", 1.5),
-            c("+2.0", 2.0),
-        ],
+        choices: EXPOSURE,
         when: When::Now,
         env: Some("LARP_EXPOSURE"),
     },
@@ -624,17 +661,7 @@ pub const SETTINGS: &[Setting] = &[
         label: "HDR paper white (nits)",
         about: "How bright the SDR parts (the HUD and the menus) are on an HDR10 output. Works immediately without restarting.",
         target: Target::HdrPaperWhite,
-        choices: &[
-            c("80", 80.0),
-            c("100", 100.0),
-            c("120", 120.0),
-            c("150", 150.0),
-            c("203", 203.0),
-            c("250", 250.0),
-            c("300", 300.0),
-            c("400", 400.0),
-            c("500", 500.0),
-        ],
+        choices: PAPER_WHITE,
         when: When::Now,
         env: Some("LARP_HDR_PAPER_WHITE"),
     },
@@ -644,15 +671,7 @@ pub const SETTINGS: &[Setting] = &[
         label: "HDR peak brightness (nits)",
         about: "The display's peak brightness as the title is told it, which its HDR tone mapping aims at. Default is what the display reports.",
         target: Target::HdrPeakNits,
-        choices: &[
-            c("400", 400.0),
-            c("600", 600.0),
-            c("800", 800.0),
-            c("1000", 1000.0),
-            c("1500", 1500.0),
-            c("2000", 2000.0),
-            c("4000", 4000.0),
-        ],
+        choices: PEAK_NITS,
         when: When::Start("the display is told to the title once, at start"),
         env: Some("LARP_HDR_MAX_NITS"),
     },
@@ -873,7 +892,7 @@ pub const SETTINGS: &[Setting] = &[
         // advancedGraphics.motionBlurLimit: read every frame by
         // frame_settings_apply_motion_blur.
         target: field(0x570, Kind::F32),
-        choices: &[c("4", 4.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0)],
+        choices: BLUR_LIMIT,
         when: When::Now,
         env: None,
     },
@@ -883,7 +902,7 @@ pub const SETTINGS: &[Setting] = &[
         label: "Motion blur scale",
         about: "Strength of the motion blur, a factor on its length (the title's default is 1).",
         target: field(0x574, Kind::F32),
-        choices: &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0)],
+        choices: BLUR_SCALE,
         when: When::Now,
         env: None,
     },
@@ -917,10 +936,8 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Reset,
         env: None,
     },
-    untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
-    untested("graphics_quality_preset", "Graphics quality preset", "The title's graphics preset number; no reader of it was found.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
     untested("lighting_quality", "Lighting quality", "Quality of the lighting.", 0x4b4, Kind::I32, QUALITY, When::Now),
     untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
     untested("mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset),
@@ -928,37 +945,39 @@ pub const SETTINGS: &[Setting] = &[
     untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Reset),
     untested("subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and the like).", 0x4c8, Kind::I32, QUALITY, When::Reset),
     untested("tessellation", "Tessellation", "Tessellation level.", 0x4d0, Kind::I32, QUALITY, When::Now),
-    untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
     untested("volumetrics_quality", "Volumetrics quality", "Quality of volumetric effects (fog, light shafts).", 0x4d8, Kind::I32, QUALITY, When::Now),
     untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
-    untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
     untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
-    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Now),
+    // Not When::Now: the title's set puts the level into the title's own copy
+    // at once, but the scene the rays are traced in keeps the level it was
+    // built with until it is built again. That is at a frame reset, which the
+    // set does not ask for (the field is not on the title's restart list).
+    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Start(MADE_AT_THE_START)),
     untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
     untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
     untested("decoration_texture_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
     untested("deepsurface_quality", "Deep surface quality", "Quality of deep surfaces (snow, mud, sand that deforms).", 0x508, Kind::I32, QUALITY, When::Reset),
     untested("directional_screen_space_shadow_quality", "Sun screen-space shadows", "Quality of the sun's screen-space shadows.", 0x50c, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
     untested("fur_display_quality", "Fur display quality", "Quality of fur.", 0x514, Kind::I32, QUALITY, When::Now),
-    untested("grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, DISTANCE_SCALE, When::Now),
     untested("hair_gpu_memory_budget", "Hair memory budget", "Memory budget of hair on the card.", 0x51c, Kind::I32, QUALITY, When::Now),
     untested("hair_simulation_quality", "Hair simulation quality", "Quality of the hair simulation.", 0x520, Kind::I32, QUALITY, When::Now),
-    untested("object_detail_distance", "Object detail distance", "Distance scale of object detail.", 0x524, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("texture_distance_all", "Texture distance, all", "Texture detail distance scale, all textures.", 0x528, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("object_detail_distance", "Object detail distance", "Distance scale of object detail.", 0x524, Kind::F32, DISTANCE_SCALE, When::Now),
+    untested("texture_distance_all", "Texture distance, all", "Texture detail distance scale, all textures.", 0x528, Kind::F32, DISTANCE_SCALE, When::Now),
     untested("texture_distance_high_mat", "Texture distance, high mat.", "Texture detail distance scale, high-detail materials.", 0x52c, Kind::F32, &[c("0.0625", 0.0625), c("0.125", 0.125), c("0.1875", 0.1875), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("1", 1.0)], When::Now),
     untested("texture_distance_medium_mat", "Texture distance, medium mat.", "Texture detail distance scale, medium-detail materials.", 0x530, Kind::F32, &[c("0.125", 0.125), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("2", 2.0)], When::Now),
-    untested("texture_distance_low_mat", "Texture distance, low mat.", "Texture detail distance scale, low-detail materials.", 0x534, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("texture_distance_buildings", "Texture distance, buildings", "Texture detail distance scale, buildings.", 0x538, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("texture_distance_objects", "Texture distance, objects", "Texture detail distance scale, objects.", 0x53c, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("texture_distance_hd_models", "Texture distance, HD models", "Texture detail distance scale, high-detail models.", 0x540, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("texture_distance_lone_hd", "Texture distance, lone HD", "Texture detail distance scale, high-detail models without a parent.", 0x544, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("texture_distance_low_mat", "Texture distance, low mat.", "Texture detail distance scale, low-detail materials.", 0x534, Kind::F32, DISTANCE_SCALE, When::Now),
+    untested("texture_distance_buildings", "Texture distance, buildings", "Texture detail distance scale, buildings.", 0x538, Kind::F32, DISTANCE_SCALE, When::Now),
+    untested("texture_distance_objects", "Texture distance, objects", "Texture detail distance scale, objects.", 0x53c, Kind::F32, DISTANCE_SCALE, When::Now),
+    untested("texture_distance_hd_models", "Texture distance, HD models", "Texture detail distance scale, high-detail models.", 0x540, Kind::F32, DISTANCE_SCALE, When::Now),
+    untested("texture_distance_lone_hd", "Texture distance, lone HD", "Texture detail distance scale, high-detail models without a parent.", 0x544, Kind::F32, DISTANCE_SCALE, When::Now),
     untested("texture_distance_distant", "Texture distance, distant", "Texture detail distance scale, distant models.", 0x548, Kind::F32, &[c("0.5", 0.5), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("8", 8.0)], When::Now),
     untested("texture_distance_far_1", "Texture distance, far 1", "Texture detail distance scale, far models, level 1.", 0x54c, Kind::F32, &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0), c("16", 16.0)], When::Now),
     untested("texture_distance_far_2", "Texture distance, far 2", "Texture detail distance scale, far models, level 2.", 0x550, Kind::F32, &[c("2", 2.0), c("4", 4.0), c("6", 6.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("32", 32.0)], When::Now),
     untested("texture_distance_far_3", "Texture distance, far 3", "Texture detail distance scale, far models, level 3.", 0x554, Kind::F32, &[c("4", 4.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("64", 64.0)], When::Now),
     untested("texture_distance_far_4", "Texture distance, far 4", "Texture detail distance scale, far models, level 4.", 0x558, Kind::F32, &[c("8", 8.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("48", 48.0), c("64", 64.0), c("128", 128.0)], When::Now),
-    untested("small_cull_threshold", "Small object cull size", "Size under which small objects are not drawn.", 0x55c, Kind::F32, &[c("0", 0.0), c("0.5", 0.5), c("1", 1.0), c("2", 2.0), c("4", 4.0)], When::Now),
-    picture("texture_upgrades_a_frame", "Texture upgrades a frame", "How many streamed texture detail levels the title upgrades each frame. Higher lets the streamer work through detail sooner and uses more card memory and GPU time; lower uses less.", 0x560, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("5", 5.0), c("10", 10.0), c("20", 20.0), c("40", 40.0)], When::Now),
+    untested("small_cull_threshold", "Small object cull size", "Size under which small objects are not drawn.", 0x55c, Kind::F32, CULL_SIZE, When::Now),
+    picture("texture_upgrades_a_frame", "Texture upgrades a frame", "How many streamed texture detail levels the title upgrades each frame. Higher lets the streamer work through detail sooner and uses more card memory and GPU time; lower uses less.", 0x560, Kind::I32, UPGRADES, When::Now),
     untested("texture_streaming_quality", "Texture streaming quality", "Quality of texture streaming.", 0x564, Kind::I32, QUALITY, When::Now),
     untested("lens_flares_screen_res_div_exponent", "Lens flare resolution shift", "Resolution of lens flares, as a power-of-two division of the screen.", 0x568, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)], When::Now),
     untested("people_texture_limit", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
@@ -979,15 +998,14 @@ pub const SETTINGS: &[Setting] = &[
     untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Start(MADE_AT_THE_START)),
     untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Start(MADE_AT_THE_START)),
     untested("shadow_soft_shadows", "Soft shadows", "Soft shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset),
-    untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
     untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
     untested("transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Now),
     untested("tree_quality", "Tree quality", "Quality of trees.", 0x5c8, Kind::I32, QUALITY, When::Now),
     untested("tree_tessellation_enabled", "Tree tessellation", "Tessellation of trees.", 0x5cc, Kind::Bool, SWITCH, When::Now),
     untested("imposter_quality", "Imposter quality", "Quality of imposters (flat stand-ins for distant objects).", 0x5d0, Kind::I32, QUALITY, When::Now),
-    untested("vehicle_lod_bias", "Vehicle detail bias", "Detail bias of vehicles.", 0x5d4, Kind::F32, &[c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    untested("vehicle_lod_bias", "Vehicle detail bias", "Detail bias of vehicles.", 0x5d4, Kind::F32, VEHICLE_BIAS, When::Now),
     untested("vehicle_texture_limit", "Vehicle texture limit", "Highest texture quality of vehicles.", 0x5d8, Kind::I32, QUALITY, When::Now),
-    untested("vehicle_hd_count", "High-detail vehicles", "Vehicles in high detail at once.", 0x5dc, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0)], When::Now),
+    untested("vehicle_hd_count", "High-detail vehicles", "Vehicles in high detail at once.", 0x5dc, Kind::I32, VEHICLE_COUNT, When::Now),
     untested("volumetrics_lighting_quality", "Volumetric lighting quality", "Quality of the lighting of volumetric effects.", 0x5e0, Kind::I32, QUALITY, When::Reset),
     untested("volumetrics_raymarch_resolution_unclamped", "Volumetric full resolution", "Ray marching of volumetric effects at an unclamped resolution.", 0x5e8, Kind::Bool, SWITCH, When::Reset),
     untested("water_lighting_quality", "Water lighting quality", "Quality of the lighting of water.", 0x5ec, Kind::I32, QUALITY, When::Reset),
@@ -1002,7 +1020,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("map_msaa", "Map multisampling", "Multisampling of the map.", 0x618, Kind::Bool, SWITCH, When::Now),
     untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now),
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
-    untested("texture_level_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    untested("texture_level_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, TEXTURE_LEVEL_BIAS_CHOICES, When::Now),
 ];
 
 #[cfg(test)]
@@ -1131,11 +1149,33 @@ mod when_tests {
         let s = SETTINGS.iter().find(|s| s.key == "rt_local_shadows").expect("the option is there");
         assert!(matches!(s.when, When::Start(_)), "{:?}", s.when);
     }
+
+    #[test]
+    fn the_ray_tracing_structures_level_does_not_claim_to_take_effect_at_once() {
+        let when = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect("the option is there").when;
+        assert_eq!(when("bvh_quality"), When::Start(MADE_AT_THE_START));
+        // On the title's restart list: its frame reset takes these up.
+        for key in ["global_illumination_quality", "reflection_quality"] {
+            assert_eq!(when(key), When::Reset, "{key}");
+        }
+    }
 }
 
 #[cfg(test)]
 mod renamed_tests {
-    use super::{RENAMED_KEYS, SETTINGS, renamed_key};
+    use super::{RENAMED_KEYS, RETIRED_KEYS, SETTINGS, renamed_key, retired_key};
+
+    #[test]
+    fn a_retired_key_is_no_option_and_no_renamed_one() {
+        for key in RETIRED_KEYS {
+            assert!(retired_key(key), "{key}");
+            assert!(SETTINGS.iter().all(|s| s.key != key), "{key} is still an option");
+            assert!(RENAMED_KEYS.iter().all(|&(old, new)| old != key && new != key), "{key} is renamed too");
+        }
+        for key in ["texture_streaming_quality", "no_such_option", ""] {
+            assert!(!retired_key(key), "{key}");
+        }
+    }
 
     #[test]
     fn a_renamed_key_leads_to_an_option_and_its_old_key_is_no_option() {
@@ -1171,16 +1211,9 @@ mod renamed_tests {
             setting
                 .choices
                 .iter()
-                .map(|choice| (choice.text, choice.value))
+                .map(|choice| (choice.text.to_owned(), choice.value))
                 .collect::<Vec<_>>(),
-            [
-                ("15", 15.0),
-                ("20", 20.0),
-                ("25", 25.0),
-                ("30", 30.0),
-                ("40", 40.0),
-                ("60", 60.0),
-            ]
+            (15..=60).step_by(5).map(|fps| (fps.to_string(), f64::from(fps))).collect::<Vec<_>>()
         );
     }
 

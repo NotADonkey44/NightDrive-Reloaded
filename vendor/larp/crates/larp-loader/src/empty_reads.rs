@@ -1,7 +1,7 @@
 //! Reads through a null address that end the title (build 1.0.2.1), answered
 //! where the title goes on from them soundly.
 //!
-//! Two kinds, both only at the addresses listed here, only for a read, and
+//! Four kinds, all only at the addresses listed here, only for a read, and
 //! only below [`NOTHING_IS_MAPPED_BELOW`], where no address is ever valid:
 //!
 //! - **A script's own read** ([`SCRIPT_READS`]). The title's script
@@ -17,18 +17,29 @@
 //!   go through the results of a query, or the model of an object, and read
 //!   them without a look at whether there are any. Each has an end for
 //!   "nothing found", and that end is taken.
+//! - **An object that is gone** ([`GONE`]). A thread of the title takes an
+//!   object away while another still goes through a list with it, and the code
+//!   there does not look whether it is there. What the title does after its
+//!   last work on an object is where it goes on.
+//! - **A value of an object that is gone** ([`STAND_INS`]). There the title
+//!   needs a number before it goes on with others. It reads the same field of
+//!   an object that is all zeros, or a box with no room in it, which its next
+//!   test leaves out.
 //!
 //! What is left to end the run as before: writes, a script's copy of a whole
 //! block, its calls through a null address, and every read whose value the
-//! engine itself goes on with. There a 0 would only move the crash, or hide
-//! damage.
+//! engine itself goes on with, but for the few named here. There a 0 would only
+//! move the crash, or hide damage.
 //!
 //! Nothing of the title's code changes: `crash::handler` asks [`answer`] about
 //! an access violation. A script that asks the same in a loop without end
 //! holds the frame, and the title's own watchdog ends that as it ends any.
 //!
 //! The addresses of the script reads and of the searches were first worked out
-//! by the Coroq contributors (GPL-3.0-or-later); the answers here are our own.
+//! by the Coroq contributors (GPL-3.0-or-later). Most of the objects that are
+//! gone, with why they are, were worked out by the PengVIn authors, and some by
+//! OreoFR (Mandy), edwardteach247 (ButterCream) and the authors of
+//! larp-more-better, all GPL-3.0-or-later. The answers here are our own.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -189,6 +200,170 @@ const NOTHING_FOUND: [Search; 5] = [
     },
 ];
 
+/// A read of an object that is gone, and what the title does when it is
+/// through with one.
+struct Gone {
+    at: usize,
+    code: &'static [u8],
+    /// The addresses that are read there of nothing.
+    reads: &'static [usize],
+    end: usize,
+    /// The code there.
+    end_code: &'static [u8],
+    /// Where it goes on instead with `eax` not 0.
+    or_else: Option<(usize, &'static [u8])>,
+}
+
+/// Behind the work on a pair of bodies: nop; add rsp, 0B0h; pop rbx.
+const PAIR_DONE: (usize, &[u8]) = (0x51c_3539, &[0x90, 0x48, 0x81, 0xc4, 0xb0, 0x00, 0x00, 0x00, 0x5b]);
+/// A pair that did not meet gives its place back: call; then [`PAIR_DONE`].
+const PAIR_ENDS: (usize, &[u8]) = (0x51c_3534, &[0xe8, 0x17, 0x01, 0x00, 0x00]);
+/// The next thing that was fixed to an object that broke in two:
+/// mov rbp, [rsp+88h]; inc edi; jmp.
+const NEXT_FIXED: (usize, &[u8]) = (0x131_ab2a, &[0x48, 0x8b, 0xac, 0x24, 0x88, 0x00, 0x00, 0x00, 0xff, 0xc7, 0xe9]);
+
+const GONE: [Gone; 7] = [
+    // An object made of others hands its state on to each, and later asks each
+    // what it is. One of them is gone: the call through its table of functions
+    // finds none. The loops go on with their next.
+    // call [rax+28h] | mov eax, [rsi+16Ch] (how many); cmp rdi, rax; jb
+    Gone {
+        at: 0xda_b0f1,
+        code: &[0xff, 0x50, 0x28],
+        reads: &[0x28],
+        end: 0xda_b11f,
+        end_code: &[0x8b, 0x86, 0x6c, 0x01, 0x00, 0x00, 0x48, 0x39, 0xc7, 0x72, 0x96],
+        or_else: None,
+    },
+    // call [rax+90h] | add r15, 8; cmp rbx, r15; jne
+    Gone {
+        at: 0xda_b162,
+        code: &[0xff, 0x90, 0x90, 0x00, 0x00, 0x00],
+        reads: &[0x90],
+        end: 0xda_b196,
+        end_code: &[0x49, 0x83, 0xc7, 0x08, 0x4c, 0x39, 0xfb, 0x75, 0xb4],
+        or_else: None,
+    },
+    // Two fast bodies that may have met, one of them taken away since the pair
+    // was noted. Without a meeting (eax is 0) the pair ends as it always does.
+    // cmp byte ptr [rdx+156h], 3 | cmp byte ptr [r8+156h], 3
+    Gone {
+        at: 0x51c_3516,
+        code: &[0x80, 0xba, 0x56, 0x01, 0x00, 0x00, 0x03],
+        reads: &[0x156],
+        end: PAIR_ENDS.0,
+        end_code: PAIR_ENDS.1,
+        or_else: Some(PAIR_DONE),
+    },
+    Gone {
+        at: 0x51c_351f,
+        code: &[0x41, 0x80, 0xb8, 0x56, 0x01, 0x00, 0x00, 0x03],
+        reads: &[0x156],
+        end: PAIR_ENDS.0,
+        end_code: PAIR_ENDS.1,
+        or_else: Some(PAIR_DONE),
+    },
+    // What was fixed to an object that broke in two goes over to its other
+    // half, and one of the halves is gone.
+    // mov rax, [rcx], both
+    Gone {
+        at: 0x131_a8c5,
+        code: &[0x48, 0x8b, 0x01],
+        reads: &[0],
+        end: NEXT_FIXED.0,
+        end_code: NEXT_FIXED.1,
+        or_else: None,
+    },
+    Gone {
+        at: 0x131_a90e,
+        code: &[0x48, 0x8b, 0x01],
+        reads: &[0],
+        end: NEXT_FIXED.0,
+        end_code: NEXT_FIXED.1,
+        or_else: None,
+    },
+    // The scripts' collector marks an object whose first word is empty, or has
+    // only the mark (2) for which its other branch leaves the function here.
+    // mov rbx, [rax+8] | add rsp, 28h; pop rbx; pop rdi; pop rsi; pop r12;
+    // pop r14; pop r15; vzeroupper; ret
+    Gone {
+        at: 0x6e_03db,
+        code: &[0x48, 0x8b, 0x58, 0x08],
+        reads: &[0x8, 0xa],
+        end: 0x6e_039a,
+        end_code: &[
+            0x48, 0x83, 0xc4, 0x28, 0x5b, 0x5f, 0x5e, 0x41, 0x5c, 0x41, 0x5e, 0x41, 0x5f, 0xc5, 0xf8, 0x77, 0xc3,
+        ],
+        or_else: None,
+    },
+];
+
+/// Memory the title reads in place of an object that is gone, on a boundary
+/// for any of its reads.
+#[repr(C, align(64))]
+struct StandIn<const N: usize>([f32; N]);
+
+/// An object that is all zeros, as long as the farthest field read.
+static ZEROS: StandIn<{ 0xe80 / 4 }> = StandIn([0.0; 0xe80 / 4]);
+/// A box whose least corner is past its most: nothing is in it.
+static NO_ROOM: StandIn<16> =
+    StandIn([1.0, 1.0, 1.0, 0.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+
+/// A read through `rax` of an object that is gone; it is done again with `rax`
+/// at `instead`.
+struct Value {
+    at: usize,
+    code: &'static [u8],
+    /// What `rax` holds of nothing.
+    holds: usize,
+    field: usize,
+    instead: fn() -> usize,
+}
+
+const fn zero_at(at: usize, code: &'static [u8], field: usize) -> Value {
+    Value { at, code, holds: 0, field, instead: || &raw const ZEROS as usize }
+}
+
+const STAND_INS: [Value; 9] = [
+    // How high a character's shape stands, as its legs are set on the ground
+    // (six functions). The shape is taken away while a character is put
+    // together anew. None of them reads `rax` again: behind the read each
+    // comes, on every way, to a load of another value into `rax`
+    // (+0xd6327, +0xcaaea, +0x2026f91), to a call, whose answer it is then
+    // (+0x340a48e, +0xd1828, +0x2027016), or to its end (+0x20216dc,
+    // +0xd63d6, +0x20270a8), where `rax` holds the shape's address otherwise.
+    // vaddss xmm0, xmm1, [rax+28h]
+    zero_at(0x202_1665, &[0xc5, 0xf2, 0x58, 0x40, 0x28], 0x28),
+    zero_at(0xd_6458, &[0xc5, 0xf2, 0x58, 0x40, 0x28], 0x28),
+    // vmovss xmm11, [rax+28h]
+    zero_at(0x340_a489, &[0xc5, 0x7a, 0x10, 0x58, 0x28], 0x28),
+    // vmovss xmm10, [rax+28h]
+    zero_at(0xd_1823, &[0xc5, 0x7a, 0x10, 0x50, 0x28], 0x28),
+    // vbroadcastss xmm1, [rax+28h]
+    zero_at(0xc_aa81, &[0xc4, 0xe2, 0x79, 0x18, 0x48, 0x28], 0x28),
+    // vaddss xmm0, xmm0, [rax+28h]
+    zero_at(0x202_6fde, &[0xc5, 0xfa, 0x58, 0x40, 0x28], 0x28),
+    // Two flags of a part an object does not have: not set. The answer is made
+    // of the flag right after, and then the function ends.
+    // test byte ptr [rax+20h], 1 (sete al; add rsp, 28h; ret)
+    zero_at(0x69_af23, &[0xf6, 0x40, 0x20, 0x01], 0x20),
+    // mov al, [rax+0E5Dh] (and al, 40h; shr al, 6; add rsp, 28h; ret)
+    zero_at(0x44f_41a4, &[0x8a, 0x80, 0x5d, 0x0e, 0x00, 0x00], 0xe5d),
+    // The box of a loaded room, 70h into it, at a place without a room. The
+    // walk's next test passes over a box with nothing in it. That box's other
+    // corner is all that is read through `rax` after this, and `rax` is written
+    // next.
+    // vmovaps xmm1, [rax] (vmovaps xmm2, [rax+10h]; vcmpleps xmm0, xmm1, xmm2;
+    // vmovmskps eax, xmm0; not al; test al, 7; jne to the next place)
+    Value {
+        at: 0x50e_732e,
+        code: &[0xc5, 0xf8, 0x28, 0x08],
+        holds: 0x70,
+        field: 0,
+        instead: || &raw const NO_ROOM as usize,
+    },
+];
+
 /// What the thread goes on with behind a script's read.
 #[derive(Clone, Copy)]
 enum Gives {
@@ -275,6 +450,8 @@ fn say(rva: usize, times: u64) {
     let _last_error = unsafe { LastErrorOnExit(GetLastError()) };
     let what = if NOTHING_FOUND.iter().any(|s| s.at == rva) {
         "a search of the title had nothing to look at and goes on as if it found nothing"
+    } else if GONE.iter().any(|g| g.at == rva) || STAND_INS.iter().any(|v| v.at == rva) {
+        "an object of the title was gone while it was still in use, and is left out"
     } else {
         "a script read through a null address and goes on with 0"
     };
@@ -293,6 +470,17 @@ impl Image {
                     return Err(rva);
                 }
             }
+        }
+        for gone in &GONE {
+            let ends = [Some((gone.end, gone.end_code)), gone.or_else];
+            for (rva, code) in std::iter::once((gone.at, gone.code)).chain(ends.into_iter().flatten()) {
+                if !holds(rva, code) {
+                    return Err(rva);
+                }
+            }
+        }
+        if let Some(value) = STAND_INS.iter().find(|v| !holds(v.at, v.code)) {
+            return Err(value.at);
         }
         let mut script = Vec::new();
         for (code, places) in SCRIPT_READS {
@@ -336,6 +524,21 @@ impl Image {
                 }
             }
             context.Rip += read.len as u64;
+            return Some(rva);
+        }
+        if let Some(gone) = GONE.iter().find(|g| g.at == rva && g.reads.contains(&address)) {
+            let end = match gone.or_else {
+                Some((end, _)) if context.Rax as u32 != 0 => end,
+                _ => gone.end,
+            };
+            context.Rip = (self.base + end) as u64;
+            return Some(rva);
+        }
+        if let Some(value) = STAND_INS.iter().find(|v| v.at == rva) {
+            if context.Rax as usize != value.holds || address != value.holds + value.field {
+                return None;
+            }
+            context.Rax = (value.instead)() as u64;
             return Some(rva);
         }
         let search = NOTHING_FOUND.iter().find(|s| s.at == rva && s.field == address)?;
@@ -466,9 +669,88 @@ mod tests {
     fn other_code_at_any_place_leaves_the_title_alone() {
         let mut places: Vec<usize> = SCRIPT_READS.iter().flat_map(|(_, at)| at.iter().copied()).collect();
         places.extend(NOTHING_FOUND.iter().flat_map(|s| [s.at, s.end]));
-        assert_eq!(places.len(), 49 + 10);
+        places.extend(GONE.iter().flat_map(|g| [Some(g.at), Some(g.end), g.or_else.map(|e| e.0)]).flatten());
+        places.extend(STAND_INS.iter().map(|v| v.at));
+        assert_eq!(places.len(), 49 + 10 + 16 + 9);
         for other in places {
             assert_eq!(Image::with(BASE, |rva, _| rva != other).err(), Some(other), "{other:#x}");
+        }
+    }
+
+    /// A place without its code would be taken whatever is there.
+    #[test]
+    fn every_place_has_code_to_compare() {
+        let places = SCRIPT_READS
+            .iter()
+            .map(|(code, at)| (at[0], *code))
+            .chain(NOTHING_FOUND.iter().flat_map(|s| [(s.at, s.code), (s.end, s.end_code)]))
+            .chain(GONE.iter().flat_map(|g| [(g.at, g.code), (g.end, g.end_code)]))
+            .chain(GONE.iter().filter_map(|g| g.or_else))
+            .chain(STAND_INS.iter().map(|v| (v.at, v.code)));
+        for (at, code) in places {
+            assert!(!code.is_empty(), "{at:#x}");
+            // Whole instructions, the first of them at least.
+            let i = Decoder::new(64, code, DecoderOptions::NONE).decode();
+            assert!(!i.is_invalid() && i.len() <= code.len(), "{at:#x}");
+        }
+    }
+
+    #[test]
+    fn an_object_that_is_gone_is_left_out() {
+        // The place, the address, `eax` and where the title goes on.
+        let ends = [
+            (0xda_b0f1, 0x28, 0, 0xda_b11f),
+            (0xda_b162, 0x90, 0, 0xda_b196),
+            // No meeting: the pair gives its place back. A meeting: done.
+            (0x51c_3516, 0x156, 0, 0x51c_3534),
+            (0x51c_3516, 0x156, 1, 0x51c_3539),
+            (0x51c_351f, 0x156, 0, 0x51c_3534),
+            (0x51c_351f, 0x156, 1, 0x51c_3539),
+            (0x131_a8c5, 0, 5, 0x131_ab2a),
+            (0x131_a90e, 0, 5, 0x131_ab2a),
+            (0x6e_03db, 0x8, 0, 0x6e_039a),
+            (0x6e_03db, 0xa, 2, 0x6e_039a),
+        ];
+        for (at, address, eax, end) in ends {
+            let mut c = context(at, &[]);
+            c.Rax = eax;
+            assert_eq!(image().answer(&read_of(address, at), &mut c), Some(at), "{at:#x}");
+            assert_eq!((c.Rip, c.Rax, c.Rbx), ((BASE + end) as u64, eax, !0), "{at:#x}");
+            // Another field: something else is wrong.
+            let mut c = context(at, &[]);
+            assert_eq!(image().answer(&read_of(address + 0x10, at), &mut c), None, "{at:#x}: another field");
+            assert_eq!(c.Rip, (BASE + at) as u64);
+        }
+    }
+
+    /// The reads run by the processor, first of nothing and then, after the
+    /// answer, of what stands in: each instruction as the title has it.
+    #[test]
+    fn a_value_of_an_object_that_is_gone_is_read_from_a_stand_in() {
+        for value in &STAND_INS {
+            let i = Decoder::new(64, value.code, DecoderOptions::NONE).decode();
+            assert_eq!(i.len(), value.code.len(), "{:#x}", value.at);
+            assert_eq!(i.memory_base().number(), 0, "{:#x}: rax", value.at);
+            assert_eq!(i.memory_displacement64() as usize, value.field, "{:#x}", value.at);
+            let mut c = context(value.at, &[]);
+            c.Rax = value.holds as u64;
+            let address = value.holds + value.field;
+            assert_eq!(image().answer(&read_of(address, value.at), &mut c), Some(value.at));
+            // The same read again, of memory that is there.
+            assert_eq!(c.Rip, (BASE + value.at) as u64);
+            let field = c.Rax as usize + value.field;
+            assert_eq!(field % 16, address % 16, "{:#x}: the boundary", value.at);
+            // SAFETY: inside the stand-ins, which are longer than any field.
+            let found = unsafe { std::slice::from_raw_parts((field & !3) as *const f32, 8) };
+            if value.holds == 0 {
+                assert_eq!(found, [0.0; 8], "{:#x}", value.at);
+            } else {
+                assert!((0..3).all(|n| found[n] > found[n + 4]), "the walk would go into the box");
+            }
+            // `rax` holds something else: not what this is for.
+            let mut c = context(value.at, &[]);
+            c.Rax = value.holds as u64 + 8;
+            assert_eq!(image().answer(&read_of(address, value.at), &mut c), None, "{:#x}", value.at);
         }
     }
 

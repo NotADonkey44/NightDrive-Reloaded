@@ -1089,6 +1089,51 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     menu::input_with_state(held, pad_buttons, &raw_vks)
 }
 
+/// The settings menu from a pad alone, by the path the game's poll takes: View + Menu
+/// opens it, the bumpers turn the tabs, the d-pad and the stick move and slide, X and Y set
+/// back, and B closes.
+#[cfg(test)]
+#[test]
+fn a_pad_alone_works_the_settings_menu() {
+    let dir = std::env::temp_dir().join(format!("larp-menu-pad-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::settings::with_menu_state(&dir, |seen| {
+        let poll = |pad: PadState| menu_input(&[Some(pad), None, None, None], &[]);
+        let press = |buttons: u32| {
+            let taken = poll(PadState { buttons, ..Default::default() });
+            poll(PadState::default());
+            taken
+        };
+        assert!(press(VIEW | MENU) && seen().open, "View + Menu opens it");
+        let (tab, row) = seen().size_row;
+        for _ in 0..tab {
+            press(RIGHT_SHOULDER);
+        }
+        assert_eq!(seen().tab, tab);
+        press(LEFT_SHOULDER);
+        assert_eq!(seen().tab, tab - 1);
+        press(RIGHT_SHOULDER);
+        for _ in 0..row {
+            press(DOWN);
+        }
+        assert_eq!(seen().row, row);
+        press(RIGHT);
+        assert_eq!(seen().size, 105, "the d-pad slides");
+        poll(PadState { left_x: 1.0, ..Default::default() });
+        poll(PadState::default());
+        assert_eq!(seen().size, 110, "and so does the stick");
+        press(X);
+        assert_eq!(seen().size, 100, "X sets the row back");
+        press(Y);
+        assert!(seen().asking, "Y asks to set the tab back");
+        press(B);
+        assert!(!seen().asking && seen().open);
+        press(B);
+        assert!(!seen().open, "B closes it");
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[cfg(test)]
 #[test]
 fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
@@ -1522,6 +1567,7 @@ struct State {
     drop_pause: drop_pause::DropPause,
     takeover: takeover::Takeover,
     taps: [taps::Taps; FALLBACK + 1],
+    pad_taps: [taps::PadTaps; FALLBACK + 1],
     puzzle: mouse::PuzzleStick,
     fishing_reel: FishingReel,
     game_hints: gamehints::GameHints,
@@ -1583,6 +1629,7 @@ impl Hub {
                 drop_pause: Default::default(),
                 takeover: Default::default(),
                 taps: Default::default(),
+                pad_taps: Default::default(),
                 puzzle: Default::default(),
                 fishing_reel: Default::default(),
                 game_hints: Default::default(),
@@ -1914,6 +1961,16 @@ impl State {
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
             let mut keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
+            // The pad's own presses, while neither a menu nor a hold has it.
+            // With the pad gone they go too: the next one in its host slot
+            // did not make them.
+            if pad.is_none() {
+                self.pad_taps[slot] = taps::PadTaps::default();
+            }
+            let pad = pad.map(|p| {
+                let source = self.takeover.rumble_slot(slot);
+                self.pad_taps[slot].poll(p, source, !blocked && source.is_some() && taps::pads_kept(), now)
+            });
             if gym_active && pad.is_some() { self.taps[slot].preserve_analog_triggers(typed, &mut keys); }
             let pad = pad.map(|p| {
                 let mut result = with_puzzle_keys(p, &keys, puzzle_active);
@@ -1991,6 +2048,7 @@ mod connection_tests {
             drop_pause: Default::default(),
             takeover: Default::default(),
             taps: Default::default(),
+            pad_taps: Default::default(),
             puzzle: Default::default(),
             fishing_reel: Default::default(),
             game_hints: Default::default(),
@@ -2039,6 +2097,30 @@ mod connection_tests {
         // never connects.
         let mut s = state();
         assert_eq!(told(&mut s, &devices, [pad, None, None, None]), [(0, true)]);
+    }
+
+    /// A press the title has not read ends with the pad: the pad that comes
+    /// next, in the same host slot and on the same device of the title's,
+    /// starts at rest.
+    #[test]
+    fn an_unread_press_does_not_outlive_its_pad() {
+        let _guard = mouse::test_lock();
+        let devices: [Device; DEVICES] = std::array::from_fn(Device::new);
+        let rest = Some(PadState::default());
+        let tap = Some(PadState { buttons: A, ..PadState::default() });
+        let mut s = state();
+        let mut poll = |pad| {
+            let events = told(&mut s, &devices, [pad, None, None, None]);
+            let newest = s.slots[0].history.back().expect("a reading");
+            let Value::Pad(pad) = &newest.value else { panic!("a pad's device reads a pad") };
+            (events, pad.buttons)
+        };
+        assert_eq!(poll(rest), (vec![(0, true)], 0));
+        assert_eq!(poll(tap), (vec![], A));
+        assert_eq!(poll(rest), (vec![], A), "let go before the title read it: it waits");
+        // It is the device used last: no stand-in comes in its place.
+        assert_eq!(poll(None).0, [(0, false)]);
+        assert_eq!(poll(rest), (vec![(0, true)], 0), "the pad that connects has pressed nothing");
     }
 }
 
@@ -2357,7 +2439,10 @@ extern "system" fn current_reading(
         _ => None,
     });
     let result = hand(out, found);
-    if result == S_OK && let Some((slot, pad)) = seen { state.taps[slot].read(pad); }
+    if result == S_OK && let Some((slot, pad)) = seen {
+        state.taps[slot].read(pad);
+        state.pad_taps[slot].read(pad);
+    }
     result
 }
 
@@ -2724,6 +2809,55 @@ fn all_four_motor_levels_go_to_the_pad_in_use() {
     set_rumble(&hub.devices[1], std::ptr::null());
     hub.rumble();
     assert_eq!(lock(&set)[1..], [(1, Motors::default())]);
+}
+
+#[cfg(test)]
+#[test]
+fn a_pad_press_between_two_reads_of_the_title_reaches_the_next() {
+    struct Idle;
+    impl Source for Idle {
+        fn pad(&mut self, _: usize) -> Option<PadState> {
+            None
+        }
+        fn keys(&mut self) -> Vec<KeyState> {
+            Vec::new()
+        }
+        fn rumbler(&self) -> Rumbler {
+            Box::new(|_, _| {})
+        }
+    }
+    let _guard = mouse::test_lock();
+    let pad = |buttons| Some(PadState { buttons, ..PadState::default() });
+    // Host slot 1 is the title's device 1. The clock is the real one: a try
+    // that took long enough for the press to go stale is made again.
+    let seen = (0..20).find_map(|_| {
+        let hub = Hub::new(Box::new(Idle));
+        let poll = |buttons, blocked| drop(hub.state().poll(&hub.devices, [None, pad(buttons), None, None], Vec::new(), blocked));
+        let read = || {
+            let mut raw = std::ptr::null();
+            assert_eq!(current_reading(&hub.object, GAMEPAD_KIND, &hub.devices[1], &mut raw), S_OK);
+            let mut state = PadState::default();
+            assert!(gamepad_state(raw.cast(), &mut state));
+            reading_release(raw.cast());
+            state.buttons
+        };
+        let started = Instant::now();
+        poll(0, false);
+        let before = read();
+        // Down and up again before the title reads.
+        poll(A, false);
+        poll(0, false);
+        let press = read();
+        poll(0, false);
+        let after = read();
+        // One that the settings menu comes over is dropped.
+        poll(B, false);
+        poll(0, true);
+        poll(0, false);
+        let menu = read();
+        (started.elapsed() < std::time::Duration::from_millis(500)).then_some([before, press, after, menu])
+    });
+    assert_eq!(seen, Some([0, A, 0, 0]));
 }
 
 // The trigger motors' levels go to a PlayStation pad's adaptive triggers and

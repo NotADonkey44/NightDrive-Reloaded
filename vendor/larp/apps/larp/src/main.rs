@@ -36,6 +36,7 @@ mod gpu_report;
 mod header;
 mod heap_events;
 mod hooks;
+mod letterbox;
 mod host_name;
 mod hud_virtual;
 mod inspect;
@@ -53,6 +54,7 @@ mod safe_mode;
 mod saves;
 mod shader;
 mod shadow_drawing;
+mod job_wake;
 mod stale_job;
 mod startup_report;
 mod subrender;
@@ -77,13 +79,31 @@ fn open_shader_replacements() -> Result<()> {
     larp_gpu::shader_replace::open(BUILT_SHADER_REPLACEMENTS).map_err(anyhow::Error::msg)
 }
 
-// Verified against bundled libmimalloc-sys-0.1.49 v3 (`mimalloc/v3/include/mimalloc.h`
-// and `mimalloc/v3/include/mimalloc-stats.h`); requires mimalloc v3
-// (`MI_STAT_VERSION == 5`; not `v2`, where `_mi_option_last == 38`).
-const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
-const MI_OPTION_PAGE_COMMIT_ON_DEMAND: std::ffi::c_int = 40;
+// The options' numbers are the crate's own; the statistics below are laid out
+// by hand, against `mimalloc/include/mimalloc-stats.h` of libmimalloc-sys 3.7.3
+// (another version does not build: see the check on `MI_STAT_VERSION`).
+use mimalloc::sys::{
+    mi_option_arena_purge_immediate_size as MI_OPTION_ARENA_PURGE_IMMEDIATE_SIZE,
+    mi_option_arena_purge_mult as MI_OPTION_ARENA_PURGE_MULT,
+    mi_option_page_commit_on_demand as MI_OPTION_PAGE_COMMIT_ON_DEMAND, mi_option_purge_delay as MI_OPTION_PURGE_DELAY,
+    mi_option_remap_threshold as MI_OPTION_REMAP_THRESHOLD, mi_option_set_default,
+};
 const PURGE_DELAY_MS: std::ffi::c_long = 200;
-const MI_STAT_VERSION: usize = 5;
+/// What mimalloc is told before its first allocation. The first two are ours.
+/// The others hold what 3.3.2 did, which our memory figures were taken with:
+/// freed memory goes back [`PURGE_DELAY_MS`] later (3.7.3 waits four times as
+/// long, and not at all for 32 MiB and more; that size is in KiB), and a block
+/// of 32 MiB and more grows as any other (3.7.3 moves it to a reservation
+/// twice its size).
+const MIMALLOC_DEFAULTS: [(std::ffi::c_int, std::ffi::c_long); 5] = [
+    (MI_OPTION_PURGE_DELAY, PURGE_DELAY_MS),
+    (MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1),
+    (MI_OPTION_ARENA_PURGE_MULT, 1),
+    (MI_OPTION_ARENA_PURGE_IMMEDIATE_SIZE, std::ffi::c_long::MAX),
+    (MI_OPTION_REMAP_THRESHOLD, 0),
+];
+const MI_STAT_VERSION: usize = 7;
+const _: () = assert!(mimalloc::sys::MI_STAT_VERSION as usize == MI_STAT_VERSION);
 const MI_BIN_HUGE: usize = 73;
 const MI_CBIN_COUNT: usize = 6;
 
@@ -105,8 +125,8 @@ struct MiStatCounter {
     total: i64,
 }
 
-/// Exact `mi_stats_t` layout from bundled `mimalloc/v3/include/mimalloc-stats.h`
-/// (`MI_STAT_VERSION = 5`). mimalloc checks `size == sizeof(mi_stats_t)` and
+/// Exact `mi_stats_t` layout from bundled `mimalloc/include/mimalloc-stats.h`
+/// (`MI_STAT_VERSION = 7`). mimalloc checks `size == sizeof(mi_stats_t)` and
 /// `version == MI_STAT_VERSION` before copying, returning `false` on any ABI mismatch.
 #[repr(C)]
 struct MiStats {
@@ -115,7 +135,7 @@ struct MiStats {
     pages: MiStatCount,
     reserved: MiStatCount,
     committed: MiStatCount,
-    _rest_fields: [u8; 456],
+    _rest_fields: [u8; 584],
     _stat_reserved: [MiStatCount; 4],
     _stat_counter_reserved: [MiStatCounter; 4],
     _malloc_bins: [MiStatCount; MI_BIN_HUGE + 1],
@@ -125,15 +145,12 @@ struct MiStats {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(size_of::<MiStats>() == 4368);
+    assert!(size_of::<MiStats>() == 4496);
     assert!(std::mem::offset_of!(MiStats, reserved) == 40);
     assert!(std::mem::offset_of!(MiStats, committed) == 64);
 };
 
 unsafe extern "C" {
-    fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
-    #[cfg(test)]
-    fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
     fn mi_subproc_main() -> MiSubprocId;
     fn mi_subproc_stats_get_exclusive(subproc_id: MiSubprocId, stats: *mut MiStats) -> bool;
 }
@@ -175,8 +192,9 @@ fn init_mimalloc_tuning() {
     if MIMALLOC_TUNED.compare_exchange(0, 1, AcqRel, Acquire).is_ok() {
         // SAFETY: `mi_option_set_default` does not allocate and preserves explicit `MIMALLOC_*` env overrides.
         unsafe {
-            mi_option_set_default(MI_OPTION_PURGE_DELAY, PURGE_DELAY_MS);
-            mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+            for (option, value) in MIMALLOC_DEFAULTS {
+                mi_option_set_default(option, value);
+            }
         }
         MIMALLOC_TUNED.store(2, Release);
     } else {
@@ -214,10 +232,11 @@ unsafe impl std::alloc::GlobalAlloc for TunedMiMalloc {
     }
 }
 
-/// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
-/// bundles it with its default features), whose per-thread heaps keep the
-/// translation workers and the recording threads from queueing on the
-/// system heap's locks. It replaces no `malloc`: only what goes through
+/// The process's allocator: mimalloc v3 (3.7.3, as the `mimalloc` crate
+/// bundles it with its default features; 3.3.0 to 3.3.2 crash in a thread that
+/// is given the address of one that ended before `main`), whose per-thread
+/// heaps keep the translation workers and the recording threads from queueing
+/// on the system heap's locks. It replaces no `malloc`: only what goes through
 /// Rust's global allocator comes from mimalloc (ours, and the blocks
 /// `XMemAllocDefault` takes with `std::alloc::alloc`), while the title's
 /// CRT `malloc`, `XMemVirtualAlloc`, the graphics runtime and the driver
@@ -226,9 +245,10 @@ unsafe impl std::alloc::GlobalAlloc for TunedMiMalloc {
 /// no fixed address, only a hint from 2 TiB up that falls back to an
 /// address the OS picks when that range is taken, so its blocks normally
 /// lie above 2^40 as the system heap's do: the same exposure, not a
-/// guarantee. `TunedMiMalloc` sets defaults `MI_OPTION_PURGE_DELAY = 200` ms
-/// and `MI_OPTION_PAGE_COMMIT_ON_DEMAND = 1` before the first allocation
-/// (while preserving explicit `MIMALLOC_*` environment overrides).
+/// guarantee. `TunedMiMalloc` sets [`MIMALLOC_DEFAULTS`], among them
+/// `MI_OPTION_PURGE_DELAY = 200` ms and `MI_OPTION_PAGE_COMMIT_ON_DEMAND = 1`,
+/// before the first allocation (while preserving explicit `MIMALLOC_*`
+/// environment overrides).
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
 static HEAP: TunedMiMalloc = TunedMiMalloc;
@@ -254,6 +274,11 @@ struct Cli {
     lang: Option<String>,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum)]
+enum BenchRoute {
+    Downtown,
 }
 
 #[derive(Subcommand)]
@@ -367,6 +392,10 @@ enum Command {
         /// `LARP_SAFE_STRICT=1`.
         #[arg(long)]
         safe_strict: bool,
+        /// Run the built-in benchmark route on an isolated copy of the save
+        /// (requires `--execute`).
+        #[arg(long, value_enum, value_name = "ROUTE")]
+        bench_route: Option<BenchRoute>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -570,6 +599,31 @@ fn main() -> Result<()> {
         std::process::exit(larp_loader::crash_dump_helper(words));
     }
     let is_run = matches!(cli.command, Command::Run { .. });
+    if matches!(
+        cli.command,
+        Command::Run {
+            execute: false,
+            bench_route: Some(_),
+            ..
+        }
+    ) {
+        anyhow::bail!("--bench-route requires --execute");
+    }
+    let bench_route_cli = matches!(
+        cli.command,
+        Command::Run {
+            bench_route: Some(BenchRoute::Downtown),
+            ..
+        }
+    );
+    if bench_route_cli {
+        larp_hle::benchroute::request_cli_downtown();
+    }
+    let bench_route_active = bench_route_cli
+        || (is_run
+            && larp_hle::benchroute::env_requests_supported_route(
+                std::env::var_os("LARP_BENCH_ROUTE").as_deref(),
+            ));
     // Before anything can make a window or ask for a key.
     let input_method = is_run.then(larp_hle::input_method::settle);
     // Wait for any relaunched predecessor before `own_log::keep()` or trace/log
@@ -594,7 +648,7 @@ fn main() -> Result<()> {
         own_log::keep();
     }
     agility::choose();
-    larp_core::logging::init();
+    larp_core::logging::init_with_bench_route(bench_route_active);
     if let Some(settled) = input_method {
         settled.log();
     }
@@ -657,10 +711,11 @@ fn main() -> Result<()> {
             card_budget,
             safe,
             safe_strict,
+            bench_route,
             title_args,
         } => {
             // The log's first lines: which larp this is and what it runs on.
-            header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
+            header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, bench_route, title_args.len()));
             // Safe Mode first: its environment overrides must be in place
             // before the settings menu's choices (which read and write the
             // environment), the advisor, the mods, or the title. Budgets
@@ -1319,6 +1374,7 @@ fn run_options(
     console: Option<Console>,
     stream_budget: Option<u64>,
     card_budget: Option<u64>,
+    bench_route: Option<BenchRoute>,
     title_args: usize,
 ) -> String {
     let mut options = Vec::new();
@@ -1342,6 +1398,9 @@ fn run_options(
     if let Some(mb) = card_budget {
         options.push(format!("--card-budget {mb}"));
     }
+    if let Some(BenchRoute::Downtown) = bench_route {
+        options.push("--bench-route downtown".to_owned());
+    }
     if title_args > 0 {
         options.push(format!("{title_args} arguments for the title"));
     }
@@ -1352,12 +1411,12 @@ fn run_options(
 #[test]
 fn run_options_are_said_without_the_titles_path() {
     assert_eq!(
-        run_options(Unimplemented::Trap, false, true, Some(Console::SeriesS), None, Some(6144), 0),
+        run_options(Unimplemented::Trap, false, true, Some(Console::SeriesS), None, Some(6144), None, 0),
         "--console series-s --execute --card-budget 6144"
     );
     assert_eq!(
-        run_options(Unimplemented::Zero, true, false, None, Some(2500), None, 2),
-        "no --console (the settings menu's choice, else Series X) --strict --unimplemented zero --stream-budget 2500 2 arguments for the title"
+        run_options(Unimplemented::Zero, true, false, None, Some(2500), None, Some(BenchRoute::Downtown), 2),
+        "no --console (the settings menu's choice, else Series X) --strict --unimplemented zero --stream-budget 2500 --bench-route downtown 2 arguments for the title"
     );
 }
 
@@ -1637,21 +1696,218 @@ mod view_limit_tests {
 mod mimalloc_tuning_tests {
     use std::alloc::{GlobalAlloc, Layout};
 
-    use super::{
-        MI_OPTION_PAGE_COMMIT_ON_DEMAND, MI_OPTION_PURGE_DELAY, MIMALLOC_TUNED, PURGE_DELAY_MS, TunedMiMalloc,
-        ensure_mimalloc_tuned, mi_option_get, mimalloc_commit,
-    };
+    use mimalloc::sys::{_mi_option_last, mi_option_get};
+
+    use super::{MIMALLOC_DEFAULTS, MIMALLOC_TUNED, TunedMiMalloc, ensure_mimalloc_tuned, mimalloc_commit};
 
     #[test]
     fn mimalloc_defaults_are_tuned_when_env_unset() {
         ensure_mimalloc_tuned();
         assert_eq!(MIMALLOC_TUNED.load(std::sync::atomic::Ordering::Acquire), 2);
-        if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
-            assert_eq!(unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) }, PURGE_DELAY_MS);
+        if std::env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with("MIMALLOC_")) {
+            return;
         }
-        if std::env::var_os("MIMALLOC_PAGE_COMMIT_ON_DEMAND").is_none() {
-            assert_eq!(unsafe { mi_option_get(MI_OPTION_PAGE_COMMIT_ON_DEMAND) }, 1);
+        for (option, value) in MIMALLOC_DEFAULTS {
+            assert!(option < _mi_option_last);
+            assert_eq!(unsafe { mi_option_get(option) }, value, "option {option}");
         }
+    }
+
+    // Keep every worker's prepared state live until all have arrived. Each
+    // release sender is dropped on an early spawn/readiness error, waking
+    // waiting workers before the thread scope joins them.
+    fn run_live_workers<P: Send, T: Send>(
+        count: usize,
+        fail_spawn_at: Option<usize>,
+        prepare: impl Fn(usize) -> P + Sync,
+        finish: impl Fn(usize, P) -> T + Sync,
+    ) -> std::io::Result<Vec<T>> {
+        use std::{io, sync::mpsc, thread, time::Duration};
+
+        thread::scope(|scope| {
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let mut releases = Vec::with_capacity(count);
+            let mut workers = Vec::with_capacity(count);
+            for n in 0..count {
+                if fail_spawn_at == Some(n) {
+                    // Those before it wait for their release by then.
+                    for _ in 0..n {
+                        ready_rx.recv().map_err(io::Error::other)?;
+                    }
+                    return Err(io::Error::other("injected worker spawn failure"));
+                }
+                let (release_tx, release_rx) = mpsc::channel::<()>();
+                let ready_tx = ready_tx.clone();
+                let prepare = &prepare;
+                let finish = &finish;
+                workers.push(thread::Builder::new().spawn_scoped(scope, move || {
+                    let prepared = prepare(n);
+                    ready_tx.send(()).ok()?;
+                    drop(ready_tx);
+                    release_rx.recv().ok()?;
+                    Some(finish(n, prepared))
+                })?);
+                releases.push(release_tx);
+            }
+            drop(ready_tx);
+            for _ in 0..count {
+                ready_rx.recv_timeout(Duration::from_secs(60)).map_err(io::Error::other)?;
+            }
+            for release in releases {
+                release.send(()).map_err(io::Error::other)?;
+            }
+            workers
+                .into_iter()
+                .map(|worker| {
+                    worker.join().expect("allocator test worker panicked").ok_or_else(|| io::Error::other("worker canceled"))
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn allocator_worker_group_drains_after_partial_start() {
+        let finished = std::sync::atomic::AtomicUsize::new(0);
+        let prepared = std::sync::atomic::AtomicUsize::new(0);
+        let workers = run_live_workers(
+            2,
+            Some(1),
+            |n| {
+                prepared.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                n
+            },
+            |_, _| {
+                finished.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            },
+        );
+        assert!(workers.is_err());
+        assert_eq!(prepared.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(finished.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(run_live_workers(2, None, |n| n, |_, n| n).unwrap(), [0, 1]);
+    }
+
+    /// This thread's address (its TEB), by which mimalloc tells threads apart.
+    #[cfg(windows)]
+    fn thread_address() -> usize {
+        let at: usize;
+        // SAFETY: the TEB's own address, at a fixed place in it.
+        unsafe { std::arch::asm!("mov {}, gs:[0x30]", out(reg) at, options(nostack, readonly, preserves_flags)) };
+        at
+    }
+
+    /// An overlay or a scanner may run a short thread in the game before its
+    /// `main`. mimalloc 3.3.2 took that one for the main thread, freed its heap
+    /// at its end and gave the freed heap to the next thread at the same
+    /// address, which crashed. So the test binary is started again, stopped
+    /// before it runs, given such a thread, and told its address.
+    #[cfg(windows)]
+    #[test]
+    fn a_thread_may_get_the_address_of_one_that_ended_before_main() {
+        use std::io::{Read, Write};
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use windows_sys::Win32::Foundation::{FARPROC, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        use windows_sys::Win32::System::Threading::{
+            CREATE_SUSPENDED, CreateRemoteThread, LPTHREAD_START_ROUTINE, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+            WaitForSingleObject,
+        };
+
+        // Wine gives threads their addresses in an order of its own.
+        if larp_core::wine::on_wine() {
+            eprintln!("skipped: Wine need not give a thread the address of one that ended");
+            return;
+        }
+        const ALONE: &str = "TEST_MIMALLOC_THREAD_BEFORE_MAIN";
+        if std::env::var_os(ALONE).is_some() {
+            let mut told = String::new();
+            std::io::stdin().read_to_string(&mut told).unwrap();
+            let gone: usize = told.trim().parse().unwrap();
+            // Windows gives threads addresses in turn, in pieces of 2 MiB with
+            // room for 256: more threads than that at once take every one.
+            const THREADS: usize = 320;
+            let addresses = run_live_workers(
+                THREADS,
+                None,
+                |n| (1..64).map(|i| vec![n as u8; i * 40]).collect::<Vec<_>>(),
+                |n, blocks| {
+                    assert!(blocks.iter().flatten().all(|&b| b == n as u8));
+                    thread_address()
+                },
+            )
+            .expect("all allocator test workers must start and meet");
+            assert!(addresses.contains(&gone), "no thread got the address {gone:#x}: {addresses:x?}");
+            return;
+        }
+
+        let name = format!(
+            "{}::a_thread_may_get_the_address_of_one_that_ended_before_main",
+            module_path!().split_once("::").unwrap().1
+        );
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--test-threads=1", "--nocapture"])
+            .env(ALONE, "1")
+            .creation_flags(CREATE_SUSPENDED)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // SAFETY: plain calls with places of the sizes given; each handle is
+        // checked, and closed by its owner.
+        let gone = unsafe {
+            let all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            assert_ne!(all, INVALID_HANDLE_VALUE);
+            let all = OwnedHandle::from_raw_handle(all);
+            let mut entry = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+            let mut more = Thread32First(all.as_raw_handle(), &mut entry);
+            while more != 0 && entry.th32OwnerProcessID != child.id() {
+                more = Thread32Next(all.as_raw_handle(), &mut entry);
+            }
+            assert_ne!(more, 0, "the child has no thread");
+            let main = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+            assert!(!main.is_null());
+            let main = OwnedHandle::from_raw_handle(main);
+
+            // A system function that only ends the thread: at the same
+            // address in every process.
+            let end = GetProcAddress(GetModuleHandleA(c"ntdll.dll".as_ptr().cast()), c"RtlExitUserThread".as_ptr().cast());
+            let end = std::mem::transmute::<FARPROC, LPTHREAD_START_ROUTINE>(end);
+            assert!(end.is_some());
+            let short = CreateRemoteThread(
+                child.as_raw_handle(),
+                std::ptr::null(),
+                0,
+                end,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+            );
+            assert!(!short.is_null(), "{}", std::io::Error::last_os_error());
+            let short = OwnedHandle::from_raw_handle(short);
+
+            // `THREAD_BASIC_INFORMATION`: the TEB's address is its second word.
+            type Query = unsafe extern "system" fn(*mut std::ffi::c_void, i32, *mut [usize; 6], u32, *mut u32) -> i32;
+            let query =
+                GetProcAddress(GetModuleHandleA(c"ntdll.dll".as_ptr().cast()), c"NtQueryInformationThread".as_ptr().cast());
+            let query = std::mem::transmute::<FARPROC, Option<Query>>(query).unwrap();
+            let mut told = [0usize; 6];
+            assert_eq!(query(short.as_raw_handle(), 0, &mut told, size_of_val(&told) as u32, std::ptr::null_mut()), 0);
+            assert_ne!(told[1], 0);
+
+            assert_eq!(WaitForSingleObject(short.as_raw_handle(), 60_000), WAIT_OBJECT_0);
+            assert_eq!(ResumeThread(main.as_raw_handle()), 1);
+            told[1]
+        };
+        write!(child.stdin.take().unwrap(), "{gone}").unwrap();
+        let child = child.wait_with_output().unwrap();
+        let out = String::from_utf8_lossy(&child.stdout);
+        let err = String::from_utf8_lossy(&child.stderr);
+        assert!(child.status.success() && out.contains("1 passed;"), "{}\n{out}\n{err}", child.status);
     }
 
     #[test]
@@ -1670,7 +1926,7 @@ mod mimalloc_tuning_tests {
 
     #[test]
     fn mimalloc_commit_reports_committed_and_reserved_bytes() {
-        let before = mimalloc_commit().expect("mi_subproc_stats_get_exclusive accepts MiStats v5");
+        let before = mimalloc_commit().expect("mi_subproc_stats_get_exclusive accepts MiStats v7");
         let buf = vec![0x5Au8; 16 << 20];
         std::hint::black_box(&buf);
         let during = mimalloc_commit().expect("mimalloc stats stay readable");

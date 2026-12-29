@@ -74,6 +74,14 @@ pub struct Load {
     pub new: &'static [u8],
 }
 
+/// Verified patch that removes the title's cutscene letterbox bars.
+#[derive(Debug, Clone, Copy)]
+pub struct Letterbox {
+    pub before: (usize, &'static [u8]),
+    pub patch: Load,
+    pub after: (usize, &'static [u8]),
+}
+
 /// Title functions the pieces' replacements call, by offset in the image.
 #[derive(Debug, Clone, Copy)]
 pub struct PiecesCalls {
@@ -1657,6 +1665,9 @@ pub struct Hooks {
     /// Where its job worker takes the lock of a job's object (`apps/larp`
     /// `stale_job`).
     pub job_lock: Option<JobLock>,
+    /// Where its job worker, with nothing to do, says that it sleeps
+    /// (`apps/larp` `job_wake`).
+    pub job_wake: Option<JobWake>,
     /// Where the take of a frame batch context breaks on an empty pool
     /// (issue #2989, `apps/larp` `hooks.rs` `frame_batch_take`).
     pub frame_batch_take: Option<FrameBatchTake>,
@@ -1674,6 +1685,7 @@ pub struct Hooks {
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
     pub population: Option<Population>,
+    pub letterbox: Option<Letterbox>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2723,6 +2735,27 @@ const HOOKS: &[Hooks] = &[Hooks {
         lock: 0x4B40,
         lock_entry: [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53],
     }),
+    job_wake: Some(JobWake {
+        rva: 0x221_C381,
+        // mov rcx, [rdi+30h]; test rcx, rcx; je +0Eh; call title+0x4D9D9F0;
+        // test rax, rax; jne title+0x221C26A; xor eax, eax;
+        // xchg [rsi+10h], eax; mov rcx, rdi; call title+0x4D9D9F0;
+        // test rax, rax; je +0Fh; mov rbx, rax; mov dword [rsi+10h], 1.
+        old: [
+            0x48, 0x8B, 0x4F, 0x30, 0x48, 0x85, 0xC9, 0x74, 0x0E, 0xE8, 0x61, 0x16, 0xB8, 0x02, 0x48, 0x85, 0xC0, 0x0F,
+            0x85, 0xD2, 0xFE, 0xFF, 0xFF, 0x31, 0xC0, 0x87, 0x46, 0x10, 0x48, 0x89, 0xF9, 0xE8, 0x4B, 0x16, 0xB8, 0x02,
+            0x48, 0x85, 0xC0, 0x74, 0x0F, 0x48, 0x89, 0xC3, 0xC7, 0x46, 0x10, 0x01, 0x00, 0x00, 0x00,
+        ],
+        // xor eax, eax; xchg [rsi+10h], eax; mov rcx, [rdi+30h];
+        // test rcx, rcx; je +0Eh; call title+0x4D9D9F0; test rax, rax;
+        // jne +0Dh (to `mov rbx, rax`); and from `mov rcx, rdi` on as it was.
+        new: [
+            0x31, 0xC0, 0x87, 0x46, 0x10, 0x48, 0x8B, 0x4F, 0x30, 0x48, 0x85, 0xC9, 0x74, 0x0E, 0xE8, 0x5C, 0x16, 0xB8,
+            0x02, 0x48, 0x85, 0xC0, 0x0F, 0x85, 0x0D, 0x00, 0x00, 0x00, 0x48, 0x89, 0xF9, 0xE8, 0x4B, 0x16, 0xB8, 0x02,
+            0x48, 0x85, 0xC0, 0x74, 0x0F, 0x48, 0x89, 0xC3, 0xC7, 0x46, 0x10, 0x01, 0x00, 0x00, 0x00,
+        ],
+        take: 0x4D9_D9F0,
+    }),
     frame_batch_take: Some(FrameBatchTake {
         pool: 0x99A_AD38,
         free_head: 0x20,
@@ -2772,6 +2805,14 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05],
             rip_relative: &[4],
         },
+    }),
+    letterbox: Some(Letterbox {
+        // vmovsd xmm2, [rip + 0x7facd92] (0x1914932).
+        before: (0x191_4932, &[0xc5, 0xfb, 0x10, 0x15, 0x92, 0xcd, 0xfa, 0x07]),
+        // vmulps xmm0, xmm2, xmm0 -> vxorps xmm0, xmm2, xmm2 (0x1914942).
+        patch: Load { rva: 0x191_4942, old: &[0xc5, 0xe8, 0x59, 0xc0], new: &[0xc5, 0xe8, 0x57, 0xc2] },
+        // vmovlps [rip + 0x7facd8a], xmm0 (0x1914946).
+        after: (0x191_4946, &[0xc5, 0xf8, 0x13, 0x05, 0x8a, 0xcd, 0xfa, 0x07]),
     }),
 }];
 
@@ -2912,6 +2953,25 @@ impl JobLock {
     pub fn call(&self) -> &[u8] {
         &self.code[self.call_at..self.call_at + 5]
     }
+}
+
+/// Where the title's job worker, having found no job in its own pool, looks
+/// into the pool it helps, marks itself asleep and looks into its own pool
+/// once more, before it waits for its event. In it RDI is the worker's pool,
+/// whose qword +30h is the pool it helps (or null), and RSI the worker's
+/// record, whose dword +10h is its mark: 1 awake, 0 asleep. A thread that
+/// gives a pool a job wakes of that pool's workers, and of its helpers, only
+/// those whose mark is 0, and counts the others as at work.
+#[derive(Debug, Clone, Copy)]
+pub struct JobWake {
+    pub rva: usize,
+    /// The code as the title has it: the look into the helped pool comes
+    /// before the mark.
+    pub old: [u8; 51],
+    /// The same instructions with the mark first, in the same bytes.
+    pub new: [u8; 51],
+    /// `take(pool) -> job`, which both looks call: a job of the pool, or null.
+    pub take: usize,
 }
 
 /// The title's take of a frame batch context (issue #2989). Each parallel

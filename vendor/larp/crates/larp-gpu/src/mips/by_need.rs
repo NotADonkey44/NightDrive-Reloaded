@@ -10,7 +10,59 @@
 
 use std::collections::VecDeque;
 
-use crate::cardmem::Figures;
+use crate::cardmem::{Figures, RESERVE_LEAST};
+
+/// A short history of placed bytes for the automatic, fixed-ceiling cache.
+/// The counter includes textures that have already gone, so differences
+/// estimate recent demand without counting the cache itself as new demand.
+#[derive(Default)]
+pub(super) struct RecentPlacements {
+    samples: VecDeque<(u64, u64)>,
+    pressured: bool,
+}
+
+const RECENT_FRAMES: u64 = 8;
+
+impl RecentPlacements {
+    /// Bytes placed over at least the last eight frames, or None while the
+    /// history is warming up or the counter has reset.
+    pub(super) fn observe(&mut self, frame: u64, placed: u64) -> Option<u64> {
+        if self.samples.back().is_some_and(|&(at, bytes)| at >= frame || bytes > placed) {
+            self.samples.clear();
+        }
+        let oldest = frame.saturating_sub(RECENT_FRAMES);
+        while self.samples.get(1).is_some_and(|&(at, _)| at <= oldest) {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((frame, placed));
+        let &(at, bytes) = self.samples.front()?;
+        (frame.saturating_sub(at) >= RECENT_FRAMES).then(|| placed.saturating_sub(bytes))
+    }
+
+    /// Enter at the target and stay there until at least half the normal
+    /// reserve is available again. Commit pressure always requests the full reserve.
+    pub(super) fn pressure(&mut self, used: u64, target: u64, base: u64, commit: bool) -> bool {
+        if commit || used >= target {
+            self.pressured = true;
+        } else if used <= target.saturating_sub(base / 2) {
+            self.pressured = false;
+        }
+        self.pressured
+    }
+}
+
+/// Keep the ordinary reserve during pressure or warm-up. With spare target
+/// space, recent placement demand may lower the reserve to half its normal
+/// size, but not under [`RESERVE_LEAST`]: from there on the copies of title
+/// memory leave the card (`cardmem::copies_shed_target`), and those may be in
+/// use, the textures kept here are not. The cache's fixed
+/// ceiling remains in force in either case.
+pub(super) fn automatic_reserve(base: u64, recent: Option<u64>, pressured: bool) -> u64 {
+    match (recent, pressured) {
+        (Some(bytes), false) => bytes.clamp((base / 2).max(RESERVE_LEAST).min(base), base),
+        _ => base,
+    }
+}
 
 /// How long [`Most`] remembers: this many runs of this many frames.
 const RUNS: usize = 8;
@@ -139,6 +191,68 @@ mod tests {
     use super::*;
 
     const MB: u64 = 1 << 20;
+
+    #[test]
+    fn recent_placements_bound_the_automatic_reserve_without_changing_pressure_rule() {
+        let mut recent = RecentPlacements::default();
+        for frame in 0..8 {
+            assert_eq!(recent.observe(frame, frame * MB), None);
+        }
+        let quiet = recent.observe(8, 8 * MB);
+        assert_eq!(quiet, Some(8 * MB));
+        let base = 512 * MB;
+        assert_eq!(automatic_reserve(base, quiet, false), 256 * MB);
+        assert_eq!(automatic_reserve(base, Some(400 * MB), false), 400 * MB);
+        assert_eq!(automatic_reserve(base, Some(800 * MB), false), base);
+        assert_eq!(automatic_reserve(base, quiet, true), base);
+        assert_eq!(automatic_reserve(base, None, false), base);
+        assert_eq!(recent.observe(9, 900 * MB), Some(899 * MB));
+        assert_eq!(recent.observe(10, 1), None, "a reset warms up again");
+    }
+
+    /// Where the kept textures may hold the card's use in a quiet stretch, no copy in use has to
+    /// leave the card for them.
+    #[test]
+    fn unused_textures_go_before_the_copies_in_use() {
+        for budget in [3400, 5226, 6144, 7178, 8192].map(|mb| mb * MB) {
+            let f = Figures { budget, system: budget, used: 0 };
+            let reserve = automatic_reserve(f.reserve(), Some(0), false);
+            let held = Figures { used: f.target() - reserve, ..f };
+            assert_eq!(crate::cardmem::copies_shed_target_for(Some(held), 0, 0), 0, "a budget of {} MB", budget / MB);
+        }
+    }
+
+    #[test]
+    fn target_pressure_hysteresis_does_not_toggle_near_the_target() {
+        let mut recent = RecentPlacements::default();
+        let base = 384 * MB;
+        let target = 5952 * MB;
+        assert!(!recent.pressure(5900 * MB, target, base, false));
+        assert!(recent.pressure(target, target, base, false));
+        for used in [5951, 5953, 5900, 5952, 5800] {
+            assert!(recent.pressure(used * MB, target, base, false));
+        }
+        assert!(!recent.pressure(5760 * MB, target, base, false));
+        assert!(recent.pressure(5000 * MB, target, base, true));
+    }
+
+    #[test]
+    fn quiet_small_card_keeps_more_without_raising_the_ceiling_or_ignoring_reclaim() {
+        // Compare the same synthetic snapshot with the fixed reserve and the
+        // adaptive one. Free heap space and pending drops count in both.
+        let base = 512 * MB;
+        let target = 7800 * MB;
+        let asked = |used: u64, reserve: u64, free: u64, going: u64| {
+            used.saturating_add(reserve).saturating_sub(target)
+                .saturating_sub(going).saturating_sub(free)
+        };
+        let adaptive = automatic_reserve(base, Some(64 * MB), false);
+        assert_eq!(asked(7500 * MB, base, 32 * MB, 16 * MB), 164 * MB);
+        assert_eq!(asked(7500 * MB, adaptive, 32 * MB, 16 * MB), 0);
+        let pressured = automatic_reserve(base, Some(64 * MB), true);
+        assert_eq!(asked(7900 * MB, pressured, 32 * MB, 16 * MB),
+                   asked(7900 * MB, base, 32 * MB, 16 * MB));
+    }
 
     #[test]
     fn the_ceiling_is_what_the_share_leaves_past_the_room() {

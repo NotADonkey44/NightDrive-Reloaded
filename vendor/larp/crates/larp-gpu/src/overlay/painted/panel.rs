@@ -1,8 +1,9 @@
 //! The medium performance panel: a card with the rates, what runs, a graph of the last frames'
-//! times, the card's and the processor's time of a frame with the 1 % low, and the card's memory.
+//! times, the card's and the processor's time of a frame with the 1 % low, the card's memory, and
+//! a sentence on what holds the frames back.
 //! Only the drawing is here; what each figure is stands in [`super::figures`].
 
-use super::super::{panels, perf};
+use super::super::{limit, panels, perf};
 use super::canvas::{Align, Canvas, Face, Style, reach};
 use super::figures::{Figures, GUIDES, PLACES, spike, thinned};
 use super::small;
@@ -14,6 +15,9 @@ const PAD: f32 = 15.3;
 /// Its height without the row of chips, and what that row adds.
 const H: f32 = 203.8;
 const CHIPS: f32 = 33.2;
+/// What the sentence at the bottom adds, and each line of it.
+const SENTENCE: f32 = 6.0;
+const LINE: f32 = 16.4;
 /// On a low screen the card shrinks no further than this many pixels a unit: its small letters
 /// would close up.
 const LEAST_SCALE: f32 = 0.85;
@@ -28,6 +32,7 @@ const OVER: [u8; 3] = [228, 182, 100];
 const RATE: (Face, f32) = (Face::Bold, 29.0);
 const VALUE: (Face, f32) = (Face::Bold, 15.0);
 const TEXT: (Face, f32) = (Face::Semibold, 13.0);
+const SMALL: (Face, f32) = (Face::Semibold, 12.3);
 
 /// The colours the menu decides ("Panel colour" and "Panel background").
 pub(super) struct Look {
@@ -80,6 +85,8 @@ struct Words<'a> {
     low: &'a str,
     /// Said in the graph when it and the low leave the generated frames out ([`Figures::title_only`]).
     without_generated: &'a str,
+    /// What holds the frames back ([`limit::sentence`]).
+    limit: Option<&'a str>,
 }
 
 /// The canvas with the card's units on it.
@@ -168,7 +175,9 @@ fn columns(f: &Figures, words: Words) -> [(String, Option<String>); 3] {
 
 /// The card for a screen `height` high; `memory`: the card's memory in use and its budget, in bytes.
 pub(super) fn paint(f: &Figures, memory: Option<(u64, u64)>, look: &Look, height: u32, panel_scale: f32) -> Canvas {
+    let sentence = limit::sentence();
     let words = Words {
+        limit: sentence.as_deref(),
         cpu: larp_core::i18n::text("perf.cpu_estimate"),
         low: larp_core::i18n::text("perf.1pct_low"),
         without_generated: larp_core::i18n::text("perf.without_generated"),
@@ -178,7 +187,12 @@ pub(super) fn paint(f: &Figures, memory: Option<(u64, u64)>, look: &Look, height
 
 fn draw<'a>(f: &Figures, memory: Option<(u64, u64)>, look: &'a Look, words: Words, k: f32) -> Pen<'a> {
     let chips = chips(f);
-    let h = if chips.is_empty() { H } else { H + CHIPS };
+    let sentence = words.limit.map_or(Vec::new(), |text| {
+        let style = Style { face: SMALL.0, size: SMALL.1 * k, color: WHITE, rim: 0.0 };
+        limit::lines(text, |line| reach(style, line) <= (W - 2.0 * PAD) * k)
+    });
+    let above = if chips.is_empty() { H } else { H + CHIPS };
+    let h = if sentence.is_empty() { above } else { above + SENTENCE + LINE * sentence.len() as f32 };
     let mut pen = Pen {
         canvas: Canvas::new((W * k).ceil() as u32, (h * k).ceil() as u32),
         k,
@@ -209,6 +223,9 @@ fn draw<'a>(f: &Figures, memory: Option<(u64, u64)>, look: &'a Look, words: Word
         pen.text((x, top + 39.8), room, VALUE, color, Align::Left, value);
     }
     memory_row(&mut pen, memory, top + 64.2);
+    for (i, line) in sentence.iter().enumerate() {
+        pen.text((PAD, above + 6.7 + LINE * i as f32), W - 2.0 * PAD, SMALL, WHITE, Align::Left, line);
+    }
     pen
 }
 

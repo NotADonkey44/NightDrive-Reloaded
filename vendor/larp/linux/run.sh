@@ -403,6 +403,7 @@ PV_RW="$(larp_collect_pv_paths \
   "$GAME_DIR" \
   "$LARP_LINUX_DATA" \
   "$LARP_LINUX_CACHE" \
+  "$(dirname "$LARP_LINUX_LOG")" \
   "$WINEPREFIX" \
   "$LARP_LINUX_DLSS_DIR" \
   "$LARP_LINUX_FSR_DIR" \

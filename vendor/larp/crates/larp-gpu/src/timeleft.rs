@@ -3,8 +3,10 @@
 //!
 //! The estimate is the work that is left at the pace of the last half minute, and there is
 //! none while that pace says little: at the start, while the queue still grows, and while
-//! one half of that time was much faster than the other. What is shown is rounded, stays
-//! for some seconds, and goes up only when the estimate is clearly longer.
+//! one half of that time was much faster than the other. Hours are not said from
+//! a few minutes: the slowest pipelines come first, and tens of thousands after them take
+//! a minute. What is shown is rounded, stays for some seconds, and goes up only when the
+//! estimate is clearly longer.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -20,6 +22,9 @@ const STAYS: Duration = Duration::from_secs(5);
 const STAYS_BEFORE_RISE: Duration = Duration::from_secs(10);
 /// An estimate is not worth beginning with for less than this.
 const WORTH_SAYING: f64 = 20.0;
+/// An estimate over an hour is said only once this part of it has passed.
+const LONG_SECS: f64 = 3600.0;
+const LONG_AFTER: f64 = 1.0 / 8.0;
 
 /// The queue at one moment: pipelines and new shaders, made and in all.
 #[derive(Clone, Copy, Debug)]
@@ -77,6 +82,7 @@ enum Change {
 
 #[derive(Default)]
 pub(crate) struct TimeLeft {
+    began: Option<Instant>,
     samples: VecDeque<(Instant, Queue)>,
     shown: Option<Left>,
     /// What would change, and since when.
@@ -86,6 +92,7 @@ pub(crate) struct TimeLeft {
 impl TimeLeft {
     /// What to show at `now`. To be called a few times a second with the same batch.
     pub fn update(&mut self, now: Instant, queue: Queue, weight: u64) -> Option<Left> {
+        self.began.get_or_insert(now);
         if self.samples.back().is_none_or(|s| now.duration_since(s.0) >= SAMPLE_EVERY) {
             self.samples.push_back((now, queue));
         }
@@ -136,13 +143,72 @@ impl TimeLeft {
         if early <= 0.0 || late <= 0.0 || early > late * 2.0 || late > early * 2.0 {
             return None;
         }
-        Some((all - done).max(0.0) * span.as_secs_f64() / (done - from))
+        let secs = (all - done).max(0.0) * span.as_secs_f64() / (done - from);
+        let passed = now.duration_since(self.began.unwrap_or(first_at)).as_secs_f64();
+        (secs <= LONG_SECS || passed >= secs * LONG_AFTER).then_some(secs)
+    }
+}
+
+/// [`TimeLeft`] of a queue whose compute pipelines are made first. Each of them brings a new
+/// shader, and they take most of a cold start: 2,700 of 60,619 pipelines took ten of its
+/// fourteen minutes on an RTX 4060, and the others go by at a thousand a second after them. At
+/// the pace of the first the whole queue would take hours. So while any waits, the time is that
+/// of the compute pipelines alone, and from the last one on that of the rest, measured anew.
+#[derive(Default)]
+pub(crate) struct ByKind {
+    computes: bool,
+    left: TimeLeft,
+}
+
+impl ByKind {
+    /// [`TimeLeft::update`], with the compute pipelines among `all`: made, and not made yet.
+    pub fn update(&mut self, now: Instant, computes: (u64, u64), all: Queue, weight: u64) -> Option<Left> {
+        let (made, waiting) = computes;
+        if self.computes != (waiting > 0) {
+            *self = Self { computes: waiting > 0, left: TimeLeft::default() };
+        }
+        if waiting > 0 {
+            self.left.update(now, Queue { made, of: made + waiting, shaders_made: 0, shaders_of: 0 }, 0)
+        } else {
+            self.left.update(now, all, weight)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cold start as one was seen: 2,700 compute pipelines at 4 a second, then 58,000 others,
+    /// 15,000 new shaders among them, at 300 a second.
+    #[test]
+    fn a_cold_start_is_not_timed_at_the_pace_of_its_compute_pipelines() {
+        const COMPUTES: f64 = 675.0;
+        const ALL: f64 = COMPUTES + 58_000.0 / 300.0;
+        let at = |t: f64| {
+            let computes = (4.0 * t).min(2700.0) as u64;
+            let others = (300.0 * (t - COMPUTES).clamp(0.0, ALL - COMPUTES)) as u64;
+            let shaders = computes + others * 15 / 58;
+            (computes, Queue { made: computes + others, of: 60_700, shaders_made: shaders, shaders_of: 17_700 })
+        };
+        let (start, mut by_kind, mut whole) = (Instant::now(), ByKind::default(), TimeLeft::default());
+        let (mut said, mut said_whole) = (0, 0);
+        for tick in 0..(ALL * 4.0) as u32 {
+            let t = f64::from(tick) / 4.0;
+            let (computes, all) = at(t);
+            let now = start + Duration::from_secs_f64(t);
+            if let Some(Left::Minutes(n)) = by_kind.update(now, (computes, 2700 - computes), all, 0) {
+                let minutes = (ALL - t) / 60.0;
+                assert!((n as f64 - minutes).abs() < 6.0, "{n} said with {minutes} to go");
+                said += 1;
+            }
+            if whole.update(now, all, 0).is_some() && computes < 2700 {
+                said_whole += 1;
+            }
+        }
+        assert!(said > 2000, "{said}");
+        assert_eq!(said_whole, 0, "the whole queue at their pace is hours: nothing to say while they are made");
+    }
 
     fn plain(made: f64, of: f64) -> Queue {
         Queue { made: made as u64, of: of as u64, shaders_made: 0, shaders_of: 0 }
@@ -228,6 +294,22 @@ mod tests {
         let stuck = run(120, 1, |t| plain(100.0 * t.min(40.0), 70_000.0));
         assert_eq!(stuck[39 * 4].1, Some(Left::Minutes(10)));
         assert_eq!(stuck.last().unwrap().1, None);
+    }
+
+    /// Two a second of 84,000, for some minutes, and then the fast ones.
+    #[test]
+    fn hours_are_not_said_from_a_few_slow_minutes() {
+        let made = |t: f64| if t < 420.0 { 2.0 * t } else { 840.0 + 900.0 * (t - 420.0) };
+        let shown = run(500, 1, |t| plain(made(t), 84_000.0));
+        let at = |t: f64| shown[(t * 4.0) as usize].1;
+        assert_eq!(at(400.0), None, "{:?}", changes(&shown));
+        assert_eq!(at(460.0), Some(Left::Minutes(1)), "{:?}", changes(&shown));
+
+        // A batch that does take hours says so once it has run for long enough.
+        let shown = run(2400, 1, |t| plain(5.0 * t, 84_000.0));
+        let at = |t: f64| shown[(t * 4.0) as usize].1;
+        assert_eq!(at(1200.0), None);
+        assert_eq!(at(2380.0), Some(Left::Minutes(240)), "{:?}", changes(&shown));
     }
 
     /// The pipelines with new shaders come first and take nearly all the time.

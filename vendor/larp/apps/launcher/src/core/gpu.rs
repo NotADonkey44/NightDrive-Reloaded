@@ -223,10 +223,66 @@ pub fn sysfs_name(vendor: Vendor, device: &str, vram: u64) -> String {
     }
 }
 
-/// Where Windows keeps an entry for every graphics card it has a driver for.
+/// Where Windows keeps an entry for every graphics card it has a driver for. One that was
+/// taken out keeps its entry, so which are there now has to be asked ([`present_now`]).
 #[cfg(windows)]
 pub(crate) const DISPLAY_CLASS: &str =
     r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+
+/// The cards of `entries` (their number under the display class, `0001`) that are in the PC
+/// now, by the driver keys of the devices that are (`{4d36e968-...}\0001`). All of them where
+/// Windows did not say (`None`), or named none that has an entry.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn in_the_pc(entries: Vec<(String, Adapter)>, present: Option<&[String]>) -> Vec<Adapter> {
+    let is_there = |entry: &str| {
+        present.is_some_and(|keys| {
+            keys.iter()
+                .any(|k| k.rsplit('\\').next().is_some_and(|n| n.eq_ignore_ascii_case(entry)))
+        })
+    };
+    let known = entries.iter().any(|(entry, _)| is_there(entry));
+    entries
+        .into_iter()
+        .filter(|(entry, _)| !known || is_there(entry))
+        .map(|(_, adapter)| adapter)
+        .collect()
+}
+
+/// The driver keys of the display devices that are in the PC now; `None` if Windows does
+/// not say. Asks the device manager's own list, which starts no driver.
+#[cfg(windows)]
+fn present_now() -> Option<Vec<String>> {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_GETIDLIST_FILTER_CLASS, CM_GETIDLIST_FILTER_PRESENT, CM_Get_Device_ID_List_SizeW,
+        CM_Get_Device_ID_ListW, CR_SUCCESS,
+    };
+    use winreg::RegKey;
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    let class = DISPLAY_CLASS.rsplit('\\').next()?;
+    let filter: Vec<u16> = class.encode_utf16().chain([0]).collect();
+    let flags = CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT;
+    let mut length = 0;
+    // SAFETY: a string that ends in 0 and a number of ours to write to.
+    if unsafe { CM_Get_Device_ID_List_SizeW(&mut length, filter.as_ptr(), flags) } != CR_SUCCESS {
+        return None;
+    }
+    let mut ids = vec![0u16; length as usize];
+    // SAFETY: as above; `ids` has the length that is given.
+    if unsafe { CM_Get_Device_ID_ListW(filter.as_ptr(), ids.as_mut_ptr(), length, flags) } != CR_SUCCESS {
+        return None;
+    }
+    let devices = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SYSTEM\CurrentControlSet\Enum")
+        .ok()?;
+    let keys = ids
+        .split(|&c| c == 0)
+        .filter(|id| !id.is_empty())
+        .filter_map(|id| {
+            let device = devices.open_subkey(String::from_utf16_lossy(id)).ok()?;
+            device.get_value::<String, _>("Driver").ok()
+        });
+    Some(keys.collect())
+}
 
 /// Detected once; later calls return the cached answer.
 pub fn detect() -> &'static GpuInfo {
@@ -246,12 +302,12 @@ fn read_adapters() -> Vec<Adapter> {
     let Ok(class) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(DISPLAY_CLASS) else {
         return Vec::new();
     };
-    class
+    let entries = class
         .enum_keys()
         .flatten()
         .filter(|k| k.len() == 4 && k.bytes().all(|b| b.is_ascii_digit()))
         .filter_map(|k| {
-            let key = class.open_subkey(k).ok()?;
+            let key = class.open_subkey(&k).ok()?;
             let name: String = key.get_value("DriverDesc").ok()?;
             let id: String = key.get_value("MatchingDeviceId").unwrap_or_default();
             // Not `HardwareInformation.MemorySize`: its 32 bits cannot say 4 GB or more,
@@ -259,14 +315,16 @@ fn read_adapters() -> Vec<Adapter> {
             let vram = key
                 .get_value::<u64, _>("HardwareInformation.qwMemorySize")
                 .unwrap_or(0);
-            Some(Adapter {
+            let adapter = Adapter {
                 name,
                 vendor: parse_vendor_id(&id).map_or(Vendor::Unknown, Vendor::from_pci_id),
                 vram,
                 driver: key.get_value("DriverVersion").unwrap_or_default(),
-            })
+            };
+            Some((k, adapter))
         })
-        .collect()
+        .collect();
+    in_the_pc(entries, present_now().as_deref())
 }
 
 #[cfg(not(windows))]
@@ -451,6 +509,52 @@ mod tests {
             Vendor::Intel,
             "an Arc card beside AMD built-in graphics gets the Arc build"
         );
+    }
+
+    /// A player's launcher named the RTX 4070 SUPER that an RX 6650 XT had replaced.
+    #[test]
+    fn a_card_that_was_taken_out_is_not_the_card() {
+        use crate::core::releases::{Flavor, flavors_for};
+        use crate::core::Os;
+        let old = a("NVIDIA GeForce RTX 4070 SUPER", Vendor::Nvidia, 12);
+        let new = a("AMD Radeon RX 6650 XT", Vendor::Amd, 8);
+        let entries = || {
+            [("0000", &old), ("0001", &new)].map(|(n, card)| (n.to_owned(), card.clone())).to_vec()
+        };
+        let found = |present: Option<&[&str]>| {
+            let keys = present.map(|p| {
+                p.iter().map(|n| format!(r"{{4D36E968-E325-11CE-BFC1-08002BE10318}}\{n}")).collect::<Vec<_>>()
+            });
+            GpuInfo::from_adapters(in_the_pc(entries(), keys.as_deref()))
+        };
+        let now = found(Some(&["0001"]));
+        assert_eq!(now.adapters, [new.clone()]);
+        assert_eq!(flavors_for(Os::Windows, now.vendor()), [Flavor::Amd]);
+        assert!(now.needs_series_s(), "the advice is for the card that is there");
+        // Both there: the one with more memory, as before.
+        assert_eq!(found(Some(&["0000", "0001"])).primary(), Some(&old));
+        // Windows says nothing, or names a device without an entry: all entries, as before.
+        for unknown in [None, Some(&[][..]), Some(&["0007"][..])] {
+            assert_eq!(found(unknown).adapters.len(), 2, "{unknown:?}");
+        }
+        // The new card still without its driver: the old one is not named for it.
+        let bare = a("Microsoft Basic Display Adapter", Vendor::Unknown, 0);
+        let entries = vec![("0000".to_owned(), old), ("0001".to_owned(), bare)];
+        let info = GpuInfo::from_adapters(in_the_pc(entries, Some(&[r"{x}\0001".to_owned()])));
+        assert_eq!(info.vendor(), Vendor::Unknown);
+    }
+
+    /// Windows names the devices of this PC, and those have entries.
+    #[cfg(windows)]
+    #[test]
+    fn windows_says_which_display_devices_are_there() {
+        let class = DISPLAY_CLASS.rsplit('\\').next().unwrap();
+        let keys = present_now().expect("the device manager's list");
+        for key in keys {
+            let (of, number) = key.split_once('\\').expect(&key);
+            assert!(of.eq_ignore_ascii_case(class), "{key}");
+            assert!(number.len() == 4 && number.bytes().all(|b| b.is_ascii_digit()), "{key}");
+        }
     }
 
     #[test]

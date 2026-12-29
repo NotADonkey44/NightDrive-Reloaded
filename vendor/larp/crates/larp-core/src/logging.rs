@@ -159,10 +159,20 @@ fn is_deferred_report_level(level: &tracing::Level) -> bool {
     matches!(*level, tracing::Level::INFO | tracing::Level::DEBUG)
 }
 
+/// Keeps benchmark progress and final result lines visible even when the player
+/// sets `LARP_LOG=warn`, `error`, or `off`.
+pub const BENCH_ROUTE_LOG_DIRECTIVE: &str = "larp_hle::benchroute=info";
+
 pub fn init() {
-    let filter = filter(
+    init_with_bench_route(false);
+}
+
+pub fn init_with_bench_route(bench_route: bool) {
+    let filter = filter_with_bench_route(
         std::env::var("LARP_LOG").ok(),
         std::env::var("RUST_LOG").ok(),
+        bench_route,
+        &mut std::io::stderr(),
     );
     let _ = tracing_subscriber::registry()
         .with(CAP)
@@ -187,8 +197,26 @@ pub fn init() {
 /// level at all, not even errors). A value that is set but does not parse
 /// is reported on stderr (tracing is not installed yet) before [`DEFAULT`]
 /// is used.
+#[cfg(test)]
 fn filter(larp: Option<String>, rust: Option<String>) -> EnvFilter {
     filter_to(larp, rust, &mut std::io::stderr())
+}
+
+fn filter_with_bench_route(
+    larp: Option<String>,
+    rust: Option<String>,
+    bench_route: bool,
+    warn: &mut impl Write,
+) -> EnvFilter {
+    let mut filter = filter_to(larp, rust, warn);
+    if bench_route {
+        filter = filter.add_directive(
+            BENCH_ROUTE_LOG_DIRECTIVE
+                .parse()
+                .expect("valid bench route log directive"),
+        );
+    }
+    filter
 }
 
 /// [`filter`], with the warning for an unparseable value going to `warn`.
@@ -548,5 +576,67 @@ mod tests {
         let (_, warning) = read_warning(Some(&long), None);
         assert!(!warning.contains(&"x".repeat(201)), "value not truncated");
         assert!(warning.contains('…'), "{warning}");
+    }
+
+    #[test]
+    fn bench_route_keeps_its_info_lines_under_restrictive_log_filters() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl Write for Buf {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for (larp, rust) in [
+            (Some("warn"), None),
+            (Some("error"), None),
+            (Some("off"), None),
+            (Some("larp_hle=error"), None),
+            (Some("larp_hle::benchroute=error"), None),
+            (None, Some("warn")),
+        ] {
+            let mut warn = Vec::new();
+            let filter = super::filter_with_bench_route(
+                larp.map(str::to_owned),
+                rust.map(str::to_owned),
+                true,
+                &mut warn,
+            );
+            let out = Buf::default();
+            let writer_buf = out.clone();
+            let subscriber = tracing_subscriber::registry().with(filter).with(
+                tracing_subscriber::fmt::layer()
+                    .without_time()
+                    .with_ansi(false)
+                    .with_target(true)
+                    .with_writer(move || writer_buf.clone()),
+            );
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::info!(target: "larp_hle::benchroute", "bench route: downtown: result of laps 2 to 3: ok");
+                tracing::info!(target: "larp_gpu::host", "unrelated info line");
+                tracing::warn!(target: "larp_gpu::host", "unrelated warn line");
+            });
+            let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+            assert!(
+                text.contains("result of laps 2 to 3: ok"),
+                "larp={larp:?} rust={rust:?}: {text}"
+            );
+            assert!(
+                !text.contains("unrelated info line"),
+                "larp={larp:?} rust={rust:?}: {text}"
+            );
+            assert!(
+                !matches!(larp, Some("error" | "off")) || !text.contains("unrelated warn line"),
+                "larp={larp:?} rust={rust:?}: {text}"
+            );
+        }
     }
 }

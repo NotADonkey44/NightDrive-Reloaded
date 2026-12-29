@@ -185,6 +185,15 @@ impl KeyValueFile {
         })
     }
 
+    /// The value of the last active line matching `key` ASCII case-insensitively.
+    pub fn get_ignore_case(&self, key: &str) -> Option<String> {
+        self.lines.iter().rev().find_map(|line| {
+            let (body, _) = split_ending(line);
+            let (k, v, _) = self.split_line(body)?;
+            k.eq_ignore_ascii_case(key).then(|| self.decode(v))
+        })
+    }
+
     /// Every active line for `key` as it is, with its place.
     pub(crate) fn lines_of(&self, key: &str) -> Vec<KeptLine> {
         KeptLine::find(&self.lines, |line| {

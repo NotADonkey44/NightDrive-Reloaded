@@ -8,8 +8,10 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+mod mesh_once;
 pub mod opt;
 mod pairs;
+mod one_row;
 
 #[cfg(test)]
 const IBFE: u32 = 51;
@@ -3845,6 +3847,21 @@ impl Module {
     /// operand: the programs read it of values the same in every lane.
     #[cfg(test)]
     pub(crate) fn mesh_rows_in(&self, lane: i64, group: i64, lds: &mut HashMap<i64, i64>) -> Vec<(i64, i64)> {
+        let calls = self.mesh_calls_in(lane, group, lds).into_iter();
+        calls
+            .filter_map(|c| match c[0] {
+                169 => Some((169, c[1])),
+                171 => Some((171, *c.last().unwrap())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Test-only: what [`Self::mesh_rows_in`] runs: every `setMeshOutputCounts` (168),
+    /// `emitIndices` (169), `storeVertexOutput` (171) and `storePrimitiveOutput` (172) call the
+    /// lane reaches, in order, with the values of its arguments (the opcode first).
+    #[cfg(test)]
+    pub(crate) fn mesh_calls_in(&self, lane: i64, group: i64, lds: &mut HashMap<i64, i64>) -> Vec<Vec<i64>> {
         let mut vals: HashMap<u32, i64> = HashMap::new();
         let get = |vals: &HashMap<u32, i64>, v: V| match v {
             V::Inst(i) => vals.get(&i).copied().unwrap_or(0),
@@ -3907,12 +3924,8 @@ impl Module {
                         Some(94) => group,
                         Some(95 | 96) => lane,
                         Some(118) => args.get(1).map_or(0, |&v| get(&vals, v)),
-                        Some(code @ 169) => {
-                            out.push((code, get(&vals, args[1])));
-                            0
-                        }
-                        Some(code @ 171) => {
-                            out.push((code, get(&vals, *args.last().unwrap())));
+                        Some(168 | 169 | 171 | 172) => {
+                            out.push(args.iter().map(|&v| get(&vals, v)).collect());
                             0
                         }
                         _ => 0,

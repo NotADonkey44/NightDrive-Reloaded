@@ -2335,6 +2335,41 @@ struct OverlayKey {
     read_as: i32,
 }
 
+/// One descriptor fetch per plane, with the key that the picture cache
+/// compares. Ordinary one/two-plane frames need no temporary heap arrays.
+type OverlayDescriptions = smallvec::SmallVec<[(D3D12_RESOURCE_DESC, OverlayKey); 2]>;
+
+fn describe_overlays<O>(
+    over: &[O],
+    reuse: bool,
+    mut describe: impl FnMut(&O) -> (D3D12_RESOURCE_DESC, (u64, u32, i32), i32),
+) -> OverlayDescriptions {
+    over.iter().map(|plane| {
+        let (desc, shape, read_as) = describe(plane);
+        // Off retains the previous shape-only key and rebuild policy.
+        // On compares exactly the copy's normalized descriptor/read format.
+        let key = if reuse {
+            OverlayKey {
+                shape,
+                dimension: desc.Dimension.0,
+                depth_or_array_size: desc.DepthOrArraySize,
+                mip_levels: desc.MipLevels,
+                sample_count: desc.SampleDesc.Count,
+                sample_quality: desc.SampleDesc.Quality,
+                layout: desc.Layout.0,
+                read_as,
+            }
+        } else {
+            OverlayKey { shape, ..Default::default() }
+        };
+        (desc, key)
+    }).collect()
+}
+
+fn overlay_keys_match(old: &[OverlayKey], described: &OverlayDescriptions) -> bool {
+    old.iter().copied().eq(described.iter().map(|(_, key)| *key))
+}
+
 fn picture_reuse_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| picture_reuse_value(std::env::var_os("LARP_FG_PICTURE_REUSE").as_deref()))
@@ -2385,6 +2420,47 @@ fn rebuild_overlays<T: Clone, K: PartialEq>(
 #[cfg(test)]
 mod picture_reuse_tests {
     use super::{OverlayKey, manual_pictures_compatible, picture_reuse_value, rebuild_main_pictures, rebuild_overlays};
+
+    #[test]
+    fn overlay_descriptions_fetch_once_preserve_keys_and_inline_two_planes() {
+        use super::{describe_overlays, overlay_keys_match, D3D12_RESOURCE_DESC};
+        let shape = (1920, 1080, 28);
+        let desc = D3D12_RESOURCE_DESC {
+            Width: 1920, Height: 1080, DepthOrArraySize: 1, MipLevels: 1,
+            ..Default::default()
+        };
+        for reuse in [false, true] {
+            for n in 0..=6 {
+                let mut calls = 0;
+                let planes = [0, 1, 2, 3, 4, 5];
+                let described = describe_overlays(&planes[..n], reuse, |i| {
+                    calls += 1;
+                    let mut desc = desc;
+                    desc.MipLevels += *i;
+                    (desc, shape, 28 + i32::from(*i))
+                });
+                assert_eq!(calls, n);
+                assert_eq!(described.spilled(), n > 2);
+                let keys: Vec<_> = (0..n).map(|i| {
+                    if reuse {
+                        OverlayKey {
+                            shape, dimension: desc.Dimension.0, depth_or_array_size: desc.DepthOrArraySize,
+                            mip_levels: desc.MipLevels + i as u16,
+                            sample_count: desc.SampleDesc.Count, sample_quality: desc.SampleDesc.Quality,
+                            layout: desc.Layout.0, read_as: 28 + i as i32,
+                        }
+                    } else { OverlayKey { shape, ..Default::default() } }
+                }).collect();
+                assert!(overlay_keys_match(&keys, &described));
+                if n != 0 {
+                    assert!(!overlay_keys_match(&keys[..n-1], &described));
+                    let mut changed = keys;
+                    changed[n-1].shape.0 += 1;
+                    assert!(!overlay_keys_match(&changed, &described));
+                }
+            }
+        }
+    }
 
     #[test]
     fn picture_reuse_is_only_enabled_by_an_explicit_on_word() {
@@ -4223,6 +4299,9 @@ impl Presenting {
         if self.last_present_succeeded {
             PRESENTED.fetch_add(1, Relaxed);
             self.last_shown = Some(Instant::now());
+            if generated {
+                crate::laps::note_fg_shown();
+            }
             #[cfg(feature = "diagnostics")]
             if generated {
                 self.last_generated_shown = Some(Instant::now());
@@ -4250,8 +4329,8 @@ impl Presenting {
     fn catch_up(&mut self, host: &Host) {
         disarm_midframe_injection();
         self.let_go_of_anchor();
-        let waiting = std::mem::take(&mut self.waiting);
-        for (_, shown) in waiting {
+        let mut waiting = std::mem::take(&mut self.waiting);
+        while let Some((_, shown)) = waiting.pop_front() {
             match shown {
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
@@ -4261,6 +4340,11 @@ impl Presenting {
                     self.show(host, Shown::Kept, None, PresentFrom::Title);
                 }
             }
+        }
+        // Keep the storage, not the pictures. Showing the kept picture can
+        // access the presenting side; leave any new waiters it installed alone.
+        if self.waiting.is_empty() && self.waiting.capacity() < waiting.capacity() {
+            self.waiting = waiting;
         }
     }
 
@@ -4296,29 +4380,13 @@ impl Presenting {
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         let reuse = picture_reuse_on();
-        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| {
+        let described = describe_overlays(over, reuse, |plane| {
             let (desc, shape) = describe(&plane.0.texture);
-            // Flags and alignment are normalized uniformly for every copy.
-            // Off retains the previous shape-only key and rebuild policy.
-            let key = if reuse {
-                OverlayKey {
-                    shape,
-                    dimension: desc.Dimension.0,
-                    depth_or_array_size: desc.DepthOrArraySize,
-                    mip_levels: desc.MipLevels,
-                    sample_count: desc.SampleDesc.Count,
-                    sample_quality: desc.SampleDesc.Quality,
-                    layout: desc.Layout.0,
-                    read_as: plane.1.0,
-                }
-            } else {
-                OverlayKey { shape, ..Default::default() }
-            };
-            (desc, key)
-        }).unzip();
-        if let Some(p) =
-            self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
-        {
+            (desc, shape, plane.1.0)
+        });
+        if let Some(p) = self.pictures.as_ref().filter(|p| {
+            p.made_for == key && p.generated.len() == count && overlay_keys_match(&p.over_for, &described)
+        }) {
             return Some(p.clone());
         }
         // The title present already caught up the previous pictures. Manual
@@ -4343,13 +4411,15 @@ impl Presenting {
             count,
             || texture(&desc, PICTURE_REST),
         )?;
+        // The persistent key vector is needed only for a newly made set.
+        let over_for: Vec<_> = described.iter().map(|(_, key)| *key).collect();
         let over = rebuild_overlays(
             compatible.map(|p| (p.over_for.as_slice(), p.over.as_slice())),
             &over_for,
             |index| {
                 // As the title's, less what only its own use needs: a copy
                 // is written by copies and read by the draw.
-                let mut desc = over_descs[index];
+                let mut desc = described[index].0;
                 desc.Alignment = 0;
                 desc.Flags = D3D12_RESOURCE_FLAG_NONE;
                 Some((texture(&desc, OVER_REST)?, over[index].1))
@@ -5512,6 +5582,12 @@ pub(crate) fn present(
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
     let target = wanted();
+    // MVFG is the player's generator, or DittoSR, whose interface is put back by a pass of MVFG's shader: the
+    // passes are compiled on a worker from here on, whether frames are generated yet or not, so that no present
+    // waits for them ([`crate::mvfg::ready`]).
+    if matches!(target.0, Generator::Mvfg | Generator::Ditto) {
+        crate::mvfg::warm();
+    }
     if target.1 == 0 && let Some(proxy) = proxy.as_deref_mut() {
         proxy.disable(swap_chain.as_raw());
     }
@@ -5579,6 +5655,13 @@ pub(crate) fn present(
         result
     };
     if plain {
+        if trim_aside && p.only_manual_mvfg {
+            return early_aside(presenting, &STEPPED_ASIDE);
+        }
+        return aside(p, &STEPPED_ASIDE);
+    }
+    // MVFG's passes are still on their worker: the frame is presented as it is, and nothing waits.
+    if generator == Generator::Mvfg && !crate::mvfg::ready() {
         if trim_aside && p.only_manual_mvfg {
             return early_aside(presenting, &STEPPED_ASIDE);
         }
@@ -6123,6 +6206,9 @@ pub(crate) fn present(
                 p.gap_history = gap_history;
                 RESETS.fetch_add(u64::from(reset), Relaxed);
                 crate::host::frames_generated();
+                // AMD's proxy swap chain generates frames internally behind
+                // `present(..., false, ...)`, so the host cannot observe them.
+                crate::laps::note_fg_unknown();
                 log_fsr_status(true, over.len(), ui_separate, &p.swap_chain);
             },
             |p| {
@@ -6216,7 +6302,7 @@ pub(crate) fn present(
         sent,
         hold,
     });
-    p.waiting = batch(now, step, each, hold);
+    refill_batch(&mut p.waiting, now, step, each, hold);
     drop(presenting);
     wake_pacer();
     true
@@ -6501,13 +6587,21 @@ fn hold_first(
 /// them generated, with their times. `hold`: the first generated one waits as
 /// well, for this long, and those behind it stand as if it had been made then
 /// ([`anchor_deadlines`]); else it is already shown.
-fn batch(since: Instant, step: Duration, each: u32, hold: Option<Duration>) -> VecDeque<(Instant, Shown)> {
-    let mut waiting: VecDeque<_> = (1..each).map(|k| (since + step * k, Shown::Generated(k as usize))).collect();
+fn refill_batch(waiting: &mut VecDeque<(Instant, Shown)>, since: Instant, step: Duration, each: u32, hold: Option<Duration>) {
+    waiting.clear();
+    waiting.reserve(each.max(1) as usize + usize::from(hold.is_some()));
+    waiting.extend((1..each).map(|k| (since + step * k, Shown::Generated(k as usize))));
     waiting.push_back((since + step * each, Shown::Kept));
     if let Some(hold) = hold {
-        anchor_deadlines(&mut waiting, since, hold);
+        anchor_deadlines(waiting, since, hold);
         waiting.push_front((since + hold, Shown::Generated(0)));
     }
+}
+
+#[cfg(test)]
+fn batch(since: Instant, step: Duration, each: u32, hold: Option<Duration>) -> VecDeque<(Instant, Shown)> {
+    let mut waiting = VecDeque::new();
+    refill_batch(&mut waiting, since, step, each, hold);
     waiting
 }
 
@@ -6516,7 +6610,8 @@ fn batch(since: Instant, step: Duration, each: u32, hold: Option<Duration>) -> V
 /// batch in `waiting` moves with it.
 fn held_made(waiting: &mut VecDeque<(Instant, Shown)>, since: Instant, step: Duration, hold: Duration, took: Duration) {
     if took > hold && waiting.len() > 1 {
-        *waiting = batch(since, step, waiting.len() as u32 - 1, Some(took));
+        let each = waiting.len() as u32 - 1;
+        refill_batch(waiting, since, step, each, Some(took));
     }
 }
 
@@ -7058,6 +7153,28 @@ fn a_held_batch_stands_as_if_its_first_picture_was_made_then() {
     held_made(&mut q, t, ms(8), ms(6), ms(7));
     assert_eq!(times(&q), [7, 15, 23]);
     assert!(order(&q) == [Shown::Generated(0), Shown::Generated(1), Shown::Kept]);
+}
+
+#[cfg(test)]
+#[test]
+fn deadline_storage_survives_refill_and_held_retime() {
+    let t = Instant::now();
+    let ms = Duration::from_millis;
+    let mut q = VecDeque::new();
+    refill_batch(&mut q, t, ms(5), 5, Some(ms(2)));
+    let capacity = q.capacity();
+    assert!(capacity >= 6);
+    for each in 1..=5 {
+        for hold in [None, Some(ms(2))] {
+            refill_batch(&mut q, t, ms(5), each, hold);
+            assert!(q == batch(t, ms(5), each, hold));
+            if let Some(hold) = hold {
+                held_made(&mut q, t, ms(5), hold, ms(3));
+                assert!(q == batch(t, ms(5), each, Some(ms(3))));
+            }
+            assert_eq!(q.capacity(), capacity);
+        }
+    }
 }
 
 /// The steps between pictures of a title whose frames come early and late in

@@ -1,6 +1,7 @@
 //! The output mode and the sizes of the display planes composited into it
 //! are independent. In particular a 1080p scene can carry a 4K UI plane.
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 type Size = (u32, u32);
 static SELECTED: OnceLock<Size> = OnceLock::new();
@@ -39,7 +40,33 @@ pub fn set_default_present_cap(width: u32, height: u32) {
 }
 
 pub(crate) fn for_planes(scene: Size, overlays: impl Iterator<Item = Size>) -> Size {
+    SCENE.store(u64::from(scene.0) << 32 | u64::from(scene.1), Ordering::Relaxed);
     resolve(SELECTED.get().copied(), MAX_IMPLICIT.get().copied(), scene, overlays)
+}
+
+/// The title's own picture (its first plane) as it last presented it, `w << 32 | h`; 0 before
+/// the first.
+static SCENE: AtomicU64 = AtomicU64::new(0);
+
+/// A size that nothing the title renders is larger than, where one is known: the output size
+/// the player chose (the resolution setting, `LARP_RESOLUTION`).
+///
+/// The setting writes the title's output size before the title runs, and the title sizes its
+/// targets from it at every frame reset. The render size is a part of it and never above it:
+/// the render scale's choices end at 1/1, and an upscaler's render size is at most its output
+/// (`larp_core::upscale::scaled_size`). The title's own picture is taken into the bound once
+/// one is presented, should it be larger than the chosen size.
+///
+/// Not known without a chosen size: the title then sizes its targets from its own saved
+/// setting, which nothing shows before a picture is presented, which need not be the size of
+/// its back buffers, and which the default cap of the output can be below.
+pub(crate) fn render_bound() -> Option<Size> {
+    let scene = SCENE.load(Ordering::Relaxed);
+    bound(SELECTED.get().copied(), ((scene >> 32) as u32, scene as u32))
+}
+
+fn bound(selected: Option<Size>, scene: Size) -> Option<Size> {
+    selected.map(|(width, height)| (width.max(scene.0), height.max(scene.1)))
 }
 
 fn resolve(selected: Option<Size>, cap: Option<Size>, scene: Size, overlays: impl Iterator<Item = Size>) -> Size {
@@ -65,6 +92,19 @@ mod tests {
                 assert_eq!(resolve(Some(output), None, scene, planes.iter().copied()), output);
             }
         }
+    }
+
+    #[test]
+    fn what_the_title_renders_is_bounded_by_a_chosen_size_alone() {
+        let hd = (1920, 1080);
+        // no chosen size: not known, whatever the title presented
+        assert_eq!(bound(None, (0, 0)), None);
+        assert_eq!(bound(None, hd), None);
+        // the chosen size, from the start; a larger picture of the title's own widens it
+        assert_eq!(bound(Some(hd), (0, 0)), Some(hd));
+        assert_eq!(bound(Some(hd), (1280, 720)), Some(hd));
+        assert_eq!(bound(Some(hd), (3840, 2160)), Some((3840, 2160)));
+        assert_eq!(bound(Some((2560, 1080)), (1920, 1200)), Some((2560, 1200)));
     }
 
     #[test]

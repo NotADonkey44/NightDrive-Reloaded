@@ -53,7 +53,7 @@ code or docs say so; for any other, find the log line saying the switch is on be
 |---|---|---|
 | Frame summary every 5 s | the `info` frame line: fps, ms preparing, ms on the GPU, draws/frame, "dropped … without a host pipeline (N being made)" | "N being made" is the count at the instant the line prints, not over its window (3.2) |
 | Who waits for whom in a stall | `LARP_STALL_S=<s>` (default 20; in release builds too) | Blind to stops shorter than its threshold; we used 2, then 1 |
-| Stacks | `LARP_STACKS=<seconds>`, `LARP_STACKS_AT_KILL=1`; `LARP_TITLE_WATCHDOG=0` keeps a long stall from ending as a crash | |
+| Stacks | `LARP_STACKS=<seconds>`; at the watchdog's kill they come by themselves (`LARP_STACKS_AT_KILL=0` leaves them out); `LARP_TITLE_WATCHDOG=0` keeps a long stall from ending as a crash | |
 | Breadcrumbs | `LARP_D3D12_DRED` | A marker on every command. The fork's doc calls the cost small; it has not been measured on the fork. On an earlier build with the same mechanism it cost **17 ms a frame at 6,500 draws and 38 ms at 12,500**. Never on in a timed run |
 | Debug layer | `LARP_D3D12_DEBUG`, `LARP_D3D12_GBV` | Read in every build, release included (the code says so) |
 | Card timing | `LARP_GPU_TIMING=1`, `LARP_CARD_TIMES` | `LARP_GPU_TIMING=1` turns sent-ahead submissions off in every build; diagnostics builds also time each list separately and log slow ones. It changes what it times |

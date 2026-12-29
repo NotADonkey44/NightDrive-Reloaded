@@ -139,6 +139,38 @@ When the log includes the card-memory summary, the CSV also records per-window
 VRAM and shared GPU-memory use and budgets. The JSON reports peak VRAM and
 shared-memory use, their peak budget percentages, and per-field coverage.
 
+## DirectStorage queue and completion waits
+
+A diagnostics build with the `larp_hle::modules::dstorage::stats::on` debug target
+enabled writes periodic `dstorage requests, last ... s` and `dstorage waits`
+lines. The same `frame_report.py` command above collects these into the JSON's
+optional `dstorage_waits` section. `route_bench.py` collects them for each arm
+automatically, using its own selected capture timestamps.
+
+The sections `queue` (queue to worker start) and `submit_to_status` (Submit to
+status entry) are different populations. Each records seen and retained
+observations separately: a report can be a reservoir sample rather than all
+observations. The summary gives the median of window medians, the median of
+window p99s, and the maximum logged worst. These are **not pooled percentiles,
+request rates, physical disk latency, or texture arrival latency**. An interval
+with no observations contributes no quantile. Counts, queue depths and staging
+refusals cover only selected records.
+
+The parser pairs a request-report interval with its following wait report.
+It excludes a window if its nominal start (including the producer's rounding
+margin) can precede capture start, or the wait report is at/after capture end.
+This is a conservative reported-interval filter, not proof of individual
+request timestamps or continuous coverage. Missing, malformed, unbound, or
+duplicate records are counted; incomplete diagnostics do not affect the frame
+timing score. Logs without DirectStorage diagnostics have no section.
+
+For a matched A/B or ABBA route, keep drive, cache seed, scene, diagnostics
+settings and other system load equal. The comparison gives diagnostic deltas
+and means only from blocks with that numeric metric in all four valid arms.
+The actual capture rows, excluded windows and reservoir coverage remain
+available under each run's `dstorage_waits`; compare them before attributing a
+tail change to the scheduling policy.
+
 ## Diagnostic host-device pool snapshots
 
 A diagnostics build with the `larp_gpu::hostmem` debug target enabled logs

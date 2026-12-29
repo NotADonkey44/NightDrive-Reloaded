@@ -3,6 +3,7 @@ import argparse
 import csv
 from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 import re
 import statistics
@@ -85,12 +86,14 @@ _CONTINUATION_FRAGMENTS = (
     "per frame over", "graphics queue", "compute queue", "a submission not yet sent",
     "a submission sent and not begun", "behind a wait for the copy queue", "ray-tracing structure builds",
     "the card's own in use", "of a budget of", "the PC's shared with the card in use", "MB of",
+    "Submit to status entry", "samples)", "most waiting", "staging refusals", "99%",
 )
 _WORD_ENDINGS = frozenset({
     "about", "begun", "behind", "budget", "builds", "card", "change", "compute", "copy", "dropped", "for", "fps", "frame",
     "frames", "from", "graphics", "in", "largest", "longest", "median", "memory", "ms", "next", "not", "of", "one",
     "over", "per", "percentile", "presents", "private", "queue", "ray-tracing", "sent", "shared", "shortest", "structure",
     "submission", "system", "the", "to", "use", "wait", "with", "yet", "mb",
+    "entry", "none", "refusals", "running", "staging", "submit", "waiting", "worst",
 })
 
 
@@ -100,7 +103,8 @@ def _starts_new_line(line):
         return True
     if _NEW_LINE_RE.match(stripped):
         return True
-    if stripped.startswith(("card's time by what ran", "card memory, the system's count:", "gpu            ")):
+    if stripped.startswith(("card's time by what ran", "card memory, the system's count:", "gpu            ",
+                            "dstorage waits:", "dstorage requests, last ")):
         return True
     return re.match(r"[\d.]+ fps,", stripped) is not None
 
@@ -109,7 +113,8 @@ def _relevant(line):
     return ("times between presents over " in line or "dropped per frame:" in line
             or "card's time by what ran" in line or "card memory, the system's count:" in line
             or re.search(r"\bfps, [\d.]+ ms/frame\b", line) is not None
-            or "copystat: memory:" in line)
+            or "copystat: memory:" in line or "dstorage waits:" in line
+            or "dstorage requests, last " in line or _DSTORAGE_HEADER.match(line) is not None)
 
 
 def _host_fields(line):
@@ -152,6 +157,8 @@ def _incomplete(line):
     if "dropped per frame:" in line or re.search(r"\bfps, [\d.]+ ms/frame\b", line):
         if _host_fields(line) is None:
             return True
+    if "dstorage waits:" in line:
+        return re.search(r"staging refusals \d+\s*$", line) is None
     if "copystat: memory:" in line:
         # Keep joining the detailed copystat record until its final card-buffer
         # counter, even when a physical break splits the private-memory field.
@@ -196,6 +203,11 @@ def _join_needs_space(logical, previous, physical):
 
 
 def _joins(logical, previous, physical):
+    if _DSTORAGE_HEADER.match(logical):
+        # A word wrap can put the complete body on a new physical line.
+        if _DSTORAGE_HEADER.fullmatch(logical.rstrip()) and physical.lstrip().startswith(("dstorage waits:", "dstorage requests, last ")):
+            return True
+        return not _starts_new_line(physical)
     return bool(not _starts_new_line(physical) and _relevant(logical)
                 and (len(previous) >= 79 or _incomplete(logical)
                      or (logical.rstrip().endswith(" indirect executions") and physical.lstrip().startswith(";"))
@@ -203,32 +215,46 @@ def _joins(logical, previous, physical):
 
 
 def _logical_lines(lines):
-    """Yield logical lines, undoing Tee-Object's breaks for frame and host-memory reports.
+    """Yield logical lines, undoing Tee-Object's breaks for frame, memory and DirectStorage reports.
 
     A chunk joins the previous marker/fps/card-time/card-memory/host-memory logical line when it does not start a new
     known log line and any of: the previous physical line was 79+ visible characters (queue_timing's floor),
     the chunk carries a fragment of such a line, or the logical line is incomplete yet. This preprocessing
-    covers the line kinds consumed by frame_report and memory_report.
+    covers the line kinds consumed by frame_report and memory_report, including DirectStorage.
     """
     logical = None
     start = 1
     previous = ""
+    dstorage_parts = None
     for lineno, raw in enumerate(lines, 1):
         line = raw.rstrip("\r\n")
         if "\x1b" in line:
             line = _ANSI_RE.sub("", line)
         if logical is None:
             logical, start = line, lineno
+            dstorage_parts = [line] if _DSTORAGE_HEADER.match(line) else None
         elif _joins(logical, previous, line):
-            if _join_needs_space(logical, previous, line):
-                logical += " "
-            logical += line
+            if dstorage_parts is not None:
+                # The producer's diagnostic records are short. Bound a malformed
+                # continuation instead of allowing an arbitrary log tail to grow.
+                if len(dstorage_parts) >= 64 or len(logical) + len(line) > 8192:
+                    yield start, _restore_dstorage(dstorage_parts)
+                    logical, start = line, lineno
+                    dstorage_parts = [line] if _DSTORAGE_HEADER.match(line) else None
+                else:
+                    dstorage_parts.append(line)
+                    logical += line
+            else:
+                if _join_needs_space(logical, previous, line):
+                    logical += " "
+                logical += line
         else:
-            yield start, logical
+            yield start, _restore_dstorage(dstorage_parts) if dstorage_parts else logical
             logical, start = line, lineno
+            dstorage_parts = [line] if _DSTORAGE_HEADER.match(line) else None
         previous = line
     if logical is not None:
-        yield start, logical
+        yield start, _restore_dstorage(dstorage_parts) if dstorage_parts else logical
 
 
 HOSTMEM_MARKER = "host memory account: "
@@ -415,9 +441,175 @@ class HostmemAccounts:
         }
 
 
-def windows(lines, start=None, end=None, *, start_tick=0, end_tick=0):
+_DSTORAGE_TARGET = r"larp_hle::(?:modules::)?dstorage::stats(?:::on)?"
+_DSTORAGE_HEADER = re.compile(r"^\s*(?:(?:\S+\s+)?DEBUG\s+)?" + _DSTORAGE_TARGET + r":")
+_DSTORAGE_LINE = re.compile(r"^(\S+)\s+DEBUG\s+" + _DSTORAGE_TARGET + r":\s+(dstorage (?:waits:|requests, last ).*)$")
+_DSTORAGE_UNBOUND = re.compile(r"^\s*(?:DEBUG\s+)?" + _DSTORAGE_TARGET + r":\s+dstorage (?:waits:|requests, last )")
+_DSTORAGE_INTERVAL = re.compile(r"dstorage requests, last (\d+)\.(\d) s:")
+_DSTORAGE_WAITS = re.compile(
+    r"dstorage waits: in the queue (.*?); Submit to status entry (.*?); queue now (\d+) waiting, (\d+) "
+    r"running, most waiting after a Submit (\d+); staging refusals (\d+)\s*$"
+)
+_DSTORAGE_SPREAD = re.compile(r"median ([\d.]+) ms, 99% ([\d.]+), worst ([\d.]+) \((\d+)/(\d+) samples\)")
+
+
+def _dstorage_spread(text):
+    if text == "none":
+        return None
+    match = _DSTORAGE_SPREAD.fullmatch(text)
+    if not match:
+        raise ValueError("invalid DirectStorage wait spread")
+    median, p99, worst = map(float, match.groups()[:3])
+    retained, seen = map(int, match.groups()[3:])
+    # Median is logged to two decimals, p99/worst to one.
+    if (not all(math.isfinite(x) and x >= 0 for x in (median, p99, worst))
+            or p99 + 0.051 < median or worst < p99 or not 0 < retained <= seen):
+        raise ValueError("invalid DirectStorage wait observations")
+    return dict(median_ms=median, p99_ms=p99, worst_ms=worst, retained=retained, seen=seen)
+
+
+def _restore_dstorage(parts):
+    """Recover exact hard breaks or word-wrap spaces against the producer grammar."""
+    if len(parts) == 1:
+        return parts[0]
+    # Tee-Object preserves characters. A word wrapper instead consumes the
+    # breaking spaces. Try the entire record so numbers and words split in
+    # their middle are never guessed from a local character boundary.
+    candidates = ("".join(parts), " ".join(part.strip() for part in parts))
+    recognized = None
+    for candidate in candidates:
+        match = _DSTORAGE_LINE.fullmatch(candidate)
+        if not match:
+            if _DSTORAGE_UNBOUND.match(candidate) and recognized is None:
+                recognized = candidate
+            continue
+        if recognized is None:
+            recognized = candidate
+        body = match[2]
+        if _DSTORAGE_INTERVAL.match(body):
+            return candidate
+        waits = _DSTORAGE_WAITS.fullmatch(body)
+        if waits:
+            try:
+                _dstorage_spread(waits[1])
+                _dstorage_spread(waits[2])
+            except ValueError:
+                continue
+            return candidate
+    return recognized if recognized is not None else candidates[0]
+
+
+class DstorageWaits:
+    """Summarize reported wait windows, not reconstructed per-request percentiles."""
+    def __init__(self, start, end, *, start_tick=0, end_tick=0):
+        self.start, self.end = (start, start_tick), (end, end_tick)
+        self.pending = None
+        self.rows = []
+        self.last = None
+        self.invalid = self.unbound = self.boundary = 0
+
+    def includes(self, instant):
+        return self.start <= (instant, 0) < self.end
+
+    def observe(self, line):
+        match = _DSTORAGE_LINE.fullmatch(line)
+        if not match:
+            if _DSTORAGE_UNBOUND.match(line):
+                self.unbound += 1
+                self.pending = None
+            return
+        try:
+            instant = timestamp(match[1])
+        except ValueError:
+            self.unbound += 1
+            self.pending = None
+            return
+        body = match[2]
+        if body.startswith("dstorage requests,"):
+            if self.pending and self.includes(self.pending[0]):
+                self.invalid += 1
+            self.pending = None
+            interval = _DSTORAGE_INTERVAL.match(body)
+            try:
+                ticks = (int(interval[1]) * 10 + int(interval[2])) * 1_000_000 if interval else None
+            except ValueError:
+                ticks = None
+            if ticks is not None:
+                self.pending = instant, ticks
+            elif self.includes(instant):
+                self.invalid += 1
+            return
+
+        pending, self.pending = self.pending, None
+        if not self.includes(instant):
+            if pending and self.includes(pending[0]):
+                self.boundary += 1
+            return
+        if not pending or instant < pending[0]:
+            self.invalid += 1
+            return
+        # The producer rounds elapsed seconds to one decimal. Exclude windows
+        # whose nominal start could predate the selected interval.
+        reported, ticks = pending
+        if _elapsed_ticks(self.start, (reported, 0)) < ticks + 500_000:
+            self.boundary += 1
+            return
+        if (self.last is not None and instant <= self.last) or len(self.rows) >= 10_000:
+            self.invalid += 1
+            return
+        try:
+            waits = _DSTORAGE_WAITS.fullmatch(body)
+            if not waits:
+                raise ValueError("incomplete DirectStorage waits record")
+            queue, status = map(_dstorage_spread, waits.groups()[:2])
+            waiting, running, peak, refusals = map(int, waits.groups()[2:])
+        except ValueError:
+            self.invalid += 1
+            return
+        self.last = instant
+        self.rows.append(dict(utc=_bound_utc(instant), reported_interval_seconds=ticks / 10_000_000,
+                              queue=queue, submit_to_status=status, waiting=waiting, running=running,
+                              peak_waiting_after_submit=peak, staging_refusals=refusals))
+
+    def summary(self):
+        missing = int(bool(self.pending and self.includes(self.pending[0])))
+        invalid = self.invalid + missing
+        if not (self.rows or invalid or self.unbound or self.boundary):
+            return None
+
+        def stats(key):
+            samples = [row[key] for row in self.rows if row[key] is not None]
+            return dict(
+                observed_windows=len(samples),
+                reservoir_windows=sum(s["retained"] < s["seen"] for s in samples),
+                observations_retained=sum(s["retained"] for s in samples),
+                observations_seen=sum(s["seen"] for s in samples),
+                median_of_window_medians_ms=statistics.median(s["median_ms"] for s in samples) if samples else None,
+                median_of_window_p99_ms=statistics.median(s["p99_ms"] for s in samples) if samples else None,
+                max_window_worst_ms=max((s["worst_ms"] for s in samples), default=None),
+            )
+
+        return dict(
+            status="incomplete" if invalid or self.unbound or not self.rows else "sampled_only",
+            window_start_utc=_bound_utc(*self.start),
+            window_end_utc=_bound_utc(*self.end),
+            selected_windows=len(self.rows),
+            boundary_windows_excluded=self.boundary,
+            invalid_records=invalid,
+            unbound_records=self.unbound,
+            queue=stats("queue"),
+            submit_to_status=stats("submit_to_status"),
+            peak_waiting_after_submit=max((r["peak_waiting_after_submit"] for r in self.rows), default=None),
+            staging_refusals=sum(r["staging_refusals"] for r in self.rows) if self.rows else None,
+            windows=self.rows,
+        )
+
+
+def windows(lines, start=None, end=None, *, start_tick=0, end_tick=0, dstorage=None):
     row = None
     for lineno, line in _logical_lines(lines):
+        if dstorage is not None:
+            dstorage.observe(line)
         if "times between presents over " in line:
             if row and row.get("ms"):
                 yield row
@@ -559,8 +751,9 @@ if __name__ == "__main__":
         if start >= end:
             parser.error("start must be earlier than end")
         hostmem = HostmemAccounts(start[0], end[0], start_tick=start[1], end_tick=end[1])
+        dstorage = DstorageWaits(start[0], end[0], start_tick=start[1], end_tick=end[1])
         with args.log.open(encoding=log_encoding(args.log), errors="replace") as src:
-            rows = list(windows(hostmem.observe(src), start[0], end[0], start_tick=start[1], end_tick=end[1]))
+            rows = list(windows(hostmem.observe(src), start[0], end[0], start_tick=start[1], end_tick=end[1], dstorage=dstorage))
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     if not rows:
@@ -568,6 +761,8 @@ if __name__ == "__main__":
     result = summarize(rows)
     if (account := hostmem.summary()) is not None:
         result["hostmem_account"] = account
+    if (waits := dstorage.summary()) is not None:
+        result["dstorage_waits"] = waits
     csv_path = args.output.parent / (args.output.name + ".csv")
     json_path = args.output.parent / (args.output.name + ".json")
     if csv_path.exists() or json_path.exists():

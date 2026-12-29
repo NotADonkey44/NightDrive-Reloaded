@@ -8,6 +8,8 @@
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicU32, AtomicUsize};
 
 use larp_formats::texture;
 use smallvec::SmallVec;
@@ -1544,7 +1546,8 @@ pub(crate) struct HostTexture {
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
 /// one for all, or one each (by subresource index: mip, then slice, then
 /// plane) once the title named some apart.
-struct Layouts {
+#[derive(Clone)]
+pub(crate) struct Layouts {
     all: u32,
     each: Vec<u32>,
 }
@@ -1552,6 +1555,22 @@ struct Layouts {
 impl Layouts {
     fn new(layout: u32) -> Self {
         Self { all: layout, each: Vec::new() }
+    }
+
+    pub(crate) fn uniform(&self) -> Option<u32> {
+        self.each.is_empty().then_some(self.all)
+    }
+
+    pub(crate) fn each_layouts(&self) -> &[u32] {
+        &self.each
+    }
+
+    /// Snapshot iterator in the same whole/flattened order as ranges(),
+    /// without expanding each layout word into a tuple allocation.
+    #[cfg(test)]
+    pub(crate) fn ranges_iter(&self) -> impl Iterator<Item = ([u32; 6], u32)> + '_ {
+        self.each.is_empty().then_some((crate::barriers::WHOLE, self.all)).into_iter()
+            .chain(self.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)))
     }
 
     fn ranges(&self) -> Vec<([u32; 6], u32)> {
@@ -2018,15 +2037,35 @@ fn hair_tables_require_two_live_views_and_reject_reuse_during_lookup() {
     assert!(tables.contains(1) && tables.contains(2));
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Run with [`list_texture`]'s texture before any table names it: what another
+    /// thread that finds it there next can go by.
+    static ON_LIST: std::cell::RefCell<Option<Box<dyn FnMut(usize)>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Puts the title texture `this`, just handed out, into the tables others
 /// find it in ([`TEXTURES`], [`TARGETS_AT`]). Not before it is handed out:
 /// until then a box owns it, beside which no one may refer to it.
 fn list_texture(this: This) {
+    #[cfg(test)]
+    ON_LIST.with_borrow_mut(|probe| {
+        if let Some(probe) = probe {
+            probe(this as usize);
+        }
+    });
     textures().insert(this as usize);
     let r = resource(this);
     if !fills(&r.desc) {
-        TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).insert(r.data() as u64, this as usize);
-        object_changed(r.data() as u64);
+        let at = r.data() as u64;
+        {
+            let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+            TARGETS_NEAR.enters(at);
+            if targets.insert(at, this as usize).is_some() {
+                TARGETS_NEAR.leaves(at);
+            }
+        }
+        object_changed(at);
     }
 }
 
@@ -2061,6 +2100,7 @@ fn unlist(this: This) {
         let at = r.data() as u64;
         if targets.get(&at) == Some(&object) {
             targets.remove(&at);
+            TARGETS_NEAR.leaves(at);
             object_changed(at);
         }
     }
@@ -2091,6 +2131,37 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// How many addresses of [`TARGETS_AT`] fall to each place: most textures
+/// the title places lie at none of them, which this says without the
+/// table's lock.
+static TARGETS_NEAR: Near<{ 1 << 14 }> = Near([const { AtomicU32::new(0) }; 1 << 14]);
+
+/// Counted under the table's lock, before an address enters it and after it
+/// left, and read without: a reader that finds 0 stands where one that took
+/// the lock before the address entered stood. What it makes of the answer is
+/// told of the change by [`object_changed`], after the count: a making that
+/// began after that change was logged sees the count (Release, Acquire).
+struct Near<const N: usize>([AtomicU32; N]);
+
+impl<const N: usize> Near<N> {
+    fn place(&self, address: u64) -> &AtomicU32 {
+        &self.0[((address >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize % N]
+    }
+
+    fn enters(&self, address: u64) {
+        self.place(address).fetch_add(1, Release);
+    }
+
+    fn leaves(&self, address: u64) {
+        self.place(address).fetch_sub(1, Release);
+    }
+
+    /// Whether no address of the table is `address`.
+    fn none(&self, address: u64) -> bool {
+        self.place(address).load(Acquire) == 0
+    }
+}
+
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
 /// same memory, if there is one of the same size, levels and layers with
@@ -2119,6 +2190,9 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     }
     let r = resource(this);
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one_texture(&r.desc) {
+        return None;
+    }
+    if TARGETS_NEAR.none(r.data() as u64) {
         return None;
     }
     // Under the table's lock: a texture leaves it before it is freed.
@@ -2176,6 +2250,9 @@ pub(crate) fn cast_at(
     desc: &[u32; 14],
     format: u32,
 ) -> Option<Result<(This, std::sync::Arc<HostTexture>), Left>> {
+    if TARGETS_NEAR.none(address) {
+        return None;
+    }
     // SAFETY: 56 bytes in the description's layout.
     let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let written = {
@@ -2215,6 +2292,78 @@ pub(crate) fn written_is(address: u64, texture: &windows::Win32::Graphics::Direc
         Ok(made) => made.as_ref().is_some_and(|(copy, _)| copy.texture == *texture),
         Err(starting) => starting,
     }
+}
+
+/// Per-pass snapshot of live title textures' host `ID3D12Resource` pointers
+/// (raw COM interface addresses) so descriptor sweeps check live ownership in
+/// O(1) without locking `TEXTURES` per slot or under any making stripe.
+///
+/// Built once per sweep phase under `TEXTURES` -> `active_makers` (never
+/// blocking on a maker). If any texture is currently creating its host copy
+/// (`starting_any`), ownership queries conservatively return `true`.
+pub(crate) struct LiveTextures {
+    /// The frame of the sweep.
+    pub(crate) frame: u64,
+    all: std::collections::HashSet<usize>,
+    written_at: std::collections::HashSet<(usize, u64)>,
+    starting_any: bool,
+}
+
+impl LiveTextures {
+    pub(crate) fn snapshot(frame: u64) -> Self {
+        let mut all = std::collections::HashSet::new();
+        let mut written_at = std::collections::HashSet::new();
+        let mut starting_any = false;
+        let live = textures();
+        for &object in live.iter() {
+            let r = resource(object as This);
+            match r.host.made_or_starting() {
+                Ok(Some((copy, _))) => {
+                    let raw = windows::core::Interface::as_raw(&copy.texture) as usize;
+                    all.insert(raw);
+                    if !fills(&r.desc) {
+                        written_at.insert((raw, r.data() as u64));
+                    }
+                }
+                Ok(None) => {}
+                Err(true) => starting_any = true,
+                Err(false) => {}
+            }
+        }
+        Self { frame, all, written_at, starting_any }
+    }
+
+    /// O(1) check: whether any live title texture in this snapshot owns `raw`.
+    pub(crate) fn owns_any(&self, raw: usize) -> bool {
+        self.starting_any || self.all.contains(&raw)
+    }
+
+    /// O(1) check: whether any live host-written title texture at `address` in
+    /// this snapshot owns `raw` (handles multiple written textures aliasing one
+    /// address where `TARGETS_AT` stores only the most recently listed one).
+    pub(crate) fn owns_written_at(&self, raw: usize, address: u64) -> bool {
+        self.starting_any || self.written_at.contains(&(raw, address))
+    }
+}
+
+#[cfg(test)]
+fn live_written_matches(address: u64, mut matches: impl FnMut(&Resource) -> bool) -> bool {
+    {
+        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&at) = targets.get(&address)
+            && matches(resource(at as This))
+        {
+            return true;
+        }
+    }
+    let live = textures();
+    for &object in live.iter() {
+        let r = resource(object as This);
+        if !fills(&r.desc) && r.data() as u64 == address && matches(r) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `this` is a texture [`texture_at`] made for views placed in
@@ -2324,7 +2473,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let (texture, casts) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at)?;
+        // The placement the object is of, not the one there is by now.
+        let placement = if at != 0 { crate::poolheap::placement_of(this as usize) } else { None };
+        let (texture, casts) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, placement)?;
         // Over the name `host_texture` gave it: the title's object, and the
         // name the title gave that, for a report of a fault on the card.
         crate::host::name(&texture, || {
@@ -2707,6 +2858,12 @@ impl HostTexture {
     /// texture, or each subresource by its index.
     pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
         self.layouts.lock().unwrap_or_else(|e| e.into_inner()).ranges()
+    }
+
+    /// The same layout state under the same lock as layouts(), in compact
+    /// form. The caller builds and records barriers after the lock is gone.
+    pub(crate) fn layout_snapshot(&self) -> Layouts {
+        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// A barrier of the title's in a list now submitted leaves the
@@ -3158,21 +3315,6 @@ fn host_desc_with(desc: &ResourceDesc, promote_d16: bool) -> ResourceDesc {
     d
 }
 
-#[cfg(test)]
-thread_local! {
-    /// For tests on this thread: the card's memory a texture of this description takes
-    /// (a stand-in for the host's own allocation figures).
-    pub(crate) static TEST_ALLOCATION: std::cell::Cell<Option<fn(&ResourceDesc) -> u64>> = const { std::cell::Cell::new(None) };
-}
-
-/// For tests: a card that takes twice the memory for a render target than for a plain
-/// texture of the same shape ([`TEST_ALLOCATION`]).
-#[cfg(test)]
-pub(crate) fn twice_for_a_target(d: &ResourceDesc) -> u64 {
-    const TARGET: u32 = 1;
-    if d.flags & TARGET != 0 { 2 << 20 } else { 1 << 20 }
-}
-
 /// The clear value (format, then colour: [`host_texture`]) of a texture placed
 /// in the alias pool with host description `d`, flags as it is placed with:
 /// the title's own (`title`) where it gave one; else zero in the texture's
@@ -3199,13 +3341,15 @@ fn pool_clear_value(title: Option<[u32; 5]>, d: &ResourceDesc) -> Option<[u32; 5
 /// memory is the layer's own, placed in a heap in legacy state `state`.
 /// `at`: the address of a title's object at an address (0: none): one in
 /// the alias pool is placed in the pool's heap where its host copies share
-/// memory (`crate::poolheap`), else and otherwise committed.
+/// memory (`crate::poolheap`), else and otherwise committed. `placement`:
+/// the pool's placement such an object is of.
 fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
+    placement: Option<u64>,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
@@ -3289,9 +3433,14 @@ fn host_texture(
     let own_heap: std::cell::Cell<Option<ID3D12Heap>> = std::cell::Cell::new(None);
     // Placed in a piece of a heap of `crate::texheap`'s (`title_piece`).
     let in_heap = std::cell::Cell::new(false);
-    // Keep exactly the title's flags. Adding ALLOW_RENDER_TARGET to a UAV
-    // changes its required initialization and has left stale texels in volumes.
-    let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    // Keep exactly the title's flags (Night Drive #6604): upstream's
+    // `clearable_desc` adds ALLOW_RENDER_TARGET to a UAV-only texture so its
+    // zeros come from a clear, which changes its required initialization and
+    // has left stale texels in volumes on a card that does not charge more for
+    // the flag. Those textures keep upstream's copy-based zero-fill instead
+    // (`crate::barriers::taken`'s `Taken::Copied`), and the pool is asked for
+    // a place at the title object's own `placement`.
+    let in_pool = if at != 0 { crate::poolheap::texture(at, &plain, placement) } else { None };
     let pool_clear = pool_clear_value(clear_value, &d);
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
@@ -3426,6 +3575,11 @@ fn host_texture(
     }
     match made {
         Ok(Some(t)) => {
+            if let Some(placement) = placement.filter(|_| !pooled.get()) {
+                // SAFETY: a plain query on a live device.
+                let size = unsafe { device.GetResourceAllocationInfo(0, &[plain]) }.SizeInBytes;
+                crate::poolheap::on_its_own(&t, placement, if size == u64::MAX { 0 } else { size });
+            }
             // (One placed in the alias pool's heap is counted with the heap,
             // one in a piece of `crate::texheap`'s with its heaps.)
             if !pooled.get() && !in_heap.get() {
@@ -3498,6 +3652,8 @@ fn resource<'a>(this: This) -> &'a Resource {
 }
 
 // The creation methods' own arguments, passed on.
+/// `unlisted` is called with the object made before any table names it: what
+/// another thread that finds it there goes by has to be known by then.
 #[allow(clippy::too_many_arguments)]
 fn hand_out_resource(
     desc: ResourceDesc,
@@ -3509,6 +3665,7 @@ fn hand_out_resource(
     casts: &[u32],
     iid: *const Iid,
     out: *mut This,
+    unlisted: impl FnOnce(This),
 ) -> HRESULT {
     let resource = new_resource(desc, heap, heap_flags, backing, state, clear, casts);
     // A buffer at a piece's address (`crate::pieces`) is no title buffer:
@@ -3518,11 +3675,15 @@ fn hand_out_resource(
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
     let made = object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out);
-    // The host copy waits for the texture's first use ([`Hosted`]).
-    if made == S_OK && desc.dimension != BUFFER {
+    if made == S_OK && !out.is_null() {
         // SAFETY: on success the out pointer holds the resource, which the
         // title has no word of before this call returns.
-        list_texture(unsafe { out.read() });
+        let this = unsafe { out.read() };
+        unlisted(this);
+        // The host copy waits for the texture's first use ([`Hosted`]).
+        if desc.dimension != BUFFER {
+            list_texture(this);
+        }
     }
     made
 }
@@ -3601,6 +3762,18 @@ impl Drop for Resource {
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         let lazy_twin = self.host.lazy_twin.take().flatten();
+        // What slots still show is let go of by a sweep (`crate::released`).
+        // It is owed to one only where nothing else brings a look: the
+        // title's streamed textures (`crate::texevents`) and those in the
+        // alias pool's heaps (`crate::poolheap`) have their own.
+        if crate::host::stale_sweep_enabled() {
+            let twins = made.iter().flat_map(|(_, twin)| twin).chain(&lazy_twin);
+            let twins = twins.flat_map(|twin| std::iter::once(&twin.colour).chain(&twin.plane));
+            for copy in made.iter().map(|(host, _)| host).chain(twins) {
+                let owed = (!fills(&self.desc) && !copy.pooled()).then_some(copy.allocation_bytes);
+                crate::released::released(&copy.texture, owed);
+            }
+        }
         if let Some((host, twin)) = made {
             #[cfg(test)]
             if let Some(probe) = copyback_tests::BEFORE_TEXTURE_RETIRE.take() {
@@ -3693,6 +3866,7 @@ fn committed(
         casts,
         iid,
         out,
+        |_| {},
     );
     if made == S_OK {
         // SAFETY: on success the title's out pointer holds the resource.
@@ -3821,23 +3995,15 @@ pub(crate) extern "system" fn create_at_address(
         creation_nodes: 1,
         visible_nodes: 1,
     };
-    let made = hand_out_resource(
-        desc,
-        DEFAULT,
-        0,
-        Backing::Address(address as *mut u8),
-        layout,
-        clear,
-        &[],
-        iid,
-        out,
-    );
     // A member of the alias pool, if it lies there (`crate::poolheap`):
     // with its host copy's description, a buffer's as
-    // `crate::shadow` makes the copy of memory the GPU owns.
-    if made == S_OK && !this.is_null() && !out.is_null() {
-        // SAFETY: on success the title's out pointer holds the resource.
-        let object = unsafe { out.read() } as usize;
+    // `crate::shadow` makes the copy of memory the GPU owns. A copy made for
+    // [`cast_at`] on another thread asks for its placement at once.
+    let join_pool = |object: This| {
+        if this.is_null() {
+            return;
+        }
+        let object = object as usize;
         if desc.dimension == BUFFER {
             let size = desc.width.next_multiple_of(1 << 16);
             crate::poolheap::member(
@@ -3860,7 +4026,19 @@ pub(crate) extern "system" fn create_at_address(
             };
             crate::poolheap::member(object, address as usize, (address + title.size) as usize, plain, casts.into_boxed_slice());
         }
-    }
+    };
+    let made = hand_out_resource(
+        desc,
+        DEFAULT,
+        0,
+        Backing::Address(address as *mut u8),
+        layout,
+        clear,
+        &[],
+        iid,
+        out,
+        join_pool,
+    );
     // The title's own texture objects at addresses (not those `texture_at`
     // makes, which pass no device): placed views of their memory are
     // theirs ([`object_at`]).
@@ -4140,7 +4318,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, None).map(|(t, _)| t)
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -4264,69 +4442,66 @@ pub(crate) fn first_mip(view: &[u32]) -> u32 {
     }
 }
 
-fn parse_texture_at_cache(raw: Option<&str>) -> bool {
-    raw.map(str::trim).is_some_and(|v| {
-        v.eq_ignore_ascii_case("1")
-            || v.eq_ignore_ascii_case("on")
-            || v.eq_ignore_ascii_case("true")
-            || v.eq_ignore_ascii_case("yes")
-    })
-}
+/// The ready entries of [`PLACED_TEXTURES`], read without its lock: two
+/// places for each by the hash of its key, the newest first. An entry stays
+/// for the run, so that a pointer read here is one to a live texture; one
+/// that lost its places is found in the table and put back.
+static PLACED_READY: PlacedReady<{ 1 << 14 }> = PlacedReady([const { [const { AtomicUsize::new(0) }; 2] }; 1 << 14]);
 
-/// Opt-in per-thread cache for [`texture_at`] (`LARP_TEXTURE_AT_CACHE`, default
-/// off / `0`; `1`/`on`/`true`/`yes` enables).
-fn texture_at_cache_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_texture_at_cache(std::env::var("LARP_TEXTURE_AT_CACHE").ok().as_deref());
-        if on {
-            tracing::info!("resource: LARP_TEXTURE_AT_CACHE=1, per-thread texture_at cache enabled");
-        }
-        on
-    })
-}
+struct PlacedReady<const N: usize>([[AtomicUsize; 2]; N]);
 
-/// Maximum entries kept per thread in [`TextureAtCache`] before clearing.
-const TEXTURE_AT_TLS_MAX: usize = 16_384;
-
-/// Bounded per-thread cache mapping canonicalized `(address, placed_desc_key)`
-/// to ready `PLACED_TEXTURES` entries, kept for the life of the process.
-struct TextureAtCache {
-    entries: crate::host::FastMap<(u64, [u32; 14]), usize>,
-    max: usize,
-}
-
-impl TextureAtCache {
-    fn new(max: usize) -> Self {
-        Self { entries: crate::host::FastMap::default(), max }
+impl<const N: usize> PlacedReady<N> {
+    fn places(&self, address: u64, key: &[u32; 14]) -> &[AtomicUsize; 2] {
+        // (Every word counts: textures at one address differ in one of them.)
+        let hash = key.iter().fold(address >> 8, |h, &w| (h.rotate_left(5) ^ u64::from(w)).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        &self.0[(hash >> 32) as usize % N]
     }
 
-    fn get_or_insert_with(
-        &mut self,
-        address: u64,
-        key: [u32; 14],
-        lookup: impl FnOnce(u64, &[u32; 14]) -> Option<usize>,
-    ) -> Option<usize> {
-        if let Some(&r) = self.entries.get(&(address, key)) {
-            return Some(r);
-        }
-        let r = lookup(address, &key)?;
-        if self.entries.len() >= self.max {
-            self.entries.clear();
-        }
-        self.entries.insert((address, key), r);
-        Some(r)
+    /// The texture `is` takes for the one at `address` described by `key`.
+    fn find(&self, address: u64, key: &[u32; 14], is: impl Fn(usize) -> bool) -> Option<usize> {
+        // (Acquire: pairs with the store in [`Self::put`], so that the
+        // texture is seen whole.)
+        self.places(address, key).iter().map(|p| p.load(Acquire)).find(|&p| p != 0 && is(p))
     }
+
+    /// Two threads that put at once may leave one of the two out, or in both places.
+    fn put(&self, address: u64, key: &[u32; 14], texture: usize) {
+        let [newest, before] = self.places(address, key);
+        let was = newest.load(Relaxed);
+        if was != texture {
+            // (Release: what an Acquire load finds in either place was made
+            // before; `was` came from another thread's store, whose texture
+            // this one has not looked at, so it is loaded again with Acquire.)
+            before.store(newest.load(Acquire), Release);
+            newest.store(texture, Release);
+        }
+    }
+}
+
+/// Whether the texture `this` of [`PLACED_READY`] lies at `address` and has
+/// the description `key` ([`placed_desc_key`]).
+fn is_placed_as(this: usize, address: u64, key: &[u32; 14]) -> bool {
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { key.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let r = resource(this as This);
+    r.data() as u64 == address && same_desc(&r.desc, &d)
+}
+
+/// Whether the two descriptions are the same, their filler aside.
+fn same_desc(a: &ResourceDesc, b: &ResourceDesc) -> bool {
+    let fields = |d: &ResourceDesc| {
+        (
+            (d.dimension, d.alignment, d.width, d.height, d.depth_or_array_size, d.mip_levels),
+            (d.format, d.sample_count, d.sample_quality, d.layout, d.flags),
+        )
+    };
+    fields(a) == fields(b)
 }
 
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 ///
-/// With `LARP_TEXTURE_AT_CACHE=1` (opt-in, default off), each recording thread
-/// caches canonicalized `(address, placed_desc_key(desc)) -> This` entries
-/// locally to avoid locking `PLACED_TEXTURES` and walking its 15-word
-/// `BTreeMap` on repeated draws. Ready entries stay in `PLACED_TEXTURES`
-/// for the lifetime of the process, so cached pointers remain valid for the run.
+/// A texture asked for before is found without a lock ([`PLACED_READY`]).
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     #[cfg(feature = "diagnostics")]
     let raw = *desc;
@@ -4348,18 +4523,12 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
-    if !texture_at_cache_on() {
-        return texture_at_table(address, &key);
+    if let Some(p) = PLACED_READY.find(address, &key, |p| is_placed_as(p, address, &key)) {
+        return Some(p as This);
     }
-    thread_local! {
-        static SEEN: std::cell::RefCell<TextureAtCache> =
-            std::cell::RefCell::new(TextureAtCache::new(TEXTURE_AT_TLS_MAX));
-    }
-    SEEN.with(|s| {
-        s.borrow_mut()
-            .get_or_insert_with(address, key, |a, k| texture_at_table(a, k).map(|p| p as usize))
-            .map(|r| r as This)
-    })
+    let made = texture_at_table(address, &key)?;
+    PLACED_READY.put(address, &key, made as usize);
+    Some(made)
 }
 
 /// [`texture_at`] from the shared `PLACED_TEXTURES` table (expects
@@ -4506,6 +4675,7 @@ pub(crate) extern "system" fn create_placed(
         &[],
         iid,
         out,
+        |_| {},
     );
     if made == S_OK {
         // SAFETY: on success the title's out pointer holds the resource.
@@ -4800,6 +4970,54 @@ pub(crate) mod copyback_tests {
     }
 
     #[test]
+    fn compact_brackets_match_expanded_ranges_and_queue_eligibility() {
+        use crate::barriers::{around, bracket_for_queue, compute_layouts, holds, Texture, WHOLE,
+            ACCESS_COPY_SOURCE, ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS};
+        let describe = |b: &Texture| (b.sync, b.access, b.layout, b.sub, b.flags);
+        let mut texture = Arc::into_inner(host_texture()).expect("fresh fixture");
+        let check = |texture: &HostTexture| {
+            let reference = texture.layouts();
+            let compact = texture.layout_snapshot();
+            assert_eq!(compact.ranges_iter().collect::<Vec<_>>(), reference);
+            for access in [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS] {
+                let mut expected = Vec::new();
+                let mut compute = true;
+                for &(sub, layout) in &reference {
+                    compute &= compute_layouts([layout; 2]);
+                    if !holds(layout, access) {
+                        let [to, back] = around(&texture.texture, sub, layout, access);
+                        expected.push((describe(&to), describe(&back)));
+                    }
+                }
+                let (to, back, actual_compute) = bracket_for_queue(texture, access);
+                assert_eq!(actual_compute, compute);
+                assert_eq!(to.iter().zip(&back).map(|(a,b)| (describe(a),describe(b))).collect::<Vec<_>>(), expected);
+                assert_eq!(to.len(), expected.len());
+                assert_eq!(back.len(), expected.len());
+                assert_eq!(to.spilled(), expected.len() > 1);
+                assert_eq!(back.spilled(), expected.len() > 1);
+            }
+        };
+        for shape in [[1, 1, 1], [4, 3, 2], [1, 32, 1], [0, 1, 1]] {
+            texture.shape = shape;
+            for layout in (0..32).chain([u32::MAX]) {
+                texture.stated(WHOLE, layout);
+                check(&texture);
+                let before = texture.layout_snapshot();
+                let prior = texture.layouts();
+                let total = shape[0] * shape[1] * shape[2];
+                for i in [0, 1, total.saturating_sub(1), total] {
+                    texture.stated([i, 0, 0, 0, 0, 0], (layout.wrapping_add(i).wrapping_add(1)) % 32);
+                    check(&texture);
+                }
+                texture.stated([0, 1, 0, u32::MAX, 0, u32::MAX], 19);
+                check(&texture);
+                assert_eq!(before.ranges_iter().collect::<Vec<_>>(), prior);
+            }
+        }
+    }
+
+    #[test]
     fn bracket_snapshot_preserves_queue_and_pairs() {
         use crate::barriers::{ACCESS_COPY_SOURCE, WHOLE, bracket_for_queue};
         let mut texture = Arc::into_inner(host_texture()).expect("fresh fixture");
@@ -4807,7 +5025,7 @@ pub(crate) mod copyback_tests {
         texture.stated(WHOLE, 19);
         let (to, back, compute) = bracket_for_queue(&texture, ACCESS_COPY_SOURCE);
         assert!(!compute);
-        assert_eq!((to.capacity(), back.capacity()), (0, 0));
+        assert!(!to.spilled() && !back.spilled());
 
         for i in [3, 1] {
             texture.stated([i, 0, 0, 0, 0, 0], 8);
@@ -4820,12 +5038,14 @@ pub(crate) mod copyback_tests {
             assert_eq!(a.sub, b.sub);
             assert_eq!((a.layout, b.layout), ([8, 7], [7, 8]));
         }
+        assert!(to.spilled() && back.spilled());
         assert_eq!((to.capacity(), back.capacity()), (2, 2));
 
         texture.stated(WHOLE, 8);
         let (to, back, compute) = bracket_for_queue(&texture, ACCESS_COPY_SOURCE);
         assert!(compute);
         assert_eq!((to.len(), back.len()), (1, 1));
+        assert!(!to.spilled() && !back.spilled());
         assert_eq!((to[0].sub, back[0].sub), (WHOLE, WHOLE));
         assert_eq!((to[0].layout, back[0].layout), ([8, 7], [7, 8]));
     }
@@ -4992,98 +5212,129 @@ pub(crate) mod copyback_tests {
 }
 
 #[cfg(test)]
-mod texture_at_cache_tests {
+mod placed_ready_tests {
     use super::*;
 
-    #[test]
-    fn texture_at_cache_defaults_off_and_honors_enable_values() {
-        assert!(!parse_texture_at_cache(None));
-        assert!(!parse_texture_at_cache(Some("")));
-        assert!(!parse_texture_at_cache(Some("0")));
-        assert!(!parse_texture_at_cache(Some("off")));
-        assert!(!parse_texture_at_cache(Some("FALSE")));
-        assert!(!parse_texture_at_cache(Some(" no ")));
-        assert!(!parse_texture_at_cache(Some("invalid")));
+    const KEY: [u32; 14] = [3, 0, 0, 0, 16, 0, 16, 0x1_0001, 28, 1, 0, 0, 0, 0];
 
-        assert!(parse_texture_at_cache(Some("1")));
-        assert!(parse_texture_at_cache(Some("on")));
-        assert!(parse_texture_at_cache(Some("TRUE")));
-        assert!(parse_texture_at_cache(Some(" yes ")));
+    #[test]
+    fn the_places_keep_the_two_newest_and_ask_which_texture_it_is() {
+        // One place for all: every key falls to it.
+        let ready = PlacedReady::<1>([const { [const { AtomicUsize::new(0) }; 2] }; 1]);
+        assert_eq!(ready.find(0x1000, &KEY, |_| true), None);
+        ready.put(0x1000, &KEY, 7);
+        ready.put(0x1000, &KEY, 7);
+        ready.put(0x2000, &KEY, 8);
+        assert_eq!(ready.find(0x1000, &KEY, |p| p == 7), Some(7));
+        assert_eq!(ready.find(0x2000, &KEY, |p| p == 8), Some(8));
+        ready.put(0x3000, &KEY, 9);
+        assert_eq!(ready.find(0x1000, &KEY, |p| p == 7), None, "gone to the table");
+        assert_eq!(ready.find(0x2000, &KEY, |p| p == 8), Some(8));
     }
 
     #[test]
-    fn texture_at_tls_cache_hits_canonical_key_skips_none_and_bounds_size() {
-        let mut cache = TextureAtCache::new(2);
-        let mut raw_a = [0u32; 14];
-        raw_a[0] = 3;
-        raw_a[1] = 0xDEAD_BEEF; // filler word stripped by placed_desc_key
-        raw_a[13] = 0xCAFE_BABE; // filler word stripped by placed_desc_key
-        let mut raw_a_other_filler = raw_a;
-        raw_a_other_filler[1] = 0x1111_2222;
-        raw_a_other_filler[13] = 0x3333_4444;
-        let key_a = placed_desc_key(&raw_a);
-        assert_eq!(key_a, placed_desc_key(&raw_a_other_filler));
+    fn textures_at_neighbouring_addresses_spread_over_the_places() {
+        let ready = PlacedReady::<{ 1 << 10 }>([const { [const { AtomicUsize::new(0) }; 2] }; 1 << 10]);
+        for i in 0..1024 {
+            ready.put(0x7e00_0000_0000 + (i << 16), &KEY, i as usize + 1);
+        }
+        let found = (0..1024u64)
+            .filter(|&i| ready.find(0x7e00_0000_0000 + (i << 16), &KEY, |p| p == i as usize + 1).is_some())
+            .count();
+        assert!(found > 800, "{found}");
+    }
 
-        let mut key_b = key_a;
-        key_b[2] = 1024;
-        let mut key_c = key_a;
-        key_c[2] = 2048;
+    #[test]
+    fn descriptions_are_the_same_but_for_their_filler() {
+        // SAFETY: 56 bytes in the description's layout.
+        let of = |k: &[u32; 14]| unsafe { k.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+        assert!(same_desc(&of(&KEY), &of(&KEY)));
+        let mut filler = KEY;
+        (filler[1], filler[13]) = (0xDEAD_BEEF, 0xCAFE_BABE);
+        assert!(same_desc(&of(&KEY), &of(&filler)));
+        assert_eq!(placed_desc_key(&filler), KEY);
+        for word in (0..14).filter(|w| ![1, 13].contains(w)) {
+            let mut other = KEY;
+            other[word] ^= 1;
+            assert!(!same_desc(&of(&KEY), &of(&other)), "word {word}");
+        }
+    }
 
-        let mut misses = 0u32;
-        assert_eq!(
-            cache.get_or_insert_with(0x1000, key_a, |_, _| {
-                misses += 1;
-                Some(0xA001)
-            }),
-            Some(0xA001)
-        );
-        assert_eq!(misses, 1);
+    /// An address counts while it is in the table, and another of the same place does not hide it.
+    #[test]
+    fn an_address_of_the_table_is_never_said_to_be_none() {
+        let near = Near::<1>([const { AtomicU32::new(0) }; 1]);
+        assert!(near.none(0x1000));
+        near.enters(0x1000);
+        near.enters(0x2000);
+        near.leaves(0x2000);
+        assert!(!near.none(0x1000));
+        near.leaves(0x1000);
+        assert!(near.none(0x1000));
+    }
 
-        // Same canonical key hits without calling lookup.
-        assert_eq!(
-            cache.get_or_insert_with(0x1000, placed_desc_key(&raw_a_other_filler), |_, _| {
-                misses += 1;
-                Some(0xBAD0)
-            }),
-            Some(0xA001)
-        );
-        assert_eq!(misses, 1);
-
-        // None is never cached.
-        assert_eq!(
-            cache.get_or_insert_with(0x2000, key_a, |_, _| {
-                misses += 1;
-                None
-            }),
-            None
-        );
-        assert_eq!(
-            cache.get_or_insert_with(0x2000, key_a, |_, _| {
-                misses += 1;
-                None
-            }),
-            None
-        );
-        assert_eq!(misses, 3);
-
-        // Second distinct entry fills up to max=2; third triggers bounded clear.
-        assert_eq!(
-            cache.get_or_insert_with(0x1000, key_b, |_, _| {
-                misses += 1;
-                Some(0xB002)
-            }),
-            Some(0xB002)
-        );
-        assert_eq!(cache.entries.len(), 2);
-        assert_eq!(
-            cache.get_or_insert_with(0x1000, key_c, |_, _| {
-                misses += 1;
-                Some(0xC003)
-            }),
-            Some(0xC003)
-        );
-        assert_eq!(cache.entries.len(), 1);
-        assert_eq!(misses, 5);
+    /// What finding a placed texture and that no target lies there costs a
+    /// thread, by how many threads ask at once: from the locked tables and
+    /// as [`texture_at`] and [`cast_at`] ask.
+    /// `cargo test -p larp-gpu --release placed_ready_tests::what_a_lookup_costs -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn what_a_lookup_costs() {
+        const TEXTURES_ASKED: u64 = 4096;
+        const ROUNDS: u64 = 100;
+        let address = |i: u64| 0x7e58_0000_0000 + (i << 16);
+        for i in 0..TEXTURES_ASKED {
+            texture_at(address(i), &KEY).expect("a placed texture");
+            // As many targets elsewhere as a scene has.
+            if i < 512 {
+                let at = 0x7e59_0000_0000 + (i << 16);
+                TARGETS_AT.lock().unwrap().insert(at, 0);
+                TARGETS_NEAR.enters(at);
+            }
+        }
+        let locked = |i: u64| {
+            assert!(!TARGETS_AT.lock().unwrap().contains_key(&address(i)));
+            texture_at_table(address(i), &KEY).unwrap()
+        };
+        let now = |i: u64| {
+            if !TARGETS_NEAR.none(address(i)) {
+                assert!(!TARGETS_AT.lock().unwrap().contains_key(&address(i)));
+            }
+            texture_at(address(i), &KEY).unwrap()
+        };
+        let cost = |threads: u64, ask: &(dyn Fn(u64) -> This + Sync)| {
+            let start = std::sync::Barrier::new(threads as usize);
+            let took: Vec<f64> = std::thread::scope(|s| {
+                let running: Vec<_> = (0..threads)
+                    .map(|t| {
+                        let start = &start;
+                        s.spawn(move || {
+                            start.wait();
+                            let from = std::time::Instant::now();
+                            for n in 0..TEXTURES_ASKED * ROUNDS {
+                                std::hint::black_box(ask((n * 7 + t * 509) % TEXTURES_ASKED));
+                            }
+                            from.elapsed().as_nanos() as f64 / (TEXTURES_ASKED * ROUNDS) as f64
+                        })
+                    })
+                    .collect();
+                running.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            took.iter().sum::<f64>() / threads as f64
+        };
+        for threads in [1, 2, 4, 8] {
+            println!(
+                "{threads} threads: from the locked tables {:.0} ns, now {:.0} ns a texture",
+                cost(threads, &locked),
+                cost(threads, &now)
+            );
+        }
+        let mut targets = TARGETS_AT.lock().unwrap();
+        for i in 0..512 {
+            let at = 0x7e59_0000_0000 + (i << 16);
+            targets.remove(&at);
+            TARGETS_NEAR.leaves(at);
+        }
     }
 }
 
@@ -6512,6 +6763,44 @@ mod held_texture_tests {
         assert_eq!(heap_release(heap), 0);
     }
 
+    /// Another thread may ask for the host copy of a texture as soon as a table names it
+    /// ([`cast_at`]), and the copy goes by the placement of the pool its object is of:
+    /// the pool knows the object before that.
+    #[test]
+    fn the_pool_knows_a_texture_before_a_table_names_it() {
+        const NAME: &str = "the_pool_knows_a_texture_before_a_table_names_it";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[], || {
+            let (pool, len) = (0x7a00_0000_0000usize, 0x10_0000usize);
+            let (kind, flags, protect) = crate::regions::POOL;
+            let desc = ResourceDesc1::from_desc(copyable_footprints_tests::tex2d_desc(28, 64, 16, 1, 1));
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let probe = seen.clone();
+            ON_LIST.set(Some(Box::new(move |object| {
+                probe.borrow_mut().push((crate::poolheap::placement_of(object), textures().contains(&object)));
+            })));
+            let caller = heap();
+            let mut placements = Vec::new();
+            // The title places its pool at one address twice.
+            for _ in 0..2 {
+                crate::regions::reserved(pool, len, kind, flags, protect, false);
+                let (range, placement) = crate::regions::pool_at(pool).expect("the pool");
+                assert_eq!(range, (pool, pool + len));
+                placements.push(placement);
+                let mut this = std::ptr::null();
+                let made = create_at_address(caller, pool as u64, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut this);
+                assert_eq!(made, S_OK);
+                assert!(textures().contains(&(this as usize)));
+                assert_eq!(resource_release(this), 0);
+            }
+            ON_LIST.set(None);
+            assert!(placements[0] < placements[1], "{placements:?}");
+            assert_eq!(*seen.borrow(), [(Some(placements[0]), false), (Some(placements[1]), false)]);
+            assert_eq!(crate::regions::pool_at(pool + len), None);
+            assert_eq!(crate::regions::pool_at(pool - 1), None);
+            assert_eq!(heap_release(caller), 0);
+        });
+    }
+
     /// The order the aliasing rules ask for: a texture is out of the tables
     /// when a box owns it for its drop. The one dropped while listed shows
     /// that the count would tell, and that its drop unlists it.
@@ -6908,6 +7197,34 @@ mod held_texture_tests {
             drop(held);
             assert!(held_texture(at).is_none());
         }
+    }
+
+    #[test]
+    fn live_written_matches_preserves_aliased_written_texture_across_targets_at_overwrite_and_removal() {
+        let _alone = alone();
+        let heap = heap();
+        let t1 = title_texture(heap, 16);
+        let t2 = title_texture(heap, 32);
+        let addr = resource(t1).data() as u64;
+        assert_eq!(resource(t2).data() as u64, addr);
+        assert_eq!(target_at(t1), Some(t2 as usize), "t2 overwrites TARGETS_AT");
+
+        // Both t1 and t2 are alive at `addr`: t1 must still match despite
+        // `TARGETS_AT` pointing at t2.
+        assert!(live_written_matches(addr, |r| std::ptr::eq(r, resource(t1))));
+        assert!(live_written_matches(addr, |r| std::ptr::eq(r, resource(t2))));
+
+        // Releasing t2 clears `TARGETS_AT[addr]`, yet live t1 must still match.
+        assert_eq!(resource_release(t2), 0);
+        assert_eq!(target_at(t1), None);
+        assert!(live_written_matches(addr, |r| std::ptr::eq(r, resource(t1))));
+
+        // Once t1 is released too, no live written texture matches it.
+        let t1_ptr = resource(t1) as *const Resource;
+        assert_eq!(resource_release(t1), 0);
+        assert!(!live_written_matches(addr, |r| std::ptr::eq(r, t1_ptr)));
+        assert_eq!(alive(heap), 0);
+        assert_eq!(heap_release(heap), 0);
     }
 }
 

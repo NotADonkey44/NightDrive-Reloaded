@@ -1,13 +1,15 @@
 //! The performance panel, in a corner of the output. F9 (`larp_hle`'s gameinput) goes through its
 //! sizes: small (one line painted by [`super::painted`]: the rate, the frame time and the 1 % low),
 //! medium (a card painted there too: the rates, what runs, a graph of the frame times, the card's
-//! and the processor's time of a frame, the 1 % low and the card's memory), full (the panel here,
+//! and the processor's time of a frame, the 1 % low, the card's memory and what holds the frames
+//! back, [`super::limit`]), full (the panel here,
 //! as text) and off. Shown from the start with `LARP_PERF_OVERLAY` ([`Size::start`]).
 //!
 //! The full panel: the title's frame rate and frame time over
 //! the last second (with the rate frame generation presents at, while it runs, in brackets after
 //! the title's) and a graph of the last frames' times, the same pair for the slowest hundredth and
-//! thousandth of the last minute's frames and for its longest frame, how busy the card is and what
+//! thousandth of the last minute's frames and for its longest frame, what holds the frames back,
+//! how busy the card is and what
 //! a frame copies, the process's and the card's memory (use / system budget, the layer's
 //! target and the remaining system budget), what of the card's memory each pool holds
 //! (`crate::hostmem`), the host pipelines made and being made, and at the bottom the processor, the
@@ -87,6 +89,12 @@ fn toggles() -> u32 {
 /// The panel's size now.
 pub fn size() -> Size {
     Size::of(toggles())
+}
+
+/// The panel's visibility generation, including a trip away and back to the
+/// same size while a present-count query is outside the recorder lock.
+pub(super) fn toggle_stamp() -> u32 {
+    toggles()
 }
 
 /// Whether F9 is held, as last seen.
@@ -224,7 +232,17 @@ static CPU_MS: AtomicU32 = AtomicU32::new(u32::MAX);
 /// The frame line's figures of the second just counted (`host`'s meter): the title's `frames` in
 /// it, of `frame_ms` each.
 pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64, frames: f64, frame_ms: f64) {
-    let waited = super::waits::second(frames, size() == Size::Medium);
+    let shown = matches!(size(), Size::Medium | Size::Full);
+    let counted = super::waits::second(shown);
+    let waited = counted.as_ref().and_then(|w| super::waits::frame_waited(w, frames, super::waits::render_known()));
+    let of = counted.map(|waited| super::limit::Second {
+        frames,
+        frame_ms,
+        busy_percent,
+        waited,
+        generated: generation().0 > 1,
+    });
+    super::limit::second(shown, of);
     let [card, cpu] = shares(busy_percent, waited, frame_ms).map(|ms| (ms.unwrap_or(f64::NAN) as f32).to_bits());
     CARD_MS.store(card, Ordering::Relaxed);
     CPU_MS.store(cpu, Ordering::Relaxed);
@@ -427,7 +445,7 @@ mod sampler {
         }
         if size != Size::Full {
             // (The small and the medium panel are painted: their record is `painted`'s.)
-            super::super::painted::frame(PresentCount::sample(proxy_chain));
+            super::super::painted::frame(|| PresentCount::sample(proxy_chain));
             return;
         }
         let mut held = lock();
@@ -755,6 +773,13 @@ mod sampler {
                 for key in ["perf.1pct_low", "perf.01pct_low", "perf.longest"] {
                     rows.push(line(larp_core::i18n::text(key), "-", Tone::Dim));
                 }
+            }
+            if let Some(sentence) = super::super::limit::sentence() {
+                let fits = |line: &str| larp_core::i18n::display_width(line) <= usize::from(COLUMNS);
+                rows.extend(super::super::limit::lines(&sentence, fits).into_iter().map(|line| Row {
+                    band: Band::Plain,
+                    spans: vec![span(0, line, Tone::Text)],
+                }));
             }
             // The card's last second, from the frame line.
             let [busy, copied] =

@@ -2897,6 +2897,8 @@ struct Store<T = Arc<Hosted>> {
     high_tier: bool,
     /// Last system reading from a submission, shared with releases under MIPS.
     headroom: Option<MemoryHeadroom>,
+    /// Recent placement volume for the automatic fixed-ceiling cache.
+    recent_placements: by_need::RecentPlacements,
     /// With [`by_need::on`]: what the ceiling by need goes by.
     need: Option<by_need::Need>,
     /// Whether `ceiling` is one by need, and the last look asked for no reserve.
@@ -2934,6 +2936,7 @@ impl<T> Default for Store<T> {
             pressure_need: 0,
             high_tier: false,
             headroom: None,
+            recent_placements: by_need::RecentPlacements::default(),
             need: None,
             by_need: false,
             short: 0,
@@ -3291,6 +3294,19 @@ impl<T: StoreTexture> Store<T> {
         budget: impl FnOnce() -> (Option<crate::cardmem::Figures>, Option<u64>, u64),
         finished: impl FnOnce() -> u64,
         heap_bytes: impl FnOnce() -> Option<[u64; 2]>,
+        drop_oldest: impl FnMut(&mut Self, crate::cardmem::KeptDrop) -> Option<u64>,
+    ) {
+        self.trim_with_sample(frame, pressure, budget, finished, heap_bytes, crate::texheap::placed_bytes, drop_oldest);
+    }
+
+    fn trim_with_sample(
+        &mut self,
+        frame: u64,
+        pressure: crate::commit_pressure::CommitPressure,
+        budget: impl FnOnce() -> (Option<crate::cardmem::Figures>, Option<u64>, u64),
+        finished: impl FnOnce() -> u64,
+        heap_bytes: impl FnOnce() -> Option<[u64; 2]>,
+        placed: impl FnOnce() -> u64,
         mut drop_oldest: impl FnMut(&mut Self, crate::cardmem::KeptDrop) -> Option<u64>,
     ) {
         if self.looked == Some(frame) {
@@ -3352,14 +3368,35 @@ impl<T: StoreTexture> Store<T> {
             // The ceiling left the next textures their room.
             return;
         }
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
-        if asked == 0 {
+        // Only the automatic small-card cache can reduce its reserve. Explicit
+        // caps and commit pressure retain the ordinary budget rule.
+        const SMALL_BUDGET: u64 = 8 << 30;
+        let reserve = if f.budget != 0 && f.budget <= SMALL_BUDGET && cap.is_none() {
+            let recent = self.recent_placements.observe(frame, placed());
+            let pressured = self.recent_placements.pressure(
+                f.used,
+                f.target(),
+                f.reserve(),
+                pressure != crate::commit_pressure::CommitPressure::Normal,
+            );
+            by_need::automatic_reserve(f.reserve(), recent, pressured)
+        } else {
+            f.reserve()
+        };
+        let deficit = f.used.saturating_add(reserve).saturating_sub(f.target());
+        if deficit == 0 {
+            add(HEAP_LOOKS_SKIPPED, 1);
             return;
         }
-        // Snapshot before the block pass. Each new drop is credited once
-        // here, even if its whole heap disappears before the next DXGI look.
+        let asked = credit_going(&self.going, deficit);
+        // Pending retirement already covers the reserve. Still check whole-heap
+        // compaction when the actual budget is exceeded.
+        if asked == 0 && f.used <= f.budget {
+            add(HEAP_LOOKS_SKIPPED, 1);
+            return;
+        }
+        // Snapshot before compaction so newly dropped bytes are credited once.
         let [heaps, taken] = heap_bytes().unwrap_or_default();
-        let asked = credit_going(&self.going, asked);
         let dropped = self.compact(frame, f);
         let free = heaps.saturating_sub(taken).saturating_add(dropped);
         self.trim_for_pressure(Room { free, asked }, drop_oldest);
@@ -7263,7 +7300,8 @@ const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
 const COARSER_RETIRED: usize = 44;
-const COUNTS: usize = 45;
+const HEAP_LOOKS_SKIPPED: usize = 45;
+const COUNTS: usize = 46;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -7315,6 +7353,9 @@ pub(crate) fn line(frames: f64) {
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
         let mb = |i: usize| c[i] / 1e6;
+        if c[HEAP_LOOKS_SKIPPED] > 0.0 {
+            tracing::debug!("mip texture heap scans skipped per frame: {:.2}", c[HEAP_LOOKS_SKIPPED]);
+        }
         #[cfg(windows)]
         if crate::texevents::reuse_mip_footprints() {
             let [builds, parts, fallback] = FOOTPRINT_REUSE.each_ref().map(|n| n.swap(0, Relaxed));
@@ -7942,6 +7983,76 @@ mod store_content_tests {
     fn keep(store: &mut Store<FakeTexture>, name: Name, texture: &FakeTexture, frame: u64) {
         enter(store, name, texture, frame);
         release(store, name, texture, frame);
+    }
+
+    #[test]
+    fn small_budget_skips_heap_scan_only_when_the_effective_need_is_covered() {
+        use crate::commit_pressure::CommitPressure::Normal;
+        const MB: u64 = 1 << 20;
+        let mut store = Store::<FakeTexture>::default();
+        let look = |store: &mut Store<FakeTexture>, frame, used: u64| {
+            let mut scans = 0;
+            store.trim_with_sample(
+                frame, Normal,
+                || (Some(crate::cardmem::Figures { budget: 6144 * MB, system: 8192 * MB, used: used * MB }), None, 0),
+                || 0,
+                || { scans += 1; Some([64 * MB, 48 * MB]) },
+                || 0,
+                |_, _| panic!("the store has no kept entries"),
+            );
+            (scans, store.pressure_need / MB)
+        };
+        for frame in 1..=8 {
+            assert_eq!(look(&mut store, frame, 5400), (0, 0));
+        }
+        assert_eq!(look(&mut store, 9, 5680), (0, 0), "effective reserve is covered");
+        assert_eq!(look(&mut store, 10, 5800), (1, 88), "256 MiB reserve less 16 MiB free");
+        push_going(&mut store.going, 1, 10, 128 * MB);
+        assert_eq!(look(&mut store, 11, 5800), (0, 0), "pending retirement covers the ask");
+        push_going(&mut store.going, 1, 11, 1024 * MB);
+        assert_eq!(look(&mut store, 12, 6200), (1, 0), "over budget still checks compaction");
+    }
+
+    #[test]
+    fn small_budget_trim_credits_drops_and_preserves_a_reusable_texture() {
+        use crate::commit_pressure::CommitPressure::Normal;
+        const MB: u64 = 1 << 20;
+        // An 8 GiB card can expose a 6144 MiB launch or WDDM budget.
+        let card = |used| crate::cardmem::Figures { budget: 6144 * MB, system: 8192 * MB, used: used * MB };
+        let run = |cap: Option<u64>| {
+            let mut store = Store::<FakeTexture>::default();
+            let look = |store: &mut Store<FakeTexture>, frame, used| {
+                store.trim_with_sample(
+                    frame, Normal, || (Some(card(used)), cap, 0), || 0,
+                    || Some([128 * MB, 96 * MB]), || 0,
+                    |s, why| s.drop_oldest(frame, why),
+                );
+            };
+            for frame in 1..=8 {
+                look(&mut store, frame, 5500);
+            }
+            let textures = [0, 1, 2, 3].map(|path| {
+                let texture = FakeTexture::made(64 * MB);
+                keep(&mut store, name(path, 0, 0), &texture, 8);
+                texture
+            });
+            look(&mut store, 9, 5800);
+            let dropped = store.deferred.len();
+            assert!(dropped > 0);
+            // Pending drops and 32 MiB of free heap cover the next look.
+            look(&mut store, 10, 5800);
+            assert_eq!(store.deferred.len(), dropped);
+            let reusable = store.find(name(3, 0, 0), &[0; 14], 0);
+            let found = reusable.is_some();
+            if let Some((texture, _)) = reusable {
+                assert!(texture.same(&textures[3]));
+                store.release_at(name(3, 0, 0), &texture, 10, |_| {});
+            }
+            assert_consistent(&store);
+            (dropped, found)
+        };
+        assert_eq!(run(None), (2, true));
+        assert_eq!(run(Some(1024 * MB)), (4, false), "explicit cap retains the fixed reserve");
     }
 
     #[test]

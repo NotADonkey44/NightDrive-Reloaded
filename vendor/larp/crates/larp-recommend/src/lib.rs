@@ -1,6 +1,6 @@
 //! The settings players' reports say work best on a card of a kind and
 //! memory, as a function of the PC (`docs/recommended-settings.md` has the
-//! table and its sources). Nothing is read, written or shown here: F10 and
+//! table and its sources). Nothing of it is read, written or shown here: F10 and
 //! `larp recommend` do that in `larp_hle::settings::recommend`, the launcher
 //! (`apps/launcher`) on its Settings page.
 //!
@@ -8,6 +8,11 @@
 //! each with the message key of its reason, and to advice about what the
 //! layer does not set itself. [`changes`] keeps the lines that differ from
 //! what is set now.
+//!
+//! [`driver_store`] is apart from that: what the game and the launcher both
+//! have to know of the graphics driver's own shader store.
+
+pub mod driver_store;
 
 /// Who made the card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,10 +211,16 @@ pub enum Guard {
     Always,
     /// Only while a number of MiB above this is set.
     AboveMb(u64),
+    /// Only while a negative number or the title default is set.
+    NegativeOrDefault,
+    /// Only while an upscaler mode using more pixels than balanced is set.
+    AboveBalanced,
+    /// Only while an upscaler mode using more pixels than performance is set.
+    AbovePerformance,
+    /// Only while frame generation is explicitly on.
+    GenerationOn,
     /// Only while a number of MiB below the first or above the second is set.
     OutsideMb(u64, u64),
-    /// Only while a parsed floating-point value is negative.
-    Negative,
     /// Only while this value is set.
     Is(&'static str),
     /// Only while this value is not set.
@@ -296,7 +307,7 @@ const fn line(place: Place, key: &'static str, value: &'static str, guard: Guard
 ///
 /// Pure: the same PC gives the same lines, and nothing is read or changed.
 pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
-    use Guard::{AboveMb, Always, Is, Negative, Not, OutsideMb};
+    use Guard::{AboveMb, Always, Is, Not, OutsideMb};
     use Place::{Menu, Settings};
     let (family, tier) = (family(hw), tier(hw.vram_mb));
     let mut lines = Vec::new();
@@ -354,54 +365,37 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
         // The upscaler's mode: it barely moves the frame rate (the processor
         // is the limit), so it follows the card's memory.
         match tier {
-            Tier::Gb8 => lines.push(line(Settings, "upscaler_mode", "balanced", Not("performance"), "recommend.why.mode_balanced", "settings-by-spec: pinned RTX 4060 preset with 6 confirmations, 4 more reports on RTX 3060 Ti/3070; keep an already lower-memory performance mode")),
+            Tier::Gb8 => lines.push(line(Settings, "upscaler_mode", "balanced", Guard::AboveBalanced, "recommend.why.mode_balanced", "settings-by-spec: pinned RTX 4060 preset with 6 confirmations, 4 more reports on RTX 3060 Ti/3070")),
             Tier::Gb12 | Tier::Gb16 => lines.push(line(Settings, "upscaler_mode", "quality", Always, "recommend.why.mode_quality", "settings-by-spec: 8 reports (RTX 3080, 4070 family, 4090, RX 6700/6700 XT); 4 reports that the mode does not change the frame rate")),
             _ => {}
+        }
+        if tier <= Tier::Gb6 {
+            lines.push(line(Settings, "upscaler_mode", "performance", Guard::AbovePerformance, "recommend.why.mode_performance", "Performance mode reduces the render size on cards with 6 GB or less."));
         }
         // Texture detail: memory on the card.
         match tier {
             Tier::Small | Tier::Gb6 => lines.push(line(Settings, "texture_detail", "2 levels down", Always, "recommend.why.tex_2", "docs/setup-and-quickstart.md; settings-by-spec: 2 reports (low confidence)")),
-            Tier::Gb8 => lines.push(line(Settings, "texture_detail", "1 level down", Not("2 levels down"), "recommend.why.tex_1", "settings-by-spec: pinned RTX 4060 preset with 6 confirmations, 3 more reports; keep an already more conservative two-level reduction")),
+            Tier::Gb8 => lines.push(line(Settings, "texture_detail", "1 level down", Not("2 levels down"), "recommend.why.tex_1", "settings-by-spec: pinned RTX 4060 preset with 6 confirmations, 3 more reports")),
             _ => {}
         }
-        // The title's default mip bias is -1.5. On a small card it asks for
-        // finer mips and can cancel the memory saving from texture_detail.
+        // A negative bias requests finer mips. The default is offered as neutral.
         if tier <= Tier::Gb8 {
-            lines.push(line(
-                Settings,
-                "texture_level_bias",
-                "0",
-                Is("default"),
-                "recommend.why.tex_bias_default",
-                "larp findings: the title's default mip bias resolves to -1.5 and can cancel the texture-detail reduction",
-            ));
-            lines.push(line(
-                Settings,
-                "texture_level_bias",
-                "0",
-                Negative,
-                "recommend.why.tex_bias_default",
-                "larp findings: a negative manual mip bias asks for finer mips and can cancel the texture-detail reduction",
-            ));
+            lines.push(line(Settings, "texture_level_bias", "0", Guard::NegativeOrDefault, "recommend.why.tex_bias_default", "Negative manual bias can cancel the memory saving from reduced texture detail."));
+        }
+        // On small cards generation consumes memory needed by the base frames.
+        if tier <= Tier::Gb6 {
+            lines.push(line(Settings, "frame_generation", "off", Guard::GenerationOn, "recommend.why.fg_off_small", "Frame generation uses extra memory on cards with 6 GB or less."));
+        }
+        // Avoid the additional memory cost of multiple generated frames on 8 GB.
+        // Other native generators produce only one frame per rendered frame.
+        if tier == Tier::Gb8 && matches!(family, Family::Rtx40 | Family::Rtx50) {
+            for current in ["3x", "4x", "5x", "6x"] {
+                lines.push(line(Settings, "frame_generation", "2x", Is(current), "recommend.why.fg_2x_8gb", "Multiple generated frames use additional memory; 2x limits this cost on 8 GB cards."));
+            }
         }
         // Frame generation, the built-in one, where the base rate carries it.
         if tier >= Tier::Gb12 && matches!(family, Family::Rtx40 | Family::Rtx50 | Family::Rdna2 | Family::Rdna3 | Family::Rdna4) {
             lines.push(line(Settings, "frame_generation", "2x", Is("default"), "recommend.why.fg_2x", "settings-by-spec: 6 reports (RTX 4070, 4070 Super, 4070 Ti Super, 4090, RX 6700, RX 9070 XT); on 8 GB cards 2 reports of a lower base rate, so not there"));
-        }
-        // More than one generated frame: each takes card memory of its own,
-        // which 8 GB do not have. DLSS on Ada also stops at 2x by itself; an
-        // unlocker, larp's own among them, and MVFG go further.
-        if tier == Tier::Gb8 && family == Family::Rtx40 {
-            for current in ["3x", "4x", "5x", "6x"] {
-                lines.push(line(
-                    Settings,
-                    "frame_generation",
-                    "2x",
-                    Is(current),
-                    "recommend.why.fg_ada_2x",
-                    "larp findings: a full RTX 4060 8 GB with 4x asked for (#109); Streamline on Ada reports 2x as its own maximum",
-                ));
-            }
         }
         // The budgets: never above what the card has.
         if tier <= Tier::Gb8 {
@@ -481,6 +475,10 @@ pub struct Change {
     pub fixed: Option<String>,
 }
 
+fn custom_scale_above(text: &str, limit: f64) -> bool {
+    text.parse::<f64>().is_ok_and(|scale| (0.33..=1.0).contains(&scale) && scale > limit)
+}
+
 /// The lines of `p` that would change something, given each key's value now
 /// (`default` when none is set).
 pub fn changes(p: &Proposal, current: &dyn Fn(Place, &str) -> String) -> Vec<Change> {
@@ -491,9 +489,12 @@ pub fn changes(p: &Proposal, current: &dyn Fn(Place, &str) -> String) -> Vec<Cha
             let from = if from.trim().is_empty() { "default".to_owned() } else { from.trim().to_owned() };
             let applies = match line.guard {
                 Guard::Always => true,
+                Guard::NegativeOrDefault => from.eq_ignore_ascii_case("default") || from.parse::<f64>().is_ok_and(|v| v < 0.0),
+                Guard::AboveBalanced => ["default", "native", "ultra quality", "quality"].iter().any(|v| from.eq_ignore_ascii_case(v)) || custom_scale_above(&from, 0.58),
+                Guard::AbovePerformance => ["native", "ultra quality", "quality", "balanced"].iter().any(|v| from.eq_ignore_ascii_case(v)) || custom_scale_above(&from, 0.5),
+                Guard::GenerationOn => ["2x", "3x", "4x", "5x", "6x"].iter().any(|v| from.eq_ignore_ascii_case(v)),
                 Guard::AboveMb(mb) => from.parse::<u64>().is_ok_and(|now| now > mb),
                 Guard::OutsideMb(least, most) => from.parse::<u64>().is_ok_and(|now| now < least || now > most),
-                Guard::Negative => from.parse::<f64>().is_ok_and(|now| now < 0.0),
                 Guard::Is(v) => from.eq_ignore_ascii_case(v),
                 Guard::Not(v) => !from.eq_ignore_ascii_case(v),
             };
@@ -571,7 +572,7 @@ mod tests {
 
     /// The table's 8 GB row (docs/recommended-settings.md): Series S, DLSS or
     /// FSR balanced, textures one level down, the stream budget the layer's
-    /// own, and frame generation left alone except for unsupported Ada values.
+    /// own, and frame generation limited to 2x on RTX 40/50 if requested.
     #[test]
     fn an_8_gb_card_gets_the_tables_row() {
         for (name, vendor) in [("NVIDIA GeForce RTX 3070", Vendor::Nvidia), ("NVIDIA GeForce RTX 4060", Vendor::Nvidia), ("NVIDIA GeForce RTX 5060 Ti", Vendor::Nvidia), ("AMD Radeon RX 9060 XT", Vendor::Amd)] {
@@ -581,16 +582,7 @@ mod tests {
             assert_eq!(value(&p, "upscaler_mode"), Some("balanced"), "{name}");
             assert_eq!(value(&p, "texture_detail"), Some("1 level down"), "{name}");
             assert_eq!(value(&p, "stream_budget"), Some("default"), "{name}");
-            let expected_frame_generation = if name == "NVIDIA GeForce RTX 4060" {
-                Some("2x")
-            } else {
-                None
-            };
-            assert_eq!(
-                value(&p, "frame_generation"),
-                expected_frame_generation,
-                "{name}"
-            );
+            assert_eq!(value(&p, "frame_generation"), (name == "NVIDIA GeForce RTX 4060" || name == "NVIDIA GeForce RTX 5060 Ti").then_some("2x"), "{name}");
         }
     }
 
@@ -600,8 +592,8 @@ mod tests {
         assert_eq!(value(&p, "console"), Some("series-s"));
         assert_eq!(value(&p, "texture_detail"), Some("2 levels down"));
         // The layer's default mode is performance already.
-        assert_eq!(value(&p, "upscaler_mode"), None);
-        assert_eq!(value(&p, "frame_generation"), None);
+        assert_eq!(value(&p, "upscaler_mode"), Some("performance"));
+        assert_eq!(value(&p, "frame_generation"), Some("off"));
     }
 
     /// One switch does it all for such a card: it is named there and for no
@@ -763,10 +755,7 @@ mod tests {
     fn changes_are_what_differs_and_guards_hold() {
         let p = propose(&pc("NVIDIA GeForce RTX 3070", Vendor::Nvidia, 8192), None);
         let keys = |list: &[Change]| list.iter().map(|c| c.line.key).collect::<Vec<_>>();
-        assert_eq!(
-            keys(&changes(&p, &nothing_set)),
-            ["console", "upscaler_mode", "texture_detail", "texture_level_bias"]
-        );
+        assert_eq!(keys(&changes(&p, &nothing_set)), ["console", "upscaler_mode", "texture_detail", "texture_level_bias"]);
         let set = |place: Place, key: &str| match (place, key) {
             (Place::Menu, "console") => "series-s".to_owned(),
             (_, "upscaler_mode") => "Balanced".to_owned(),
@@ -776,10 +765,7 @@ mod tests {
             _ => String::new(),
         };
         let list = changes(&p, &set);
-        assert_eq!(
-            keys(&list),
-            ["resolution", "texture_level_bias", "stream_budget"]
-        );
+        assert_eq!(keys(&list), ["resolution", "texture_level_bias", "stream_budget"]);
         assert_eq!(list[2].from, "4000");
         // A 12 GB card keeps a budget under half its memory, loses one above.
         let p = propose(&pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282), None);
@@ -796,79 +782,56 @@ mod tests {
         assert!(!keys(&changes(&p, &nothing_set)).contains(&"global_illumination_quality"));
     }
 
-    /// An 8 GB card should not be pushed to higher-memory settings, and should
-    /// neutralize hidden mip bias, an underfilled card budget and unsupported MFG.
     #[test]
-    fn eight_gb_recommendations_preserve_safer_settings_and_correct_hidden_pressure() {
-        let hw = pc("NVIDIA GeForce RTX 4060", Vendor::Nvidia, 7957);
-        let p = propose(&hw, None);
-        let current = |place: Place, key: &str| match (place, key) {
-            (Place::Menu, "card_budget") => "6144".to_owned(),
-            (Place::Settings, "texture_level_bias") => "default".to_owned(),
-            (Place::Settings, "frame_generation") => "4x".to_owned(),
-            _ => nothing_set(place, key),
-        };
-        let list = changes(&p, &current);
-        let value = |key: &str| {
-            list.iter()
-                .find(|change| change.line.key == key)
-                .map(|change| change.line.value)
-        };
-        assert!(!list.iter().any(|change| change.line.key == "card_budget"));
-        assert_eq!(value("texture_level_bias"), Some("0"));
-        assert_eq!(value("frame_generation"), Some("2x"));
-
-        let negative_bias = |place: Place, key: &str| {
-            if (place, key) == (Place::Settings, "texture_level_bias") {
-                "-1.5".to_owned()
-            } else {
-                nothing_set(place, key)
+    fn custom_upscaler_scale_respects_low_memory_guard() {
+        for (name, mb, limit) in [("NVIDIA GeForce RTX 4060", 8192, "balanced"), ("NVIDIA GeForce RTX 4050", 6144, "performance")] {
+            let p = propose(&pc(name, Vendor::Nvidia, mb), None);
+            for (scale, expected) in [("0.90", Some(limit)), ("0.40", None), ("NaN", None), ("1.5", None)] {
+                let current = |_: Place, key: &str| if key == "upscaler_mode" { scale.to_owned() } else { "default".to_owned() };
+                let actual = changes(&p, &current).into_iter().find(|c| c.line.key == "upscaler_mode").map(|c| c.line.value);
+                assert_eq!(actual, expected, "{name} {scale}");
             }
-        };
-        assert!(
-            changes(&p, &negative_bias)
-                .iter()
-                .any(|change| change.line.key == "texture_level_bias")
-        );
-
-        let safer = |place: Place, key: &str| match (place, key) {
-            (Place::Menu, "card_budget") => "7000".to_owned(),
-            (Place::Settings, "texture_level_bias") => "0.5".to_owned(),
-            (Place::Settings, "frame_generation") => "2x".to_owned(),
-            (Place::Settings, "texture_detail") => "2 levels down".to_owned(),
-            (Place::Settings, "upscaler_mode") => "performance".to_owned(),
-            _ => nothing_set(place, key),
-        };
-        let safer_changes = changes(&p, &safer);
-        for key in [
-            "card_budget",
-            "texture_level_bias",
-            "frame_generation",
-            "texture_detail",
-            "upscaler_mode",
-        ] {
-            assert!(
-                !safer_changes.iter().any(|change| change.line.key == key),
-                "{key}: {safer_changes:?}"
-            );
         }
+    }
 
-
-
-        let blackwell = propose(&pc("NVIDIA GeForce RTX 5060", Vendor::Nvidia, 7957), None);
-        let four_x = |place: Place, key: &str| {
-            if (place, key) == (Place::Settings, "frame_generation") {
-                "4x".to_owned()
-            } else {
-                nothing_set(place, key)
+    #[test]
+    fn low_memory_preserves_conservative_choices_and_corrects_expensive_ones() {
+        for (name, mb) in [("NVIDIA GeForce RTX 3050", 4096), ("NVIDIA GeForce RTX 4050", 6144), ("NVIDIA GeForce RTX 4060", 7957)] {
+            let p = propose(&pc(name, Vendor::Nvidia, mb), None);
+            let safe = |_: Place, key: &str| match key {
+                "upscaler_mode" => "ultra performance",
+                "texture_detail" => "2 levels down",
+                "texture_level_bias" => "0.5",
+                "frame_generation" => "off",
+                _ => "default",
+            }.to_owned();
+            let list = changes(&p, &safe);
+            assert!(!list.iter().any(|c| matches!(c.line.key, "upscaler_mode" | "texture_detail" | "texture_level_bias" | "frame_generation")), "{name}: {list:?}");
+            let expensive = |_: Place, key: &str| match key {
+                "upscaler_mode" => "quality",
+                "texture_detail" => "full",
+                "texture_level_bias" => "-1.5",
+                "frame_generation" => "4x",
+                _ => "default",
+            }.to_owned();
+            let list = changes(&p, &expensive);
+            let value = |key| list.iter().find(|c| c.line.key == key).map(|c| c.line.value);
+            assert_eq!(value("upscaler_mode"), Some(if mb <= 6144 { "performance" } else { "balanced" }));
+            assert_eq!(value("texture_detail"), Some(if mb <= 6144 { "2 levels down" } else { "1 level down" }));
+            assert_eq!(value("texture_level_bias"), Some("0"));
+            assert_eq!(value("frame_generation"), Some(if mb <= 6144 { "off" } else { "2x" }));
+        }
+        for name in ["NVIDIA GeForce RTX 4060", "NVIDIA GeForce RTX 5060"] {
+            let p = propose(&pc(name, Vendor::Nvidia, 7957), None);
+            for requested in ["4x", "5x", "6x", "off", "2x"] {
+                let current = |_: Place, key: &str| if key == "frame_generation" { requested.to_owned() } else { "default".to_owned() };
+                let change = changes(&p, &current).into_iter().find(|c| c.line.key == "frame_generation");
+                assert_eq!(change.map(|c| c.line.value), matches!(requested, "4x" | "5x" | "6x").then_some("2x"), "{name}: {requested}");
             }
-        };
-        assert!(
-            !changes(&blackwell, &four_x)
-                .iter()
-                .any(|change| change.line.key == "frame_generation")
-        );
-
+        }
+        let p = propose(&pc("AMD Radeon RX 9060 XT", Vendor::Amd, 7957), None);
+        let four = |_: Place, key: &str| if key == "frame_generation" { "4x".to_owned() } else { "default".to_owned() };
+        assert!(!changes(&p, &four).iter().any(|c| c.line.key == "frame_generation"));
         assert_eq!(small_card("texture_level_bias"), Some("0"));
     }
 

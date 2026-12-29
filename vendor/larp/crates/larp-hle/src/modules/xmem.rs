@@ -1095,21 +1095,72 @@ struct Places {
     next: usize,
 }
 
+impl Places {
+    /// Advance the fallback cursor to the first free page, skipping whole
+    /// occupied words. Bits before the cursor and padding after n are never
+    /// candidates. Keep the cursor at n when no place remains, as before.
+    fn advance_free(&mut self, n: usize) {
+        if self.next >= n {
+            return;
+        }
+        let first = self.next / 64;
+        let available = !self.taken[first] & (u64::MAX << (self.next % 64));
+        if available != 0 {
+            self.next = (first * 64 + available.trailing_zeros() as usize).min(n);
+            return;
+        }
+        for word in first + 1..n.div_ceil(64) {
+            self.next = word * 64;
+            let used = self.taken[word];
+            if used != u64::MAX {
+                self.next = (self.next + used.trailing_ones() as usize).min(n);
+                return;
+            }
+        }
+        self.next = n;
+    }
+
+    fn take(&mut self, n: usize, wanted: Option<usize>) -> usize {
+        if self.taken.is_empty() {
+            self.taken = vec![0; n.div_ceil(64)];
+        }
+        let free = |places: &Places, i: usize| places.taken[i / 64] >> (i % 64) & 1 == 0;
+        let at = match wanted.filter(|&i| i < n && free(self, i)) {
+            Some(i) => i,
+            None => {
+                self.advance_free(n);
+                self.next.min(n.saturating_sub(1))
+            }
+        };
+        self.taken[at / 64] |= 1 << (at % 64);
+        at
+    }
+}
+
 impl Section {
     /// Takes a place for a page: `wanted` if it is in the section and
     /// free, else the first free one. There is one for every page of the
     /// allocation, and none is given back.
     fn take(&self, wanted: Option<usize>) -> usize {
         let n = self.2 / PAGE;
-        let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
+        self.3.lock().unwrap_or_else(|e| e.into_inner()).take(n, wanted)
+    }
+}
+
+
+#[cfg(test)]
+mod places_scan_tests {
+    use super::Places;
+
+    fn scalar_take(places: &mut Places, n: usize, wanted: Option<usize>) -> usize {
         if places.taken.is_empty() {
             places.taken = vec![0; n.div_ceil(64)];
         }
         let free = |places: &Places, i: usize| places.taken[i / 64] >> (i % 64) & 1 == 0;
-        let at = match wanted.filter(|&i| i < n && free(&places, i)) {
+        let at = match wanted.filter(|&i| i < n && free(places, i)) {
             Some(i) => i,
             None => {
-                while places.next < n && !free(&places, places.next) {
+                while places.next < n && !free(places, places.next) {
                     places.next += 1;
                 }
                 places.next.min(n.saturating_sub(1))
@@ -1117,6 +1168,65 @@ impl Section {
         };
         places.taken[at / 64] |= 1 << (at % 64);
         at
+    }
+
+    fn compare(taken: Vec<u64>, next: usize, n: usize, wanted: Option<usize>) {
+        let mut a = Places { taken: taken.clone(), next };
+        let mut b = Places { taken, next };
+        assert_eq!(scalar_take(&mut a, n, wanted), b.take(n, wanted));
+        assert_eq!((a.next, a.taken), (b.next, b.taken));
+    }
+
+    #[test]
+    fn small_bitmap_placements_match_scalar() {
+        for n in 1..=12 {
+            for mask in 0..1u64 << n {
+                for next in 0..=n + 1 {
+                    for wanted in (0..=n + 1).map(Some).chain([None]) {
+                        compare(vec![mask], next, n, wanted);
+                    }
+                }
+            }
+        }
+        compare(Vec::new(), 0, 65, None);
+        compare(Vec::new(), 0, 65, Some(64));
+    }
+
+    #[test]
+    fn multiword_placements_match_scalar() {
+        let mut seed = 0x5bad5eadu32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize
+        };
+        for n in [63usize, 64, 65, 127, 128, 129, 4096, 1 << 17] {
+            for _ in 0..1000 {
+                let taken = (0..n.div_ceil(64)).map(|_| ((random() as u64) << 32) | random() as u64).collect();
+                let next = random() % (n + 2);
+                let wanted = if random() % 2 == 0 { None } else { Some(random() % (n + 2)) };
+                compare(taken, next, n, wanted);
+            }
+        }
+        // Padding can be free or set; neither can advance next past n.
+        for final_word in [1, u64::MAX] {
+            compare(vec![u64::MAX, final_word], 0, 65, None);
+        }
+        // A preferred free place beyond the cursor leaves next unchanged.
+        let mut p = Places { taken: vec![u64::MAX, 0], next: 0 };
+        assert_eq!(p.take(128, Some(127)), 127);
+        assert_eq!(p.next, 0);
+        assert_eq!(p.take(128, Some(127)), 64);
+        assert_eq!(p.next, 64);
+    }
+
+    #[test]
+    fn a_short_bitmap_does_not_change_prefix_progress_before_failure() {
+        let mut p = Places { taken: vec![u64::MAX], next: 1 };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.take(129, None)));
+        assert!(result.is_err());
+        assert_eq!(p.next, 64);
     }
 }
 
@@ -1150,7 +1260,7 @@ struct View {
 }
 
 /// A page the title holds: its section, and its place in it once it has
-/// one ([`Physical::slice`]).
+/// one ([`Physical::place`]).
 struct Page {
     section: Arc<Section>,
     place: Option<usize>,
@@ -1290,7 +1400,7 @@ impl Physical {
     /// place taken from the address ([`Physical::wanted`]) the section
     /// follows the addresses, and memory that is consecutive for the
     /// title is consecutive in the section.
-    fn slice(&mut self, page: usize, wanted: Option<usize>) -> Option<Slice> {
+    fn place(&mut self, page: usize, wanted: Option<usize>) -> Option<usize> {
         let p = self.pages.get_mut(&page)?;
         let index = match p.place {
             Some(index) => index,
@@ -1300,13 +1410,19 @@ impl Physical {
                 index
             }
         };
-        Some(Slice { section: p.section.clone(), index })
+        Some(index)
     }
 
     /// Where `page` lives, if it has a place yet.
     fn placed(&self, page: usize) -> Option<Slice> {
+        let (section, index) = self.placed_ref(page)?;
+        Some(Slice { section: section.clone(), index })
+    }
+
+    /// The page and its section stay alive in PHYSICAL for a read-only check.
+    fn placed_ref(&self, page: usize) -> Option<(&Arc<Section>, usize)> {
         let p = self.pages.get(&page)?;
-        Some(Slice { section: p.section.clone(), index: p.place? })
+        Some((&p.section, p.place?))
     }
 
     /// The place that keeps a page mapped at `address` in the order of
@@ -1642,12 +1758,12 @@ pub extern "system" fn XMemMapPhysicalPages(
     // SAFETY: the title passes `n` page numbers.
     let pages = unsafe { std::slice::from_raw_parts(pages, n) };
     // Pages mapped for the first time take their places by their
-    // addresses (`Physical::slice`).
+    // addresses (`Physical::place`).
     let wanted = physical.wanted(base);
     for (k, page) in pages.iter().enumerate() {
-        physical.slice(*page, wanted.map(|w| w + k));
+        let _ = physical.place(*page, wanted.map(|w| w + k));
     }
-    if let Some(&bad) = pages.iter().find(|&&page| physical.placed(page).is_none()) {
+    if let Some(&bad) = pages.iter().find(|&&page| physical.placed_ref(page).is_none()) {
         tracing::warn!(page = bad, "XMemMapPhysicalPages: unknown page");
         return std::ptr::null_mut();
     }
@@ -1665,13 +1781,13 @@ pub extern "system" fn XMemMapPhysicalPages(
             .iter()
             .zip(1..)
             .take_while(|&(page, k)| {
-                physical.placed(*page).is_some_and(|s| {
-                    Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
+                physical.placed_ref(*page).is_some_and(|(section, index)| {
+                    Arc::ptr_eq(section, &first.section) && index == first.index + k
                 })
             })
             .count();
-        if let Some(next) = pages.get(i + run).and_then(|page| physical.placed(*page)) {
-            let why = if Arc::ptr_eq(&next.section, &first.section) {
+        if let Some((section, _)) = pages.get(i + run).and_then(|page| physical.placed_ref(*page)) {
+            let why = if Arc::ptr_eq(section, &first.section) {
                 larp_gpu::ViewShort::Place
             } else {
                 larp_gpu::ViewShort::Section
@@ -1722,7 +1838,7 @@ fn count_change(n: usize, map: bool) {
 /// For the alias pool's layout on the host and its diagnostics line
 /// (`larp_gpu::regions::pool_pages`, `log_pool`): each 64 KiB page of `[from, to)` a view shows now, as its address and
 /// the physical page it shows, named by its section and its place there
-/// ([`Physical::slice`]: one place for each page, kept while the page
+/// ([`Physical::place`]: one place for each page, kept while the page
 /// lives). The views are what is mapped, so nothing more is kept for it.
 /// `false`, with nothing listed, while a mapping call holds the table: the
 /// askers hold locks of `larp_gpu`'s and do not wait for one (a mapping
@@ -1757,21 +1873,32 @@ fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> b
 /// Whether every page of `pages` is shown at `base` on, page after page, by
 /// the views mapped now: mapping them there again changes nothing.
 fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
-    pages.iter().enumerate().all(|(k, page)| {
+    // PHYSICAL is held, and its OS views (including an unready rollback
+    // view) are disjoint. Retain the immutable view only while this
+    // sequential address stays inside it.
+    let mut cached = None;
+    for (k, page) in pages.iter().enumerate() {
         let at = base + k * PAGE;
-        let Some(want) = physical.placed(*page) else {
+        let Some((section, index)) = physical.placed_ref(*page) else {
             return false;
         };
-        physical
-            .views
-            .range(..=at)
-            .next_back()
-            .filter(|(start, view)| view.ready && at < *start + view.len)
-            .is_some_and(|(start, view)| {
-                let slice = &view.slice;
-                Arc::ptr_eq(&slice.section, &want.section) && slice.index + (at - start) / PAGE == want.index
-            })
-    })
+        let (start, _, view) = match cached {
+            Some((start, end, view)) if at < end => (start, end, view),
+            _ => {
+                let Some((&start, view)) = physical.views.range(..=at).next_back() else { return false; };
+                if !view.ready { return false; }
+                let end = start + view.len;
+                if at >= end { return false; }
+                cached = Some((start, end, view));
+                (start, end, view)
+            }
+        };
+        let slice = &view.slice;
+        if !Arc::ptr_eq(&slice.section, section) || slice.index + (at - start) / PAGE != index {
+            return false;
+        }
+    }
+    true
 }
 
 // Reuse the per-call `shown` snapshot instead of allocating a Vec for every
@@ -2139,9 +2266,11 @@ fn lift(physical: &mut Physical, at: usize) -> Option<(usize, Slice)> {
             error = %std::io::Error::last_os_error(),
             "physical pages: lifting neighbour view failed; keeping ownership"
         );
+        larp_gpu::title_memory_view_stays(at, size);
         notify_view(at, size, slice.section.0 as usize, (slice.index * PAGE) as u64);
         return None;
     }
+    larp_gpu::title_memory_unmapped(at, size);
     physical.views.remove(&at);
     physical.placeholders.one(at, size);
     larp_gpu::title_memory_view_call(false, size / PAGE, physical.views.len());
@@ -2606,6 +2735,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
             UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER)
         });
         if unmapped != 0 {
+            larp_gpu::title_memory_unmapped(base, len);
             physical.placeholders.one(base, len);
         } else {
             tracing::warn!(
@@ -2618,10 +2748,12 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
         }
         return false;
     }
+    #[cfg(test)]
+    test_faults::at_mapped(base, len);
     // New contents, read-write: the GPU side's copies no longer guard it.
     let (from, to) = (fresh.0.clamp(base, base + len), fresh.1.clamp(base, base + len));
     if from < to {
-        notify_remapped(from, to - from);
+        notify_mapped(from, to - from);
     }
     // What the range shows now: what the GPU side reads in place, and the
     // addresses that show the same bytes (`larp_gpu` `titleviews`).
@@ -2983,11 +3115,13 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) -> bool {
                 "physical pages: unmapping view failed; keeping ownership"
             );
             if ready {
+                larp_gpu::title_memory_view_stays(at, size);
                 notify_view(at, size, slice.section.0 as usize, (slice.index * PAGE) as u64);
             }
             all_unmapped = false;
             continue;
         }
+        larp_gpu::title_memory_unmapped(at, size);
         physical.views.remove(&at);
         // A placeholder of exactly the view's range (what is mapped again
         // of it below splits it).
@@ -3125,6 +3259,14 @@ fn notify_remapped(at: usize, len: usize) {
     test_faults::record_gpu(test_faults::GpuEvent::Remapped { at, len });
 }
 
+/// [`notify_remapped`] for contents that are mapped already.
+#[inline]
+fn notify_mapped(at: usize, len: usize) {
+    larp_gpu::title_memory_mapped(at, len);
+    #[cfg(test)]
+    test_faults::record_gpu(test_faults::GpuEvent::Remapped { at, len });
+}
+
 #[inline]
 fn unmap_view_call(at: usize, size: usize, call: impl FnOnce() -> BOOL) -> BOOL {
     #[cfg(test)]
@@ -3152,6 +3294,7 @@ mod test_faults {
         fail_map: Option<Box<dyn FnMut(usize, usize) -> bool>>,
         fail_commit: Option<Box<dyn FnMut(usize, usize) -> bool>>,
         fail_unmap: Option<Box<dyn FnMut(usize, usize) -> bool>>,
+        on_mapped: Option<Box<dyn FnMut(usize, usize)>>,
         events: Option<Vec<GpuEvent>>,
     }
 
@@ -3173,9 +3316,39 @@ mod test_faults {
         fail_unmap: Option<Box<dyn FnMut(usize, usize) -> bool>>,
     ) -> Guard {
         STATE.with(|s| {
-            *s.borrow_mut() = State { fail_map, fail_commit, fail_unmap, events: Some(Vec::new()) };
+            *s.borrow_mut() = State { fail_map, fail_commit, fail_unmap, on_mapped: None, events: Some(Vec::new()) };
         });
         Guard
+    }
+
+    /// What another thread does at two moments of a change of mapping:
+    /// `unmapping` when the GPU side was told that a view goes and it is
+    /// still there, `mapped` when a view is there and the GPU side was not
+    /// told yet. Each gets the view's address and size.
+    pub(super) fn between(
+        mut unmapping: impl FnMut(usize, usize) + 'static,
+        mapped: impl FnMut(usize, usize) + 'static,
+    ) -> Guard {
+        let unmapping = move |at, size| {
+            unmapping(at, size);
+            false
+        };
+        STATE.with(|s| {
+            *s.borrow_mut() = State {
+                fail_unmap: Some(Box::new(unmapping)),
+                on_mapped: Some(Box::new(mapped)),
+                ..State::default()
+            };
+        });
+        Guard
+    }
+
+    pub(super) fn at_mapped(base: usize, len: usize) {
+        STATE.with(|s| {
+            if let Some(f) = s.borrow_mut().on_mapped.as_mut() {
+                f(base, len);
+            }
+        });
     }
 
     pub(super) fn take_events() -> Vec<GpuEvent> {
@@ -5012,6 +5185,124 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(4, p.as_ptr()), 1);
     }
 
+    /// Title memory at `at` as the guards should have it: a write is let
+    /// through, and the next refresh sees it.
+    fn write_is_seen(at: usize, value: u64) {
+        let protection = query_region(at).unwrap().Protect;
+        let refreshed = larp_gpu::title_memory_refreshed(at, PAGE).expect("a view");
+        if protection == PAGE_READWRITE {
+            assert!(!refreshed.is_empty(), "{at:#x}: writable, and taken for unwritten");
+        }
+        // Guarded now, and known to be: the fault of this write is taken.
+        assert_eq!(query_region(at).unwrap().Protect, windows_sys::Win32::System::Memory::PAGE_READONLY);
+        // SAFETY: a mapped view of the test's; a guard opens it on the way.
+        unsafe { (at as *mut u64).write_volatile(value) };
+        assert!(!larp_gpu::title_memory_refreshed(at, PAGE).expect("a view").is_empty(), "{at:#x}: a write not seen");
+    }
+
+    /// Whether a refresh would open `at` for a write: read-only pages must
+    /// have a guard's note, or the title's write ends the process.
+    fn read_only_without_a_note(at: usize) -> bool {
+        // A second asking finds a guarded block unwritten; one without a
+        // note is reported written though nothing can write it.
+        query_region(at).unwrap().Protect == windows_sys::Win32::System::Memory::PAGE_READONLY
+            && !larp_gpu::title_memory_refreshed(at, PAGE).expect("a view").is_empty()
+    }
+
+    /// A refresh guards a view between the moment the runtime says it goes and
+    /// the moment it is gone. Page 0 is mapped again as a part of a longer
+    /// view, with the same bytes, so nothing else gives that guard up.
+    #[test]
+    fn a_guard_armed_while_a_view_goes_does_not_outlive_it() {
+        let _guard = physical_bytes_guard();
+        let (base, _) = placeholders_cut(&[], &[], None);
+        let (mut count, mut p) = (2usize, [0usize; 2]);
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, p.as_mut_ptr()), 1);
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 1, &p[0]) as usize, base);
+        let armed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = armed.clone();
+        let hook = test_faults::between(
+            move |at, _| {
+                larp_gpu::title_memory_refreshed(at, PAGE);
+                if at == base && query_region(at).unwrap().Protect != PAGE_READWRITE {
+                    seen.set(seen.get() + 1);
+                }
+            },
+            |_, _| {},
+        );
+        // Lifted to be joined with the page after it.
+        assert_eq!(XMemMapPhysicalPages((base + PAGE) as *mut c_void, 1, &p[1]) as usize, base + PAGE);
+        assert_eq!(armed.get(), 1, "the refresh did not guard the view");
+        write_is_seen(base, 1);
+        // Cut again when the page after it goes.
+        assert_eq!(
+            XMemMapPhysicalPages((base + PAGE) as *mut c_void, 1, std::ptr::null()) as usize,
+            base + PAGE
+        );
+        assert_eq!(armed.get(), 2, "the refresh did not guard the view");
+        write_is_seen(base, 2);
+        drop(hook);
+        XMemMapPhysicalPages(base as *mut c_void, 1, std::ptr::null());
+        assert_eq!(XMemFreePhysicalPages(2, p.as_ptr()), 1);
+    }
+
+    /// A refresh guards a new view before the runtime tells of it: the page
+    /// must not stay read-only with the note gone.
+    #[test]
+    fn a_guard_armed_on_a_view_not_told_of_yet_leaves_no_page_read_only() {
+        let _guard = physical_bytes_guard();
+        let (base, _) = placeholders_cut(&[], &[], None);
+        let (mut count, mut p) = (3usize, [0usize; 3]);
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, p.as_mut_ptr()), 1);
+        for pages in [1usize, 3] {
+            let armed = std::rc::Rc::new(std::cell::Cell::new(0));
+            let seen = armed.clone();
+            let hook = test_faults::between(
+                |_, _| {},
+                move |at, len| {
+                    larp_gpu::title_memory_refreshed(at, len);
+                    seen.set(seen.get() + usize::from(query_region(at).unwrap().Protect != PAGE_READWRITE));
+                },
+            );
+            assert_eq!(XMemMapPhysicalPages(base as *mut c_void, pages, p.as_ptr()) as usize, base);
+            assert!(armed.get() > 0, "the refresh did not guard the view");
+            for k in 0..pages {
+                assert!(!read_only_without_a_note(base + k * PAGE), "page {k} of {pages}");
+                write_is_seen(base + k * PAGE, k as u64);
+            }
+            drop(hook);
+            assert_eq!(XMemMapPhysicalPages(base as *mut c_void, pages, std::ptr::null()) as usize, base);
+        }
+        assert_eq!(XMemFreePhysicalPages(3, p.as_ptr()), 1);
+    }
+
+    /// The system keeps a guarded view it was asked to take away: its guards
+    /// were given up, so its pages must be writable again.
+    #[test]
+    fn a_view_that_would_not_go_is_writable_again() {
+        let _guard = physical_bytes_guard();
+        let (base, _) = placeholders_cut(&[], &[], None);
+        let (mut count, mut p) = (2usize, [0usize; 2]);
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, p.as_mut_ptr()), 1);
+        // Taken away for good, and lifted to be joined with the next page.
+        for lifted in [false, true] {
+            assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 1, &p[0]) as usize, base);
+            larp_gpu::title_memory_refreshed(base, PAGE);
+            assert_ne!(query_region(base).unwrap().Protect, PAGE_READWRITE, "the refresh did not guard the view");
+            let fault = test_faults::install(None, None, Some(Box::new(move |at, _| at == base)));
+            if lifted {
+                assert_eq!(XMemMapPhysicalPages((base + PAGE) as *mut c_void, 1, &p[1]) as usize, base + PAGE);
+            } else {
+                assert!(XMemMapPhysicalPages(base as *mut c_void, 1, std::ptr::null()).is_null());
+            }
+            drop(fault);
+            assert!(!read_only_without_a_note(base), "lifted: {lifted}");
+            write_is_seen(base, 1);
+            assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 2, std::ptr::null()) as usize, base);
+        }
+        assert_eq!(XMemFreePhysicalPages(2, p.as_ptr()), 1);
+    }
+
     /// A failed `UnmapViewOfFile2` in `unmap` or `lift` keeps the live view
     /// owned in `physical.views` and restores its GPU view record instead of
     /// forgetting it.
@@ -5383,7 +5674,15 @@ mod tests {
         for i in 0..4 {
             assert_eq!(page_state(base + i * PAGE), (MEM_COMMIT, MEM_MAPPED));
         }
-        assert!(shown_already(&physical(), base, &pages[..4]));
+        {
+            let physical = physical();
+            assert!(shown_already(&physical, base, &pages[..4]));
+            assert!(shown_already(&physical, base + PAGE, &pages[1..4]));
+            assert!(shown_already(&physical, base, &[]));
+            assert!(!shown_already(&physical, base, &[pages[0], pages[2]]));
+            assert!(!shown_already(&physical, base, &[pages[0], 0]));
+            assert!(!shown_already(&physical, base + 3 * PAGE, &pages[3..5]));
+        }
         assert_eq!(test_faults::take_events(), [
             test_faults::GpuEvent::Remapped { at: base, len: 4 * PAGE },
             test_faults::GpuEvent::View { at: base, len: 4 * PAGE, section: section.0 as usize, offset: 0 },
@@ -5456,6 +5755,7 @@ mod tests {
                 Some((true, PAGE, 4))
             );
             assert!(shown_already(&physical, base, &pages[..1]));
+            assert!(!shown_already(&physical, base, &pages[..5]));
             assert!(!shown_already(&physical, fresh, &pages[1..2]));
             assert!(shown_already(&physical, right, &pages[4..5]));
         }

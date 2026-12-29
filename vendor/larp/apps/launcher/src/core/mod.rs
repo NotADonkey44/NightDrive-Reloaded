@@ -4,6 +4,7 @@
 //! see README for credits.
 
 pub mod achievements;
+pub mod benchmark;
 pub mod carry;
 pub mod catalog;
 pub mod config;
@@ -17,6 +18,7 @@ pub mod gamesettings;
 pub mod gpu;
 pub mod inifile;
 pub mod install;
+pub mod large_pages;
 pub mod larp;
 pub mod links;
 pub mod logs;

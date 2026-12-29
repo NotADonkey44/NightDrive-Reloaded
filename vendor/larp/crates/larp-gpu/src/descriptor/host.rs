@@ -716,7 +716,7 @@ pub(crate) struct HostHeap {
     /// ([`HostHeap::buffer_slot_freeing`], [`HostHeap::buffer_slot_returning`]).
     buffer_held: Box<[std::sync::atomic::AtomicU64]>,
     /// Of those and of the slots that left the set: the ones written since
-    /// [`HostHeap::buffer_changes`] last took them.
+    /// [`HostHeap::take_buffer_changes`] last took them.
     changed: Mutex<std::collections::HashSet<u32>>,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
@@ -752,6 +752,40 @@ pub(crate) enum By {
     Ahead,
 }
 
+/// Atomically detach this pass's notifications. Only an empty spare goes
+/// back to the writers; notifications arriving after the swap stay there
+/// for the next pass. Draining and sorting happen outside this lock.
+fn swap_buffer_changes(
+    changed: &Mutex<std::collections::HashSet<u32>>,
+    spare: &mut std::collections::HashSet<u32>,
+) {
+    debug_assert!(spare.is_empty());
+    let mut changed = changed.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::swap(&mut *changed, spare);
+}
+
+#[cfg(test)]
+#[test]
+fn detached_buffer_changes_do_not_lose_writes_to_the_next_pass() {
+    let changes = std::sync::Arc::new(Mutex::new(std::collections::HashSet::from([2u32, 3])));
+    let mut spare = std::collections::HashSet::with_capacity(16);
+    let spare_capacity = spare.capacity();
+    swap_buffer_changes(&changes, &mut spare);
+    // Producer can mark the same slot again, plus a new one, while detached
+    // notifications are still being processed outside the change lock.
+    let producer = changes.clone();
+    std::thread::spawn(move || {
+        let mut changed = producer.lock().unwrap();
+        assert_eq!(changed.capacity(), spare_capacity);
+        changed.extend([3, 7]);
+    }).join().unwrap();
+    assert_eq!(spare, std::collections::HashSet::from([2, 3]));
+    spare.clear();
+    swap_buffer_changes(&changes, &mut spare);
+    assert_eq!(spare, std::collections::HashSet::from([3, 7]));
+    assert!(changes.lock().unwrap().is_empty());
+}
+
 /// Whether a making of a title slot takes the slot's record for changed
 /// ([`HostHeap::make_from`]).
 enum Again<'a, T = Shadow> {
@@ -767,6 +801,11 @@ enum Again<'a, T = Shadow> {
     /// of these heaps of replaced layouts of the alias pool
     /// ([`HostHeap::lets_go`]); nothing is made of any other.
     Placed(&'a [usize], &'a mut Refreshes<T>),
+    /// As `Yes`, for a non-pool texture slot whose kept resource (`before`,
+    /// with its pre-queried `host_written_tex` flag and per-pass live-texture
+    /// snapshot) is no longer named by its record ([`HostHeap::lets_go_stale`]).
+    /// Always nulls the slot rather than remaking a view off-draw.
+    Stale(&'a ID3D12Resource, bool, &'a crate::resource::LiveTextures),
 }
 
 impl<'a, T> Again<'a, T> {
@@ -819,6 +858,62 @@ fn names_title_texture(view: &View) -> bool {
         View::Placed(_, resource, _) => resource[0] != BUFFER,
         View::Constant(..) | View::Sampler(_) | View::ConsoleSampler(_) => false,
     }
+}
+
+/// Pure staleness decision for a non-pool texture slot.
+///
+/// Evaluates cheap checks first (`stays`, `held`, `registry_owned`) and probes
+/// `live_texture_owner` only when `view` is `None` and the slot is neither
+/// held nor registry-owned. Preserves live object views, unchanged non-texture
+/// views (e.g. `View::Constant`), live host-written placed textures (across
+/// aliased targets at one address), live/lingering `texevents` registry slots
+/// (including UAV-capable placed SRVs and evicted ownerless entries), evicted
+/// ownerless view-table entries over still-live non-registry textures,
+/// rewritten `texevents::takes` slots awaiting the streaming drain, and any
+/// deferred or held slot.
+#[allow(clippy::too_many_arguments)]
+fn stale_texture_slot_decides(
+    unchanged: bool,
+    view: Option<&View>,
+    host_written_tex: bool,
+    live_written: impl FnOnce(u64) -> bool,
+    live_texture_owner: impl FnOnce() -> bool,
+    takes: impl FnOnce(&View) -> bool,
+    registry_owned: impl FnOnce() -> bool,
+    held: impl FnOnce() -> bool,
+) -> bool {
+    const BUFFER: u32 = 1;
+    let stays = if unchanged {
+        match view {
+            Some(View::Shader(..) | View::Unordered(..)) => true,
+            Some(View::Placed(_, resource, desc)) if resource[0] != BUFFER => {
+                !host_written_tex || live_written(u64::from(desc[10]) | u64::from(desc[11]) << 32)
+            }
+            Some(_) => true,
+            None => false,
+        }
+    } else {
+        !host_written_tex && view.is_some_and(takes)
+    };
+    if stays || held() || registry_owned() {
+        return false;
+    }
+    view.is_some() || !live_texture_owner()
+}
+
+/// Classifies a kept host D3D12 resource as `(is_buffer_resource,
+/// has_host_written_flags)`. `is_buffer_resource` excludes buffer-backed slots
+/// (including `View::Constant`, which does not set `is_buffer_bit`).
+/// `has_host_written_flags` identifies textures carrying RT/DS/UAV flags;
+/// `texevents::slot_owned` disambiguates UAV-capable streaming textures.
+fn classify_kept_resource(kept: &ID3D12Resource) -> (bool, bool) {
+    const TARGET_DEPTH_UNORDERED: i32 = 0x7;
+    // SAFETY: plain read-only COM getter returning the resource desc by value.
+    let d = unsafe { kept.GetDesc() };
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        return (true, false);
+    }
+    (false, (d.Flags.0 & TARGET_DEPTH_UNORDERED) != 0)
 }
 
 /// Buffer views refused by validation or creation since the start.
@@ -1926,6 +2021,7 @@ fn dynamic_refusal_due(failures: u64) -> bool {
 /// so a free run that lies across `next` is found too. From `next == 0` the
 /// first part is the whole ring and there is nothing before `next` to come
 /// back for.
+#[cfg(test)]
 fn search_order(len: usize, next: usize, n: usize) -> impl Iterator<Item = usize> {
     let next = next.min(len);
     let back = if next == 0 { 0 } else { (next + n - 1).min(len) };
@@ -1933,22 +2029,59 @@ fn search_order(len: usize, next: usize, n: usize) -> impl Iterator<Item = usize
 }
 
 /// The first of `n` free slots in a row in `taken` (a ring of `taken.len()`
-/// slots), searched from `next` ([`search_order`]). A run does not wrap past
+/// slots), searched from `next`. A run does not wrap past
 /// the end of the ring.
 fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
     let len = taken.len();
     if n == 0 || n > len {
         return None;
     }
-    let (mut run, mut last) = (0, usize::MAX);
-    for at in search_order(len, next, n) {
-        if at != last.wrapping_add(1) {
-            run = 0;
-        }
-        last = at;
-        run = if taken[at] { 0 } else { run + 1 };
+    let next = next.min(len);
+    if n == 1 && next < len && !taken[next] {
+        return Some(next);
+    }
+    let back = if next == 0 { 0 } else { (next + n - 1).min(len) };
+    // Two separate scans: a run can cross next, but not the ring's end.
+    scan_free_run(&taken[next..], next, n).or_else(|| scan_free_run(&taken[..back], 0, n))
+}
+
+/// Search a single contiguous portion of the ring. A short scalar prefix
+/// handles ordinary near-cursor allocations without testing whole blocks.
+/// In a long scan, skip fully taken/free groups; mixed ones are visited
+/// in exactly the original order, with a run carried between groups.
+fn scan_free_run(taken: &[bool], start: usize, n: usize) -> Option<usize> {
+    let mut run = 0;
+    let (front, remaining) = taken.split_at(taken.len().min(32));
+    for (i, &taken) in front.iter().enumerate() {
+        run = if taken { 0 } else { run + 1 };
         if run == n {
-            return Some(at + 1 - n);
+            return Some(start + i + 1 - n);
+        }
+    }
+    let (chunks, tail) = remaining.as_chunks::<16>();
+    for (c, chunk) in chunks.iter().enumerate() {
+        let at = start + front.len() + c * 16;
+        if *chunk == [true; 16] {
+            run = 0;
+        } else if *chunk == [false; 16] {
+            if run + 16 >= n {
+                return Some(at - run);
+            }
+            run += 16;
+        } else {
+            for (i, &taken) in chunk.iter().enumerate() {
+                run = if taken { 0 } else { run + 1 };
+                if run == n {
+                    return Some(at + i + 1 - n);
+                }
+            }
+        }
+    }
+    let at = start + front.len() + chunks.len() * 16;
+    for (i, &taken) in tail.iter().enumerate() {
+        run = if taken { 0 } else { run + 1 };
+        if run == n {
+            return Some(at + i + 1 - n);
         }
     }
     None
@@ -2263,32 +2396,70 @@ impl HostHeap {
     }
 
     /// The title slots that have to let go of a resource placed in one of
-    /// `heaps` ([`HostHeap::lets_go`]). Reads every slot: for a pass made
-    /// after the title replaced its alias pool (`crate::poolheap`).
-    pub(crate) fn slots_placed_in(&self, heaps: &[usize], handle: impl Fn(u32) -> u64) -> Vec<u32> {
-        if self.sampler {
+    /// `heaps` ([`HostHeap::lets_go`]) or, when `live_tex` is `Some`, a stale
+    /// non-pool texture ([`HostHeap::lets_go_stale`]). Buffer slots are
+    /// skipped by the stale sweep (the heap pass already refreshes them).
+    pub(crate) fn slots_placed_in(
+        &self,
+        heaps: &[usize],
+        live_tex: Option<&crate::resource::LiveTextures>,
+        handle: impl Fn(u32) -> u64,
+    ) -> Vec<u32> {
+        let sweep_stale = live_tex.is_some();
+        if self.sampler || (heaps.is_empty() && !sweep_stale) {
             return Vec::new();
         }
-        // Many slots show the same few resources: each is asked about once.
-        // (An address another resource has by the time it is met again gives
-        // a wrong answer, which the next look, or the making, sets right.)
-        let mut asked: std::collections::HashMap<usize, bool> = Default::default();
+        // Many slots show the same few resources: cache per-resource metadata
+        // within this pass. Ownership lookups use the O(1) `live_tex` snapshot.
+        let mut asked: std::collections::HashMap<usize, (bool, bool, bool)> = Default::default();
         let mut slots = Vec::new();
         for index in 0..self.count {
-            let placed = self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| {
-                *asked
-                    .entry(windows::core::Interface::as_raw(kept) as usize)
-                    .or_insert_with(|| crate::poolheap::heap_of(kept).is_some_and(|heap| heaps.contains(&heap)))
-            });
-            if !placed {
+            let is_buf = self.is_buffer_bit(index);
+            if heaps.is_empty() && is_buf {
+                continue;
+            }
+            let Some(kept) = self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+                continue;
+            };
+            let raw = windows::core::Interface::as_raw(&kept) as usize;
+            let (in_heaps, is_buf_res, host_tex) = *asked
+                .entry(raw)
+                .or_insert_with(|| {
+                    let in_heaps = !heaps.is_empty()
+                        && crate::poolheap::place_of(&kept).is_some_and(|heap| heaps.contains(&heap));
+                    // A texture that lives, or was released a moment ago,
+                    // stays as a buffer does.
+                    let old = !in_heaps && live_tex.is_some_and(|live| crate::released::aged(&kept, live.frame));
+                    let (is_buf_res, host_tex) = if old { classify_kept_resource(&kept) } else { (true, false) };
+                    (in_heaps, is_buf_res, host_tex)
+                });
+            if !in_heaps && (!sweep_stale || is_buf || is_buf_res) {
                 continue;
             }
             let _stripe = self.lock_stripe(index);
             let made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
-            let [tag, i, generation] = super::read_record::<3>(handle(index));
+            let h = handle(index);
+            let [tag, i, generation] = super::read_record::<3>(h);
+            let unchanged = made == (u64::from(generation) << 32 | u64::from(i));
             let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
-            if self.lets_go(index, made == u64::from(generation) << 32 | u64::from(i), view.as_ref(), heaps).is_some() {
-                slots.push(index);
+            if in_heaps {
+                if self.lets_go(index, unchanged, view.as_ref(), heaps).is_some() {
+                    slots.push(index);
+                }
+            } else if let Some(live_tex) = live_tex {
+                // Re-check kept identity without cloning again, dropping the
+                // `kept` mutex guard before calling `lets_go_stale`.
+                let same = self.kept[index as usize]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|c| windows::core::Interface::as_raw(c) as usize == raw);
+                if same
+                    && !self.is_buffer_bit(index)
+                    && self.lets_go_stale(index, unchanged, view.as_ref(), &kept, raw, h, host_tex, live_tex)
+                {
+                    slots.push(index);
+                }
             }
         }
         slots
@@ -2296,15 +2467,70 @@ impl HostHeap {
 
     /// Makes title slot `index` again from its record at `handle`, if it
     /// still has to let go of a resource placed in one of `heaps`
-    /// ([`HostHeap::lets_go`]): which heap's it let go of. No submission in
-    /// flight may read the slot.
-    pub(crate) fn remake_placed_in(&self, index: u32, handle: u64, heaps: &[usize], fresh: &mut Refreshes) -> Option<usize> {
+    /// ([`HostHeap::lets_go`]) or a stale non-pool texture
+    /// ([`HostHeap::lets_go_stale`]). Returns `(which_heap_if_in_heaps,
+    /// released_any)`. No submission in flight may read the slot.
+    pub(crate) fn remake_placed_in(
+        &self,
+        index: u32,
+        handle: u64,
+        heaps: &[usize],
+        live_tex: Option<&crate::resource::LiveTextures>,
+        fresh: &mut Refreshes,
+    ) -> (Option<usize>, bool) {
         let shown = || self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let before = shown()?;
-        let heap = crate::poolheap::heap_of(&before)?;
-        let which = heaps.iter().position(|&h| h == heap)?;
-        let _ = self.make_from(index, handle, By::Drain, Again::Placed(heaps, fresh));
-        (shown().as_ref() != Some(&before)).then_some(which)
+        let Some(before) = shown() else { return (None, false) };
+        let which = if !heaps.is_empty() {
+            crate::poolheap::place_of(&before).and_then(|heap| heaps.iter().position(|&h| h == heap))
+        } else {
+            None
+        };
+        if which.is_some() {
+            let _ = self.make_from(index, handle, By::Drain, Again::Placed(heaps, fresh));
+            let changed = shown().as_ref() != Some(&before);
+            (changed.then_some(which).flatten(), changed)
+        } else if let Some(live_tex) = live_tex
+            && !self.is_buffer_bit(index)
+        {
+            let (is_buf_res, host_tex) = classify_kept_resource(&before);
+            // (Asked again: the slot may show another texture since it was found.)
+            if is_buf_res || !crate::released::aged(&before, live_tex.frame) {
+                return (None, false);
+            }
+            let _ = self.make_from(index, handle, By::Drain, Again::Stale(&before, host_tex, live_tex));
+            let changed = shown().as_ref() != Some(&before);
+            (None, changed)
+        } else {
+            (None, false)
+        }
+    }
+
+    /// Whether non-buffer title slot `index` no longer matches its record at
+    /// `handle` and is safe to release (not held for an unsubmitted list,
+    /// `slotfree`, or a `texevents` registry/streaming transition). Called
+    /// under the slot's stripe.
+    #[allow(clippy::too_many_arguments)]
+    fn lets_go_stale(
+        &self,
+        index: u32,
+        unchanged: bool,
+        view: Option<&View>,
+        kept: &ID3D12Resource,
+        raw: usize,
+        handle: u64,
+        host_written_tex: bool,
+        live_tex: &crate::resource::LiveTextures,
+    ) -> bool {
+        stale_texture_slot_decides(
+            unchanged,
+            view,
+            host_written_tex,
+            |addr| live_tex.owns_written_at(raw, addr) || crate::resource::written_is(addr, kept),
+            || live_tex.owns_any(raw),
+            crate::texevents::takes,
+            || crate::texevents::slot_owned(handle),
+            || self.buffer_slot_held(index) || crate::slotfree::waits(handle) || crate::texevents::slot_held(handle),
+        )
     }
 
     /// Whether title slot `index`, whose record names `view` (none: no view,
@@ -2316,7 +2542,7 @@ impl HostHeap {
     /// that cannot end meanwhile, for the title may release one on any thread.
     fn lets_go(&self, index: u32, unchanged: bool, view: Option<&View>, heaps: &[usize]) -> Option<usize> {
         let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
-        let heap = crate::poolheap::heap_of(&kept)?;
+        let heap = crate::poolheap::place_of(&kept)?;
         let which = heaps.iter().position(|&h| h == heap)?;
         let stays = unchanged
             && view.is_some_and(|view| {
@@ -2407,13 +2633,19 @@ impl HostHeap {
 
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
+    pub(crate) fn take_buffer_changes(&self, spare: &mut std::collections::HashSet<u32>) {
+        swap_buffer_changes(&self.changed, spare);
+    }
+
+    #[cfg(test)]
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
-        let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *changed).into_iter().collect()
+        let mut changed = std::collections::HashSet::new();
+        self.take_buffer_changes(&mut changed);
+        changed.into_iter().collect()
     }
 
     /// Whether title slot `index` is among those the next
-    /// [`HostHeap::buffer_changes`] gives.
+    /// [`HostHeap::take_buffer_changes`] gives.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_changed(&self, index: u32) -> bool {
         self.changed.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
@@ -2429,7 +2661,7 @@ impl HostHeap {
 
     /// The title gave title slot `index` back to its view pool
     /// (`super::view_slot_freed`): if the slot is among those holding
-    /// buffer views, the next [`HostHeap::buffer_changes`] gives it, as it
+    /// buffer views, the next [`HostHeap::take_buffer_changes`] gives it, as it
     /// does a slot written, and whatever looks at it then finds no view
     /// there; a slot held back from the pool ([`HostHeap::buffer_slot_freeing`])
     /// is given when its hold ends instead. Counted.
@@ -2497,7 +2729,7 @@ impl HostHeap {
 
     /// `crate::slotfree` is about to give title slot `index` back to the
     /// title's pool: a hold of [`HostHeap::buffer_slot_freeing`] ends, and a
-    /// buffer view slot is given by the next [`HostHeap::buffer_changes`],
+    /// buffer view slot is given by the next [`HostHeap::take_buffer_changes`],
     /// whose look at it finds no view there and makes it null.
     pub(crate) fn buffer_slot_returning(&self, index: u32) {
         let was_held = self.set_buffer_held(index, false);
@@ -2963,22 +3195,37 @@ impl HostHeap {
         }
         let mut view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let placed_pass = matches!(again, Again::Placed(..));
+        #[cfg(feature = "diagnostics")]
+        let stale_pass = matches!(again, Again::Stale(..));
         if let Again::Placed(heaps, _) = again {
             // (Asked under the lock: the slot may have been made again, by
             // the title's write or a draw, since it was found.)
             self.lets_go(index, prev_made == key, view.as_ref(), heaps)?;
-            // No slot is made here of a record that names a texture of the
-            // title's ([`names_title_texture`]): the title may release it on
-            // another thread meanwhile, which a draw that reads the slot
-            // rules out and this pass does not. The slot is made null and
-            // left, as one not made yet, for what reads it next.
+            // No slot is made here of a record that names a texture (the title
+            // may release it meanwhile): the slot is made null and left, as
+            // one not made yet, for what reads it next.
             view = view.filter(|view| !names_title_texture(view));
+        } else if let Again::Stale(before, host_tex, live_tex) = again {
+            if self.is_buffer_bit(index) {
+                return None;
+            }
+            let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+            let raw = windows::core::Interface::as_raw(&kept) as usize;
+            if raw != windows::core::Interface::as_raw(before) as usize {
+                return None;
+            }
+            if !self.lets_go_stale(index, prev_made == key, view.as_ref(), &kept, raw, handle, host_tex, live_tex) {
+                return None;
+            }
+            // Never remake a texture or buffer view off-draw; null the stale
+            // texture slot and leave it for the next draw or write.
+            view = None;
         }
-        // (The pass after a replaced pool: no draw or write of the title's
-        // stands behind it, so what it says names no object of the title's.)
+        // (The pass after a replaced pool / frame reset: no draw or write of
+        // the title's stands behind it, so diagnostics must not touch title objects.)
         #[cfg(feature = "diagnostics")]
-        let pass = placed_pass;
-        let force = matches!(again, Again::Yes | Again::Placed(..));
+        let pass = placed_pass || stale_pass;
+        let force = matches!(again, Again::Yes | Again::Placed(..) | Again::Stale(..));
         let mut selected = None;
         // A submission holds no title object alive. Revalidate the key under
         // the stripe and use the captured address for object-backed views.
@@ -4430,8 +4677,8 @@ fn buffer_format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
 /// `width` bytes: the console lets a view reach past its buffer's end, the
 /// host refuses one (and the slot was left null: every read of it zero). A
 /// view with no element inside keeps its count (and is refused).
-/// Bytes a typed buffer view reaches past the last element the title gave
-/// it, within its host copy ([`elements_inside`] still bounds it there; owned
+/// Bytes a typed buffer view that is read reaches past the last element the
+/// title gave it, within its host copy ([`elements_inside`] still bounds it there; owned
 /// copies are whole 64 KiB). The console does not stop a typed access at the
 /// view's last element: `CS_GenerateRayCoords` (022eb4531da1421b) appends
 /// 80 x 46 ray-tile blocks to a two-class list of 80 x 45 entries a class, and
@@ -4440,6 +4687,9 @@ fn buffer_format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
 /// land past the view. Dropped on the host (and read back as zeros), their
 /// blocks were never rebuilt and kept the fog and clouds of two frames before:
 /// squares in the sky while the camera turns.
+///
+/// A view that is written ends with its last element
+/// ([`written_views_reach`]).
 const VIEW_SLACK: u64 = 4096;
 
 /// `count` elements of `element` bytes, and [`VIEW_SLACK`] bytes more.
@@ -4448,6 +4698,22 @@ fn with_slack(count: u32, element: u64) -> u32 {
         return count;
     }
     count.saturating_add(u32::try_from(VIEW_SLACK / element).unwrap_or(0))
+}
+
+/// Whether typed buffer views that shaders write get [`VIEW_SLACK`] too
+/// (`LARP_WRITTEN_VIEW_SLACK`, off). `CS_ResetTilesMask` (a7eeed0646be1ab7)
+/// clears three buffers with one dispatch as long as the longest and counts
+/// on the card to drop what lies past the end of the others. With the slack
+/// it clears what the title keeps behind them: 120 to 3,016 bytes on, by the
+/// layout, lie the boxes of the lamps or the settings of the light grid.
+/// Lamp light is then missing in squares, or all shade is black.
+///
+/// `CS_GenerateRayCoords` writes nothing past its list here: its translation
+/// drops the tiles outside the picture before they take a place in it
+/// (`larp_shader`'s `by_hash::CODE`).
+fn written_views_reach() -> bool {
+    static REACH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REACH.get_or_init(|| larp_core::switch::on("LARP_WRITTEN_VIEW_SLACK"))
 }
 
 /// Advances a buffer view by a byte offset without allowing its element index to wrap.
@@ -5104,12 +5370,15 @@ fn buffer_srv_on(
 /// written by shaders (upload memory).
 /// shortcut: what shaders write stays in the host copy; title memory (and
 /// so the CPU, and copies run on the CPU) does not see it.
+/// `reaches`: a typed view gets [`VIEW_SLACK`] ([`written_views_reach`]);
+/// a raw or structured one always ends where the title says.
 fn buffer_uav(
     shadow: &Shadow,
     address: u64,
     len: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    reaches: bool,
 ) -> Result<(Kept, u32), BufferFailure> {
     use buffer_null as w;
     let flags = shadow.host_shape().1;
@@ -5172,7 +5441,7 @@ fn buffer_uav(
     buffer.CounterOffsetInBytes = 0;
     let width = shadow.host_shape().0;
     let unit = if window.is_some() { 4 } else { element };
-    if window.is_none() {
+    if untyped == 0 && reaches {
         buffer.NumElements = with_slack(buffer.NumElements, unit);
     }
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
@@ -5699,7 +5968,7 @@ fn make_with(
             return None;
         };
         let made = if unordered {
-            buffer_uav(&shadow, address, len, uav_desc(words), at)
+            buffer_uav(&shadow, address, len, uav_desc(words), at, written_views_reach())
         } else {
             buffer_srv(&shadow, address, len, srv_desc(words), at)
         };
@@ -6791,6 +7060,146 @@ mod tests {
     }
 
     #[test]
+    fn stale_texture_slot_decision_protects_streamed_holds_and_releases_dead_textures() {
+        let mut tex_res = [0u32; 14];
+        tex_res[0] = 3; // TEXTURE2D
+        let mut tex_desc = [0u32; 16];
+        tex_desc[10] = 0x4000;
+        let placed_tex = View::Placed(false, tex_res, tex_desc);
+        let obj_srv = View::Shader(0x1234, None);
+        let cbv = View::Constant(0x5000, 256);
+
+        // Ended view: released unless held, registry-owned, or a live title
+        // texture still owns `kept` (evicted ownerless view-table entry).
+        // Cheap `held` / `registry_owned` checks must short-circuit BEFORE
+        // `live_texture_owner` so queued `slotfree` frees never probe owners.
+        assert!(stale_texture_slot_decides(false, None, false, |_| false, || false, |_| false, || false, || false));
+        assert!(!stale_texture_slot_decides(false, None, false, |_| false, || true, |_| false, || false, || false));
+        assert!(!stale_texture_slot_decides(true, None, true, |_| false, || true, |_| false, || false, || false));
+        assert!(!stale_texture_slot_decides(
+            false,
+            None,
+            false,
+            |_| false,
+            || panic!("live_texture_owner must not be probed for held slot"),
+            |_| false,
+            || panic!("registry_owned must not be probed when held is true"),
+            || true,
+        ));
+        assert!(!stale_texture_slot_decides(
+            false,
+            None,
+            false,
+            |_| false,
+            || panic!("live_texture_owner must not be probed for registry-owned slot"),
+            |_| false,
+            || true,
+            || false,
+        ));
+
+        // Unchanged constant/buffer views are never treated as stale textures.
+        assert!(!stale_texture_slot_decides(
+            true,
+            Some(&cbv),
+            false,
+            |_| false,
+            || panic!("live_texture_owner must not be probed for unchanged CBV"),
+            |_| false,
+            || panic!("registry_owned must not be probed for unchanged CBV"),
+            || panic!("held must not be probed for unchanged CBV"),
+        ));
+
+        // Rewritten streamed texture (texevents::hold / REMADE_AWAY / pending drain):
+        // must NOT be cleared, and must NOT probe `registry_owned` or `held` needlessly.
+        assert!(!stale_texture_slot_decides(
+            false,
+            Some(&placed_tex),
+            false,
+            |_| false,
+            || panic!("live_texture_owner must not be probed when stays is true"),
+            |_| true,
+            || panic!("registry_owned must not be probed when stays is true"),
+            || panic!("held must not be probed when stays is true"),
+        ));
+
+        // Ready, unheld UAV-capable placed SRV owned by `texevents` registry:
+        // host_written_tex is true (ALLOW_UNORDERED_ACCESS) and live_written is
+        // false, yet registry_owned preserves it (unchanged, rewritten, and evicted).
+        assert!(!stale_texture_slot_decides(
+            true,
+            Some(&placed_tex),
+            true,
+            |_| false,
+            || panic!("live_texture_owner must not be probed for Some(view)"),
+            |_| true,
+            || true,
+            || false,
+        ));
+        assert!(!stale_texture_slot_decides(
+            false,
+            Some(&placed_tex),
+            true,
+            |_| false,
+            || panic!("live_texture_owner must not be probed for Some(view)"),
+            |_| true,
+            || true,
+            || false,
+        ));
+        assert!(!stale_texture_slot_decides(
+            true,
+            None,
+            true,
+            |_| false,
+            || panic!("live_texture_owner must not be probed for evicted ownerless registry texture"),
+            |_| false,
+            || true,
+            || false,
+        ));
+
+        // Rewritten slot previously holding a dead host-written RT (not in registry):
+        // released unless actively held.
+        assert!(stale_texture_slot_decides(false, Some(&placed_tex), true, |_| false, || false, |_| true, || false, || false));
+        assert!(!stale_texture_slot_decides(false, Some(&placed_tex), true, |_| false, || false, |_| true, || false, || true));
+
+        // Unchanged streamed placed texture stays even when live_written is false;
+        // unchanged dead host-written RT (not in registry) is released;
+        // live host-written RT short-circuits before registry_owned.
+        assert!(!stale_texture_slot_decides(
+            true,
+            Some(&placed_tex),
+            false,
+            |_| false,
+            || false,
+            |_| true,
+            || panic!("registry_owned must not be probed when host_written_tex is false"),
+            || panic!("held must not be probed for live streamed texture"),
+        ));
+        assert!(stale_texture_slot_decides(true, Some(&placed_tex), true, |_| false, || false, |_| true, || false, || false));
+        assert!(!stale_texture_slot_decides(
+            true,
+            Some(&placed_tex),
+            true,
+            |_| true,
+            || false,
+            |_| true,
+            || panic!("registry_owned must not be probed when live_written is true"),
+            || panic!("held must not be probed when live_written is true"),
+        ));
+
+        // Unchanged live object view stays without probing `registry_owned` or `held`.
+        assert!(!stale_texture_slot_decides(
+            true,
+            Some(&obj_srv),
+            true,
+            |_| false,
+            || false,
+            |_| false,
+            || panic!("registry_owned must not be probed for live object view"),
+            || panic!("held must not be probed for live object view"),
+        ));
+    }
+
+    #[test]
     fn stripe_publishes_actual_make_and_retries_a_missing_or_changed_backing() {
         let users = Arc::new(BufferUsers::default());
         let stripe = MadeStripe(Mutex::default());
@@ -6992,6 +7401,156 @@ mod tests {
             list.release();
             crate::shadow::unregister(1, base);
         });
+    }
+
+    /// A clear that is longer than the buffer it writes stops at the end the title gave the
+    /// view, and what the title keeps close behind the buffer stays: the three distances known
+    /// from the title's layouts. The control is the view with [`VIEW_SLACK`], which loses it.
+    /// A view that is read still shows those bytes.
+    #[test]
+    fn nothing_is_written_behind_the_end_of_a_view() {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        const COUNT: usize = 11960;
+        const BEFORE: u32 = 0x5000_0000;
+        let Some(host) = host() else {
+            eprintln!("skipped: no host GPU here");
+            return;
+        };
+        let (start, bytes) = (0x7_0000_0000u64, 1usize << 16);
+        let copy = crate::shadow::Shadow::test_owned_uav_buffer(host, start, bytes as u64).expect("a card buffer");
+        let heap = HostHeap::new(false, 5).expect("a host view heap");
+        // R32_UINT, a buffer, from element 0 on; for a view that is read, all four channels as they are.
+        let written = uav_desc(&[42, 1, 0, 0, COUNT as u32, 0, 0, 0, 0, 0]);
+        let mut read = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            ..Default::default()
+        };
+        read.Anonymous.Buffer = D3D12_BUFFER_SRV { NumElements: COUNT as u32, ..Default::default() };
+        let len = COUNT as u64 * 4;
+        buffer_srv(&copy, start, len, read, heap.cpu(0)).unwrap_or_else(|_| panic!("the view that is read"));
+        for (slot, reaches) in [(1, false), (2, true)] {
+            buffer_uav(&copy, start, len, written, heap.cpu(slot), reaches).unwrap_or_else(|_| panic!("a view that is written"));
+        }
+        // The same bytes as a raw view and as a structured one of 16 bytes an element.
+        let (raw, structured) = ([39, 1, 0, 0, COUNT as u32, 0, 0, 0, 1, 0], [0, 1, 0, 0, COUNT as u32 / 4, 16, 0, 0, 0, 0]);
+        for (slot, words) in [(3, raw), (4, structured)] {
+            buffer_uav(&copy, start, len, uav_desc(&words), heap.cpu(slot), true).unwrap_or_else(|_| panic!("an untyped view"));
+        }
+        // Off 4 bytes, or of a length that is no whole number of them: no view the card takes, so none that reaches.
+        for (from, words) in [
+            (start + 2, raw),
+            (start + 2, structured),
+            (start, [0, 1, 0, 0, 3, 6, 0, 0, 0, 0]),
+            (start, [0, 1, 1, 0, 4, 6, 0, 0, 0, 0]),
+        ] {
+            let made = buffer_uav(&copy, from, len, uav_desc(&words), heap.cpu(4), true);
+            assert!(matches!(made, Err(BufferFailure::Refused)), "{words:?} at {from:#x}");
+        }
+        let range = |kind, first, count, register| D3D12_DESCRIPTOR_RANGE {
+            RangeType: kind,
+            NumDescriptors: count,
+            BaseShaderRegister: register,
+            OffsetInDescriptorsFromTableStart: first,
+            ..Default::default()
+        };
+        let ranges = [
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 1, 0),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 2, 0),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 2, 4),
+        ];
+        let root = crate::host::root_signature_from_params(&host.device, &[
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: ranges.len() as u32, pDescriptorRanges: ranges.as_ptr() },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 2),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 3),
+        ])
+        .expect("a root signature");
+        let shader = b"Buffer<uint> shown : register(t0); RWBuffer<uint> ends : register(u0); RWBuffer<uint> reaches : register(u1);
+            RWByteAddressBuffer all : register(u2); RWByteAddressBuffer dst : register(u3);
+            RWByteAddressBuffer raw : register(u4); RWByteAddressBuffer structured : register(u5);
+            [numthreads(64, 1, 1)] void fill(uint i : SV_DispatchThreadID) { all.Store(i * 4, 0x50000000 | i); }
+            [numthreads(64, 1, 1)] void clear(uint i : SV_DispatchThreadID) { ends[i] = 0; }
+            [numthreads(64, 1, 1)] void clear_far(uint i : SV_DispatchThreadID) { reaches[i] = 0; }
+            [numthreads(64, 1, 1)] void clear_raw(uint i : SV_DispatchThreadID) { raw.Store(i * 4, 0); }
+            [numthreads(64, 1, 1)] void clear_structured(uint i : SV_DispatchThreadID) { structured.Store(i * 4, 0); }
+            [numthreads(64, 1, 1)] void look(uint i : SV_DispatchThreadID) { dst.Store(i * 4, shown[i]); }";
+        let pipeline = |entry: &std::ffi::CStr| {
+            // SAFETY: the source and the names live through the call, the code through the creation.
+            unsafe {
+                let mut code = None;
+                D3DCompile(shader.as_ptr().cast(), shader.len(), windows::core::s!("ends"), None, None,
+                    windows::core::PCSTR(entry.as_ptr().cast()), windows::core::s!("cs_5_1"), 0, 0, &mut code, None).expect("the shader");
+                let code = code.expect("the shader");
+                host.device.CreateComputePipelineState::<ID3D12PipelineState>(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.GetBufferPointer(), BytecodeLength: code.GetBufferSize() },
+                    ..Default::default()
+                }).expect("a pipeline")
+            }
+        };
+        let words = bytes / 4;
+        // What the buffer holds after `clear`, and what the view that is read shows of it.
+        let after = |clear: &std::ffi::CStr| {
+            let steps = [pipeline(c"fill"), pipeline(clear), pipeline(c"look")];
+            let out = host.uav_buffer(crate::hostmem::Pool::FedHeap, bytes as u64).expect("a buffer to write");
+            let mut held = [vec![0xffff_ffffu32; words], vec![0xffff_ffffu32; words]];
+            let list = host.new_list().expect("a list");
+            // SAFETY: the views, the signature and the shaders match; every dispatch writes inside
+            // the two buffers; everything lives until the read back, which `execute` waits for.
+            unsafe {
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                list.list.SetComputeRootDescriptorTable(0, heap.heap.GetGPUDescriptorHandleForHeapStart());
+                list.list.SetComputeRootUnorderedAccessView(1, copy.buffer.GetGPUVirtualAddress());
+                list.list.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+                for (i, step) in steps.iter().enumerate() {
+                    if i == 2 {
+                        list.list.ResourceBarrier(&[crate::host::transition(&copy.buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+                    }
+                    list.list.SetPipelineState(step);
+                    list.list.Dispatch((words / 64) as u32, 1, 1);
+                    list.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                }
+                list.list.ResourceBarrier(&[crate::host::transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                for (from, to) in [&copy.buffer, &out].into_iter().zip(&mut held) {
+                    let back = host.read_back_buffer(crate::hostmem::Pool::FedHeap, bytes as u64).expect("a buffer to read back");
+                    list.list.CopyBufferRegion(&back, 0, from, 0, bytes as u64);
+                    list.defer_read_back(back, to.as_mut_ptr().cast(), [bytes, 1, bytes]);
+                }
+                list.list.ResourceBarrier(&[crate::host::transition(&copy.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                list.close();
+                host.execute(&[&list]);
+            }
+            list.release();
+            held
+        };
+        let [held, shown] = after(c"clear");
+        assert!(held[..COUNT].iter().all(|&word| word == 0), "the title's own elements are cleared");
+        for behind in [120usize, 1568, 3016] {
+            let at = COUNT + behind / 4;
+            assert_eq!(held[at], BEFORE | at as u32, "{behind} bytes behind the end");
+        }
+        let lost = held[COUNT..].iter().enumerate().find(|&(i, &word)| word != BEFORE | (COUNT + i) as u32);
+        assert_eq!(lost, None, "nothing behind the end is written");
+        let reach = COUNT + VIEW_SLACK as usize / 4;
+        assert_eq!(shown[COUNT..reach], held[COUNT..reach], "the view that is read shows the bytes behind its end");
+        assert!(shown[reach..].iter().all(|&word| word == 0), "and none farther on");
+        for clear in [c"clear_raw", c"clear_structured"] {
+            let [held, _] = after(clear);
+            assert!(held[..COUNT].iter().all(|&word| word == 0), "{clear:?} clears the title's own bytes");
+            assert_eq!(held[COUNT], BEFORE | COUNT as u32, "{clear:?} ends with them");
+            assert!(held[COUNT..].iter().all(|&word| word != 0), "{clear:?} ends with them");
+        }
+        let [held, _] = after(c"clear_far");
+        assert!(held[..reach].iter().all(|&word| word == 0), "the control: with the slack all of it is lost");
+        assert_eq!(held[reach], BEFORE | reach as u32);
     }
 
     #[test]
@@ -9542,6 +10101,67 @@ mod free_run_tests {
         assert_eq!(free_run(&ring("...."), 0, 5), None);
         assert_eq!(free_run(&ring("...."), 0, 0), None);
         assert_eq!(free_run(&ring("...."), 9, 4), Some(0));
+    }
+
+    fn scalar_reference(taken: &[bool], next: usize, n: usize) -> Option<usize> {
+        let len = taken.len();
+        if n == 0 || n > len { return None; }
+        let (mut run, mut last) = (0, usize::MAX);
+        for at in search_order(len, next, n) {
+            if at != last.wrapping_add(1) { run = 0; }
+            last = at;
+            run = if taken[at] { 0 } else { run + 1 };
+            if run == n { return Some(at + 1 - n); }
+        }
+        None
+    }
+
+    #[test]
+    fn every_small_ring_matches_the_scalar_search() {
+        for len in 0..=12 {
+            for mask in 0..1usize << len {
+                let taken: Vec<_> = (0..len).map(|k| mask & (1 << k) != 0).collect();
+                for next in 0..=len + 1 {
+                    for n in 0..=len + 1 {
+                        assert_eq!(free_run(&taken, next, n), scalar_reference(&taken, next, n));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_ring_and_chunk_edges_match_the_scalar_search() {
+        let mut seed = 0x5bad5eadu32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize
+        };
+        for len in [17, 31, 32, 33, 63, 64, 65, 127, 128, 4096, 1 << 17] {
+            for occupied in [1, 5, 50, 95, 99] {
+                let taken: Vec<_> = (0..len).map(|_| random() % 100 < occupied).collect();
+                for _ in 0..100 {
+                    let next = random() % (len + 2);
+                    let n = if random() % 2 == 0 { random() % 32 } else { random() % (len + 2) };
+                    assert_eq!(free_run(&taken, next, n), scalar_reference(&taken, next, n));
+                }
+            }
+        }
+        let mut taken = vec![true; 1 << 17];
+        // Across the scalar prefix and into consecutive free groups.
+        taken[29..100].fill(false);
+        assert_eq!(free_run(&taken, 0, 71), Some(29));
+        assert_eq!(free_run(&taken, 40, 71), Some(29));
+        assert_eq!(free_run(&taken, 0, 72), None);
+        // The last group and a partial tail cannot join the beginning.
+        taken.fill(true);
+        taken[..20].fill(false);
+        let len = taken.len();
+        taken[len - 20..].fill(false);
+        assert_eq!(free_run(&taken, len - 30, 40), None);
+        assert_eq!(free_run(&taken, len - 30, 20), Some(len - 20));
     }
 }
 

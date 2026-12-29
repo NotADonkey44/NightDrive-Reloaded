@@ -19,8 +19,8 @@
 //!   call ([`Job::transforms`]); the console's packed index format 53, as 16-bit indices, and
 //!   its quantised vertex format 16 decoded by passes of ours first), a top level from its
 //!   instance descriptions with every prebuilt bottom level's title address replaced by its
-//!   host structure's (a pass of ours; an instance naming no host structure gets mask 0 and no
-//!   structure, and is counted). An update needs the structure it updates; without one it is
+//!   host structure's (a pass of ours; an instance naming no host structure gets mask 0 and a
+//!   stand-in, and is counted). An update needs the structure it updates; without one it is
 //!   a full build, counted. A missing bottom level can use bounded layer scratch if the
 //!   title's range ([`title_scratch`]) is too short for the full build;
 //! - **rehydrate**: a full build from the call's geometry descriptions (the build does not
@@ -201,6 +201,10 @@ struct Ready {
     /// and its cached GPU virtual address.
     empty: ID3D12Resource,
     empty_gpu: u64,
+    /// The bottom level an instance names whose own is not there ([`make_stand_in`]), and its
+    /// address (0 without one: such an instance names none).
+    _stand_in: Option<ID3D12Resource>,
+    stand_in_gpu: u64,
     /// The sites' counters (`larp_shader::emit::sites::RT_COUNTS` dwords), then the
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
@@ -303,6 +307,12 @@ fn make_ready() -> Option<Ready> {
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
+    let stand_in = make_stand_in(host, &device);
+    if stand_in.is_none() {
+        tracing::warn!("host ray tracing: no stand-in for structures that are not there");
+    }
+    // SAFETY: as above.
+    let stand_in_gpu = stand_in.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
     Some(Ready {
         device,
         decoded: Mutex::new(Vec::new()),
@@ -310,6 +320,8 @@ fn make_ready() -> Option<Ready> {
         positions,
         empty,
         empty_gpu,
+        _stand_in: stand_in,
+        stand_in_gpu,
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
@@ -691,15 +703,70 @@ static POS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 /// (`1474ba18`), one of the changes a B580 no longer hung with (#2246). Every other host
 /// makes and builds it as before.
 fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<ID3D12Resource> {
-    let intel = crate::host::is_intel();
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         ..Default::default()
     };
+    let list = host.new_list().ok()?;
+    let structure = build_ours(host, device, list, &inputs)?;
+    crate::host::name(&structure, || "host ray tracing: the empty top level".into());
+    Some(structure)
+}
+
+/// How wide [`make_stand_in`]'s triangle is, in the title's metres.
+const STAND_IN_WIDTH: f32 = 1.0 / (1u32 << 30) as f32;
+
+/// The corners of [`make_stand_in`]'s triangle.
+const STAND_IN: [f32; 9] = [0.0, 0.0, 0.0, STAND_IN_WIDTH, 0.0, 0.0, 0.0, STAND_IN_WIDTH, 0.0];
+
+/// A bottom level of one triangle too small to be seen, for the instances whose own is not
+/// there ([`INSTANCES`], which hides them besides). Without it a top level may hold instances
+/// and not one structure: a scene the card has nothing to walk in. The title makes many top
+/// levels of a single instance. From z3r0's port (`b10e8673`, GamingRipperDoc), where a card
+/// stopped at a ray through such a scene.
+///
+/// Its build has run when this returns: either queue may build a top level that names it.
+fn make_stand_in(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<ID3D12Resource> {
+    let list = host.new_list().ok()?;
+    let (at, data) = list.scratch(size_of_val(&STAND_IN) as u64)?;
+    // SAFETY: that much upload memory, the list's until it is reset.
+    unsafe { std::ptr::copy_nonoverlapping(STAND_IN.as_ptr().cast::<u8>(), data, size_of_val(&STAND_IN)) };
+    let triangle = [stand_in_triangle(at)];
+    let inputs = host_inputs(false, FAST_TRACE, 0, &triangle, 0);
+    let structure = build_ours(host, device, list, &inputs)?;
+    crate::host::settle_for_fence();
+    crate::host::name(&structure, || "host ray tracing: the stand-in for a missing structure".into());
+    Some(structure)
+}
+
+/// The triangle whose corners ([`STAND_IN`]) lie at `at`.
+fn stand_in_triangle(at: u64) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+    D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                VertexCount: 3,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: at, StrideInBytes: 12 },
+                ..Default::default()
+            },
+        },
+    }
+}
+
+/// Builds a structure of ours from `inputs` on `list`, and runs it.
+fn build_ours(
+    host: &'static crate::host::Host,
+    device: &ID3D12Device5,
+    list: HostList,
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+) -> Option<ID3D12Resource> {
+    let intel = crate::host::is_intel();
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-    // SAFETY: plain inputs, no descriptions.
-    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    // SAFETY: inputs of the caller, whose descriptions live.
+    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info) };
     let (structure, scratch) = if intel {
         (
             committed_buffer(
@@ -718,14 +785,12 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
         let scratch = buffer(info.ScratchDataSizeInBytes.max(256), BufferUse::Scratch)?;
         (structure, scratch)
     };
-    crate::host::name(&structure, || "host ray tracing: the empty top level".into());
-    let list = host.new_list().ok()?;
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
     // SAFETY: an open list of ours and live buffers.
     unsafe {
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: structure.GetGPUVirtualAddress(),
-            Inputs: inputs,
+            Inputs: *inputs,
             SourceAccelerationStructureData: 0,
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
@@ -960,9 +1025,11 @@ const C_DECODES_KEPT: usize = 54;
 const C_UPDATE_UNSIZED: usize = 55;
 #[cfg(feature = "diagnostics")]
 const C_REBUILD_SCRATCH: usize = 56;
+/// Copies of a structure onto itself, which stays as it is ([`CopyOf::InPlace`]).
+const C_COPY_ONTO_ITSELF: usize = 57;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 57;
+const C_REFUSED: usize = 58;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -1368,11 +1435,30 @@ fn take_structures(m: &mut BTreeMap<u64, Structure>, range: std::ops::Range<u64>
     m.extract_if(range, |_, _| true).inspect(|(at, s)| note_removed(*at, s)).collect()
 }
 
+#[derive(Default)]
+struct LiveCounts {
+    bottoms: usize,
+    leases: usize,
+    spans: usize,
+    ranges: usize,
+}
+
+impl LiveCounts {
+    fn note(&mut self, top: bool, lease: bool, span: bool, range: bool) {
+        if !top {
+            self.bottoms += 1;
+            self.leases += usize::from(lease);
+            self.spans += usize::from(span);
+            self.ranges += usize::from(range);
+        }
+    }
+}
+
 /// Appends bottom-level entries and their optional holds. The table and offsets have one
 /// item per bottom level; the hold lists and ranges contain only present values.
 fn live_parts<'a, I, B, L, S, R>(
     items: I,
-    count: usize,
+    counts: LiveCounts,
     buffer_key: impl Fn(&B) -> usize,
 ) -> (Vec<u64>, Vec<u32>, Vec<B>, Vec<L>, Vec<S>, Vec<R>)
 where
@@ -1393,13 +1479,13 @@ where
     S: Clone + 'a,
     R: Clone + 'a,
 {
-    let mut table = Vec::with_capacity(count * 2);
-    let mut offsets = Vec::with_capacity(count);
+    let mut table = Vec::with_capacity(counts.bottoms * 2);
+    let mut offsets = Vec::with_capacity(counts.bottoms);
     let mut buffers = Vec::new();
-    let mut held_buffers = crate::host::FastSet::with_capacity_and_hasher(count, Default::default());
-    let mut leases = Vec::with_capacity(count);
-    let mut spans = Vec::with_capacity(count);
-    let mut ranges = Vec::with_capacity(count);
+    let mut held_buffers = crate::host::FastSet::with_capacity_and_hasher(counts.bottoms, Default::default());
+    let mut leases = Vec::with_capacity(counts.leases);
+    let mut spans = Vec::with_capacity(counts.spans);
+    let mut ranges = Vec::with_capacity(counts.ranges);
     for (top, address, gpu, offset, buffer, lease, span, range) in items {
         if top {
             continue;
@@ -1455,8 +1541,11 @@ impl LivePage {
     /// Of the structures of one page, in the order of title addresses; `None`
     /// where no bottom level is among them.
     fn of(entries: std::collections::btree_map::Range<'_, u64, Structure>) -> Option<LivePage> {
-        let count = entries.clone().filter(|(_, s)| !s.top).count();
-        if count == 0 {
+        let mut counts = LiveCounts::default();
+        for (_, s) in entries.clone() {
+            counts.note(s.top, s.lease.is_some(), s.span.is_some(), s.range.is_some());
+        }
+        if counts.bottoms == 0 {
             return None;
         }
         let items = entries.map(|(&address, s)| {
@@ -1471,7 +1560,7 @@ impl LivePage {
                 s.range.as_ref(),
             )
         });
-        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, count, |r| r.as_raw() as usize);
+        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, counts, |r| r.as_raw() as usize);
         Some(LivePage { table, offsets, holds: Arc::new(PageHolds { buffers, leases, spans }), ranges: Arc::new(ranges) })
     }
 }
@@ -1613,7 +1702,7 @@ fn assemble_live(pages: &BTreeMap<u64, LivePage>) -> Arc<Live> {
         table,
         offsets,
         ranges: Arc::new(pages.values().map(|p| p.ranges.clone()).collect()),
-        holds: Arc::new(Holds { pages: pages.values().map(|p| p.holds.clone()).collect() }),
+        holds: Arc::new(Holds::new(pages.values().map(|p| p.holds.clone()).collect())),
     })
 }
 
@@ -1627,6 +1716,26 @@ fn assemble_live(pages: &BTreeMap<u64, LivePage>) -> Arc<Live> {
 struct Holds {
     #[allow(dead_code)]
     pages: Vec<Arc<PageHolds>>,
+    noted: OnceLock<Box<[RtResource]>>,
+}
+
+impl Holds {
+    fn new(pages: Vec<Arc<PageHolds>>) -> Self {
+        Self { pages, noted: OnceLock::new() }
+    }
+
+    /// The immutable page owners already keep every buffer alive. Cache
+    /// only their read-set IDs, on the first narrow-order use of this snapshot.
+    fn noted_buffers(&self) -> &[RtResource] {
+        self.noted.get_or_init(|| {
+            let count = self.pages.iter().map(|p| p.buffers.len()).sum();
+            let mut buffers = Vec::with_capacity(count);
+            buffers.extend(self.pages.iter().flat_map(|p| p.buffers.iter()).map(rt_id));
+            buffers.sort_unstable();
+            buffers.dedup();
+            buffers.into_boxed_slice()
+        })
+    }
 }
 
 /// The [`Holds`] of the bottom levels of one [`LIVE_PAGE`].
@@ -1666,11 +1775,7 @@ fn keep_holds_noting(list: &HostList, holds: &Arc<Holds>, narrow: bool) {
     if list.first(Arc::as_ptr(holds) as usize) {
         list.hold(Box::new(Held(holds.clone())));
         if narrow {
-            let mut buffers: Vec<RtResource> =
-                holds.pages.iter().flat_map(|p| p.buffers.iter()).map(rt_id).collect();
-            buffers.sort_unstable();
-            buffers.dedup();
-            list.note_rt_resources(&buffers, &[]);
+            list.note_rt_resources(holds.noted_buffers(), &[]);
         }
     }
 }
@@ -3526,6 +3631,42 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     record(list, jobs, true);
 }
 
+/// What a structure copy of the title's comes to ([`copy_of`]).
+#[derive(Debug, PartialEq)]
+enum CopyOf {
+    /// No structure stands at the source.
+    Nothing,
+    /// The source is the destination.
+    InPlace,
+    /// A copy: the compacted size where it compacts, and the source's address, size and level.
+    Made(Option<u64>, (u64, u64, bool)),
+}
+
+/// What a copy from `source` to `dest` comes to by the structures `built`; `compacts`: in the
+/// compacting mode. Onto itself a structure stays as it is in every mode: D3D12 takes no copy
+/// whose two ranges overlap, and the whole structure is what a clone would leave there, and
+/// serves a title that asked for a compacted one.
+fn copy_of(built: Option<&BTreeMap<u64, Structure>>, dest: u64, source: u64, compacts: bool) -> CopyOf {
+    let Some(from) = built.and_then(|m| m.get(&source)) else { return CopyOf::Nothing };
+    if dest == source {
+        return CopyOf::InPlace;
+    }
+    let compact = compacts
+        .then(|| {
+            if let Some(why) = AsClone::of(from.compactable, || keeps_whole(from.updatable)) {
+                why.count();
+                return None;
+            }
+            let n = from.compacted_size();
+            if n.is_none() {
+                C[C_COMPACT_UNREAD].fetch_add(1, Ordering::Relaxed);
+            }
+            n
+        })
+        .flatten();
+    CopyOf::Made(compact, (from.gpu, from.size, from.top))
+}
+
 /// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: a
 /// copy in the compacting mode (D3D12's, 1) of a source built with `ALLOW_COMPACTION`, not kept
 /// whole ([`kept_whole`]), whose compacted size the card has written compacts the host
@@ -3549,26 +3690,18 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     }
     // Snapshot the source for placement. The map is not held over the
     // title's arena entries ([`placed`]), so validate again before recording.
-    let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
-        let compact = (mode == COMPACT)
-            .then(|| {
-                if let Some(why) = AsClone::of(from.compactable, || keeps_whole(from.updatable)) {
-                    why.count();
-                    return None;
-                }
-                let n = from.compacted_size();
-                if n.is_none() {
-                    C[C_COMPACT_UNREAD].fetch_add(1, Ordering::Relaxed);
-                }
-                n
-            })
-            .flatten();
-        (compact, (from.gpu, from.size, from.top))
-    });
-    let Some((compact, source_layout)) = sized else {
-        C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
-        map().as_mut().and_then(|m| gone(m, dest));
-        return;
+    let sized = copy_of(map_read().as_ref(), dest, source, mode == COMPACT);
+    let (compact, source_layout) = match sized {
+        CopyOf::Made(compact, source_layout) => (compact, source_layout),
+        CopyOf::InPlace => {
+            C[C_COPY_ONTO_ITSELF].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        CopyOf::Nothing => {
+            C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
+            map().as_mut().and_then(|m| gone(m, dest));
+            return;
+        }
     };
     let size = compact.unwrap_or(source_layout.1);
     // At the destination, in its block, when it fits the range the title gave it.
@@ -5925,8 +6058,10 @@ fn record_jobs(
         let array_gpu = ready.copies.gpu + array.at;
         // SAFETY: an open list, live buffers.
         unsafe {
-            let constants = [job.count, (table.len() / 2) as u32, bias, 0];
-            l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            let stand_in = ready.stand_in_gpu;
+            let constants =
+                [job.count, (table.len() / 2) as u32, bias, 0, stand_in as u32, (stand_in >> 32) as u32];
+            l.list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
             l.list.SetComputeRootShaderResourceView(2, table_gpu);
             l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
@@ -6698,6 +6833,8 @@ fn drop_unallocated_scratch<T, W>(
     cpu_sizes.retain(|(k, _, _)| failed.binary_search(k).is_err());
 }
 
+/// D3D12's `PREFER_FAST_TRACE` build flag.
+const FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
 /// D3D12's (and the title's build descriptions') `ALLOW_UPDATE` build flag.
@@ -7874,7 +8011,7 @@ struct RootShape {
 const DECODE_ROOT: RootShape = RootShape { constants: 5, srvs: 1, uavs: 1 };
 const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 /// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
-const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
+const INSTANCES_ROOT: RootShape = RootShape { constants: 6, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
@@ -8287,14 +8424,14 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// The title's instance descriptions (64 bytes, the bottom level's title address at +56) with
 /// that address replaced by its host structure's, found in the table of (title, host) pairs
 /// sorted by title address, and with the flags byte (+55) cut to the four D3D12 instance flags
-/// (the title's `rt_instance_flags_to_d3d12` can set 0xC0 there, which is no D3D12 flag). An instance whose structure is not there gets mask 0 and no
-/// structure (it stays in its place, so instance indices do not move), and is counted.
+/// (the title's `rt_instance_flags_to_d3d12` can set 0xC0 there, which is no D3D12 flag). An instance whose structure is not there gets mask 0 and
+/// the structure `stand_in` ([`make_stand_in`]; it stays in its place, so instance indices do not move), and is counted.
 ///
 /// Beside the table, a dword an entry (t2), the pool
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
 /// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
 const INSTANCES: &str = r"
-cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
+cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; uint2 stand_in; };
 StructuredBuffer<uint> src : register(t0);
 StructuredBuffer<uint> table : register(t1);
 RWStructuredBuffer<uint> outb : register(u0);
@@ -8335,7 +8472,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             copy = copies[lo];
         } else {
             d3.x &= 0x00FFFFFFu;
-            d3.zw = uint2(0u, 0u);
+            d3.zw = stand_in;
             uint was;
             InterlockedAdd(misses[0], 1u, was);
         }
@@ -9333,7 +9470,7 @@ pub(crate) fn report(frames: f64) {
              ({:.2} MB compacted to {:.2} MB over these frames), compaction copies made as clones: source without \
              ALLOW_COMPACTION {:.2}, its compacted size not read back yet {:.2}, source kept whole (NVIDIA, Wine) \
              {:.2}; updates of a structure whose update before left another compacted size than its build's {:.2} \
-             (taken to be 0); copies of another mode {:.2}; the \
+             (taken to be 0); copies of another mode {:.2}, of a structure onto itself (left as it is) {:.2}; the \
              title's asks for a compacted size {:.2}, given (copied into its readback) {:.2}, not given: structure \
              without ALLOW_COMPACTION {:.2}, no post-build buffer {:.2}, destination with no copy the title reads \
              {:.2}, the rest (no host structure built) {:.2}; asks of another type {:.2}; dispatches of programs \
@@ -9349,6 +9486,7 @@ pub(crate) fn report(frames: f64) {
             per(C_COMPACT_WHOLE),
             per(C_UPDATE_RESIZED),
             per(C_COPY_OTHER_MODE),
+            per(C_COPY_ONTO_ITSELF),
             per(C_POST_ASKED),
             per(C_POST_GIVEN),
             per(C_POST_UNFLAGGED),
@@ -10162,7 +10300,7 @@ mod helper_shader_gpu_tests {
         let instance_result = run_multi_pass(
             &instances,
             &[&instance_src, &instance_table, &instance_copies],
-            &[2, 1, 0, 0],
+            &[2, 1, 0, 0, 0xA0B0_C0D0, 0x7],
             &[&instance_out_initial, &misses_initial, &array_initial],
             1,
         );
@@ -10174,8 +10312,9 @@ mod helper_shader_gpu_tests {
         let mut expected_second = second_instance;
         expected_second[12] &= 0x00FF_FFFF;
         expected_second[13] &= 0x0FFF_FFFF;
-        expected_second[14] = 0;
-        expected_second[15] = 0;
+        // The stand-in, with the mask at 0.
+        expected_second[14] = 0xA0B0_C0D0;
+        expected_second[15] = 0x7;
         let mut expected_instances = expected_first.to_vec();
         expected_instances.extend_from_slice(&expected_second);
         assert_eq!(instance_out, expected_instances);
@@ -10265,7 +10404,41 @@ mod live_pages_tests {
 
 #[cfg(test)]
 mod live_parts_tests {
-    use super::live_parts;
+    use std::sync::Arc;
+    use super::{LiveCounts, live_parts};
+
+    #[test]
+    fn optional_holds_reserve_only_the_values_that_are_kept() {
+        let resource = 17u64;
+        let hold = Arc::new(1u64);
+        for n in [0, 1, 8, 63, 512] {
+            for mode in 0..4 {
+                let items: Vec<_> = (0..n).map(|i| {
+                    let top = i % 7 == 0;
+                    let lease = (mode == 0 || (mode == 3 && i % 2 == 0)).then_some(&hold);
+                    let span = (mode == 1 || (mode == 3 && i % 2 != 0)).then_some(&hold);
+                    let range = (mode != 2 && i % 3 != 0).then_some(&hold);
+                    (top, i as u64, i as u64 * 2, i as u32, &resource, lease, span, range)
+                }).collect();
+                let mut counts = LiveCounts::default();
+                for (top, _, _, _, _, lease, span, range) in &items {
+                    counts.note(*top, lease.is_some(), span.is_some(), range.is_some());
+                }
+                let expected: Vec<_> = items.iter().filter(|x| !x.0).collect();
+                let (table, offsets, buffers, leases, spans, ranges) = live_parts(items.iter().copied(), counts, |r| *r as usize);
+                assert_eq!(table, expected.iter().flat_map(|x| [x.1, x.2]).collect::<Vec<_>>());
+                assert_eq!(offsets, expected.iter().map(|x| x.3).collect::<Vec<_>>());
+                assert_eq!(buffers.len(), usize::from(!expected.is_empty()));
+                assert_eq!(leases.len(), expected.iter().filter(|x| x.5.is_some()).count());
+                assert_eq!(spans.len(), expected.iter().filter(|x| x.6.is_some()).count());
+                assert_eq!(ranges.len(), expected.iter().filter(|x| x.7.is_some()).count());
+                assert_eq!(leases.capacity(), leases.len());
+                assert_eq!(spans.capacity(), spans.len());
+                assert_eq!(ranges.capacity(), ranges.len());
+                assert_eq!(Arc::strong_count(&hold), 1 + leases.len() + spans.len() + ranges.len());
+            }
+        }
+    }
 
     #[test]
     fn live_parts_keeps_entry_arrays_aligned_and_filters_optional_holds() {
@@ -10306,7 +10479,7 @@ mod live_parts_tests {
                 Some(&ranges[1]),
             ),
         ];
-        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, 3, |r| usize::from(*r));
+        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, LiveCounts { bottoms: 3, leases: 1, spans: 1, ranges: 2 }, |r| usize::from(*r));
         assert_eq!(table, [0x10, 0x110, 0x20, 0x220, 0x30, 0x330]);
         assert_eq!(offsets, [1, 2, 3]);
         assert_eq!(buffers, [2, 3, 4]);
@@ -10371,7 +10544,7 @@ mod live_parts_tests {
             (false, 0x10, 0x110, 1, &slab, None::<&u8>, None::<&u8>, Some(&ranges[0])),
             (false, 0x20, 0x220, 2, &slab, None, None, Some(&ranges[1])),
         ];
-        let (table, offsets, buffers, _, _, ranges) = live_parts(items, 2, |r| usize::from(*r));
+        let (table, offsets, buffers, _, _, ranges) = live_parts(items, LiveCounts { bottoms: 2, leases: 0, spans: 0, ranges: 2 }, |r| usize::from(*r));
         assert_eq!(table, [0x10, 0x110, 0x20, 0x220]);
         assert_eq!(offsets, [1, 2]);
         assert_eq!(buffers, [7]);
@@ -10452,6 +10625,20 @@ mod live_parts_tests {
             assert!(!src.contains("RWByteAddressBuffer"), "{name} must not use RWByteAddressBuffer");
             compile_cs_5_1(name, src);
         }
+    }
+
+    #[test]
+    fn the_stand_in_is_one_whole_triangle_too_small_to_be_seen() {
+        use super::{STAND_IN, stand_in_triangle};
+        let [a, b, c]: [[f32; 3]; 3] = std::array::from_fn(|k| std::array::from_fn(|i| STAND_IN[3 * k + i]));
+        assert!(a != b && b != c && a != c, "a triangle without an area may be left out of the structure");
+        assert!(STAND_IN.iter().all(|v| (0.0..1e-8).contains(v) && (*v == 0.0 || v.is_normal())));
+        let desc = stand_in_triangle(0x1000);
+        // SAFETY: made of triangles.
+        let t = unsafe { desc.Anonymous.Triangles };
+        assert_eq!((t.VertexCount, t.IndexCount, t.Transform3x4), (3, 0, 0));
+        assert_eq!((t.VertexBuffer.StartAddress, t.VertexBuffer.StrideInBytes), (0x1000, 12));
+        assert_eq!(size_of_val(&STAND_IN) as u64, 3 * t.VertexBuffer.StrideInBytes);
     }
 
     #[test]
@@ -10821,7 +11008,7 @@ mod live_parts_tests {
                 let items = map.iter().map(|(&at, s)| {
                     (false, at, s.gpu, 0, &(), None::<&()>, None::<&()>, None::<&()>)
                 });
-                tables.push(live_parts(items, map.len(), |_| 0).0);
+                tables.push(live_parts(items, LiveCounts { bottoms: map.len(), ..Default::default() }, |_| 0).0);
             }
             for job in batch {
                 if !recording_job(job, clear) { continue; }
@@ -12624,13 +12811,11 @@ mod queue_order_notes_tests {
     const BOTTOM_COPIED: Level = Level::Bottom { positions: true };
 
     fn holds_of(buffers: &[&ID3D12Resource]) -> Arc<Holds> {
-        Arc::new(Holds {
-            pages: vec![Arc::new(PageHolds {
-                buffers: buffers.iter().map(|b| (*b).clone()).collect(),
-                leases: Vec::new(),
-                spans: Vec::new(),
-            })],
-        })
+        Arc::new(Holds::new(vec![Arc::new(PageHolds {
+            buffers: buffers.iter().map(|b| (*b).clone()).collect(),
+            leases: Vec::new(),
+            spans: Vec::new(),
+        })]))
     }
 
     /// Switched off, a structure copy notes the one bare write it noted before resources were
@@ -12644,6 +12829,7 @@ mod queue_order_notes_tests {
         let (off, _log) = mock_host_list();
         note_structure_copy(&off, false, &from, &dest, Some(&pool), false);
         keep_holds_noting(&off, &holds, false);
+        assert!(holds.noted.get().is_none());
         assert_eq!(off.rt_notes_for_test(), ([false, true, false, true], vec![], vec![]));
 
         let (on, _log) = mock_host_list();
@@ -12813,32 +12999,55 @@ mod queue_order_notes_tests {
         assert!(rt_ordered_for_test(&[&clone], &[&tracing], false));
     }
 
+    #[test]
+    fn concurrent_first_notes_share_one_immutable_buffer_set() {
+        let [a, b, c] = std::array::from_fn(|_| mock_resource());
+        let holds = holds_of(&[&a, &b, &a, &c]);
+        assert!(holds.noted.get().is_none());
+        let expected = ids(&[&a, &b, &c]);
+        let pointers = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4).map(|_| {
+                let (holds, expected) = (&holds, &expected);
+                scope.spawn(move || {
+                    let noted = holds.noted_buffers();
+                    assert_eq!(noted, expected);
+                    noted.as_ptr() as usize
+                })
+            }).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert!(pointers.iter().all(|&p| p == pointers[0]));
+    }
+
     /// The buffers a top level holds are noted at the list's first sight of the set, with the
     /// hold, and both last until the list is reset: a second bind adds nothing and loses
     /// nothing.
     #[test]
     fn what_a_top_level_holds_is_noted_once_a_list() {
         let [slab, block, other] = std::array::from_fn(|_| mock_resource());
-        let holds = Arc::new(Holds {
-            pages: vec![
-                Arc::new(PageHolds {
-                    buffers: vec![slab.clone(), block.clone()],
-                    leases: Vec::new(),
-                    spans: Vec::new(),
-                }),
-                Arc::new(PageHolds {
-                    buffers: vec![block.clone(), other.clone()],
-                    leases: Vec::new(),
-                    spans: Vec::new(),
-                }),
-            ],
-        });
+        let holds = Arc::new(Holds::new(vec![
+            Arc::new(PageHolds {
+                buffers: vec![slab.clone(), block.clone()],
+                leases: Vec::new(),
+                spans: Vec::new(),
+            }),
+            Arc::new(PageHolds {
+                buffers: vec![block.clone(), other.clone()],
+                leases: Vec::new(),
+                spans: Vec::new(),
+            }),
+        ]));
         let (list, _log) = mock_host_list();
         keep_holds_noting(&list, &holds, true);
         let first = list.rt_notes_for_test();
         assert_eq!(first, ([true, false, false, false], ids(&[&slab, &block, &other]), vec![]));
         keep_holds_noting(&list, &holds, true);
         assert_eq!(list.rt_notes_for_test(), first);
+        let noted = holds.noted.get().unwrap().as_ptr();
+        let (other_list, _log) = mock_host_list();
+        keep_holds_noting(&other_list, &holds, true);
+        assert_eq!(other_list.rt_notes_for_test(), first);
+        assert_eq!(holds.noted.get().unwrap().as_ptr(), noted);
     }
 }
 

@@ -643,7 +643,8 @@ extern "system" fn defer_wake(event: usize) -> usize {
     1
 }
 
-fn flush() {
+/// Sends the wake-ups this thread held back.
+pub(in crate::subrender) fn flush() {
     let pending = WAKES.take();
     for &event in &pending.events[..pending.len] {
         wake(event);

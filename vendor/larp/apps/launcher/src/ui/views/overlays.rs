@@ -28,11 +28,13 @@ pub fn search(ctx: &egui::Context, app: &mut App, p: &Palette) {
                     .hint_text(w::hint(p, "Type a page, an action or a setting")),
             )
             .labelled_by(l.id);
+        let reopened = app.focus_search;
         if app.focus_search {
             edit.request_focus();
             app.focus_search = false;
         }
-        if edit.changed() {
+        let reset_scroll = reopened || edit.changed();
+        if reset_scroll {
             app.search_selected = 0;
         }
         let (down, up, enter) = ui.input(|i| {
@@ -42,6 +44,7 @@ pub fn search(ctx: &egui::Context, app: &mut App, p: &Palette) {
                 i.key_pressed(Key::Enter),
             )
         });
+        let moved = down || up;
         if down {
             app.search_selected = (app.search_selected + 1).min(hits.len().saturating_sub(1));
         }
@@ -53,14 +56,33 @@ pub fn search(ctx: &egui::Context, app: &mut App, p: &Palette) {
             w::muted(ui, p, "Nothing matches.");
         }
         ui.spacing_mut().item_spacing.y = 2.0;
-        for (i, hit) in hits.iter().enumerate() {
-            let selected = i == app.search_selected;
-            if w::search_row(ui, p, selected, &hit.title, &hit.hint).clicked()
-                || (selected && enter)
-            {
-                run = Some(hit.action.clone());
-            }
+        let max_hits_height = (ctx.content_rect().height() - 180.0).max(80.0);
+        let mut area = w::scroll()
+            .id_salt("search-hits")
+            .auto_shrink([false, true])
+            .max_height(max_hits_height);
+        if reset_scroll {
+            area = area.vertical_scroll_offset(0.0);
         }
+        let list = area.show(ui, |ui| {
+            for (i, hit) in hits.iter().enumerate() {
+                let selected = i == app.search_selected;
+                let row = w::search_row(ui, p, selected, &hit.title, &hit.hint);
+                if reset_scroll && selected {
+                    // Clear any in-flight scroll animation targeting a previous bottom row.
+                    row.scroll_to_me_animation(
+                        Some(egui::Align::TOP),
+                        egui::style::ScrollAnimation::none(),
+                    );
+                } else if moved && selected {
+                    row.scroll_to_me(None);
+                }
+                if row.clicked() || (selected && enter) {
+                    run = Some(hit.action.clone());
+                }
+            }
+        });
+        w::scroll_bar(ui, p, &list, "Search results scroll bar");
         ui.add_space(4.0);
         w::muted(ui, p, "Up and Down to choose, Enter to open, Esc to close");
     });
@@ -127,13 +149,21 @@ pub fn confirm(ctx: &egui::Context, app: &mut App, p: &Palette) {
     let modal = egui::Modal::new(egui::Id::new("confirm")).show(ctx, |ui| {
         ui.set_width((ctx.content_rect().width() - 64.0).min(440.0));
         ui.label(theme::heavy(title).size(20.0));
-        ui.label(body);
+        let max_body_height = (ctx.content_rect().height() - 180.0).max(60.0);
+        let body_area = w::scroll()
+            .id_salt("confirm-body")
+            .auto_shrink([false, true])
+            .max_height(max_body_height)
+            .show(ui, |ui| {
+                ui.label(body);
+            });
+        w::scroll_bar(ui, p, &body_area, "Dialog scroll bar");
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui.button("Cancel").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if in_reach(ui.button("Cancel")) {
                 choice = Some(false);
             }
-            if w::primary(ui, p, yes).clicked() {
+            if in_reach(w::primary(ui, p, yes)) {
                 choice = Some(true);
             }
         });

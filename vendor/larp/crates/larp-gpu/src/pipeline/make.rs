@@ -47,6 +47,7 @@ use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
 mod history_policy;
+mod let_go;
 
 /// Sentinel for [`Pending::dropped_frame`] when no budgeted wait has missed yet.
 const NO_DROPPED_FRAME: u64 = u64::MAX;
@@ -60,7 +61,9 @@ pub(crate) struct Pending {
     /// is ([`Queue::pop`] sets it, the worker clears it when done): whose
     /// priority a thread that waits for it raises ([`boost_maker`]).
     maker: AtomicU32,
-    made: OnceLock<Option<HostPipeline>>,
+    /// Empty and refused pipelines do not reserve the much larger host object.
+    /// A successfully published object stays at one address for this Pending.
+    made: OnceLock<Option<Box<HostPipeline>>>,
     done: (Mutex<()>, Condvar),
     /// What identifies it across runs (shader containers and state).
     key: String,
@@ -109,6 +112,23 @@ pub(crate) struct Pending {
     /// set: released and asked for again, it can be queued anew before the
     /// worker that made it counts it.
     new_shaders: AtomicU64,
+}
+
+#[cfg(test)]
+#[test]
+fn pending_made_cell_is_compact() {
+    use std::mem::size_of;
+    fn cell_type(_: &OnceLock<Option<Box<HostPipeline>>>) {}
+    let pending = Pending::with_key(Vec::new(), None, String::new());
+    cell_type(&pending.made);
+    assert!(pending.made.get().is_none());
+    let inline = size_of::<OnceLock<Option<HostPipeline>>>();
+    let boxed = size_of::<OnceLock<Option<Box<HostPipeline>>>>();
+    assert!(inline > boxed + size_of::<HostPipeline>() / 2);
+    eprintln!(
+        "Pending={} HostPipeline={} inline cell={} boxed cell={}",
+        size_of::<Pending>(), size_of::<HostPipeline>(), inline, boxed,
+    );
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -179,7 +199,7 @@ impl Pending {
     #[cfg(test)]
     pub(crate) fn ready_for_test(shaders: Vec<Arc<Shader>>, host: Option<HostPipeline>) -> Arc<Self> {
         let p = Self::with_key(shaders, None, String::new());
-        let _ = p.made.set(host);
+        let _ = p.made.set(host.map(Box::new));
         Arc::new(p)
     }
 
@@ -486,7 +506,7 @@ impl Pending {
 
     fn publish(&self, made: Option<HostPipeline>) {
         let available = made.is_some();
-        if self.made.set(made).is_err() || self.computes() {
+        if self.made.set(made.map(Box::new)).is_err() || self.computes() {
             return;
         }
         let left_out = self.left_out_ms.load(Ordering::Relaxed);
@@ -1393,7 +1413,7 @@ pub(crate) fn waiting() -> u64 {
 /// Non-blocking peek of `p`'s host pipeline: returns `Some` only if already
 /// made, without queuing, waiting, or updating drop state.
 pub(crate) fn peek(p: &Pending) -> Option<&HostPipeline> {
-    p.made.get()?.as_ref()
+    p.made.get()?.as_deref()
 }
 
 // Select the unbudgeted first-use wait only for a base culling pipeline.
@@ -1419,7 +1439,7 @@ fn run_first_use_wait(
 /// `in_view`: whether it is for a draw into the view the title draws again in
 /// every frame (`crate::draw::State::in_settled_view`), asked only while the
 /// pipeline is not made.
-pub(crate) fn ready(p: &Arc<Pending>, in_view: impl FnOnce() -> bool) -> Option<&Option<HostPipeline>> {
+pub(crate) fn ready(p: &Arc<Pending>, in_view: impl FnOnce() -> bool) -> Option<&Option<Box<HostPipeline>>> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
@@ -2253,9 +2273,9 @@ fn blocked_ms() -> f64 {
     BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
 }
 
-/// Cumulative ended title-thread wait scopes for Present interval plots.
+/// Cumulative ended title-thread wait scopes, for Present interval plots and
+/// the performance panel's sentence on what holds the frames back.
 /// May overlap across threads; not a unique stall or GPU duration.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn blocked_us() -> u64 {
     BLOCKED_US.load(Ordering::Relaxed)
 }
@@ -2843,10 +2863,82 @@ fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 
+// The generated pipeline identities are canonical lowercase hex. Keep the
+// map key at its original binary width instead of another String allocation
+// beside Pending::key. Unsupported text retains its exact string equality.
+enum SharedKey {
+    Binary([u8; 16]),
+    Other(String),
+}
+
+impl SharedKey {
+    fn of(text: &str) -> Self {
+        match super::manifest::hex16(text) {
+            Some(bytes) => Self::Binary(bytes),
+            None => Self::Other(text.to_owned()),
+        }
+    }
+}
+
+struct SharedIndex<T> {
+    binary: HashMap<[u8; 16], T>,
+    other: HashMap<String, T>,
+}
+
+impl<T: Clone> SharedIndex<T> {
+    fn new() -> Self {
+        Self { binary: HashMap::new(), other: HashMap::new() }
+    }
+
+    fn insert_with(&mut self, key: SharedKey, make: impl FnOnce() -> T) -> T {
+        match key {
+            SharedKey::Binary(bytes) => self.binary.entry(bytes).or_insert_with(make).clone(),
+            SharedKey::Other(text) => self.other.entry(text).or_insert_with(make).clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod shared_index_tests {
+    use super::{Arc, HashMap, SharedIndex, SharedKey};
+    use std::cell::Cell;
+
+    #[test]
+    fn exact_key_membership_keeps_the_first_arc_and_does_not_make_on_hit() {
+        let mut old = HashMap::new();
+        let mut new = SharedIndex::new();
+        let creates = Cell::new(0);
+        let mut key_stream = Vec::new();
+        for i in 0..10000u64 {
+            let key = format!("{:032x}", u128::from(i.wrapping_mul(0x9e3779b97f4a7c15)) << 64 | u128::from(i));
+            key_stream.extend([key.clone(), key.to_uppercase(), key]);
+        }
+        key_stream.extend(["", "a", "0x1234", "ключ", "0123456789abcdef"].into_iter().map(str::to_owned));
+        for (i,key) in key_stream.iter().enumerate() {
+            let candidate = Arc::new(i);
+            let want = old.entry(key.clone()).or_insert_with(|| candidate.clone()).clone();
+            let got = new.insert_with(SharedKey::of(key), || {
+                creates.set(creates.get()+1);
+                candidate
+            });
+            assert!(Arc::ptr_eq(&got,&want), "{key:?}");
+        }
+        assert_eq!(creates.get(), old.len());
+        assert_eq!(new.binary.len()+new.other.len(),old.len());
+        // passed_over can traverse just these binary entries: the old
+        // filter_map ignored every key that did not decode canonically.
+        let expected: HashMap<_,_> = old.iter().filter_map(|(key,value)| {
+            Some((super::super::manifest::hex16(key)?, **value))
+        }).collect();
+        let actual: HashMap<_,_> = new.binary.iter().map(|(key,value)| (*key,**value)).collect();
+        assert_eq!(actual,expected);
+    }
+}
+
 /// Title pipelines by key: the title's creation of one the list named
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
-static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+static SHARED: Mutex<Option<SharedIndex<Arc<Pending>>>> = Mutex::new(None);
 
 // Read history only on the listed startup path, not on draw or queue pop.
 fn historical_preference() -> bool {
@@ -2870,13 +2962,15 @@ fn queue_listed(batch: &mut Vec<(Arc<Pending>, bool)>, ready: &mut Vec<Arc<Pendi
     }
     {
         let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        let map = shared.get_or_insert_with(HashMap::new);
+        let map = shared.get_or_insert_with(SharedIndex::new);
         for (p, variant) in batch.drain(..) {
-            let base = map.entry(p.key.clone()).or_insert(p).clone();
+            let key = SharedKey::of(p.key());
+            let base = map.insert_with(key, || p);
             if variant {
                 let quad = Pending::quad_of(&base);
                 ready.push(base);
-                ready.push(map.entry(quad.key.clone()).or_insert_with(|| Arc::new(quad)).clone());
+                let key = SharedKey::of(quad.key());
+                ready.push(map.insert_with(key, || Arc::new(quad)));
             } else {
                 ready.push(base);
             }
@@ -2912,8 +3006,9 @@ fn queue_listed(batch: &mut Vec<(Arc<Pending>, bool)>, ready: &mut Vec<Arc<Pendi
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
+    let key = SharedKey::of(p.key());
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    shared.get_or_insert_with(SharedIndex::new).insert_with(key, || Arc::new(p))
 }
 
 /// The pipelines passed over so far because their blobs are on disk
@@ -2922,9 +3017,11 @@ pub(super) fn passed_over() -> Vec<(super::refill::Key, Arc<Pending>)> {
     let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
     shared
         .iter()
-        .flat_map(HashMap::values)
-        .filter(|p| p.passed.load(Ordering::Relaxed))
-        .filter_map(|p| Some((super::manifest::hex16(&p.key)?, p.clone())))
+        // Only canonical keys were eligible before; the stored binary key
+        // is the immutable Pending::key decoded at insertion.
+        .flat_map(|map| map.binary.iter())
+        .filter(|(_, p)| p.passed.load(Ordering::Relaxed))
+        .map(|(key, p)| (*key, p.clone()))
         .collect()
 }
 
@@ -3316,7 +3413,7 @@ fn in_world_load(
 /// `LARP_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
 /// pipeline that can take the mask.
 fn listed() {
-    HOLD.store(true, Ordering::Relaxed);
+    begin_hold();
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         if let Some(source) = std::env::var_os("LARP_NIGHTDRIVE_SHADER_SOURCE") {
@@ -3590,10 +3687,22 @@ pub fn holding_input() -> bool {
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 
+/// Begin the worker burst: from here on the title waits at its menu.
+fn begin_hold() {
+    HOLD.store(true, Ordering::Relaxed);
+    title_waits(|lending| lending.menu = Some(Instant::now()));
+}
+
 /// End the worker burst and release input if it was still held.
 fn end_hold() -> bool {
     note_hold_ended();
-    publish_phase_flag(&QUEUE, &AVAILABLE, &HOLD, false);
+    // Serialize the stop predicate with the final check before parking, and
+    // release input from the menu: the hold is over, so queued work no longer
+    // goes past its share of the compiles either. Release pairs with the
+    // Acquire load in `warming_up`.
+    publish_phase_flag(&QUEUE, &AVAILABLE, &HOLD, false, |queue| {
+        queue.permits.lending.menu = None;
+    });
     INPUT.release()
 }
 
@@ -3609,6 +3718,23 @@ static PHASES_DONE: AtomicBool = AtomicBool::new(false);
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title is played: its render phases are built, it builds none
+/// again and the warm-up is over. Never where its phase build is not seen
+/// ([`render_phases_hooked`]): it may be loading at any time then. A hint, read
+/// without order to anything.
+pub(crate) fn in_play() -> bool {
+    played(
+        PHASES_HOOKED.load(Ordering::Relaxed),
+        IN_PHASES_CREATE.load(Ordering::Relaxed),
+        PHASES_DONE.load(Ordering::Relaxed),
+        warming_up(),
+    )
+}
+
+fn played(hooked: bool, building: bool, built: bool, warming: bool) -> bool {
+    hooked && built && !building && !warming
+}
 
 /// What `super::refill` goes by between two pipelines.
 pub(super) fn refill_now() -> super::refill::Now {
@@ -3638,22 +3764,38 @@ pub(super) fn refill_now() -> super::refill::Now {
 /// started 23 s later with the batch still being made. In a run whose
 /// list named the batch ([`listed`]) the queue is empty by then, and this
 /// returns at once; in a first run the title stands on its loading screen
-/// until the batch is made, the count at the top ([`progress`]).
+/// until the batch is made, the count at the top ([`progress`]), or until it
+/// lets go of a rest that would take hours ([`lets_go`]).
 pub fn wait_until_all_made() {
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
+    let mut pace = lets_go().then(let_go::Pace::default);
+    let mut rest = None;
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
+    title_waits(|lending| lending.loading = true);
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
+        rest = pace.as_mut().and_then(|pace| rest_too_long(pace, began.elapsed()));
+        if rest.is_some() {
+            break;
+        }
     }
     AT_PHASES.store(false, Ordering::Relaxed);
-    IN_PHASES_CREATE.store(false, Ordering::Relaxed);
-    publish_phase_flag(&QUEUE, &AVAILABLE, &PHASES_DONE, true);
+    // Serialize the burst-retirement predicate with workers parking on
+    // AVAILABLE. The world starts, with the hold over or not: no more lending
+    // of the reserve to queued work, and the render-phase world-load window
+    // closes. Release pairs with the Acquire loads in `next`
+    // (`burst_workers_active`, `leaves_for_phase`) and in `in_play`.
+    publish_phase_flag(&QUEUE, &AVAILABLE, &PHASES_DONE, true, |queue| {
+        (queue.permits.lending.menu, queue.permits.lending.loading) = (None, false);
+        IN_PHASES_CREATE.store(false, Ordering::Relaxed);
+    });
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
-        "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
+        held_for_all = rest.is_none(),
+        "pipelines: the title's render phases are built, it was held for the queued pipelines"
     );
     if keep_world_load() {
         tracing::info!(
@@ -3663,6 +3805,49 @@ pub fn wait_until_all_made() {
             "pipelines: the world's load is over, no more of its pipelines are marked to keep (LARP_KEEP_WORLD_LOAD=0 to disable)"
         );
     }
+    if let Some(rest) = rest {
+        LET_GO.store(true, Ordering::Relaxed);
+        // The world is played from here on, with pipelines still queued.
+        if warming_up() {
+            end_hold();
+        }
+        tracing::warn!(
+            queued_at_its_start = waiting,
+            still_queued = WAITING.load(Ordering::Relaxed),
+            new_shaders_queued = WAITING_SHADERS.load(Ordering::Relaxed),
+            stood_s = began.elapsed().as_secs(),
+            rest_estimate_min = rest.as_secs() / 60,
+            "pipelines: the rest would take hours, the world starts now and they are made in play, those it asks for \
+             first (LARP_PRELOAD_LET_GO=0 waits for all)"
+        );
+    }
+}
+
+/// The loading screen let go with pipelines still queued ([`wait_until_all_made`]).
+static LET_GO: AtomicBool = AtomicBool::new(false);
+
+/// Whether the loading screen may let go before every queued pipeline is made
+/// (`LARP_PRELOAD_LET_GO=0`: not). Never in a preparation run (`LARP_PRELOAD`,
+/// Night Drive): letting go ends the hold with pipelines still queued, so
+/// `preload_done` is never reached; preparation stays fixed and makes every
+/// queued pipeline before leaving.
+fn lets_go() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
+            && larp_core::switch::asked("LARP_PRELOAD_LET_GO").unwrap_or(true)
+    })
+}
+
+/// How long the rest of the queue would take, once the loading screen that has `stood` this
+/// long is to stop waiting for it ([`let_go::Pace::lets_go`]).
+fn rest_too_long(pace: &mut let_go::Pace, stood: Duration) -> Option<Duration> {
+    pace.lets_go(stood, let_go::Counts {
+        computes_made: FINISHED_COMPUTES.load(Ordering::Relaxed),
+        computes_waiting: WAITING_COMPUTES.load(Ordering::Relaxed),
+        shaders_made: FINISHED_SHADERS.load(Ordering::Relaxed),
+        shaders_waiting: WAITING_SHADERS.load(Ordering::Relaxed),
+    })
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).
@@ -3673,11 +3858,19 @@ static FINISHED: Aligned<AtomicU64> = Aligned(AtomicU64::new(0));
 static FINISHED_SHADERS: Aligned<AtomicU64> = Aligned(AtomicU64::new(0));
 static WAITING_SHADERS: Aligned<AtomicU64> = Aligned(AtomicU64::new(0));
 
+/// The compute pipelines in [`FINISHED`], and in [`WAITING`].
+static FINISHED_COMPUTES: Aligned<AtomicU64> = Aligned(AtomicU64::new(0));
+static WAITING_COMPUTES: Aligned<AtomicU64> = Aligned(AtomicU64::new(0));
+
 /// One left the queue made. Returns how many new shaders it brought.
 fn finished(p: &Pending) -> u64 {
     let new_shaders = p.new_shaders.swap(0, Ordering::Relaxed);
     FINISHED_SHADERS.fetch_add(new_shaders, Ordering::Relaxed);
     WAITING_SHADERS.fetch_sub(new_shaders, Ordering::Relaxed);
+    if p.computes() {
+        FINISHED_COMPUTES.fetch_add(1, Ordering::Relaxed);
+        WAITING_COMPUTES.fetch_sub(1, Ordering::Relaxed);
+    }
     FINISHED.fetch_add(1, Ordering::Relaxed);
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         say_drained();
@@ -3862,19 +4055,22 @@ fn progress() {
         // The listing worker can already have finished work when this thread starts.
         let mut batch_from = 0;
         let mut batch_shaders_from = 0;
+        let mut batch_computes_from = 0;
         let mut previous = CacheCounts::default();
         let mut empty_since: Option<Instant> = None;
         let background = larp_core::switch::background_preparation();
         let mut last_report = None;
         let mut batch_clock = BatchClock::new(Instant::now());
         let mut shown = None;
-        let mut time_left = crate::timeleft::TimeLeft::default();
+        let mut time_left = crate::timeleft::ByKind::default();
         let mut refill_left = crate::timeleft::TimeLeft::default();
         let started = Instant::now();
         let mut warm_at: Option<Instant> = None;
         let mut last_commit_sample = Instant::now();
         let mut last_pressure_sample = Instant::now();
         let mut commit_warning_active = false;
+        // (`workers` took the first one.)
+        let mut memory_read = true;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let paused = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
@@ -3944,6 +4140,15 @@ fn progress() {
             // sample the queue. A zero from before publication cannot finish a run.
             let listed = LISTED_QUEUED.load(Ordering::Acquire);
             let waiting = WAITING.load(Ordering::Relaxed);
+            if crate::commit_pressure::enabled() {
+                if waiting > 0 {
+                    note_memory();
+                    memory_read = true;
+                } else if std::mem::take(&mut memory_read) {
+                    // Not read again until something is queued: it is too old then.
+                    set_memory_in(&QUEUE, &AVAILABLE, Memory::Unread);
+                }
+            }
             let finished = FINISHED.load(Ordering::Relaxed);
             let made = finished.saturating_sub(batch_from);
             let of = made + waiting;
@@ -3951,7 +4156,7 @@ fn progress() {
             let shaders_of = shaders_made + WAITING_SHADERS.load(Ordering::Relaxed);
             let totals = CacheCounts::read();
             let counts = totals.since(previous);
-            let loading_cache = counts.loaded > 0 && counts.loaded >= counts.new;
+            let loading_cache = counts.loads_from_cache();
             let hold = HOLD.load(Ordering::Relaxed);
             // Say once whether this start is reusing the blobs on disk, so a
             // long queue from a one-time rebuild is not mistaken for a hang:
@@ -4045,6 +4250,7 @@ fn progress() {
                     }
                     batch_from = finished;
                     batch_shaders_from = FINISHED_SHADERS.load(Ordering::Relaxed);
+                    batch_computes_from = FINISHED_COMPUTES.load(Ordering::Relaxed);
                     previous = totals;
                     time_left = Default::default();
                     // Nothing waits for those created for the driver, but at
@@ -4069,15 +4275,31 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            let weight = progress_shader_weight(MAKE_TIMES.read().shader_weight());
+            // The world is played while the rest is made: no count over it for hours.
+            if LET_GO.load(Ordering::Relaxed) {
+                if shown.take().is_some() {
+                    crate::overlay::hide_top();
+                }
+                continue;
+            }
+            let measured = MAKE_TIMES.read().shader_weight();
+            let weight = progress_shader_weight(measured);
             let filled = progress_filled(made, of, shaders_made, shaders_of, weight, loading_cache);
             // Until the whole list is queued nobody knows how much there is to do.
-            let left = if hold && !listed {
-                time_left = Default::default();
-                None
-            } else {
-                let queue = crate::timeleft::Queue { made, of, shaders_made, shaders_of };
-                time_left.update(Instant::now(), queue, if loading_cache { 0 } else { weight })
+            // Nor how long it takes before the cost of the new shaders in it is
+            // measured. The compute pipelines, which come first and bring one
+            // each, are reckoned apart and need no measure.
+            let computes_made = FINISHED_COMPUTES.load(Ordering::Relaxed).saturating_sub(batch_computes_from);
+            let computes = (computes_made, WAITING_COMPUTES.load(Ordering::Relaxed));
+            let left = match time_left_weight(measured, loading_cache, shaders_of - shaders_made, computes.1) {
+                Some(weight) if !hold || listed => {
+                    let queue = crate::timeleft::Queue { made, of, shaders_made, shaders_of };
+                    time_left.update(Instant::now(), computes, queue, weight)
+                }
+                _ => {
+                    time_left = Default::default();
+                    None
+                }
             };
             if (hold || of >= SHOWN_FROM) && shown != Some((made, of, counts, filled, left)) {
                 if background {
@@ -4131,6 +4353,18 @@ const MEASURED_FROM_FIRST: u64 = 16;
 /// shader cost.
 fn progress_shader_weight(measured: Option<u64>) -> u64 {
     measured.unwrap_or(0)
+}
+
+/// What a new shader counts, in pipelines, for the time left: nothing while
+/// the batch is loaded from the cache, else what was measured. `None` while
+/// `shaders_left` are still to be made and there is no measure yet: the time
+/// left cannot be known then. While `computes_left` wait the time is theirs
+/// alone, each counted as one (`crate::timeleft::ByKind`).
+fn time_left_weight(measured: Option<u64>, loading_cache: bool, shaders_left: u64, computes_left: u64) -> Option<u64> {
+    if loading_cache || computes_left > 0 {
+        return Some(0);
+    }
+    measured.or((shaders_left == 0).then_some(0))
 }
 
 impl MakeTimes {
@@ -4236,6 +4470,13 @@ impl CacheCounts {
             skipped: super::blobs::PASSED_OVER.load(Ordering::Relaxed),
             new: super::blobs::MADE.load(Ordering::Relaxed),
         }
+    }
+
+    /// Whether the batch is loaded from the cache. One new pipeline in twenty
+    /// loaded is the most: making one takes hundreds of times as long as
+    /// loading one, so with more of them the new ones are the work.
+    fn loads_from_cache(self) -> bool {
+        self.loaded > 0 && self.loaded / 20 >= self.new
     }
 
     fn since(self, previous: Self) -> Self {
@@ -4419,9 +4660,65 @@ const GRAPHICS_SCAN: usize = 256;
 
 /// Compile permits kept for what a draw or dispatch waits for (popped from
 /// [`Queue::requested`] by a worker, or made on a title thread): queued work
-/// never takes them, so a pipeline asked for starts while the queued ones
-/// fill their share.
+/// takes them only while the title waits for all of it ([`Lending`]), so in
+/// play a pipeline asked for starts while the queued ones fill their share.
 const URGENT_RESERVE: usize = 2;
+
+/// How long nothing may have been asked for before queued work takes the
+/// permits of [`URGENT_RESERVE`] too: the menu's own first draws ask for a
+/// few pipelines in its first seconds, and one asked for is often followed by
+/// more of the same page.
+const RESERVE_CALM: Duration = Duration::from_secs(30);
+
+/// When queued work may take the permits [`URGENT_RESERVE`] keeps for
+/// asked-for work: while the title waits for every pipeline there is and
+/// draws ask for none. The reserve then only holds up what everything waits
+/// for: half of the compiles on a PC whose memory lets four run at once
+/// ([`memory_cap`]). No more compiles run at once than without it. What is
+/// asked for meanwhile goes to the first worker that is done, and gives the
+/// reserve back for [`RESERVE_CALM`].
+///
+/// Kept under the queue's lock, where every ask and every pop is ordered.
+#[derive(Clone, Copy, Debug, Default)]
+struct Lending {
+    /// Since when the title is held at its menu ([`begin_hold`]), until the
+    /// hold ends or the world starts.
+    menu: Option<Instant>,
+    /// Whether the title stands on its loading screen until all are made
+    /// ([`wait_until_all_made`]).
+    loading: bool,
+    /// When a draw or dispatch last asked for a pipeline ([`Queue::push`]).
+    asked: Option<Instant>,
+}
+
+impl Lending {
+    /// Whether the reserve is lent to queued work at `now`.
+    fn lends(&self, now: Instant) -> bool {
+        let calm = |since: Instant| now.saturating_duration_since(since) >= RESERVE_CALM;
+        (self.loading || self.menu.is_some_and(calm)) && self.asked.is_none_or(calm)
+    }
+}
+
+/// Whether the reserve is ever lent ([`Lending`]):
+/// `LARP_PIPELINE_HOLD_RESERVE=1` keeps it free throughout.
+fn parse_lend_reserve(keep: Option<bool>) -> bool {
+    !keep.unwrap_or(false)
+}
+
+fn lend_reserve() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_lend_reserve(larp_core::switch::asked("LARP_PIPELINE_HOLD_RESERVE")))
+}
+
+/// Tells the queue that the title begins or ends to wait for every pipeline,
+/// and wakes the workers that stood by for asked-for work.
+fn title_waits(change: impl FnOnce(&mut Lending)) {
+    if !lend_reserve() {
+        return;
+    }
+    change(&mut QUEUE.lock().unwrap_or_else(|e| e.into_inner()).permits.lending);
+    AVAILABLE.notify_all();
+}
 
 /// Whether title threads share the compile permit cap and defer compute
 /// compiles to workers (`LARP_TITLE_COMPILE_LIMIT=0` turns the title-thread
@@ -4504,6 +4801,112 @@ fn urgent_reserve(n: usize) -> usize {
     URGENT_RESERVE.min(n.max(1) - 1)
 }
 
+/// What is known of the PC's memory for the compiles of queued work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Memory {
+    /// Not looked at (`LARP_COMMIT_PRESSURE=0`, Wine): it holds nothing back.
+    Off,
+    /// Not read since something was queued: one compile until it is.
+    Unread,
+    /// Windows does not say. It holds nothing back, the other limits stay.
+    Untold,
+    Read(Room),
+}
+
+/// The PC's memory that is left for compiles, read before the first of them
+/// and by the progress thread while pipelines are queued ([`note_memory`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Room {
+    /// What Windows can still commit, with what the page files can grow by.
+    commit: u64,
+    /// The physical memory that is free, in bytes.
+    physical: u64,
+    /// What one compile takes at its peak ([`compile_bytes`]).
+    each: u64,
+}
+
+impl Room {
+    /// Left for the title and the other programs.
+    const KEPT: u64 = 3 << 30;
+    /// With less physical memory free than this, compiles page each other out.
+    const PHYSICAL: u64 = 1 << 30;
+
+    /// Whether another compile fits beside `running` ones, `begun` of which
+    /// began after the reading. It has nothing of those in it: they count
+    /// whole, as the new one does. It has what the others took so far, and up
+    /// to half of their peak is still to come.
+    fn fits(self, running: usize, begun: usize) -> bool {
+        let begun = begun.min(running) as u64;
+        let before = running as u64 - begun;
+        let to_come = self.each * (begun + 1) + self.each / 2 * before;
+        self.physical >= Self::PHYSICAL + self.each * begun && self.commit >= Self::KEPT + to_come
+    }
+}
+
+/// What a driver's compile takes at its peak: up to ~2 GB for Intel's
+/// ([`intel_workers_for`]), up to ~600 MB for the others
+/// ([`default_workers_for`]).
+fn compile_bytes(vendor: u32) -> u64 {
+    if caps_intel_workers(vendor) { 2 << 30 } else { 600 << 20 }
+}
+
+/// Reads how much memory is left for compiles, for the queue's next pops, and
+/// wakes the workers the last reading held back: one of them may fit now. On
+/// the progress thread, at each of its rounds while pipelines are queued, and
+/// before the first worker starts: [`CommitPressure`] alone is a level read every [`PRESSURE_SAMPLE_INTERVAL`],
+/// in which every worker can begin a compile.
+///
+/// [`CommitPressure`]: crate::commit_pressure::CommitPressure
+fn note_memory() {
+    let read = || {
+        let read = SystemCommit::sample().zip(crate::host::available_physical_ram());
+        read.map_or(Memory::Untold, |(commit, physical)| {
+            Memory::Read(Room {
+                commit: commit.growable_headroom(),
+                physical,
+                each: compile_bytes(crate::host::host_vendor()),
+            })
+        })
+    };
+    if let Some(Memory::Read(short)) = read_memory_in(&QUEUE, &AVAILABLE, read) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                commit_left_mib = short.commit >> 20,
+                physical_free_mib = short.physical >> 20,
+                each_mib = short.each >> 20,
+                "host pipelines: the PC is short of memory, so queued ones wait until there is room for their \
+                 compile; what a draw waits for goes on (said once)"
+            );
+        });
+    }
+}
+
+/// Gives `queue` what `read` says and wakes its workers if what was known
+/// before, which is returned then, held queued work back. `read` asks Windows,
+/// so it is called without the queue's lock. A compile that begins meanwhile may
+/// be missing in what it says, and counts as one begun after it.
+fn read_memory_in(queue: &Mutex<Queue>, available: &Condvar, read: impl FnOnce() -> Memory) -> Option<Memory> {
+    let lock = || queue.lock().unwrap_or_else(|e| e.into_inner());
+    let starts = lock().permits.starts;
+    let memory = read();
+    let short = {
+        let mut queue = lock();
+        let last = std::mem::replace(&mut queue.permits.memory, memory);
+        queue.permits.starts_at_reading = starts;
+        queue.permits.short.replace(false).then_some(last)
+    };
+    if short.is_some() {
+        available.notify_all();
+    }
+    short
+}
+
+/// [`read_memory_in`] with what is known already.
+fn set_memory_in(queue: &Mutex<Queue>, available: &Condvar, memory: Memory) -> Option<Memory> {
+    read_memory_in(queue, available, || memory)
+}
+
 /// The compile permits taken now, under the queue's lock ([`QUEUE`]), so a
 /// worker waiting for work ([`next`]) wakes on [`AVAILABLE`] both when a
 /// pipeline is queued and when a permit is given back.
@@ -4522,6 +4925,15 @@ struct PermitState {
     /// compiler crashed under ([`lost`]) takes its place, so it is not
     /// counted again.
     live: usize,
+    /// When queued work may go past its share.
+    lending: Lending,
+    memory: Memory,
+    /// Permits taken in this run, of every kind.
+    starts: u64,
+    /// [`Self::starts`] before [`Self::memory`] was read.
+    starts_at_reading: u64,
+    /// Queued work was held back for the memory since then.
+    short: std::cell::Cell<bool>,
 }
 
 impl PermitState {
@@ -4533,7 +4945,33 @@ impl PermitState {
             inline: 0,
             workers: Vec::new(),
             live: usize::MAX,
+            lending: Lending { menu: None, loading: false, asked: None },
+            memory: Memory::Off,
+            starts: 0,
+            starts_at_reading: 0,
+            short: std::cell::Cell::new(false),
         }
+    }
+
+    /// Compiles of any kind that began since the memory was read. More than
+    /// are still running, if some of them ended.
+    fn begun(&self) -> usize {
+        usize::try_from(self.starts - self.starts_at_reading).unwrap_or(usize::MAX)
+    }
+
+    /// Whether the PC has the memory for one more compile of queued work. One
+    /// at a time always runs, so that the queue empties whatever is read.
+    fn has_room(&self) -> bool {
+        let fits = self.background == 0
+            || match self.memory {
+                Memory::Off | Memory::Untold => true,
+                Memory::Unread => false,
+                Memory::Read(room) => room.fits(self.active, self.begun()),
+            };
+        if !fits {
+            self.short.set(true);
+        }
+        fits
     }
 
     /// Limits the compiles from now on, for `live` workers taking permits;
@@ -4571,8 +5009,8 @@ impl PermitState {
     }
 
     /// Whether a worker may take a permit in `lane` now given the blob
-    /// writers' pacing state `pace`. Urgent work is never paced; queued
-    /// background work pauses during [`WriterPace::Wait`] and proceeds one
+    /// writers' pacing state `pace` and the memory left ([`Self::has_room`]).
+    /// Urgent work is never held back for either; queued background work pauses during [`WriterPace::Wait`] and proceeds one
     /// pipeline at a time during [`WriterPace::Stalled`] so warmup and world
     /// entry cannot hang behind stalled disk writes.
     fn admits(&self, lane: Lane, pace: super::blobs::WriterPace, pressure: crate::commit_pressure::CommitPressure) -> bool {
@@ -4597,9 +5035,20 @@ impl PermitState {
                     super::blobs::WriterPace::Wait(_) => 0,
                     super::blobs::WriterPace::Stalled => self.limits.background.min(1),
                 };
-                self.background < cap
+                self.background < cap && self.has_room()
             }
         }
+    }
+
+    /// Whether a worker may take a permit of the reserve for queued work at
+    /// `now` ([`Lending`]): never past the total, and not while the blob
+    /// writers or the PC's memory hold queued work back.
+    fn lends(&self, pace: super::blobs::WriterPace, pressure: crate::commit_pressure::CommitPressure, now: Instant) -> bool {
+        self.active < self.limits.total
+            && matches!(pace, super::blobs::WriterPace::Open)
+            && pressure == crate::commit_pressure::CommitPressure::Normal
+            && self.lending.lends(now)
+            && self.has_room()
     }
 
     /// Whether a title thread may take a permit now.
@@ -4621,6 +5070,7 @@ impl PermitState {
         );
         self.workers[worker] = Some(lane);
         self.active += 1;
+        self.starts += 1;
         if lane == Lane::Background {
             self.background += 1;
         }
@@ -4629,6 +5079,7 @@ impl PermitState {
     /// A cache fill owns a background permit but is not a title queue worker.
     fn take_refill(&mut self) {
         self.active += 1;
+        self.starts += 1;
         self.background += 1;
     }
 
@@ -4641,6 +5092,7 @@ impl PermitState {
     /// A title thread takes a permit, which [`PermitState::admits_inline`] allowed.
     fn take_inline(&mut self) {
         self.active += 1;
+        self.starts += 1;
         self.inline += 1;
     }
 
@@ -4861,6 +5313,7 @@ impl Queue {
             p.new_shaders.fetch_add(new_shaders as u64, Ordering::Relaxed);
         }
         if priority == REQUESTED {
+            self.permits.lending.asked = Some(Instant::now());
             self.requested.push_back(p.clone());
         } else if p.computes() {
             self.compute_queued.push_back(p.clone());
@@ -4929,7 +5382,8 @@ impl Queue {
     /// `pace`, marked as being made by it ([`Pending::maker`]) under the queue's
     /// lock, with a compile permit taken for it ([`PermitState::take`]): an
     /// asked-for one while any permit is free, queued work only while its share
-    /// ([`PermitState::admits`]) allows one. `None` when there is nothing it
+    /// ([`PermitState::admits`]) allows one or the reserve is lent to it
+    /// ([`PermitState::lends`]). `None` when there is nothing it
     /// may take: the worker waits then in [`next_paced_in`], holding no permit.
     fn pop_with(&mut self, worker: usize, pace: super::blobs::WriterPace,
                 pressure: crate::commit_pressure::CommitPressure) -> Option<Arc<Pending>> {
@@ -4944,7 +5398,9 @@ impl Queue {
         let (p, lane) = match requested {
             Some(p) => (p, Lane::Urgent),
             // A queued entry can have been asked for since, and claimed.
-            None if self.permits.admits(Lane::Background, pace, pressure) => {
+            None if self.permits.admits(Lane::Background, pace, pressure)
+                || self.permits.lends(pace, pressure, Instant::now()) =>
+            {
                 let compute = std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED);
                 let p = match compute {
@@ -5062,7 +5518,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn account_new(added: u64) {
+fn account_new(p: &Pending, added: u64) {
+    if p.computes() {
+        WAITING_COMPUTES.fetch_add(1, Ordering::Relaxed);
+    }
     WAITING_SHADERS.fetch_add(added, Ordering::Relaxed);
     let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
     PEAK.fetch_max(waiting, Ordering::Relaxed);
@@ -5080,7 +5539,7 @@ fn enqueue_classified(queue: &mut Queue, p: &Arc<Pending>, priority: u8, histori
         if historical && priority == QUEUED && !p.computes() {
             queue.mark_historical(p);
         }
-        account_new(p.new_shaders.load(Ordering::Relaxed).saturating_sub(shaders_before));
+        account_new(p, p.new_shaders.load(Ordering::Relaxed).saturating_sub(shaders_before));
     }
     true
 }
@@ -5104,7 +5563,7 @@ fn fallback_permit<'a>(queue: &'a Mutex<Queue>, available: &'a Condvar, p: &Pend
     p.queue_state.store(MAKING, Ordering::Relaxed);
     let added = p.stage_keys().filter(|k| held.known.insert(*k)).count() as u64;
     p.new_shaders.fetch_add(added, Ordering::Relaxed);
-    account_new(added);
+    account_new(p, added);
     Some(CompilePermit { queue, available, holder: Holder::TitleThread })
 }
 
@@ -5125,10 +5584,13 @@ fn wake_workers_in(queue: &Mutex<Queue>, available: &Condvar) {
 
 /// The next pipeline for worker `worker` to make, and its compile permit.
 ///
-/// `HoldRole::in_play` is the worker's own count: a worker past `in_play`
-/// retires once the world's load has finished ([`leaves_for_phase`]), so in
-/// play at most two compilers stay. Asked for work during gameplay then waits
-/// for a free one instead of starting an 8-12 thread compiler storm.
+/// Workers retire by phase ([`leaves_for_phase`]): the startup burst stays
+/// live while the title is held and, where its render-phase hook is seen,
+/// until those phases are built (`burst_workers_active`, upstream), then
+/// falls to `steady`; once the phases are built the pool falls to
+/// `HoldRole::in_play` (Night Drive #6390), so in play at most two compilers
+/// stay. Asked-for work during gameplay then waits for a free one instead of
+/// starting an 8-12 thread compiler storm.
 fn next(worker: usize, role: Option<HoldRole>) -> Option<(Arc<Pending>, CompilePermit<'static>)> {
     next_paced_in(
         &QUEUE,
@@ -5136,12 +5598,25 @@ fn next(worker: usize, role: Option<HoldRole>) -> Option<(Arc<Pending>, CompileP
         worker,
         super::blobs::writer_pace,
         super::blobs::note_pace_wait,
-        || role.is_some_and(|r| {
-            leaves_for_phase(r.index, r.steady, r.in_play, warming_up(), PHASES_DONE.load(Ordering::Acquire))
-        }),
-        // Under commit pressure the selected waiter may be parked: the worker
-        // stops taking new work but stays alive to take it once pressure lifts
-        // ([`commit_pressure_changed`] wakes it).
+        || {
+            let phases_done = PHASES_DONE.load(Ordering::Acquire);
+            role.is_some_and(|r| {
+                leaves_for_phase(
+                    r.index,
+                    r.steady,
+                    r.in_play,
+                    burst_workers_active(
+                        warming_up(),
+                        PHASES_HOOKED.load(Ordering::Acquire),
+                        phases_done,
+                    ),
+                    phases_done,
+                )
+            })
+        },
+        // Under commit pressure the selected waiter may be parked (Night Drive
+        // #6356): the worker stops taking new work but stays alive to take it
+        // once pressure lifts ([`commit_pressure_changed`] wakes it).
         || pressure_allows_claim(worker, crate::commit_pressure::current()),
     )
 }
@@ -5250,14 +5725,21 @@ fn next_paced_with_pressure_in<'a>(
 /// Publishes `flag = value` while holding `queue` and wakes every worker
 /// sleeping on `available` so no waiter can miss the phase transition before
 /// entering `available.wait` (and no retiring worker can swallow a later
-/// `notify_one()`).
-fn publish_phase_flag<Q>(queue: &Mutex<Q>, available: &Condvar, flag: &AtomicBool, value: bool) {
-    let _q = queue.lock().unwrap_or_else(|e| e.into_inner());
+/// `notify_one()`). `change` runs under the same lock first, so any state the
+/// workers read beside the flag (the lending that keeps the reserve free, the
+/// world-load window) changes atomically with it.
+fn publish_phase_flag<Q>(
+    queue: &Mutex<Q>,
+    available: &Condvar,
+    flag: &AtomicBool,
+    value: bool,
+    change: impl FnOnce(&mut Q),
+) {
+    let mut held = queue.lock().unwrap_or_else(|e| e.into_inner());
+    change(&mut held);
     flag.store(value, Ordering::Release);
     available.notify_all();
 }
-
-
 
 fn pressure_allows_claim(worker: usize, pressure: crate::commit_pressure::CommitPressure) -> bool {
     use crate::commit_pressure::CommitPressure::*;
@@ -5268,10 +5750,12 @@ fn pressure_allows_claim(worker: usize, pressure: crate::commit_pressure::Commit
     }
 }
 
-/// Wake parked workers after the sampler publishes a new pressure level.
+/// Wake parked workers after the sampler publishes a new pressure level
+/// (Night Drive #6356). Shares [`wake_workers_in`]'s locking: taking `QUEUE`
+/// and broadcasting orders a rise or drop against workers parked on
+/// `AVAILABLE`, so a worker the previous level held back cannot miss the wake.
 pub(crate) fn commit_pressure_changed() {
-    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    AVAILABLE.notify_all();
+    wake_workers_in(&QUEUE, &AVAILABLE);
 }
 
 #[test]
@@ -5307,6 +5791,15 @@ fn resolve_asked_workers(env: Option<&str>, setting: Option<&str>, logical: usiz
     asked_workers(env, logical).or_else(|| asked_workers(setting, logical))
 }
 
+/// How many workers stay alive once world loading has finished
+/// (`PHASES_DONE`, Night Drive #6390). Keeping at most two `BELOW_NORMAL`
+/// compiler threads during active gameplay avoids an 8-12 thread
+/// `nvgpucomp64.dll` CPU and memory storm when newly encountered city
+/// pipelines compile in play.
+fn in_play_workers_for(steady: usize) -> usize {
+    steady.min(2)
+}
+
 /// How many workers make pipelines: three quarters of the logical
 /// processors, 2 to 24. A worker is busy for the whole of a compile (the
 /// driver's compiler runs on the calling thread), and the whole set is
@@ -5325,26 +5818,18 @@ fn resolve_asked_workers(env: Option<&str>, setting: Option<&str>, logical: usiz
 /// On AMD under Windows, with the compiler guard asked for ([`guard_on`]),
 /// the default is capped at 8: the driver's compiler (amdxc64) crashes
 /// under parallel load. An explicit count still wins:
-/// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
-/// `low`, `medium`, `high`, `max` or a number; where neither variable names
-/// a count, the settings file's `preload_threads` ([`resolve_asked_workers`])
-/// does, and where that asks for none the counts above stand.
-/// How many workers stay alive once world loading has finished
-/// (`PHASES_DONE`). Keeping at most two `BELOW_NORMAL` compiler threads
-/// during active gameplay avoids an 8-12 thread `nvgpucomp64.dll` CPU and
-/// memory storm when newly encountered city pipelines compile in play.
-fn in_play_workers_for(steady: usize) -> usize {
-    steady.min(2)
-}
-
+/// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for all
+/// three: `low`, `medium`, `high`, `max` or a number; where neither variable
+/// names a count, the settings file's `preload_threads`
+/// ([`resolve_asked_workers`]) does, and where that asks for none the counts
+/// above stand. Once the render phases are built and the world is loading
+/// (`PHASES_DONE`) the default pool falls to [`in_play_workers_for`] (Night
+/// Drive #6390); an explicit count still keeps one count for every phase.
 fn worker_count() -> (usize, usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
-    let default = if crate::host::is_uma_if_ready() {
-        default_workers_for(logical, ram_gib).min((logical / 4).clamp(2, 4))
-    } else {
-        default_workers_for(logical, ram_gib)
-    };
+    let uma = crate::host::is_uma_if_ready();
+    let default = steady_workers_for(logical, ram_gib, uma);
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
@@ -5375,13 +5860,14 @@ fn worker_count() -> (usize, usize, usize) {
             tracing::info!(
                 workers,
                 while_held,
+                in_play,
                 ram_gib = ?ram_gib,
                 "host pipeline workers: Intel default capped by the PC's memory (each igc-default64 or Mesa ANV \
                  compile takes up to ~2 GB; a count from LARP_PRELOAD_THREADS or the settings file's preload_threads wins)"
             );
         }
     }
-    tracing::info!(workers, while_held, in_play, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    tracing::info!(workers, while_held, in_play, logical, ram_gib = ?ram_gib, uma, "host pipeline workers: started");
     (workers, while_held, in_play)
 }
 
@@ -5473,25 +5959,65 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
     }
 }
 
+/// Approximate physical RAM reserved for the GPU's own working set on
+/// unified-memory (UMA) hosts, where GPU allocations share system RAM.
+const UMA_GPU_RAM_RESERVE_GIB: u64 = 16;
+
+/// Default steady pipeline worker count for `logical` processors, `ram_gib`
+/// physical RAM, and unified-memory (`uma`) hosts.
+///
+/// Discrete hosts use [`default_workers_for`]. UMA hosts share system RAM and
+/// memory bandwidth with the GPU, so they subtract [`UMA_GPU_RAM_RESERVE_GIB`]
+/// before applying [`memory_cap`] (falling back to 4 when RAM is unknown). They
+/// use at most half of `logical` processors with more than 32 GiB, else a
+/// quarter, 2 to 4: on a handheld with 8 threads and 16 GiB each further
+/// compile takes about half a gigabyte from the title and its GPU memory.
+fn steady_workers_for(logical: usize, ram_gib: Option<u64>, uma: bool) -> usize {
+    let discrete = default_workers_for(logical, ram_gib);
+    if !uma {
+        return discrete;
+    }
+    let uma_mem = match ram_gib {
+        Some(gb) => memory_cap(Some(gb.saturating_sub(UMA_GPU_RAM_RESERVE_GIB))),
+        None => 4,
+    };
+    // A PC sold with n GiB reports a little under it, never more.
+    let uma_cpu = if ram_gib.is_some_and(|gb| gb > 32) { (logical / 2).clamp(2, 24) } else { (logical / 4).clamp(2, 4) };
+    discrete.min(uma_cpu).min(uma_mem).max(2)
+}
+
 /// One startup worker per logical processor, up to 24 and to what
 /// the memory lets ([`memory_cap`]).
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
+/// Whether extra startup burst workers (`steady..while_held`) stay live:
+/// during startup warmup (`holding`), or until the title's render phases are
+/// built (`phases_hooked && !phases_done`) so cold first-run menu batches and
+/// initial world-load batches compile at burst concurrency before play starts.
+fn burst_workers_active(holding: bool, phases_hooked: bool, phases_done: bool) -> bool {
+    holding || (phases_hooked && !phases_done)
+}
+
 /// Whether worker `index` leaves: one of those only the hold has
-/// ([`hold_workers_for`]), once the hold is over.
+/// ([`hold_workers_for`]), once the burst is over.
 #[cfg_attr(not(test), allow(dead_code))]
 fn leaves(index: usize, steady: usize, holding: bool) -> bool {
     index >= steady && !holding
 }
 
 /// Whether worker `index` leaves given the current phase:
-/// - While `holding`: all `while_held` workers stay.
-/// - While `!holding && !phases_done`: workers `>= steady` leave.
-/// - Once `!holding && phases_done` (in play): workers `>= in_play` leave.
-fn leaves_for_phase(index: usize, steady: usize, in_play: usize, holding: bool, phases_done: bool) -> bool {
-    if holding {
+/// - While the startup burst is active (`burst`: [`burst_workers_active`],
+///   upstream — the hold, or the render phases not built yet where that hook
+///   is seen): all `while_held` workers stay.
+/// - Once the burst is over and the render phases are not built (no hook), or
+///   between the burst ending and the phases finishing: workers `>= steady`
+///   leave.
+/// - Once the burst is over and the phases are built (in play): workers
+///   `>= in_play` leave (Night Drive #6390).
+fn leaves_for_phase(index: usize, steady: usize, in_play: usize, burst: bool, phases_done: bool) -> bool {
+    if burst {
         return false;
     }
     let cap = if phases_done { in_play } else { steady };
@@ -5549,10 +6075,16 @@ fn workers() -> bool {
             .unwrap_or_else(|e| e.into_inner())
             .permits
             .limit(limits, while_held);
+        if crate::commit_pressure::enabled() {
+            note_memory();
+        }
+        // With the reserve lent ([`Lending`]).
+        let while_waited_for = if lend_reserve() { limits.total } else { limits.background };
         if title_compile_limit() {
             tracing::info!(
                 at_once = limits.total,
                 queued_work_at_once = limits.background,
+                queued_work_at_once_while_title_waits = while_waited_for,
                 title_threads_at_once = limits.inline,
                 "host pipeline compiles: limited, by workers and title threads together (LARP_TITLE_COMPILE_LIMIT=0 to disable)"
             );
@@ -5560,6 +6092,7 @@ fn workers() -> bool {
             tracing::info!(
                 at_once = limits.total,
                 queued_work_at_once = limits.background,
+                queued_work_at_once_while_title_waits = while_waited_for,
                 title_threads_at_once = "unlimited",
                 "host pipeline compiles: title-thread limit off (LARP_TITLE_COMPILE_LIMIT=0); workers limited"
             );
@@ -5806,12 +6339,28 @@ fn boost_maker_in(p: &Pending, locks: &[Aligned<Mutex<()>>], marks: &[Aligned<At
 
 fn raise_worker_priority(i: usize) -> bool {
     let handle = WORKER_HANDLES[i].load(Ordering::Acquire);
+    if handle != 0 && crate::background::pipelines() {
+        crate::background::end_seat(handle as windows_sys::Win32::Foundation::HANDLE);
+    }
     // SAFETY: a handle of ours with the right to set the priority, never closed.
     handle != 0
         && unsafe {
             use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
             SetThreadPriority(handle as windows_sys::Win32::Foundation::HANDLE, THREAD_PRIORITY_NORMAL) != 0
         }
+}
+
+/// Whether each worker has a seat on the efficient cores, so that [`lost`]
+/// gives back that of one that never returns ([`crate::background::lost`]).
+static SEATED: [Mutex<bool>; MAX_SLOTS] = [const { Mutex::new(false) }; MAX_SLOTS];
+
+/// A seat on the efficient cores (`take`, [`crate::background::making`]) for a
+/// worker about to make a pipeline, unless it was raised for a thread that
+/// waits (`mark`). Under its lock (`lock`): a raise either finds the seat taken
+/// and ends it ([`raise_worker_priority`]) or is seen here.
+fn seat_unless_raised<T>(lock: &Mutex<()>, mark: &AtomicU8, take: impl FnOnce() -> Option<T>) -> Option<T> {
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if mark.load(Ordering::Relaxed) == BOOST_RAISED { None } else { take() }
 }
 
 /// Raises the worker making `p` to normal priority, for a thread that waits
@@ -5860,10 +6409,12 @@ fn clear_worker_busy(slot: usize) {
 /// Opt-in switch for raising all busy background pipeline workers while a
 /// title thread waits for or compiles a pipeline (`LARP_BOOST_BUSY_WORKERS=1`).
 /// Off by default so the existing maker-only boost remains the default until
-/// paired first-use stall measurements confirm a win.
+/// paired first-use stall measurements confirm a win. On where pipelines take
+/// seats on the efficient cores (`LARP_BACKGROUND_EFFICIENT=all`): a worker
+/// there holds such a driver lock for longer.
 fn boost_busy_workers_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_BOOST_BUSY_WORKERS"))
+    *ON.get_or_init(|| larp_core::switch::on("LARP_BOOST_BUSY_WORKERS")) || crate::background::pipelines()
 }
 
 /// Number of title threads currently waiting for or compiling a pipeline while
@@ -6063,6 +6614,11 @@ fn spawn_worker_slot(hold_role: Option<HoldRole>) -> bool {
                 {
                     BOOSTS.fetch_add(1, Ordering::Relaxed);
                 }
+                // After both raises above: one that was asked for, or that a
+                // title thread stands behind, gets none.
+                let _seat = crate::background::pipelines()
+                    .then(|| seat_unless_raised(lock, mark, || crate::background::making(SEATED.get(slot)?)))
+                    .flatten();
                 let _compile = Compile::begin(slot, &p);
                 p.make(mask);
             }
@@ -6438,26 +6994,24 @@ fn is_bad_key(key: &str) -> bool {
     bad_keys(|keys| keys.contains(key))
 }
 
-/// Whether the driver's compiler crashes are caught (on x86_64 only): when
+/// Whether the driver's compiler crashes are caught (on Windows only): when
 /// asked for (`LARP_COMPILER_GUARD=1`), unset as
-/// [`larp_shader::emit::WINDOWS_AMD_DEFAULTS`] says. The crashes are
-/// AMD's Windows driver's (`amdxc64.dll`), with whose other defaults it goes.
+/// [`larp_shader::emit::WINDOWS_AMD_DEFAULTS`] says.
 pub(super) fn guard_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    // The handler tells the driver's faults by the faulting instruction's
-    // address, which it reads on x86_64 only.
-    *ON.get_or_init(|| {
-        guard_for(
-            larp_core::switch::asked("LARP_COMPILER_GUARD"),
-            cfg!(target_arch = "x86_64"),
-        )
-    })
+    guard_for(guard_asked(), cfg!(windows))
 }
 
-/// [`guard_on`]'s rule: on x86_64 (`x86_64`) as `asked` says, else as
-/// [`larp_shader::emit::WINDOWS_AMD_DEFAULTS`] says; never elsewhere.
-fn guard_for(asked: Option<bool>, x86_64: bool) -> bool {
-    x86_64 && asked.unwrap_or(larp_shader::emit::WINDOWS_AMD_DEFAULTS)
+/// What `LARP_COMPILER_GUARD` says, read once; `None` where it is unset (or
+/// empty, or no switch word) and the default holds.
+fn guard_asked() -> Option<bool> {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    *ASKED.get_or_init(|| larp_core::switch::asked("LARP_COMPILER_GUARD"))
+}
+
+/// [`guard_on`]'s rule: on supported hosts (`supported`, Windows) as `asked`
+/// says, else as [`larp_shader::emit::WINDOWS_AMD_DEFAULTS`] says; never elsewhere.
+fn guard_for(asked: Option<bool>, supported: bool) -> bool {
+    supported && asked.unwrap_or(larp_shader::emit::WINDOWS_AMD_DEFAULTS)
 }
 
 /// Worker threads that can be told apart by the guard, over the run.
@@ -6510,14 +7064,12 @@ impl Drop for Compile {
     }
 }
 
-/// Installs the handler for the driver's compiler crashing (AMD's does on an
-/// RX 9070 XT, and not on the same pipelines in every run: an access of the
-/// first pages in `amdxc64.dll`, larp #208) and the thread that deals with
-/// what it left. The handler does the least there is: it notes where,
-/// signals, and leaves the worker asleep for good. No allocation, no lock,
-/// no file: the crash may have been under any of them. The watcher puts the
-/// pipeline on the list of those left out (`warm-bad.txt`), says it is not
-/// made and starts another worker.
+/// Installs the handler for a Windows D3D12 driver compiler crashing on a
+/// pipeline worker and the thread that deals with what it left. The handler
+/// does the least there is: it notes where, signals, and leaves the worker
+/// asleep for good. No allocation, no lock, no file: the crash may have been
+/// under any of them. The watcher puts the pipeline on the list of those left
+/// out (`warm-bad.txt`), says it is not made and starts another worker.
 fn guard_start() {
     use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
     use windows_sys::Win32::System::Threading::CreateEventW;
@@ -6526,15 +7078,35 @@ fn guard_start() {
         return;
     }
     ONCE.call_once(|| {
-        // Only AMD's D3D12 compiler is known to crash so (#208): with no
-        // `amdxc64.dll` in the process (other vendors, Wine/vkd3d) nothing
-        // is caught, and where it is loaded only faults inside it are.
-        let Some((base, end)) = amdxc_range() else {
-            tracing::info!("the driver's compiler guard is not installed: amdxc64.dll is not loaded (not an AMD D3D12 driver)");
+        let loaded = loaded_process_modules();
+        let mut selected = select_guarded_modules(&loaded, guard_asked());
+        // The handler goes by these ranges for the rest of the run.
+        selected.retain(|(range, _)| keep_loaded(range.base));
+        if selected.is_empty() {
+            tracing::info!(
+                "the driver's compiler guard is not installed: no driver compiler module that it covers is loaded"
+            );
             return;
-        };
-        AMDXC_BASE.store(base, Ordering::Relaxed);
-        AMDXC_END.store(end, Ordering::Release);
+        }
+        let count = selected.len().min(MAX_GUARD_MODULES);
+        for (i, (range, _)) in selected.iter().take(count).enumerate() {
+            GUARD_BASES[i].store(range.base, Ordering::Relaxed);
+            GUARD_ENDS[i].store(range.end, Ordering::Relaxed);
+            GUARD_RDNA2[i].store(range.rdna2_indexed_null_write, Ordering::Relaxed);
+        }
+        // Release: pairs with the Acquire load in `compiler_crashed`, which
+        // reads `GUARD_BASES`, `GUARD_ENDS`, and `GUARD_RDNA2` up to `count`.
+        GUARD_COUNT.store(count, Ordering::Release);
+        let names: Vec<(u64, u64, String)> = selected
+            .into_iter()
+            .take(count)
+            .map(|(range, name)| (range.base, range.end, name))
+            .collect();
+        let _ = GUARD_MODULES.set(names);
+        let module_list: Vec<&str> = GUARD_MODULES
+            .get()
+            .map(|m| m.iter().map(|(_, _, n)| n.as_str()).collect())
+            .unwrap_or_default();
         // SAFETY: an unnamed auto-reset event, no security attributes.
         let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         if event.is_null() {
@@ -6551,34 +7123,227 @@ fn guard_start() {
         unsafe {
             AddVectoredExceptionHandler(1, Some(compiler_crashed));
         }
-        tracing::info!("the driver's compiler crashing on a worker is caught (LARP_COMPILER_GUARD is on)");
+        tracing::info!(
+            modules = ?module_list,
+            "the driver's compiler crashing on a worker is caught (LARP_COMPILER_GUARD is on)"
+        );
     });
 }
 
-/// Where `amdxc64.dll` is mapped, `[base, end)`: set once by [`guard_start`]
-/// before the handler is added, read by the handler without a lock.
-static AMDXC_BASE: AtomicU64 = AtomicU64::new(0);
-static AMDXC_END: AtomicU64 = AtomicU64::new(0);
+/// Maximum number of loaded D3D12 driver/compiler module address ranges kept
+/// in lock-free storage for [`compiler_crashed`].
+const MAX_GUARD_MODULES: usize = 16;
 
-/// The range `amdxc64.dll` is mapped at, if it is loaded.
-fn amdxc_range() -> Option<(u64, u64)> {
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEINFO};
+/// Guarded driver module address ranges `[base, end)` and whether the AMD RDNA2
+/// indexed-null-write signature applies: set once by [`guard_start`] before the
+/// handler is added, read by the handler without a lock.
+static GUARD_BASES: [AtomicU64; MAX_GUARD_MODULES] = [const { AtomicU64::new(0) }; MAX_GUARD_MODULES];
+static GUARD_ENDS: [AtomicU64; MAX_GUARD_MODULES] = [const { AtomicU64::new(0) }; MAX_GUARD_MODULES];
+static GUARD_RDNA2: [AtomicBool; MAX_GUARD_MODULES] = [const { AtomicBool::new(false) }; MAX_GUARD_MODULES];
+static GUARD_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Module names for watcher diagnostics (never read inside the VEH handler).
+static GUARD_MODULES: OnceLock<Vec<(u64, u64, String)>> = OnceLock::new();
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LoadedModule {
+    name: String,
+    path: String,
+    base: u64,
+    end: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GuardedRange {
+    base: u64,
+    end: u64,
+    rdna2_indexed_null_write: bool,
+}
+
+/// Whether a lowercased DLL basename is a known Windows D3D12 UMD or shader
+/// compiler anchor module across GPU vendors (AMD, Intel, NVIDIA, Qualcomm).
+fn is_d3d12_driver_anchor(lower_name: &str) -> bool {
+    if !lower_name.ends_with(".dll") {
+        return false;
+    }
+    lower_name.starts_with("amdxc")
+        || lower_name.starts_with("amdxx")
+        || lower_name.starts_with("igc")
+        || lower_name.starts_with("igd12")
+        || lower_name.starts_with("nvgpucomp")
+        || lower_name.starts_with("nvwgf2um")
+        || lower_name.starts_with("qcdx12")
+        || (lower_name.starts_with("qcgpu") && lower_name.contains("compiler"))
+}
+
+/// Extracts the normalized `\driverstore\filerepository\<package>\` prefix from
+/// a Windows module path, if the module lives inside a DriverStore package.
+fn driverstore_package_dir(path: &str) -> Option<String> {
+    let norm = path.replace('/', "\\").to_ascii_lowercase();
+    const MARKER: &str = "\\driverstore\\filerepository\\";
+    let start = norm.find(MARKER)?;
+    let after = start + MARKER.len();
+    let rel_end = norm[after..].find('\\')?;
+    if rel_end == 0 {
+        return None;
+    }
+    Some(norm[..after + rel_end + 1].to_owned())
+}
+
+/// Selects the loaded Windows D3D12 driver/compiler modules to guard, by what
+/// `LARP_COMPILER_GUARD` says (`asked`), sorted by base address:
+/// - off: none;
+/// - unset (the guard is on by default): `amdxc64.dll` alone, the one compiler
+///   known to crash so (#208);
+/// - on: every recognized D3D12 driver anchor module plus any sibling `.dll`
+///   loaded from the same DriverStore package directory. Past
+///   [`MAX_GUARD_MODULES`] siblings are left out, never an anchor for a sibling.
+fn select_guarded_modules(modules: &[LoadedModule], asked: Option<bool>) -> Vec<(GuardedRange, String)> {
+    if asked == Some(false) {
+        return Vec::new();
+    }
+    let wide = asked == Some(true);
+    let mut driver_dirs: Vec<String> = Vec::new();
+    for m in modules {
+        if m.base == 0 || m.end <= m.base {
+            continue;
+        }
+        let lower = m.name.to_ascii_lowercase();
+        if is_d3d12_driver_anchor(&lower)
+            && let Some(dir) = driverstore_package_dir(&m.path)
+            && !driver_dirs.contains(&dir)
+        {
+            driver_dirs.push(dir);
+        }
+    }
+    let mut selected: Vec<(GuardedRange, String)> = modules
+        .iter()
+        .filter_map(|m| {
+            if m.base == 0 || m.end <= m.base {
+                return None;
+            }
+            let lower = m.name.to_ascii_lowercase();
+            if !lower.ends_with(".dll") {
+                return None;
+            }
+            if wide {
+                let in_driver_dir = driverstore_package_dir(&m.path)
+                    .is_some_and(|dir| driver_dirs.iter().any(|d| d == &dir));
+                if !is_d3d12_driver_anchor(&lower) && !in_driver_dir {
+                    return None;
+                }
+            } else if lower != "amdxc64.dll" {
+                return None;
+            }
+            Some((
+                GuardedRange {
+                    base: m.base,
+                    end: m.end,
+                    rdna2_indexed_null_write: lower == "amdxc64.dll",
+                },
+                m.name.clone(),
+            ))
+        })
+        .collect();
+    selected.sort_by_key(|(r, _)| r.base);
+    selected.dedup_by_key(|(r, _)| (r.base, r.end));
+    // (The sorts are stable: by address within the anchors and the siblings.)
+    selected.sort_by_key(|(_, name)| !is_d3d12_driver_anchor(&name.to_ascii_lowercase()));
+    selected.truncate(MAX_GUARD_MODULES);
+    selected.sort_by_key(|(r, _)| r.base);
+    selected
+}
+
+/// Keeps the module mapped at `base` loaded until the process ends, so that no
+/// other module is ever mapped where it lies. False where none is mapped there.
+fn keep_loaded(base: u64) -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
+    };
+    let mut module = std::ptr::null_mut();
+    // SAFETY: the address is only looked up among the loaded modules, and the
+    // call writes `module` alone.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            base as usize as *const u16,
+            &mut module,
+        )
+    };
+    found != 0 && module as u64 == base
+}
+
+/// Formats `ip` as `module+0xoffset` when it lies inside a guarded module.
+fn format_guarded_location(ip: u64, modules: &[(u64, u64, String)]) -> Option<String> {
+    modules
+        .iter()
+        .find(|(base, end, _)| (*base..*end).contains(&ip))
+        .map(|(base, _, name)| format!("{name}+{:#x}", ip - *base))
+}
+
+/// Enumerates modules currently loaded in this process with their paths and
+/// image ranges `[base, end)`.
+fn loaded_process_modules() -> Vec<LoadedModule> {
+    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32EnumProcessModules, K32GetModuleFileNameExW, K32GetModuleInformation, MODULEINFO,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let name: Vec<u16> = "amdxc64.dll".encode_utf16().chain([0]).collect();
-    // SAFETY: a NUL-terminated name; the module, if found, stays loaded with
-    // the device, and the query only fills `info`.
+    const MAX_ENUM: usize = 4096;
+    // SAFETY: current-process pseudo handle needs no close. Buffers are owned
+    // and sized explicitly for every Win32 query.
     unsafe {
-        let module = GetModuleHandleW(name.as_ptr());
-        if module.is_null() {
-            return None;
+        let process = GetCurrentProcess();
+        let mut handles: Vec<HMODULE> = vec![std::ptr::null_mut(); 256];
+        let mut needed: u32 = 0;
+        let cb = (handles.len() * std::mem::size_of::<HMODULE>()) as u32;
+        if K32EnumProcessModules(process, handles.as_mut_ptr(), cb, &mut needed) == 0 {
+            return Vec::new();
         }
-        let mut info: MODULEINFO = std::mem::zeroed();
-        if K32GetModuleInformation(GetCurrentProcess(), module, &mut info, std::mem::size_of::<MODULEINFO>() as u32) == 0 {
-            return None;
+        let count = (needed as usize / std::mem::size_of::<HMODULE>()).min(MAX_ENUM);
+        if count > handles.len() {
+            handles.resize(count, std::ptr::null_mut());
+            let cb = (handles.len() * std::mem::size_of::<HMODULE>()) as u32;
+            if K32EnumProcessModules(process, handles.as_mut_ptr(), cb, &mut needed) == 0 {
+                return Vec::new();
+            }
         }
-        let base = info.lpBaseOfDll as u64;
-        Some((base, base + u64::from(info.SizeOfImage)))
+        let count = (needed as usize / std::mem::size_of::<HMODULE>()).min(handles.len());
+        let mut out = Vec::with_capacity(count);
+        let mut path_buf = [0u16; 1024];
+        for &module in &handles[..count] {
+            if module.is_null() {
+                continue;
+            }
+            let mut info: MODULEINFO = std::mem::zeroed();
+            if K32GetModuleInformation(
+                process,
+                module,
+                &mut info,
+                std::mem::size_of::<MODULEINFO>() as u32,
+            ) == 0
+            {
+                continue;
+            }
+            let base = info.lpBaseOfDll as u64;
+            let Some(end) = base.checked_add(u64::from(info.SizeOfImage)) else {
+                continue;
+            };
+            if base == 0 || end <= base {
+                continue;
+            }
+            let len = K32GetModuleFileNameExW(process, module, path_buf.as_mut_ptr(), path_buf.len() as u32) as usize;
+            if len == 0 || len >= path_buf.len() {
+                continue;
+            }
+            let path = String::from_utf16_lossy(&path_buf[..len]);
+            let name = path
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(path.as_str())
+                .to_owned();
+            out.push(LoadedModule { name, path, base, end });
+        }
+        out
     }
 }
 
@@ -6588,7 +7353,7 @@ const ACCESS_VIOLATION_READ: usize = 0;
 const ACCESS_VIOLATION_WRITE: usize = 1;
 /// Windows `ExceptionInformation[0]` access type for an execute (DEP) access violation.
 const ACCESS_VIOLATION_EXECUTE: usize = 8;
-/// Exclusive upper bound of the near-null low pages guarded on AMD compiler
+/// Exclusive upper bound of the near-null low pages guarded on driver compiler
 /// read or write faults.
 const GUARD_LOW_PAGE_LIMIT: usize = 0x1_0000;
 /// Documented RDNA2 `amdxc64.dll` indexed-null-write fault address.
@@ -6605,34 +7370,39 @@ fn fault_access_kind(access: usize) -> &'static str {
     }
 }
 
-/// Parking a worker can strand driver locks. Inside `amdxc64.dll` on an active
-/// guarded worker slot, handle only:
+/// Parking a worker can strand driver locks. Inside a guarded driver compiler
+/// module on an active guarded worker slot, handle only:
 /// - near-null low-page reads or writes (`< 0x10000`, `ExceptionInformation[0]`
 ///   is read `0` or write `1`; execute faults and unknown access kinds pass
 ///   through), or
 /// - writes (`ExceptionInformation[0] == 1`) at the documented RDNA2
-///   indexed-null-write address (`0x2000000c`).
+///   indexed-null-write address (`0x2000000c`) when the faulting range has
+///   `rdna2_indexed_null_write` set (`amdxc64.dll`).
 ///
 /// All other faults continue to the next handler.
 // Adapted from funkyraptorzz/funk-larp (7000d312), GPL-3.0-or-later.
 fn is_guarded_fault(
     record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD,
-    rip: u64,
-    amdxc: (u64, u64),
+    ip: u64,
+    ranges: &[GuardedRange],
     slot: usize,
 ) -> bool {
     if record.ExceptionCode != windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION
         || record.NumberParameters < 2
-        || !(amdxc.0..amdxc.1).contains(&rip)
         || slot >= MAX_SLOTS
     {
         return false;
     }
+    let Some(range) = ranges.iter().find(|r| (r.base..r.end).contains(&ip)) else {
+        return false;
+    };
     let access = record.ExceptionInformation[0];
     let addr = record.ExceptionInformation[1];
     let near_null_data_access =
         addr < GUARD_LOW_PAGE_LIMIT && matches!(access, ACCESS_VIOLATION_READ | ACCESS_VIOLATION_WRITE);
-    let rdna2_indexed_null_write = access == ACCESS_VIOLATION_WRITE && addr == GUARD_RDNA2_INDEXED_NULL_WRITE_ADDR;
+    let rdna2_indexed_null_write = range.rdna2_indexed_null_write
+        && access == ACCESS_VIOLATION_WRITE
+        && addr == GUARD_RDNA2_INDEXED_NULL_WRITE_ADDR;
     near_null_data_access || rdna2_indexed_null_write
 }
 
@@ -6645,28 +7415,45 @@ unsafe extern "system" fn compiler_crashed(
 ) -> i32 {
     use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_SEARCH;
     use windows_sys::Win32::System::Threading::{SetEvent, Sleep};
-    // SAFETY: Windows passes a live exception record and context to the handler.
+    if info.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // SAFETY: Windows passes a live exception pointers struct to the handler.
     unsafe {
-        let record = &*(*info).ExceptionRecord;
+        let record_ptr = (*info).ExceptionRecord;
+        if record_ptr.is_null() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let record = &*record_ptr;
         if !COMPILING.try_with(|c| c.get()).unwrap_or(false) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        #[cfg(target_arch = "x86_64")]
-        let rip = (*(*info).ContextRecord).Rip;
-        #[cfg(not(target_arch = "x86_64"))]
-        let rip = 0;
-        // Acquire the range published by guard_start before reading its base.
-        let end = AMDXC_END.load(Ordering::Acquire);
-        let amdxc = (AMDXC_BASE.load(Ordering::Relaxed), end);
+        // `ExceptionAddress` is architecture-independent and stays accurate
+        // across x86_64, ARM64X under Prism, and native ARM64 drivers.
+        let ip = record.ExceptionAddress as u64;
+        // Acquire the count published by guard_start before reading the ranges.
+        let count = GUARD_COUNT.load(Ordering::Acquire).min(MAX_GUARD_MODULES);
+        let mut ranges = [GuardedRange {
+            base: 0,
+            end: 0,
+            rdna2_indexed_null_write: false,
+        }; MAX_GUARD_MODULES];
+        for (i, slot_range) in ranges.iter_mut().take(count).enumerate() {
+            *slot_range = GuardedRange {
+                base: GUARD_BASES[i].load(Ordering::Relaxed),
+                end: GUARD_ENDS[i].load(Ordering::Relaxed),
+                rdna2_indexed_null_write: GUARD_RDNA2[i].load(Ordering::Relaxed),
+            };
+        }
         let slot = WORKER_SLOT.try_with(|s| s.get()).unwrap_or(usize::MAX);
-        if !is_guarded_fault(record, rip, amdxc, slot) {
+        if !is_guarded_fault(record, ip, &ranges[..count], slot) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let _ = COMPILING.try_with(|c| c.set(false));
         clear_worker_busy(slot);
         FAULT_ACCESS[slot].store(record.ExceptionInformation[0], Ordering::Relaxed);
         FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
-        FAULT_RIP[slot].store(rip, Ordering::Relaxed);
+        FAULT_RIP[slot].store(ip, Ordering::Relaxed);
         // Release: pairs with the AcqRel swap in watch(), which then reads
         // FAULT_ACCESS/FAULT_ADDR/FAULT_RIP in lost().
         CRASHED[slot].store(true, Ordering::Release);
@@ -6743,6 +7530,10 @@ fn lost(slot: usize) {
     // leaves gives its back, and the workers waiting for one are woken.
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
     AVAILABLE.notify_all();
+    // Nor does it drop its seat on the efficient cores.
+    if let Some(held) = SEATED.get(slot) {
+        crate::background::lost(held);
+    }
     let job = {
         let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
         jobs.get_mut(slot).and_then(Option::take)
@@ -6752,11 +7543,17 @@ fn lost(slot: usize) {
     };
     GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed);
     let access = FAULT_ACCESS[slot].load(Ordering::Relaxed);
+    let ip = FAULT_RIP[slot].load(Ordering::Relaxed);
+    let location = GUARD_MODULES
+        .get()
+        .and_then(|modules| format_guarded_location(ip, modules))
+        .unwrap_or_else(|| format!("{ip:#x}"));
     tracing::error!(
         key = p.key,
         shaders = ?p.shaders,
         access = format_args!("{} ({access})", fault_access_kind(access)),
-        rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
+        rip = format_args!("{ip:#x}"),
+        location = %location,
         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
         "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (LARP_COMPILER_GUARD is on)"
     );
@@ -8076,6 +8873,37 @@ mod tests {
         assert_eq!(next.since(warm), CacheCounts { new: 3, ..Default::default() });
     }
 
+    /// A start with part of the cache on disk: more loaded than made so far,
+    /// and all the time goes to those made.
+    #[test]
+    fn a_partly_filled_cache_is_not_taken_for_a_full_one() {
+        let of = |loaded, new| CacheCounts { loaded, skipped: 883, new }.loads_from_cache();
+        assert!(!of(614, 240));
+        assert!(!of(1000, 51));
+        assert!(!of(0, 0));
+        assert!(!of(0, 5));
+        assert!(!of(19, 1));
+        assert!(of(1, 0));
+        assert!(of(1000, 50));
+        assert!(of(2000, 0));
+    }
+
+    #[test]
+    fn no_time_is_said_before_the_cost_of_the_new_shaders_left_is_known() {
+        // Nothing measured and new shaders to make: the pace of the first
+        // pipelines says nothing about the rest.
+        assert_eq!(time_left_weight(None, false, 6000, 0), None);
+        assert_eq!(time_left_weight(Some(373), false, 6000, 0), Some(373));
+        // Only variants of shaders already made, or a full cache.
+        assert_eq!(time_left_weight(None, false, 0, 0), Some(0));
+        assert_eq!(time_left_weight(Some(373), false, 0, 0), Some(373));
+        assert_eq!(time_left_weight(None, true, 6000, 0), Some(0));
+        assert_eq!(time_left_weight(Some(373), true, 6000, 0), Some(0));
+        // Compute pipelines wait: the time is theirs, and they need no measure.
+        assert_eq!(time_left_weight(None, false, 6000, 1), Some(0));
+        assert_eq!(time_left_weight(Some(373), false, 6000, 1), Some(0));
+    }
+
     #[test]
     fn progress_says_the_share_of_the_bar_and_the_time_left_once_known() {
         use crate::timeleft::Left;
@@ -8153,6 +8981,65 @@ mod tests {
         // Never fewer than 2, and memory never raises the count.
         assert_eq!(default_workers_for(1, Some(7)), 2);
         assert_eq!(default_workers_for(4, Some(127)), 3);
+    }
+
+    #[test]
+    fn uma_steady_workers_scale_with_memory_after_gpu_reserve() {
+        // Discrete hosts stay identical to `default_workers_for`.
+        for (logical, ram) in [
+            (4, Some(15)),
+            (12, Some(31)),
+            (18, Some(47)),
+            (24, Some(63)),
+            (32, Some(127)),
+            (16, None),
+        ] {
+            assert_eq!(
+                steady_workers_for(logical, ram, false),
+                default_workers_for(logical, ram),
+                "discrete mismatch for logical={logical} ram={ram:?}"
+            );
+        }
+        // UMA hosts up to 32 GiB keep a quarter of the processors, 2 to 4.
+        assert_eq!(steady_workers_for(8, Some(15), true), 2);
+        assert_eq!(steady_workers_for(10, Some(15), true), 2);
+        assert_eq!(steady_workers_for(12, Some(23), true), 3);
+        assert_eq!(steady_workers_for(12, Some(31), true), 3);
+        assert_eq!(steady_workers_for(12, None, true), 3);
+        assert_eq!(steady_workers_for(16, Some(31), true), 4);
+        assert_eq!(steady_workers_for(4, Some(31), true), 2);
+        // Unknown RAM on UMA falls back to 4.
+        assert_eq!(steady_workers_for(18, None, true), 4);
+        // Higher-memory UMA hosts scale past 4 up to half their logical cores and remaining RAM.
+        assert_eq!(steady_workers_for(14, Some(35), true), 6); // 36 GiB: 35-16=19 -> cap 6
+        assert_eq!(steady_workers_for(14, Some(47), true), 7); // 48 GiB, 14T: half=7, cap=12
+        assert_eq!(steady_workers_for(18, Some(47), true), 9); // 48 GiB, 18T: half=9, cap=12
+        assert_eq!(steady_workers_for(16, Some(63), true), 8); // 64 GiB, 16T: half=8, cap=16
+        assert_eq!(steady_workers_for(24, Some(63), true), 12); // 64 GiB, 24T: half=12, cap=16
+        assert_eq!(steady_workers_for(32, Some(127), true), 16); // 128 GiB, 32T: half=16, cap=24
+        // Never exceeds the discrete target or drops below 2.
+        assert_eq!(steady_workers_for(1, Some(127), true), 2);
+        assert_eq!(steady_workers_for(4, Some(127), true), 2);
+    }
+
+    #[test]
+    fn burst_workers_stay_live_until_render_phases_finish_when_hooked() {
+        // Cold first run: startup warmup finished early (`holding = false`), but
+        // render phases are not built yet, so burst workers stay live for the
+        // title's menu and world-load pipeline batches.
+        assert!(burst_workers_active(false, true, false));
+        assert!(!leaves(4, 4, burst_workers_active(false, true, false)));
+        assert!(!leaves(15, 9, burst_workers_active(false, true, false)));
+        // Once render phases finish and startup warmup is over, extra workers leave.
+        assert!(!burst_workers_active(false, true, true));
+        assert!(leaves(9, 9, burst_workers_active(false, true, true)));
+        assert!(!leaves(8, 9, burst_workers_active(false, true, true)));
+        // If startup warmup is still active when render phases finish, hold still keeps them.
+        assert!(burst_workers_active(true, true, true));
+        // Without the render-phases hook, retirement follows `holding` alone.
+        assert!(burst_workers_active(true, false, false));
+        assert!(!burst_workers_active(false, false, false));
+        assert!(leaves(9, 9, burst_workers_active(false, false, false)));
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
@@ -8777,6 +9664,177 @@ mod tests {
         )
     }
 
+    const ROOMY: Room = Room { commit: 20 << 30, physical: 8 << 30, each: 600 << 20 };
+
+    #[test]
+    fn a_compile_fits_only_beside_what_the_running_ones_still_take() {
+        const GIB: u64 = 1 << 30;
+        let intel = compile_bytes(crate::host::INTEL);
+        let other = compile_bytes(0x10de);
+        assert_eq!((intel, other), (2 * GIB, 600 << 20));
+        // (commit left, physical free, each, running, of them since the reading, fits)
+        for (commit, physical, each, running, begun, fits) in [
+            // Twelve at once on 32 GiB with 13 GB free, also from one reading.
+            (13 * GIB, 13 * GIB, other, 11, 0, true),
+            (13 * GIB, 13 * GIB, other, 11, 11, true),
+            // Four at once on 16 GiB with 5 GiB left, not with 4.
+            (5 * GIB, 2 * GIB, other, 3, 0, true),
+            (4 * GIB, 2 * GIB, other, 3, 0, false),
+            (4 * GIB, 2 * GIB, other, 0, 0, true),
+            // Those that began since took nothing yet when it was read.
+            (5 * GIB, 8 * GIB, other, 3, 3, false),
+            (5 * GIB, 8 * GIB, other, 3, 1, true),
+            // Two of three that began ended: no more than one is counted whole.
+            (5 * GIB, 8 * GIB, other, 1, 3, true),
+            // A page file that can grow is no physical memory.
+            (40 * GIB, GIB - 1, other, 0, 0, false),
+            (40 * GIB, GIB + (100 << 20), other, 1, 1, false),
+            // Intel's take more each.
+            (7 * GIB, 4 * GIB, intel, 2, 0, true),
+            (7 * GIB, 4 * GIB, intel, 3, 0, false),
+            (0, 0, other, usize::MAX >> 40, 0, false),
+        ] {
+            let room = Room { commit, physical, each };
+            assert_eq!(room.fits(running, begun), fits, "{room:?} beside {running}, {begun} new");
+        }
+    }
+
+    /// Takes permits for queued work until none is given; how many.
+    fn burst(permits: &mut PermitState) -> usize {
+        use crate::commit_pressure::CommitPressure::Normal;
+        let from = permits.active;
+        while permits.admits(Lane::Background, super::super::blobs::WriterPace::Open, Normal) {
+            permits.take(permits.active, Lane::Background);
+        }
+        permits.active - from
+    }
+
+    /// However many workers ask between two readings, and whatever asked-for
+    /// work began meanwhile: what the reading showed never falls below what is kept.
+    #[test]
+    fn a_burst_from_one_reading_leaves_what_is_kept() {
+        let room = Room { commit: 5 << 30, physical: 8 << 30, ..ROOMY };
+        let began = |asked_for: usize| {
+            let mut permits = PermitState::new();
+            permits.limit(PermitLimits::for_total(12), 12);
+            permits.memory = Memory::Read(room);
+            for worker in 0..asked_for {
+                permits.take(worker, Lane::Urgent);
+            }
+            burst(&mut permits)
+        };
+        assert_eq!([0, 1, 2].map(began), [3, 2, 1]);
+        for asked_for in 0..3 {
+            assert!(room.commit - room.each * (asked_for + began(asked_for)) as u64 >= Room::KEPT, "{asked_for}");
+        }
+        // One runs beside asked-for work that takes all there is.
+        assert_eq!(began(4), 1);
+    }
+
+    #[test]
+    fn a_new_reading_lets_the_next_ones_begin() {
+        let queue = limited(12);
+        let available = Condvar::new();
+        let room = Room { commit: 5 << 30, ..ROOMY };
+        let read = || set_memory_in(&queue, &available, Memory::Read(room));
+        read();
+        assert_eq!(burst(&mut queue.lock().unwrap().permits), 3);
+        // Windows still has 5 GiB with those three at work: they count half now.
+        assert_eq!(read(), Some(Memory::Read(room)));
+        assert_eq!(burst(&mut queue.lock().unwrap().permits), 1);
+    }
+
+    /// What begins while Windows is asked is not in its answer. All kinds count: a
+    /// worker's, a title thread's and the cache fill's.
+    #[test]
+    fn what_begins_during_a_reading_counts_whole_after_it() {
+        let queue = limited(12);
+        let available = Condvar::new();
+        set_memory_in(&queue, &available, Memory::Read(ROOMY));
+        let room = Room { commit: 5 << 30, ..ROOMY };
+        read_memory_in(&queue, &available, || {
+            let mut queue = queue.try_lock().expect("the queue is not locked while Windows is asked");
+            queue.permits.take(0, Lane::Background);
+            queue.permits.take_inline();
+            queue.permits.take_refill();
+            Memory::Read(room)
+        });
+        let mut queue = queue.lock().unwrap();
+        assert_eq!((queue.permits.active, queue.permits.begun()), (3, 3));
+        assert_eq!(burst(&mut queue.permits), 0, "5 GiB hold three of 600 MiB beside the 3 that are kept");
+    }
+
+    /// Without a reading one is made at a time, with it switched off or Windows
+    /// silent as many as the other limits allow.
+    #[test]
+    fn not_read_yet_is_not_off() {
+        let began = |memory| {
+            let mut permits = PermitState::new();
+            permits.limit(PermitLimits::for_total(6), 6);
+            permits.memory = memory;
+            burst(&mut permits)
+        };
+        assert_eq!(began(Memory::Unread), 1);
+        let most = PermitLimits::for_total(6).background;
+        assert!(most > 1);
+        assert_eq!([Memory::Off, Memory::Untold, Memory::Read(ROOMY)].map(began), [most; 3]);
+    }
+
+    #[test]
+    fn queued_work_waits_for_memory_one_always_runs_and_requests_never_wait() {
+        let queue = limited(6);
+        let available = Condvar::new();
+        let jobs = ["a", "b", "c"].map(|key| pending("compute", key));
+        for p in &jobs {
+            queue.lock().unwrap().push(p, QUEUED);
+        }
+        let short = Room { commit: 0, physical: 0, ..ROOMY };
+        assert_eq!(set_memory_in(&queue, &available, Memory::Read(short)), None);
+        assert_eq!(popped(&queue, 0).as_deref(), Some("a"));
+        assert_eq!(popped(&queue, 1), None);
+        let urgent = pending("compute", "urgent");
+        queue.lock().unwrap().push(&urgent, REQUESTED);
+        assert_eq!(popped(&queue, 1).as_deref(), Some("urgent"));
+        assert_eq!(popped(&queue, 2), None);
+        // The reading that held it back is returned once.
+        assert_eq!(set_memory_in(&queue, &available, Memory::Read(ROOMY)), Some(Memory::Read(short)));
+        assert_eq!(set_memory_in(&queue, &available, Memory::Read(ROOMY)), None);
+        assert_eq!(popped(&queue, 2).as_deref(), Some("b"));
+        // The queue empties on a PC that stays short.
+        set_memory_in(&queue, &available, Memory::Read(short));
+        for worker in 0..3 {
+            queue.lock().unwrap().done(worker);
+        }
+        assert_eq!(popped(&queue, 0).as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn a_worker_held_back_for_memory_wakes_with_the_first_reading() {
+        let queue = limited(6);
+        let available = Condvar::new();
+        let jobs = ["a", "b"].map(|key| pending("compute", key));
+        for p in &jobs {
+            queue.lock().unwrap().push(p, QUEUED);
+        }
+        set_memory_in(&queue, &available, Memory::Unread);
+        assert_eq!(popped(&queue, 0).as_deref(), Some("a"));
+        std::thread::scope(|scope| {
+            let held = scope.spawn(|| {
+                let open = || super::super::blobs::WriterPace::Open;
+                let normal = || crate::commit_pressure::CommitPressure::Normal;
+                let (p, _permit) =
+                    next_paced_with_pressure_in(&queue, &available, 1, open, normal, |_| {}, || false, || true).unwrap();
+                p.shaders[0].hash.clone()
+            });
+            // Its pop marks the queue under the lock it then waits with.
+            while !held.is_finished() && !queue.lock().unwrap().permits.short.get() {
+                std::thread::yield_now();
+            }
+            assert_eq!(set_memory_in(&queue, &available, Memory::Read(ROOMY)), Some(Memory::Unread));
+            assert_eq!(held.join().unwrap(), "b");
+        });
+    }
+
     #[test]
     fn commit_pressure_defers_background_work_without_losing_it_or_blocking_requests() {
         use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
@@ -9046,6 +10104,231 @@ mod tests {
         // Worker 4 done with c4: its permit goes to the next queued one.
         assert_eq!(popped(&queue, 4).as_deref(), Some("c10"));
         assert_eq!(taken(&queue), (12, 9, 0));
+    }
+
+    /// A moment long enough after `asked` or `menu` for the reserve to be lent.
+    fn calm_ago() -> Instant {
+        Instant::now().checked_sub(RESERVE_CALM).expect("the PC runs longer than the calm")
+    }
+
+    #[test]
+    fn the_reserve_is_lent_only_while_the_title_waits_and_draws_ask_for_nothing() {
+        let from = Instant::now();
+        let short = from + RESERVE_CALM - Duration::from_millis(1);
+        let calm = from + RESERVE_CALM;
+        // In play, however calm.
+        assert!(!Lending::default().lends(calm));
+        assert!(!Lending { asked: Some(from), ..Lending::default() }.lends(calm));
+        // At the menu: not in its first seconds.
+        let menu = Lending { menu: Some(from), ..Lending::default() };
+        assert!(!menu.lends(from));
+        assert!(!menu.lends(short));
+        assert!(menu.lends(calm));
+        // On the loading screen: at once.
+        let loading = Lending { loading: true, ..Lending::default() };
+        assert!(loading.lends(from));
+        // Asked for: back for a while, on both.
+        for waits in [Lending { menu: Some(from), ..loading }, menu, loading] {
+            let asked = Lending { asked: Some(calm), ..waits };
+            assert!(!asked.lends(calm));
+            assert!(!asked.lends(calm + RESERVE_CALM - Duration::from_millis(1)));
+            assert!(asked.lends(calm + RESERVE_CALM));
+        }
+    }
+
+    #[test]
+    fn queued_work_takes_every_permit_while_the_title_waits_and_never_one_more() {
+        // Compiles at once, and queued work's share of them in play: as with
+        // 32, 24 and 16 GB of memory, and the smaller counts of some cards.
+        let just_begun = Instant::now() + RESERVE_CALM;
+        for (total, share) in [(12, 10), (8, 6), (6, 4), (4, 2), (3, 1), (2, 1), (1, 1)] {
+            for (menu, loading, takes) in [
+                (None, false, share),
+                (Some(just_begun), false, share),
+                (Some(calm_ago()), false, total),
+                (None, true, total),
+            ] {
+                let queue = limited(total);
+                let jobs: Vec<_> = (0..total + 2).map(|i| pending("compute", &format!("c{i}"))).collect();
+                {
+                    let mut held = queue.lock().unwrap();
+                    held.permits.lending = Lending { menu, loading, asked: None };
+                    for p in &jobs {
+                        held.push(p, QUEUED);
+                    }
+                }
+                let took = (0..total + 2).filter(|&worker| popped(&queue, worker).is_some()).count();
+                assert_eq!(took, takes, "of {total}, menu {}, loading {loading}", menu.is_some());
+                assert_eq!(taken(&queue), (takes, takes, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn one_asked_for_while_the_reserve_is_lent_goes_first_and_takes_it_back() {
+        let (queue, available) = (limited(4), Condvar::new());
+        let jobs: Vec<_> = (0..8).map(|i| pending("compute", &format!("c{i}"))).collect();
+        {
+            let mut held = queue.lock().unwrap();
+            held.permits.lending.loading = true;
+            for p in &jobs {
+                held.push(p, QUEUED);
+            }
+        }
+        for worker in 0..4 {
+            assert_eq!(popped(&queue, worker), Some(format!("c{worker}")));
+        }
+        assert_eq!(taken(&queue), (4, 4, 0));
+        // All four are taken: neither the title's thread nor a worker makes a fifth.
+        let asked = pending("pixel", "asked");
+        queue.lock().unwrap().push(&asked, REQUESTED);
+        assert!(matches!(claim_in(&queue, &available, &asked), Claimed::NoPermit));
+        assert_eq!(popped(&queue, 4), None);
+        // The first worker that is done makes it, before the queued ones.
+        assert_eq!(popped(&queue, 2).as_deref(), Some("asked"));
+        assert_eq!(taken(&queue), (4, 3, 0));
+        // Two are free for asked-for work again as the lent ones end.
+        assert_eq!(popped(&queue, 0), None);
+        assert_eq!(popped(&queue, 1).as_deref(), Some("c4"));
+        assert_eq!(taken(&queue), (3, 2, 0));
+        queue.lock().unwrap().done(2);
+        assert_eq!(popped(&queue, 0), None);
+        assert_eq!(popped(&queue, 2), None);
+        assert_eq!(taken(&queue), (2, 2, 0));
+        // Calm again: lent again.
+        queue.lock().unwrap().permits.lending.asked = Some(calm_ago());
+        assert_eq!(popped(&queue, 0).as_deref(), Some("c5"));
+        assert_eq!(popped(&queue, 2).as_deref(), Some("c6"));
+        assert_eq!(popped(&queue, 4), None);
+        assert_eq!(taken(&queue), (4, 4, 0));
+    }
+
+    #[test]
+    fn the_reserve_is_not_lent_while_memory_or_the_disk_is_short() {
+        use super::super::blobs::WriterPace::{Open, Stalled, Wait};
+        use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+
+        let queue = limited(4);
+        let mut held = queue.lock().unwrap();
+        held.permits.lending.loading = true;
+        let jobs: Vec<_> = (0..4).map(|i| pending("compute", &format!("c{i}"))).collect();
+        for p in &jobs {
+            held.push(p, QUEUED);
+        }
+        assert!(held.pop_with(0, Open, Normal).is_some());
+        assert!(held.pop_with(1, Open, Normal).is_some());
+        for (pace, pressure) in [
+            (Open, Tight),
+            (Open, Critical),
+            (Wait(Duration::from_millis(1)), Normal),
+            (Stalled, Normal),
+        ] {
+            assert!(held.pop_with(2, pace, pressure).is_none(), "{pressure:?}");
+        }
+        assert!(held.pop_with(2, Open, Normal).is_some());
+    }
+
+    #[test]
+    fn the_fill_of_the_drivers_cache_never_takes_the_reserve() {
+        use super::super::blobs::WriterPace::Open;
+        use crate::commit_pressure::CommitPressure::Normal;
+
+        let (queue, available) = (limited(4), Condvar::new());
+        queue.lock().unwrap().permits.lending.loading = true;
+        let fill = || refill_permit_in(&queue, &available, Open, Normal, || false);
+        let _held = [fill().expect("first of the share"), fill().expect("second of the share")];
+        assert!(fill().is_none());
+    }
+
+    /// Nothing tells the workers that stand by that the calm is over: the
+    /// next compiles to end wake them, one each.
+    #[test]
+    fn workers_standing_by_join_in_as_compiles_end_once_it_is_calm() {
+        // Leaked: the threads of a failed run are left where they wait.
+        let queue: &'static Mutex<Queue> = Box::leak(Box::new(limited(4)));
+        let available: &'static Condvar = Box::leak(Box::new(Condvar::new()));
+        let jobs: Vec<_> = (0..6).map(|i| pending("compute", &format!("c{i}"))).collect();
+        {
+            let mut held = queue.lock().unwrap();
+            held.permits.lending.menu = Some(Instant::now() + RESERVE_CALM);
+            for p in &jobs {
+                held.push(p, QUEUED);
+            }
+        }
+        let (_, first) = next_in(queue, available, 0);
+        let (_, second) = next_in(queue, available, 1);
+        let (made, making) = std::sync::mpsc::channel();
+        for worker in 2..4 {
+            let made = made.clone();
+            std::thread::spawn(move || made.send(next_in(queue, available, worker)));
+        }
+        queue.lock().unwrap().permits.lending.menu = Some(calm_ago());
+        drop(first);
+        assert!(popped(queue, 0).is_some());
+        drop(second);
+        assert!(popped(queue, 1).is_some());
+        wait_until("every permit", || taken(queue) == (4, 4, 0));
+        drop(making);
+    }
+
+    #[test]
+    fn the_menu_and_the_loading_screen_lend_the_reserve_until_they_end() {
+        super::super::isolated_pipeline_test(&[("LARP_PIPELINE_HOLD_RESERVE", "")], || {
+            let lending = || QUEUE.lock().unwrap().permits.lending;
+            begin_hold();
+            assert!(warming_up());
+            assert!(lending().menu.is_some());
+            assert!(!lending().loading);
+            end_hold();
+            assert!(!warming_up());
+            assert!(lending().menu.is_none());
+
+            // The loading screen, reached before the hold is over, with
+            // workers standing by for asked-for work.
+            begin_hold();
+            QUEUE.lock().unwrap().permits.limit(PermitLimits::for_total(4), 4);
+            let jobs: Vec<_> = (0..4).map(|i| pending("compute", &format!("c{i}"))).collect();
+            {
+                let mut queue = QUEUE.lock().unwrap();
+                for p in &jobs {
+                    assert!(enqueue(&mut queue, p, QUEUED));
+                }
+            }
+            let (made, making) = std::sync::mpsc::channel();
+            for worker in 0..4 {
+                let made = made.clone();
+                std::thread::spawn(move || made.send(next(worker, None)));
+            }
+            wait_until("queued work's share", || taken(&QUEUE).1 == 2);
+            let title = std::thread::spawn(wait_until_all_made);
+            wait_until("every permit", || taken(&QUEUE) == (4, 4, 0));
+            assert!(lending().loading);
+            for _ in 0..4 {
+                let (p, permit) = making.recv().unwrap().expect("no worker leaves");
+                finished(&p);
+                drop(permit);
+            }
+            title.join().unwrap();
+            // The world starts: the reserve is asked-for work's again.
+            assert!(warming_up());
+            assert!(lending().menu.is_none());
+            assert!(!lending().loading);
+            assert_eq!(taken(&QUEUE), (0, 0, 0));
+        });
+    }
+
+    #[test]
+    fn the_switch_keeps_the_reserve_free_throughout() {
+        assert!(parse_lend_reserve(None));
+        assert!(parse_lend_reserve(Some(false)));
+        assert!(!parse_lend_reserve(Some(true)));
+        super::super::isolated_pipeline_test(&[("LARP_PIPELINE_HOLD_RESERVE", "1")], || {
+            begin_hold();
+            assert!(warming_up());
+            title_waits(|lending| lending.loading = true);
+            let lending = QUEUE.lock().unwrap().permits.lending;
+            assert!(lending.menu.is_none() && !lending.loading);
+        });
     }
 
     /// Once the hold's extra workers leave ([`Queue::leave`]), queued work's
@@ -10250,14 +11533,15 @@ mod tests {
         assert_eq!(in_play_workers_for(1), 1);
         assert_eq!(in_play_workers_for(2), 2);
         assert_eq!(in_play_workers_for(9), 2);
-        // While holding: all workers stay.
+        // While the startup burst is active (`burst`: the hold, or the render
+        // phases not built yet where that hook is seen): all workers stay.
         assert!(!leaves_for_phase(11, 9, 2, true, false));
         assert!(!leaves_for_phase(11, 9, 2, true, true));
-        // During world load (!holding && !phases_done): 0..9 stay, 9+ leave.
+        // Burst over, render phases not built yet: 0..9 stay, 9+ leave.
         assert!(!leaves_for_phase(2, 9, 2, false, false));
         assert!(!leaves_for_phase(8, 9, 2, false, false));
         assert!(leaves_for_phase(9, 9, 2, false, false));
-        // In play (!holding && phases_done): only 0..2 stay, 2+ retire.
+        // In play (burst over && phases_done): only 0..2 stay, 2+ retire.
         assert!(!leaves_for_phase(0, 9, 2, false, true));
         assert!(!leaves_for_phase(1, 9, 2, false, true));
         assert!(leaves_for_phase(2, 9, 2, false, true));
@@ -10318,7 +11602,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
 
         // Publish the phase transition with NO subsequent work queued.
-        publish_phase_flag(&queue, &available, &phases_done, true);
+        publish_phase_flag(&queue, &available, &phases_done, true, |_| {});
 
         // Excess workers 2..6 must wake and retire promptly without any work
         // arriving.
@@ -10333,7 +11617,7 @@ mod tests {
         }
 
         // Cleanly stop the 2 remaining eligible workers (0, 1) and join all.
-        publish_phase_flag(&queue, &available, &stop_all, true);
+        publish_phase_flag(&queue, &available, &stop_all, true, |_| {});
         for h in handles {
             h.join().unwrap();
         }
@@ -10387,7 +11671,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
 
         // Release the menu hold under the queue mutex and broadcast to all.
-        publish_phase_flag(&queue, &available, &holding, false);
+        publish_phase_flag(&queue, &available, &holding, false, |_| {});
 
         // All 3 hold-only workers (3..6) must exit promptly.
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -10416,7 +11700,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        publish_phase_flag(&queue, &available, &stop_all, true);
+        publish_phase_flag(&queue, &available, &stop_all, true, |_| {});
         for h in handles {
             h.join().unwrap();
         }
@@ -10484,7 +11768,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        publish_phase_flag(&queue, &available, &stop_all, true);
+        publish_phase_flag(&queue, &available, &stop_all, true, |_| {});
         for h in handles {
             h.join().unwrap();
         }
@@ -11422,6 +12706,31 @@ mod tests {
         assert_eq!(boosted[1].load(Ordering::SeqCst), BOOST_NONE);
     }
 
+    /// `LARP_BACKGROUND_EFFICIENT=all`: a worker somebody waits for has no seat
+    /// on the efficient cores, whichever of the two came first.
+    #[test]
+    fn a_raised_worker_gets_no_seat_until_it_set_itself_back() {
+        let (lock, mark) = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
+        assert!(raise_marked(&lock, &mark, || true, || true));
+        assert_eq!(seat_unless_raised(&lock, &mark, || Some(1)), None);
+        after_made(&lock, &mark, None);
+        // Under the lock a raise takes: it comes before the seat or finds it.
+        let seat = seat_unless_raised(&lock, &mark, || {
+            assert!(lock.try_lock().is_err());
+            Some(1)
+        });
+        assert_eq!(seat, Some(1));
+        assert!(raise_marked(&lock, &mark, || true, || true), "the lock is free again");
+    }
+
+    #[test]
+    fn it_is_played_only_between_two_loads_that_are_seen() {
+        for state in 0..16 {
+            let [hooked, building, built, warming] = [1, 2, 4, 8].map(|bit| state & bit != 0);
+            assert_eq!(played(hooked, building, built, warming), state == 0b0101, "{state:#06b}");
+        }
+    }
+
     #[test]
     fn wait_needs_busy_worker_boost_only_while_unmade_and_with_budget() {
         assert!(!wait_needs_busy_worker_boost(true, Duration::from_secs(1)));
@@ -11632,10 +12941,13 @@ mod tests {
         };
         let [passed, made] = [new("listed as passed over"), new("not passed over")];
         passed.passed.store(true, Ordering::Relaxed);
+        let noncanonical = shared(Pending::with_key(Vec::new(), None, "ABCDEF0123456789ABCDEF0123456789".to_owned()));
+        noncanonical.passed.store(true, Ordering::Relaxed);
         let list = passed_over();
         let listed = |p: &Arc<Pending>| list.iter().any(|(_, one)| Arc::ptr_eq(one, p));
         assert!(listed(&passed));
         assert!(!listed(&made));
+        assert!(!listed(&noncanonical));
         let (key, _) = list.iter().find(|(_, one)| Arc::ptr_eq(one, &passed)).unwrap();
         assert_eq!(super::super::manifest::hex16(passed.key()), Some(*key));
     }
@@ -11983,6 +13295,66 @@ mod tests {
             assert!(skip_until_made(&p, 1, || {}));
             assert_eq!(priority(), THREAD_PRIORITY_NORMAL);
         });
+    }
+
+    /// The loading screen with 2,000 compute pipelines queued and one finished every 15 s: it
+    /// lets go after its shortest stand, by the counts the workers keep.
+    #[test]
+    fn the_loading_screen_lets_go_of_hours_of_rest() {
+        super::super::isolated_pipeline_test(&[], || {
+            let queued: Vec<_> = (0..2000u64).map(|i| {
+                let p = pending("compute", &format!("{i:032x}"));
+                p.new_shaders.store(1, Ordering::Relaxed);
+                account_new(&p, 1);
+                p
+            }).collect();
+            assert_eq!(WAITING_COMPUTES.load(Ordering::Relaxed), 2000);
+            let mut pace = let_go::Pace::default();
+            let mut left = queued.iter();
+            let (stood, rest) = (1..7200u64).find_map(|s| {
+                if s.is_multiple_of(15) {
+                    finished(left.next().expect("one is left"));
+                }
+                rest_too_long(&mut pace, Duration::from_secs(s)).map(|rest| (s, rest))
+            }).expect("lets go");
+            assert_eq!(stood, let_go::STANDS.as_secs());
+            assert!(rest >= let_go::REST, "{rest:?}");
+            assert_eq!(WAITING.load(Ordering::Relaxed), 2000 - stood / 15);
+            assert_eq!(WAITING_COMPUTES.load(Ordering::Relaxed), 2000 - stood / 15);
+        });
+    }
+
+    #[test]
+    fn the_switch_keeps_the_loading_screen_until_all_are_made() {
+        for value in ["", "1", "0"] {
+            super::super::isolated_pipeline_test(&[("LARP_PRELOAD_LET_GO", value)], || {
+                let value = std::env::var("LARP_PRELOAD_LET_GO").unwrap();
+                assert_eq!(lets_go(), value != "0");
+            });
+        }
+    }
+
+    /// Night Drive: a preparation run (`LARP_PRELOAD=1`) never lets go of the
+    /// loading screen, whatever `LARP_PRELOAD_LET_GO` says, so every queued
+    /// pipeline is made before `preload_done` leaves.
+    #[test]
+    fn preparation_never_lets_go_of_the_queue() {
+        for value in ["", "1"] {
+            super::super::isolated_pipeline_test(&[("LARP_PRELOAD", "1"), ("LARP_PRELOAD_LET_GO", value)], || {
+                assert!(!lets_go(), "a preparation run let go of the queue");
+            });
+        }
+    }
+
+    /// The play run's own default is unchanged by the preparation guard: it
+    /// still lets go unless `LARP_PRELOAD_LET_GO=0`.
+    #[test]
+    fn a_play_run_still_lets_go_unless_switched_off() {
+        for value in ["", "1"] {
+            super::super::isolated_pipeline_test(&[("LARP_PRELOAD", "0"), ("LARP_PRELOAD_LET_GO", value)], || {
+                assert!(lets_go(), "a play run did not let go");
+            });
+        }
     }
 
     /// An object in play whose pipeline was taken by a maker that does not end.
@@ -12458,11 +13830,24 @@ mod tests {
 
 #[cfg(test)]
 mod guard_and_glass_tests {
-    use super::{MAX_SLOTS, fault_access_kind, glass_skipped, guard_for, is_guarded_fault};
+    use super::{
+        GuardedRange, LoadedModule, MAX_GUARD_MODULES, MAX_SLOTS, fault_access_kind, format_guarded_location, glass_skipped,
+        guard_for, keep_loaded,
+        is_guarded_fault, select_guarded_modules,
+    };
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT};
     use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
 
-    const AMDXC: (u64, u64) = (0x7ff0_0000_0000, 0x7ff0_0100_0000);
+    const AMDXC: GuardedRange = GuardedRange {
+        base: 0x7ff0_0000_0000,
+        end: 0x7ff0_0100_0000,
+        rdna2_indexed_null_write: true,
+    };
+    const OTHER_COMPILER: GuardedRange = GuardedRange {
+        base: 0x7ff1_0000_0000,
+        end: 0x7ff1_0400_0000,
+        rdna2_indexed_null_write: false,
+    };
 
     fn access_violation(access: usize, address: usize) -> EXCEPTION_RECORD {
         let mut record = EXCEPTION_RECORD {
@@ -12477,7 +13862,8 @@ mod guard_and_glass_tests {
 
     #[test]
     fn low_page_writes_and_rdna2_indexed_null_write_match_the_compiler_guard() {
-        let matches = |access, address| is_guarded_fault(&access_violation(access, address), AMDXC.0 + 0xd5aab0, AMDXC, 0);
+        let matches =
+            |access, address| is_guarded_fault(&access_violation(access, address), AMDXC.base + 0xd5aab0, &[AMDXC], 0);
         // Documented guarded signatures: near-null low-page writes and RDNA2 indexed-null write.
         assert!(matches(1, 0), "null write");
         assert!(matches(1, 0xffff), "last low-page write");
@@ -12501,7 +13887,8 @@ mod guard_and_glass_tests {
 
     #[test]
     fn near_null_reads_match_compiler_guard_and_exclude_execute_and_high_reads() {
-        let matches = |access, address| is_guarded_fault(&access_violation(access, address), AMDXC.0 + 0xd5aab0, AMDXC, 0);
+        let matches =
+            |access, address| is_guarded_fault(&access_violation(access, address), AMDXC.base + 0xd5aab0, &[AMDXC], 0);
         // Near-null low-page reads must be caught just like near-null writes.
         assert!(matches(0, 0), "null read");
         assert!(matches(0, 8), "near-null read");
@@ -12519,23 +13906,181 @@ mod guard_and_glass_tests {
     }
 
     #[test]
-    fn guarded_faults_require_an_access_violation_in_amdxc_on_a_guarded_worker() {
-        let rip = AMDXC.1 - 1;
+    fn guarded_faults_require_an_access_violation_in_a_guarded_module_on_a_guarded_worker() {
+        let rip = AMDXC.end - 1;
         for (access, addr) in [(0, 8), (1, 8), (1, 0x2000_000c)] {
             let mut record = access_violation(access, addr);
-            assert!(is_guarded_fault(&record, AMDXC.0, AMDXC, 0), "access={access} addr={addr:#x} at module start");
-            assert!(is_guarded_fault(&record, rip, AMDXC, MAX_SLOTS - 1), "access={access} addr={addr:#x} at last valid slot");
-            assert!(!is_guarded_fault(&record, AMDXC.0 - 1, AMDXC, 0), "access={access} addr={addr:#x} RIP before amdxc");
-            assert!(!is_guarded_fault(&record, AMDXC.1, AMDXC, 0), "access={access} addr={addr:#x} RIP at amdxc end");
-            assert!(!is_guarded_fault(&record, rip, (0, 0), 0), "access={access} addr={addr:#x} empty amdxc range");
-            assert!(!is_guarded_fault(&record, rip, AMDXC, MAX_SLOTS), "access={access} addr={addr:#x} slot past max");
-            assert!(!is_guarded_fault(&record, rip, AMDXC, usize::MAX), "access={access} addr={addr:#x} non-worker thread");
+            assert!(is_guarded_fault(&record, AMDXC.base, &[AMDXC], 0), "access={access} addr={addr:#x} at module start");
+            assert!(is_guarded_fault(&record, rip, &[AMDXC], MAX_SLOTS - 1), "access={access} addr={addr:#x} at last valid slot");
+            assert!(!is_guarded_fault(&record, AMDXC.base - 1, &[AMDXC], 0), "access={access} addr={addr:#x} IP before module");
+            assert!(!is_guarded_fault(&record, AMDXC.end, &[AMDXC], 0), "access={access} addr={addr:#x} IP at module end");
+            assert!(!is_guarded_fault(&record, rip, &[], 0), "access={access} addr={addr:#x} empty range list");
+            assert!(!is_guarded_fault(&record, rip, &[AMDXC], MAX_SLOTS), "access={access} addr={addr:#x} slot past max");
+            assert!(!is_guarded_fault(&record, rip, &[AMDXC], usize::MAX), "access={access} addr={addr:#x} non-worker thread");
             record.ExceptionCode = EXCEPTION_BREAKPOINT;
-            assert!(!is_guarded_fault(&record, rip, AMDXC, 0), "access={access} addr={addr:#x} non-AV exception");
+            assert!(!is_guarded_fault(&record, rip, &[AMDXC], 0), "access={access} addr={addr:#x} non-AV exception");
             record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
             record.NumberParameters = 1;
-            assert!(!is_guarded_fault(&record, rip, AMDXC, 0), "access={access} addr={addr:#x} insufficient parameters");
+            assert!(!is_guarded_fault(&record, rip, &[AMDXC], 0), "access={access} addr={addr:#x} insufficient parameters");
         }
+    }
+
+    #[test]
+    fn non_amd_compiler_modules_guard_near_null_only_not_rdna2_signature() {
+        let ip = OTHER_COMPILER.base + 0x23a7e48;
+        assert!(is_guarded_fault(&access_violation(0, 0x10), ip, &[OTHER_COMPILER], 1));
+        assert!(is_guarded_fault(&access_violation(1, 0x0), ip, &[OTHER_COMPILER], 1));
+        assert!(
+            !is_guarded_fault(&access_violation(1, 0x2000_000c), ip, &[OTHER_COMPILER], 1),
+            "RDNA2 indexed-null write signature is scoped to amdxc64.dll"
+        );
+        assert!(!is_guarded_fault(&access_violation(0, 0x1_0000), ip, &[OTHER_COMPILER], 1));
+    }
+
+    #[test]
+    fn select_guarded_modules_discovers_driver_anchors_and_same_package_siblings_only() {
+        let modules = vec![
+            LoadedModule {
+                name: "larp.exe".into(),
+                path: r"C:\Games\Larp\bin\larp.exe".into(),
+                base: 0x0001_4000_0000,
+                end: 0x0001_4200_0000,
+            },
+            LoadedModule {
+                name: "ntdll.dll".into(),
+                path: r"C:\Windows\System32\ntdll.dll".into(),
+                base: 0x7ffc_b64e_0000,
+                end: 0x7ffc_b690_0000,
+            },
+            LoadedModule {
+                name: "D3D12Core.dll".into(),
+                path: r"C:\Games\Larp\bin\D3D12Core.dll".into(),
+                base: 0x7ffc_8000_0000,
+                end: 0x7ffc_8040_0000,
+            },
+            LoadedModule {
+                name: "audio_apo.dll".into(),
+                path: r"C:\Windows\System32\DriverStore\FileRepository\audio.inf_arm64_1234\audio_apo.dll".into(),
+                base: 0x7ffc_8100_0000,
+                end: 0x7ffc_8110_0000,
+            },
+            LoadedModule {
+                name: "qcgpuarm64xcompilercore.dll".into(),
+                path: r"C:\Windows\System32\DriverStore\FileRepository\qcdx8480.inf_arm64_abcd\qcgpuarm64xcompilercore.dll".into(),
+                base: 0x7ffc_9b42_0000,
+                end: 0x7ffc_9fa0_0000,
+            },
+            LoadedModule {
+                name: "qcdx12arm64xum.dll".into(),
+                path: r"C:\Windows\System32\DriverStore\FileRepository\qcdx8480.inf_arm64_abcd\qcdx12arm64xum.dll".into(),
+                base: 0x7ffc_9000_0000,
+                end: 0x7ffc_9120_0000,
+            },
+            LoadedModule {
+                name: "qchelper.dll".into(),
+                path: r"C:\Windows\System32\DriverStore\FileRepository\qcdx8480.inf_arm64_abcd\qchelper.dll".into(),
+                base: 0x7ffc_9200_0000,
+                end: 0x7ffc_9210_0000,
+            },
+            LoadedModule {
+                name: "amdxc64.dll".into(),
+                path: r"C:\Windows\System32\DriverStore\FileRepository\u0400.inf_amd64_5678\B400\amdxc64.dll".into(),
+                base: 0x7ffc_a000_0000,
+                end: 0x7ffc_a500_0000,
+            },
+        ];
+        let selected = select_guarded_modules(&modules, Some(true));
+        let names: Vec<&str> = selected.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "qcdx12arm64xum.dll",
+                "qchelper.dll",
+                "qcgpuarm64xcompilercore.dll",
+                "amdxc64.dll",
+            ]
+        );
+        assert!(!selected[0].0.rdna2_indexed_null_write);
+        assert!(!selected[2].0.rdna2_indexed_null_write);
+        assert!(selected[3].0.rdna2_indexed_null_write);
+        let loc_table: Vec<_> = selected.iter().map(|(r, n)| (r.base, r.end, n.clone())).collect();
+        assert_eq!(
+            format_guarded_location(0x7ffc_9b42_0000 + 0x23a7e48, &loc_table).as_deref(),
+            Some("qcgpuarm64xcompilercore.dll+0x23a7e48")
+        );
+        assert_eq!(format_guarded_location(0x7ffc_b667_85dc, &loc_table), None);
+    }
+
+    /// On by default the guard covers `amdxc64.dll` and nothing else, not even
+    /// AMD's other compilers or its package's DLLs; asked for, all of them; off,
+    /// none.
+    #[test]
+    fn the_default_guards_amdxc64_alone_and_only_an_on_word_widens_it() {
+        let module = |package: &str, name: &str, base: u64| LoadedModule {
+            name: name.into(),
+            path: format!(r"C:\Windows\System32\DriverStore\FileRepository\{package}\B400\{name}"),
+            base,
+            end: base + 0x1000,
+        };
+        let others = vec![
+            module("u0400.inf_amd64_5678", "amdxc32.dll", 0x7ffc_1000_0000),
+            module("u0400.inf_amd64_5678", "amdxx64.dll", 0x7ffc_2000_0000),
+            module("u0400.inf_amd64_5678", "amdhelper.dll", 0x7ffc_3000_0000),
+            module("iigd_dch.inf_amd64_1234", "igc64.dll", 0x7ffc_4000_0000),
+            module("nv_dispi.inf_amd64_9abc", "nvgpucomp64.dll", 0x7ffc_5000_0000),
+            module("qcdx8480.inf_arm64_abcd", "qcdx12arm64xum.dll", 0x7ffc_6000_0000),
+        ];
+        let mut modules = others.clone();
+        modules.push(module("u0400.inf_amd64_5678", "AMDXC64.DLL", 0x7ffc_a000_0000));
+
+        let by_default = select_guarded_modules(&modules, None);
+        assert_eq!(by_default.len(), 1);
+        let (range, name) = &by_default[0];
+        assert_eq!(name, "AMDXC64.DLL");
+        assert_eq!((range.base, range.end), (0x7ffc_a000_0000, 0x7ffc_a000_1000));
+        assert!(range.rdna2_indexed_null_write);
+        assert!(select_guarded_modules(&others, None).is_empty(), "no amdxc64.dll, nothing guarded by default");
+
+        assert_eq!(select_guarded_modules(&modules, Some(true)).len(), modules.len());
+        assert!(select_guarded_modules(&modules, Some(false)).is_empty());
+    }
+
+    /// More DLLs of the driver's package than the table holds, all below its
+    /// compiler: the compiler is guarded all the same.
+    #[test]
+    fn a_full_table_leaves_out_siblings_and_never_the_compiler() {
+        let module = |name: &str, base: u64| LoadedModule {
+            name: name.into(),
+            path: format!(r"C:\Windows\System32\DriverStore\FileRepository\u0400.inf_amd64_5678\B400\{name}"),
+            base,
+            end: base + 0x1000,
+        };
+        let mut modules: Vec<_> =
+            (0..MAX_GUARD_MODULES as u64 + 4).map(|n| module(&format!("helper{n}.dll"), 0x7ffc_0000_0000 + n * 0x1_0000)).collect();
+        modules.push(module("amdxc64.dll", 0x7ffc_a000_0000));
+        let selected = select_guarded_modules(&modules, Some(true));
+        assert_eq!(selected.len(), MAX_GUARD_MODULES);
+        assert!(selected.is_sorted_by_key(|(range, _)| range.base));
+        let (range, name) = selected.last().expect("a full table");
+        assert_eq!((name.as_str(), range.rdna2_indexed_null_write), ("amdxc64.dll", true));
+    }
+
+    /// A guarded module stays where it is, also once whoever loaded it lets go.
+    #[test]
+    fn a_guarded_module_stays_loaded() {
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
+        let name: Vec<u16> = "msimg32.dll\0".encode_utf16().collect();
+        // SAFETY: a system DLL by a NUL-terminated name, let go once.
+        unsafe {
+            let module = LoadLibraryW(name.as_ptr());
+            assert!(!module.is_null());
+            assert!(keep_loaded(module as u64));
+            assert!(!keep_loaded(module as u64 + 0x1000), "an address inside a module is not its base");
+            FreeLibrary(module);
+            assert_eq!(GetModuleHandleW(name.as_ptr()), module);
+        }
+        assert!(!keep_loaded(0x1000), "no module is mapped there");
     }
 
     #[test]
@@ -12547,8 +14092,8 @@ mod guard_and_glass_tests {
         assert_eq!(fault_access_kind(usize::MAX), "unknown");
     }
 
-    /// The guard: on x86_64 only, as the variable says, else as the AMD
-    /// defaults say (off).
+    /// The guard: on supported hosts (Windows) as the variable says, else as
+    /// the AMD defaults say (off).
     #[test]
     fn the_guard_follows_the_variable_else_the_amd_defaults() {
         assert!(guard_for(Some(true), true));

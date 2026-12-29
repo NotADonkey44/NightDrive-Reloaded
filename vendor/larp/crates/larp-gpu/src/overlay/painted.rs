@@ -42,9 +42,9 @@ struct Recorder {
 }
 
 impl Recorder {
-    fn new(presents: super::perf::PresentCount) -> Self {
+    fn new(presents: super::perf::PresentCount, at: Instant) -> Self {
         Self {
-            start: Instant::now(),
+            start: at,
             minute: VecDeque::with_capacity(super::perf::MINUTE_SAMPLES),
             counts: (presents, 0.0, 0),
             past: None,
@@ -57,46 +57,96 @@ impl Recorder {
 static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
 
 /// One of the title's frames reached the host's present, while a painted panel shows.
-pub(super) fn frame(presents: super::perf::PresentCount) {
-    let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
-    // The size is read again under the lock that hiding the panel takes: a present that read it
-    // before F9 turned the panel off must not make a record anew.
-    let size = super::perf::size();
+pub(super) fn frame(sample: impl FnOnce() -> super::perf::PresentCount) {
+    frame_with(
+        &RECORDER, super::perf::toggle_stamp, Instant::now, sample,
+        |content| super::put_content(super::Place::Corner, content),
+    );
+}
+
+fn frame_with(
+    recorder: &Mutex<Option<Recorder>>,
+    stamp: impl Fn() -> u32,
+    clock: impl Fn() -> Instant,
+    sample: impl FnOnce() -> super::perf::PresentCount,
+    publish: impl FnOnce(super::Content),
+) {
+    let mut held = recorder.lock().unwrap_or_else(|e| e.into_inner());
+    // The size is read again under the lock that hiding the panel takes.
+    let epoch = stamp();
+    let size = super::perf::Size::of(epoch);
     if !painted(size) {
         return;
     }
-    let r = held.get_or_insert_with(|| Recorder::new(presents));
-    let at = Instant::now();
-    let now = at.duration_since(r.start).as_secs_f64() * 1000.0;
-    // (The time since the last frame: none at the first.)
-    let ms = r
-        .last_frame
-        .replace(at)
-        .map_or(0.0, |last| at.duration_since(last).as_secs_f32() * 1000.0);
-    r.counts.2 += 1;
-    if ms > 0.0 && now >= WARM_MS {
-        r.minute.push_back((now, ms));
-        while r.minute.front().is_some_and(|f| now - f.0 > MINUTE_MS) {
-            r.minute.pop_front();
+    let at = clock();
+    // The medium panel keeps its existing sampling cadence.
+    if size == super::perf::Size::Small && let Some(r) = held.as_mut() {
+        let now = r.millis(at);
+        if !r.due(at, now) {
+            r.note(at, now);
+            return;
         }
     }
+
+    // Only the small panel's first frame and a refresh need the screen's count. The
+    // present thread calls this under Host::presenter's lock, on either
+    // presentation path, so no other frame can take this sample's place.
+    // Do not call DXGI (AMD proxy) with the recorder lock held: F9 can
+    // change the panel during the query.
+    drop(held);
+    let presents = sample();
+    let mut held = recorder.lock().unwrap_or_else(|e| e.into_inner());
+    if stamp() != epoch {
+        return; // It may have been hidden and shown again, even at this size.
+    }
+    let r = held.get_or_insert_with(|| Recorder::new(presents, clock()));
+    let at = clock();
+    let now = r.millis(at);
+    r.note(at, now);
     if size == super::perf::Size::Medium {
         match &mut r.past {
             Some(past) => past.frame(),
             none => *none = Some(Past::new(now, presents)),
         }
     }
-    // (Not at the first frames: a rate over a few milliseconds is not one.)
-    let looked = r.past.as_ref().map_or(r.counts.1, Past::looked);
+    let looked = if size == super::perf::Size::Medium {
+        r.past.as_ref().map_or(r.counts.1, Past::looked)
+    } else {
+        r.counts.1
+    };
     if !super::perf::refresh_due(r.last_paint, at) || now - looked < MIN_RATE_MS {
         return;
     }
     r.last_paint = Some(at);
     let content = match &mut r.past {
-        Some(past) => super::Content::Medium(Medium(past.figures(now, presents, &r.minute))),
-        None => super::Content::Small(Small(r.snapshot(now, presents))),
+        Some(past) if size == super::perf::Size::Medium => super::Content::Medium(Medium(past.figures(now, presents, &r.minute))),
+        _ => super::Content::Small(Small(r.snapshot(now, presents))),
     };
-    super::put_content(super::Place::Corner, content);
+    publish(content);
+}
+
+impl Recorder {
+    fn millis(&self, at: Instant) -> f64 {
+        at.duration_since(self.start).as_secs_f64() * 1000.0
+    }
+
+    fn due(&self, at: Instant, now: f64) -> bool {
+        // Not at the first frames: a rate over a few milliseconds is not one.
+        super::perf::refresh_due(self.last_paint, at) && now - self.counts.1 >= MIN_RATE_MS
+    }
+
+    fn note(&mut self, at: Instant, now: f64) {
+        // The time since the last frame: none at the first.
+        let ms = self.last_frame.replace(at)
+            .map_or(0.0, |last| at.duration_since(last).as_secs_f32() * 1000.0);
+        self.counts.2 += 1;
+        if ms > 0.0 && now >= WARM_MS {
+            self.minute.push_back((now, ms));
+            while self.minute.front().is_some_and(|f| now - f.0 > MINUTE_MS) {
+                self.minute.pop_front();
+            }
+        }
+    }
 }
 
 /// Whether the panel of this size is one of those painted here.
@@ -440,13 +490,122 @@ mod tests {
     }
     #[test]
     fn recorder_reserves_a_minute_without_growth_at_500_fps() {
-        let mut recorder = Recorder::new(super::super::perf::PresentCount::Layer(0));
+        let mut recorder = Recorder::new(super::super::perf::PresentCount::Layer(0), Instant::now());
         let capacity = recorder.minute.capacity();
         assert!(capacity >= super::super::perf::MINUTE_SAMPLES);
         for _ in 0..super::super::perf::MINUTE_SAMPLES {
             recorder.minute.push_back((0.0, 1.0));
         }
         assert_eq!(recorder.minute.capacity(), capacity);
+    }
+
+    #[test]
+    fn small_panel_samples_the_present_count_only_when_it_is_used() {
+        use super::super::perf::PresentCount;
+        use std::{cell::{Cell, RefCell}, time::Duration};
+
+        for fps in [30u32, 60, 120] {
+            let start = Instant::now();
+            let recorder = Mutex::new(None);
+            let calls = Cell::new(0);
+            let actual = RefCell::new(Vec::new());
+            let mut eager = Recorder::new(PresentCount::Proxy(0), start);
+            let mut expected = Vec::new();
+            for frame in 0..=fps * 2 {
+                let at = start + Duration::from_millis(u64::from(frame) * 1000 / u64::from(fps));
+                let count = if frame < fps {
+                    PresentCount::Proxy(frame * 2)
+                } else {
+                    PresentCount::Layer(u64::from(frame) * 2)
+                };
+                frame_with(&recorder, || 1, || at, || {
+                    assert!(recorder.try_lock().is_ok(), "no recorder lock over the query");
+                    calls.set(calls.get() + 1);
+                    count
+                }, |content| {
+                    let super::super::Content::Small(Small(snapshot)) = content else { panic!("expected small panel") };
+                    assert!(recorder.try_lock().is_err(), "publish remains serialized with hiding");
+                    actual.borrow_mut().push((snapshot.fps, snapshot.frame_ms, snapshot.low1_fps, snapshot.counted));
+                });
+                let now = eager.millis(at);
+                eager.note(at, now);
+                if eager.due(at, now) {
+                    eager.last_paint = Some(at);
+                    let snapshot = eager.snapshot(now, count);
+                    expected.push((snapshot.fps, snapshot.frame_ms, snapshot.low1_fps, snapshot.counted));
+                }
+                let held = recorder.lock().unwrap();
+                let r = held.as_ref().unwrap();
+                assert_eq!(r.counts, eager.counts);
+                assert_eq!(r.last_frame, eager.last_frame);
+                assert_eq!(r.minute, eager.minute);
+            }
+            assert_eq!(actual.into_inner(), expected);
+            assert_eq!(calls.get(), 1 + expected.len());
+            assert_eq!(calls.get(), 5);
+        }
+    }
+
+    #[test]
+    fn a_query_from_an_old_visibility_epoch_cannot_publish_or_restart_the_panel() {
+        use super::super::perf::PresentCount;
+        use std::cell::Cell;
+        let recorder = Mutex::new(None);
+        let epoch = Cell::new(0);
+        let start = Instant::now();
+        frame_with(&recorder, || epoch.get(), || start,
+            || panic!("hidden: no count query"), |_| panic!("hidden: no panel"));
+        epoch.set(1);
+        frame_with(&recorder, || epoch.get(), || start, || {
+            // F9 went away and back during the external call.
+            assert!(recorder.try_lock().is_ok());
+            epoch.set(5);
+            PresentCount::Proxy(42)
+        }, |_| panic!("old epoch cannot publish"));
+        assert!(recorder.lock().unwrap().is_none());
+        frame_with(&recorder, || epoch.get(), || start, || PresentCount::Layer(7),
+            |_| panic!("the new recorder is just starting"));
+        assert_eq!(recorder.lock().unwrap().as_ref().unwrap().counts.0, PresentCount::Layer(7));
+        let due = start + std::time::Duration::from_millis(100);
+        frame_with(&recorder, || epoch.get(), || due, || {
+            // The refresh of an existing recorder must not revive it either.
+            *recorder.try_lock().expect("query outside lock") = None;
+            epoch.set(9);
+            PresentCount::Proxy(100)
+        }, |_| panic!("old refresh cannot publish"));
+        assert!(recorder.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn medium_panel_keeps_its_history_and_rejects_an_old_epoch() {
+        use super::super::perf::PresentCount;
+        use std::{cell::Cell, time::Duration};
+        let recorder = Mutex::new(None);
+        let epoch = Cell::new(2);
+        let start = Instant::now();
+        let calls = Cell::new(0);
+        let paints = Cell::new(0);
+        for i in 0..=10u32 {
+            let at = start + Duration::from_millis(u64::from(i) * 10);
+            frame_with(&recorder, || epoch.get(), || at, || {
+                assert!(recorder.try_lock().is_ok());
+                calls.set(calls.get() + 1);
+                PresentCount::Layer(u64::from(i))
+            }, |content| {
+                let super::super::Content::Medium(Medium(figures)) = content else { panic!("expected medium panel") };
+                assert_eq!(figures.title_fps, Some(100.0));
+                paints.set(paints.get() + 1);
+            });
+        }
+        assert_eq!((calls.get(), paints.get()), (11, 1));
+        assert_eq!(recorder.lock().unwrap().as_ref().unwrap().counts.2, 11);
+        frame_with(&recorder, || epoch.get(), || start + Duration::from_millis(600), || {
+            // Moving away and back to the medium panel during the query.
+            *recorder.try_lock().unwrap() = None;
+            epoch.set(6);
+            PresentCount::Layer(60)
+        }, |_| panic!("old medium sample cannot publish"));
+        assert!(recorder.lock().unwrap().is_none());
     }
 
     /// A recorder with `frames` counted frames in its last minute, as 10 ms ones.

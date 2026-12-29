@@ -220,8 +220,10 @@ pub(crate) fn any_waiting() -> bool {
 /// `crate::texevents::HOLDS_TEST_LOCK`.
 #[cfg(test)]
 pub(crate) fn test_waiting(f: impl FnOnce()) {
+    note_waiting(0x1000);
     with_queue(|q, frame, _, _| q.push(0x1000, frame));
     f();
+    clear_waiting(&[0x1000]);
     with_queue(|q, _, _, _| *q = Queue::new());
 }
 
@@ -251,16 +253,64 @@ static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 #[cfg(feature = "diagnostics")]
 static MOST: AtomicU64 = AtomicU64::new(0);
 static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
-/// Diagnostics: the slots in [`QUEUE`], by their record's address, for
-/// [`nulled`].
-#[cfg(feature = "diagnostics")]
+/// The slots currently waiting in [`QUEUE`] (or mid-`defer` before their
+/// record is zeroed), by their record's address, where something asks for
+/// them ([`keeps_waiting`]). Pure leaf lock: no other lock is taken beneath
+/// it.
 static WAITING: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+/// Number of slots currently in [`WAITING`]: with 0, [`waits`] skips the lock.
+static WAITING_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Diagnostics: whether the slot at `slot` (its record's address) waits
-/// here for its push.
-#[cfg(feature = "diagnostics")]
+/// Whether [`WAITING`] is kept: only the stale sweep's look at the slots
+/// (`crate::host::stale_sweep_enabled`, `sweep`) and, in diagnostics builds,
+/// [`nulled`] ask [`waits`]. Without them a freed slot costs what it did
+/// before the sweep: no lock and no entry here. The switch is read once a
+/// run, so with the sweep on every slot that waits is here from the first.
+fn keeps_waiting(sweep: bool) -> bool {
+    sweep || cfg!(feature = "diagnostics")
+}
+
+fn mark_waiting(slot: u64) {
+    if keeps_waiting(crate::host::stale_sweep_enabled()) {
+        note_waiting(slot);
+    }
+}
+
+fn note_waiting(slot: u64) {
+    let mut guard = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.get_or_insert_with(Default::default).insert(slot) {
+        // Release: pairs with the Acquire load in `waits` / `clear_waiting`
+        // so any reader seeing a non-zero count observes the inserted slot.
+        WAITING_COUNT.fetch_add(1, Release);
+    }
+}
+
+fn clear_waiting(slots: &[u64]) {
+    // Acquire: pairs with the Release fetch_add in `note_waiting`.
+    if WAITING_COUNT.load(Acquire) == 0 {
+        return;
+    }
+    let mut guard = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(w) = guard.as_mut() {
+        let mut removed = 0u64;
+        for &slot in slots {
+            if w.remove(&slot) {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            // Release: pairs with the Acquire load in `waits` / `clear_waiting`.
+            WAITING_COUNT.fetch_sub(removed, Release);
+        }
+    }
+}
+
+/// Whether the slot at `slot` (its record's address) currently waits here for
+/// its push back to the title's pool.
 pub(crate) fn waits(slot: u64) -> bool {
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
+    // Acquire: pairs with the Release updates in `note_waiting` / `clear_waiting`.
+    WAITING_COUNT.load(Acquire) != 0
+        && WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
 }
 
 /// The detour is placed: `push` is `desc_view_pool_free` as it was.
@@ -280,6 +330,10 @@ pub(crate) fn active() -> bool {
 /// slot goes back to the title's pool when no list in flight can name it
 /// (module comment). The slots that can go back now do.
 pub fn defer(slot: u64) {
+    // Mark waiting BEFORE zeroing the record tag so a concurrent descriptor
+    // sweep can never observe the cleared tag without seeing `waits(slot)`.
+    // (Nothing is marked where nothing asks: [`keeps_waiting`].)
+    mark_waiting(slot);
     // A write of the record, counted as the layer's writes are
     // (`crate::descriptor::writing`).
     {
@@ -291,8 +345,6 @@ pub fn defer(slot: u64) {
     }
     #[cfg(feature = "diagnostics")]
     FRAME[DEFERRED].fetch_add(1, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let push = PUSH.load(Relaxed);
     let taken = with_queue(|q, frame, started, finished| {
         q.push(slot, frame);
@@ -403,12 +455,7 @@ fn finish_send(push: usize, taken: Taken, end: impl Fn(u64)) {
     }
     #[cfg(feature = "diagnostics")]
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        for &slot in &ready {
-            w.remove(&slot);
-        }
-    }
+    clear_waiting(&ready);
     // SAFETY: `desc_view_pool_free(slot)` as it was, for a slot the title
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
@@ -427,9 +474,7 @@ fn finish_send(push: usize, taken: Taken, end: impl Fn(u64)) {
 #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
 pub(crate) fn nulled(handle: u64, buffer: bool, what: impl FnOnce() -> String, how: impl FnOnce() -> String) -> Option<String> {
     #[cfg(feature = "diagnostics")]
-    if PUSH.load(Relaxed) != 0
-        && WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&handle))
-    {
+    if PUSH.load(Relaxed) != 0 && waits(handle) {
         FRAME[NULLED_WAITING + usize::from(buffer)].fetch_add(1, Relaxed);
         if !buffer {
             let what = what();
@@ -899,5 +944,28 @@ mod tests {
                 saved * 100.0 / with.as_secs_f64(),
             );
         }
+    }
+
+    #[test]
+    fn waits_tracks_deferred_slots_independently_of_diagnostics() {
+        let _lock = crate::texevents::HOLDS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = 0x7e57_de7e_0001u64;
+        assert!(!waits(slot));
+        note_waiting(slot);
+        assert!(waits(slot));
+        // Duplicate mark must not double-count WAITING_COUNT.
+        note_waiting(slot);
+        assert!(waits(slot));
+        clear_waiting(&[slot]);
+        assert!(!waits(slot));
+    }
+
+    /// With the stale sweep off, as it is by default, a slot the title frees
+    /// is not put into `WAITING`: nothing would ask for it, and every free
+    /// would take a lock for it. With the sweep on it is.
+    #[test]
+    fn a_freed_slot_is_kept_by_name_only_where_something_asks_for_it() {
+        assert_eq!(keeps_waiting(false), cfg!(feature = "diagnostics"));
+        assert!(keeps_waiting(true));
     }
 }

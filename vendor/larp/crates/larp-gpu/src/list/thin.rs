@@ -41,7 +41,8 @@
 //!
 //! Translating threads: the logical processors less two, at most 8 (the
 //! best of 4, 8, 16 and 32 at a heavy spot; more contend inside
-//! translation).
+//! translation). Which processors count, and which of them a thread would
+//! rather run on, follows the processor's layout ([`WorkerLayout`]).
 
 use super::*;
 mod merge;
@@ -957,7 +958,7 @@ impl Recording {
                 take_uploads(back, &chunk);
             }
             if route == Route::Idle && !fallback && closed {
-                for part in super::host_lists_of(back) {
+                for part in super::host_list_views(back) {
                     part.mark_binding_only();
                 }
             }
@@ -1057,6 +1058,61 @@ thread_local! {
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// What `larp-hle`'s placement read of the processor for these threads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkerLayout {
+    /// Logical processors this process may use. The host's own count takes no
+    /// notice of a process that is held to some of them.
+    pub processors: usize,
+    /// The title's threads are bound to some of those only, the better cores
+    /// (`LARP_CORES`).
+    pub title_apart: bool,
+    /// One processor of each of those better cores, as a mask; 0 where all
+    /// cores are alike to the process.
+    pub fast_cores: u64,
+}
+
+static LAYOUT: OnceLock<WorkerLayout> = OnceLock::new();
+
+/// Sizes and places the translating threads by the processor's layout. Called
+/// once, before the title makes its first list; without it (the layout could
+/// not be read, or `LARP_THIN_LAYOUT=0`) the host's processor count decides
+/// and no core is preferred.
+pub fn set_worker_layout(layout: WorkerLayout) {
+    let _ = LAYOUT.set(layout);
+}
+
+/// [`threads_for`] on a processor with this `layout`, `cpus` being the host's
+/// own count.
+fn threads_in(cpus: usize, layout: Option<WorkerLayout>, explicit: Option<usize>, cap_16t: bool) -> usize {
+    let layout = layout.filter(|l| l.processors != 0);
+    let cpus = layout.map_or(cpus, |l| l.processors.min(cpus));
+    let n = threads_for(cpus, explicit, cap_16t);
+    // More than 8 were better where the title's threads could move to any
+    // processor. Bound to a few, they cannot make room: the 9th and 10th
+    // would run on their cores.
+    let apart = layout.is_some_and(|l| l.title_apart) && explicit.is_none_or(|n| n == 0);
+    if apart { n.min(8) } else { n }
+}
+
+/// The processor thread `i` would rather run on: one of its own of the better
+/// cores, from the last on (devices interrupt the first ones). A thread past
+/// them has no preference.
+fn preferred(mut fast_cores: u64, i: usize) -> Option<u32> {
+    for _ in 0..i {
+        fast_cores ^= 1 << fast_cores.checked_ilog2()?;
+    }
+    fast_cores.checked_ilog2()
+}
+
+/// Asks the system to run this thread on `processor` when it is idle. The
+/// thread stays free to run on every other one.
+fn prefer(processor: u32) -> bool {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadIdealProcessor};
+    // SAFETY: a plain call on this thread's own pseudo handle.
+    unsafe { SetThreadIdealProcessor(GetCurrentThread(), processor) != u32::MAX }
+}
+
 fn threads_for(cpus: usize, explicit: Option<usize>, cap_16t: bool) -> usize {
     if let Some(n) = explicit.filter(|&n| n != 0) {
         return n.min(MOST_THREADS);
@@ -1074,11 +1130,16 @@ fn threads_for(cpus: usize, explicit: Option<usize>, cap_16t: bool) -> usize {
     if cap_16t && (14..=16).contains(&cpus) { default.min(6) } else { default }
 }
 
+/// How many translate, one answer for the whole run: the locks of a table are
+/// counted by it too ([`lanes`]).
 fn threads() -> usize {
-    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-    let explicit = larp_core::switch::number::<usize>("LARP_THIN_THREADS");
-    let cap_16t = larp_core::switch::asked("LARP_THIN_CAP_16T") == Some(true);
-    threads_for(cpus, explicit, cap_16t)
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let explicit = larp_core::switch::number::<usize>("LARP_THIN_THREADS");
+        let cap_16t = larp_core::switch::asked("LARP_THIN_CAP_16T") == Some(true);
+        threads_in(cpus, LAYOUT.get().copied(), explicit, cap_16t)
+    })
 }
 
 /// The queue and each worker's mark are read one after the other, not at one
@@ -1117,10 +1178,90 @@ fn thin_worker_sizing_preserves_defaults_and_only_caps_requested_cpu_range() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn a_layout_changes_the_count_only_for_a_held_process_and_a_title_bound_apart() {
+    let alike = |processors| WorkerLayout { processors, ..Default::default() };
+    let apart = |processors| WorkerLayout { processors, title_apart: true, fast_cores: 0b101 };
+    for cpus in 1..=64 {
+        for cap in [false, true] {
+            let old = threads_for(cpus, None, cap);
+            // Cores all alike, the whole processor: the count there was.
+            assert_eq!(threads_in(cpus, Some(alike(cpus)), None, cap), old, "{cpus}");
+            assert_eq!(threads_in(cpus, None, None, cap), old, "{cpus}, layout unknown");
+            // An explicit count wins over every layout; 0 is no count.
+            for layout in [None, Some(alike(2)), Some(apart(cpus))] {
+                assert_eq!(threads_in(cpus, layout, Some(11), cap), 11);
+                assert_eq!(threads_in(cpus, layout, Some(0), cap), threads_in(cpus, layout, None, cap));
+            }
+        }
+    }
+    // A process held to some processors of a larger PC is sized as a PC with
+    // that many: (on the PC, open to the process, threads).
+    for (cpus, open, threads) in [(32, 4, 2), (32, 8, 6), (24, 12, 10), (32, 16, 8), (16, 2, 1), (16, 1, 1)] {
+        assert_eq!(threads_in(cpus, Some(alike(open)), None, false), threads, "{open} of {cpus}");
+    }
+    // 2 fast cores and 8 slow ones, 4 and 4: 12 logical processors each. 4 and
+    // 8: 16. 6 and 8: 20. 8 and 16: 32. And 2 and 4: 8.
+    for (cpus, threads) in [(12, 8), (16, 8), (20, 8), (32, 8), (8, 6)] {
+        assert_eq!(threads_in(cpus, Some(apart(cpus)), None, false), threads, "{cpus}");
+    }
+    // A layout that names more processors than the host has, or none at all.
+    assert_eq!(threads_in(8, Some(alike(64)), None, false), 6);
+    assert_eq!(threads_in(12, Some(apart(0)), None, false), 10);
+}
+
+#[cfg(test)]
+#[test]
+fn each_thread_prefers_a_fast_core_of_its_own_and_the_rest_none() {
+    // Six fast cores of two hardware threads: the second one of each.
+    let six = 0b1010_1010_1010;
+    let of = |mask, n| (0..n).map(|i| preferred(mask, i)).collect::<Vec<_>>();
+    assert_eq!(of(six, 8), [Some(11), Some(9), Some(7), Some(5), Some(3), Some(1), None, None]);
+    // The last processor a mask can name, and the first.
+    assert_eq!(of(1 << 63 | 1, 3), [Some(63), Some(0), None]);
+    assert_eq!(of(u64::MAX, 64), (0..64).rev().map(Some).collect::<Vec<_>>());
+    // Cores all alike: nobody has one.
+    assert_eq!(of(0, 3), [None, None, None]);
+}
+
+/// A preference takes no processor away: the thread's mask stays what it was.
+#[cfg(test)]
+#[test]
+fn a_preferred_processor_leaves_the_thread_free() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, SetThreadAffinityMask,
+    };
+    std::thread::spawn(|| {
+        let (mut process, mut system) = (0, 0);
+        // SAFETY: the process's own pseudo handle and two writable masks.
+        assert_ne!(unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) }, 0);
+        let last = 63 - (process as u64).leading_zeros();
+        assert!(prefer(last), "processor {last} of {process:#x} was refused");
+        // SAFETY: this thread's own pseudo handle; the call gives the mask before it.
+        let before = unsafe { SetThreadAffinityMask(GetCurrentThread(), process) };
+        assert_eq!(before, process);
+        // (Wine's is a stub.)
+        if !crate::host::on_wine() {
+            assert!(!prefer(1000), "a processor no PC has");
+        }
+    })
+    .join()
+    .unwrap();
+}
+
 fn start() {
     let n = threads();
+    let layout = LAYOUT.get().copied().unwrap_or_default();
+    // Wine takes the call and does nothing with it.
+    let fast_cores = if crate::host::on_wine() { 0 } else { layout.fast_cores };
     for i in 0..n {
         let worker = move || {
+            if let Some(processor) = preferred(fast_cores, i)
+                && !prefer(processor)
+            {
+                tracing::debug!(processor, "deferred lists: the system refused a preferred processor; the thread has none");
+            }
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
             loop {
@@ -1147,6 +1288,15 @@ fn start() {
     }
     #[cfg(feature = "diagnostics")]
     crate::host::on_report(worker_report);
+    if layout != WorkerLayout::default() {
+        tracing::info!(
+            threads = n,
+            processors = layout.processors,
+            title_apart = layout.title_apart,
+            prefer_a_fast_core = n.min(fast_cores.count_ones() as usize),
+            "deferred lists: threads sized by the processor's layout; a preferred core is a hint, no thread is bound (LARP_THIN_LAYOUT=0 to disable)"
+        );
+    }
     tracing::info!(threads = n, "deferred lists: list calls are written down and translated by threads of ours (unset or LARP_DEFER_LISTS=0 turns this off)");
 }
 

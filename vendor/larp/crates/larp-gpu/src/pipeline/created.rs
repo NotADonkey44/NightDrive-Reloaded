@@ -151,14 +151,134 @@ impl Record {
     }
 }
 
+/// The catalog's generated lowercase hex identities are kept in their
+/// original binary width. Other strings (including uppercase or malformed
+/// hex) keep exact string equality; never normalize them into a binary key.
+/// Neither representation changes the catalog files or key generation.
+#[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+struct HexIndex<const N: usize> {
+    binary: HashSet<[u8; N]>,
+    other: HashSet<String>,
+}
+
+fn lower_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let digits = text.as_bytes();
+    if digits.len() != 2 * N {
+        return None;
+    }
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut bytes = [0u8; N];
+    for (byte, pair) in bytes.iter_mut().zip(digits.chunks_exact(2)) {
+        *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    }
+    Some(bytes)
+}
+
+impl<const N: usize> HexIndex<N> {
+    fn insert(&mut self, text: &str) -> bool {
+        if let Some(bytes) = lower_hex(text) {
+            self.insert_bytes(bytes)
+        } else if self.other.contains(text) {
+            false
+        } else {
+            self.other.insert(text.to_owned())
+        }
+    }
+
+    fn insert_owned(&mut self, text: String) -> bool {
+        if let Some(bytes) = lower_hex(&text) {
+            self.insert_bytes(bytes)
+        } else {
+            // Keep the caller's existing allocation for a non-hex key.
+            self.other.insert(text)
+        }
+    }
+
+    fn insert_bytes(&mut self, bytes: [u8; N]) -> bool {
+        self.binary.insert(bytes)
+    }
+
+    fn contains(&self, text: &str) -> bool {
+        match lower_hex(text) {
+            Some(bytes) => self.binary.contains(&bytes),
+            None => self.other.contains(text),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.binary.len() + self.other.len()
+    }
+}
+
+#[cfg(test)]
+mod hex_index_tests {
+    use super::{HexIndex, HashSet};
+
+    fn compare<const N: usize>(keys: impl Iterator<Item = String>) {
+        let mut old = HashSet::new();
+        let mut indexed = HexIndex::<N>::default();
+        for (i,key) in keys.enumerate() {
+            assert_eq!(indexed.contains(&key), old.contains(&key), "lookup {key:?}");
+            let inserted = if i % 2 == 0 { indexed.insert(&key) } else { indexed.insert_owned(key.clone()) };
+            assert_eq!(inserted, old.insert(key.clone()), "insert {key:?}");
+            assert!(!indexed.insert_owned(key.clone()));
+            assert!(indexed.contains(&key));
+            assert_eq!(indexed.len(), old.len());
+        }
+        for key in old {
+            assert!(indexed.contains(&key));
+        }
+    }
+
+    #[test]
+    fn exact_index_matches_strings_including_noncanonical_keys() {
+        let fallback = ["", "other", "mine", "0x123", "Ff", "ABCD", "ключ", "0123456789ABCDEF"];
+        compare::<8>((0..10000u64).flat_map(|i| {
+            let key = format!("{:016x}", i.wrapping_mul(0x9e3779b97f4a7c15));
+            [key.clone(), key.to_uppercase(), key]
+        }).chain(fallback.into_iter().map(str::to_owned)));
+        compare::<16>((0..10000u64).flat_map(|i| {
+            let h = u128::from(i.wrapping_mul(0x9e3779b97f4a7c15)) << 64 | u128::from(i);
+            let key = format!("{h:032x}");
+            [key.clone(), key.to_uppercase(), key]
+        }).chain(fallback.into_iter().map(str::to_owned)));
+    }
+
+    #[test]
+    fn raw_binary_digest_and_exact_lowercase_lookup_are_the_same_key() {
+        let mut shaders = HexIndex::<8>::default();
+        let mut pipelines = HexIndex::<16>::default();
+        for i in [0u64, 1, 0x0123456789abcdef, u64::MAX] {
+            let text = format!("{i:016x}");
+            assert!(shaders.insert_bytes(i.to_be_bytes()));
+            assert!(shaders.contains(&text));
+            assert!(!shaders.insert(&text));
+            let h = u128::from(i) << 64 | u128::from(!i);
+            let text = format!("{h:032x}");
+            assert!(pipelines.insert_bytes(h.to_be_bytes()));
+            assert!(pipelines.contains(&text));
+            assert!(!pipelines.insert(&text));
+        }
+        assert_eq!(shaders.binary.len(), 4);
+        assert!(shaders.other.is_empty());
+        assert_eq!(pipelines.binary.len(), 4);
+        assert!(pipelines.other.is_empty());
+    }
+}
+
 /// This run's creations: their keys and their shaders' hashes, and what
 /// of them is not looked up in the files yet (records by key, containers
 /// by hash); and the pipelines a draw asked a quad mask variant of.
 #[derive(Default)]
 struct Noted {
-    keys: HashSet<String>,
+    keys: HexIndex<16>,
     fresh: Vec<(String, Vec<u8>)>,
-    shaders: HashSet<String>,
+    shaders: HexIndex<8>,
     fresh_shaders: Vec<Arc<Shader>>,
     quads: HashSet<String>,
     fresh_quads: Vec<String>,
@@ -170,10 +290,10 @@ struct Noted {
 
 impl Noted {
     fn note(&mut self, key: &str, record: &Record, shaders: &[Arc<Shader>]) {
-        if self.keys.insert(key.to_owned()) {
+        if self.keys.insert(key) {
             self.fresh.push((key.to_owned(), record.body()));
             for shader in shaders {
-                if self.shaders.insert(shader.hash.clone()) {
+                if self.shaders.insert(&shader.hash) {
                     self.fresh_shaders.push(Arc::clone(shader));
                 }
             }
@@ -258,9 +378,9 @@ pub(crate) fn waiting() -> bool {
 /// asked for.
 #[cfg_attr(test, derive(PartialEq, Debug))]
 struct Disk {
-    keys: HashSet<String>,
+    keys: HexIndex<16>,
     whole: u64,
-    shaders: HashSet<String>,
+    shaders: HexIndex<8>,
     shaders_whole: u64,
     quads: HashSet<String>,
     drawn: HashSet<String>,
@@ -344,10 +464,10 @@ impl Default for SeedFingerprints {
 impl Disk {
     fn read(dir: &Path) -> io::Result<Self> {
         let catalog = Catalog::open(&dir.join(FILE), list_whole)?;
-        let mut keys = HashSet::new();
+        let mut keys = HexIndex::default();
         let mut states = GraphicsStates::default();
         let whole = visit_listed(catalog.bytes(), |record| {
-            keys.insert(record.key_cached(&mut states));
+            keys.insert_owned(record.key_cached(&mut states));
         });
         drop(states);
         drop(catalog);
@@ -654,7 +774,9 @@ fn save_to(
         match append_shaders(&dir.join(SHADERS_FILE), disk.shaders_whole, &new_shaders) {
             Ok(whole) => {
                 disk.shaders_whole = whole;
-                disk.shaders.extend(new_shaders.iter().map(|s| s.hash.clone()));
+                for shader in &new_shaders {
+                    disk.shaders.insert(&shader.hash);
+                }
             }
             Err(e) => {
                 put_back(new_shaders, new, new_quads, new_drawn, new_dispatched);
@@ -672,7 +794,9 @@ fn save_to(
         }
     }
     let count = new.len();
-    disk.keys.extend(new.into_iter().map(|(key, _)| key));
+    for (key, _) in new {
+        disk.keys.insert_owned(key);
+    }
     if !new_quads.is_empty() {
         match append_quads(&dir.join(QUADS_FILE), &new_quads) {
             Ok(()) => disk.quads.extend(new_quads),
@@ -742,11 +866,11 @@ fn shader_whole(bytes: &[u8]) -> u64 {
 
 /// Hash the saved containers in place in the mapped catalog. Only complete
 /// records advance the append boundary, even when a length was torn.
-fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
+fn shader_index(path: &Path) -> io::Result<(HexIndex<8>, u64)> {
     let catalog = Catalog::open(path, shader_whole)?;
-    let mut shaders = HashSet::new();
+    let mut shaders = HexIndex::default();
     let whole = visit_shaders(catalog.bytes(), |full, _| {
-        shaders.insert(full.to_hex()[..16].to_owned());
+        shaders.insert_bytes(short_hash(full).to_be_bytes());
     });
     Ok((shaders, whole))
 }
@@ -968,8 +1092,8 @@ impl<'a> ListedShaders<'a> {
     }
 
     /// The hashes of the stored containers, as `shader_index` has them.
-    pub(crate) fn hashes(&self) -> HashSet<String> {
-        self.0.values().map(|(full, _, _)| full.to_hex()[..16].to_owned()).collect()
+    fn hashes(&self) -> HexIndex<8> {
+        HexIndex { binary: self.0.keys().map(|key| key.to_be_bytes()).collect(), other: HashSet::new() }
     }
 
     pub(crate) fn resolve(&mut self, stage: &'static str, short: u64) -> Option<Arc<Shader>> {
@@ -1310,9 +1434,9 @@ pub(crate) fn visit_listed<'a>(bytes: &'a [u8], mut visit: impl FnMut(Listed<'a>
 /// What [`read_listed`] read of the files: the first save's index, keyed as
 /// [`Disk::read`] keys it ([`seed`]), and the records naming a shader the store lacks.
 pub(crate) struct ListedRead {
-    keys: HashSet<String>,
+    keys: HexIndex<16>,
     whole: u64,
-    shaders: HashSet<String>,
+    shaders: HexIndex<8>,
     shaders_whole: u64,
     /// Content fingerprints of the files as read, for the first save to verify ([`Disk::still_seeded`]).
     fingerprints: SeedFingerprints,
@@ -1348,20 +1472,24 @@ pub(crate) fn read_listed(
     let list_catalog = Catalog::open(&dir.join(FILE), list_whole)?;
     let list_fingerprint = catalog_fingerprint(&list_catalog);
     let mut states = GraphicsStates::default();
-    let (mut keys, mut without_shader) = (HashSet::new(), 0);
+    let (mut keys, mut without_shader) = (HexIndex::default(), 0);
     let whole = visit_listed(list_catalog.bytes(), |listed| {
         let shaders: Option<Vec<Arc<Shader>>> =
             listed.shaders().iter().map(|&(stage, hash)| stored.resolve(stage, hash)).collect();
         let (graphics, described) = listed.graphics_cached(&mut states);
         let Some(shaders) = shaders else {
-            keys.insert(listed.key_with(described.ok_or("")));
+            keys.insert_owned(listed.key_with(described.ok_or("")));
             without_shader += 1;
             return;
         };
         // A container first resolved under another stage keeps that stage.
         let same = shaders.iter().zip(listed.shaders()).all(|(s, &(stage, _))| s.stage == stage);
         let p = hand(super::make::Pending::new_described(shaders, graphics, described));
-        keys.insert(if same { p.key().to_owned() } else { listed.key_with(described.ok_or("")) });
+        if same {
+            keys.insert(p.key());
+        } else {
+            keys.insert_owned(listed.key_with(described.ok_or("")));
+        }
     });
     let fingerprints = SeedFingerprints { list: list_fingerprint, shaders: shaders_fingerprint };
     Ok(ListedRead {
@@ -1886,7 +2014,9 @@ mod tests {
         let live = super::super::shader("pixel", data);
         let (mut stored, stored_whole) = ListedShaders::new(&file);
         assert_eq!(stored_whole, whole as u64);
-        assert_eq!(stored.hashes(), HashSet::from([live.hash.clone()]));
+        let mut expected = HexIndex::default();
+        expected.insert(&live.hash);
+        assert_eq!(stored.hashes(), expected);
         assert!(stored.resolve("pixel", short_hash(blake3::hash(b"absent"))).is_none());
         assert!(stored.resolve_hex("pixel", "not in the file").is_none());
         for _ in 0..2 { assert!(Arc::ptr_eq(&live, &stored.resolve_hex("pixel", &live.hash).unwrap())); }
@@ -2625,11 +2755,14 @@ mod seed_tests {
         let existing = Disk::read(&dir).unwrap();
         let disk = Mutex::new(Some(Disk::read(&dir).unwrap()));
         let other = || {
-            let other = HashSet::from(["other".to_owned()]);
+            let mut keys = HexIndex::default();
+            let mut shaders = HexIndex::default();
+            keys.insert("other");
+            shaders.insert("other");
             ListedRead {
-                keys: other.clone(),
+                keys,
                 whole: 1,
-                shaders: other,
+                shaders,
                 shaders_whole: 1,
                 fingerprints: SeedFingerprints::default(),
                 without_shader: 0,

@@ -409,6 +409,14 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
+    if larp_core::switch::asked("LARP_THIN_LAYOUT") != Some(false)
+        && let Some(host) = topology()
+        && let Ok(cores) = classed_cores()
+    {
+        larp_gpu::list::set_worker_layout(worker_layout(
+            &cores, host.system as u64, host.allowed as u64, bound_to().unwrap_or(0) as u64,
+        ));
+    }
     if let Some(bound) = bound_to() {
         larp_gpu::on_frame_thread(frame_thread);
         if larp_core::switch::asked("LARP_SHADOW_HYBRID_WORKERS") == Some(true)
@@ -421,6 +429,19 @@ pub fn start() {
         }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
+    }
+    if let Some(pipelines) = parse_background(std::env::var_os("LARP_BACKGROUND_EFFICIENT").as_deref()) {
+        match background_cores().filter(|&cpus| larp_gpu::set_efficient_cpus(cpus as usize, pipelines)) {
+            Some(cpus) => tracing::info!(
+                processors = listed(cpus),
+                pipelines,
+                "background work: in play, textures are unpacked on the efficient cores (LARP_BACKGROUND_EFFICIENT)"
+            ),
+            None => tracing::info!(
+                "background work: LARP_BACKGROUND_EFFICIENT needs {EFFICIENT_CORES} efficient cores outside those the \
+                 title is bound to, in one group, on Windows, and a process without CPU sets of its own; it runs on every core"
+            ),
+        }
     }
     if larp_core::switch::asked("LARP_BACKGROUND_QUIET") == Some(true) {
         let cpus = topology().and_then(|host| {
@@ -435,6 +456,65 @@ pub fn start() {
             ),
         }
     }
+}
+
+/// The processor as the list calls' translating threads are to know it. They
+/// are not bound, so all the process may use counts; the cores to prefer are
+/// those the title is `bound` to (0: nothing is), the second hardware thread of
+/// each where it has two. A list of cores that is not whole names none to
+/// prefer; how many processors there are and whether the title is apart from
+/// them come from the masks alone and still count.
+fn worker_layout(cores: &[(u8, u64)], system: u64, allowed: u64, bound: u64) -> larp_gpu::list::WorkerLayout {
+    let whole = physical_count(cores, system, system).is_some();
+    let last = |mask: u64| mask.checked_ilog2().map_or(0, |cpu| 1 << cpu);
+    larp_gpu::list::WorkerLayout {
+        processors: allowed.count_ones() as usize,
+        title_apart: bound != 0,
+        fast_cores: if whole { cores.iter().fold(0, |all, core| all | last(core.1 & bound & allowed)) } else { 0 },
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn translating_threads_learn_what_the_process_may_use_and_the_titles_cores() {
+    /// `fast` cores of two hardware threads, then `slow` ones of one.
+    fn hybrid(fast: u32, slow: u32) -> (Vec<(u8, u64)>, u64) {
+        let mut cores: Vec<_> = (0..fast).map(|i| (1, 0b11u64 << (2 * i))).collect();
+        cores.extend((0..slow).map(|i| (0, 1u64 << (2 * fast + i))));
+        let all = cores.iter().fold(0, |all, core| all | core.1);
+        (cores, all)
+    }
+    let layout = |cores: &[(u8, u64)], caches: &[(u64, u64)], all: u64, allowed: u64| {
+        let title = select(cores, caches, Mode::Fast).unwrap().title & allowed;
+        let bound = if title == allowed { 0 } else { title };
+        let l = worker_layout(cores, all, allowed, bound);
+        (l.processors, l.title_apart, l.fast_cores)
+    };
+    let (cores, all) = hybrid(6, 8);
+    assert_eq!(layout(&cores, &[], all, all), (20, true, 0b1010_1010_1010));
+    let (cores, all) = hybrid(2, 8);
+    assert_eq!(layout(&cores, &[], all, all), (12, true, 0b1010));
+    // Held to the fast cores, or to the slow ones: alike to the process.
+    let (cores, all) = hybrid(8, 16);
+    assert_eq!(layout(&cores, &[], all, 0xffff), (16, false, 0));
+    assert_eq!(layout(&cores, &[], all, all & !0xffff), (16, false, 0));
+    // Held to one hardware thread of each fast core and two slow cores.
+    assert_eq!(layout(&cores, &[], all, 0x3_5555), (10, true, 0x5555));
+    // Six cores of one kind, whole and in part.
+    let (cores, all) = hybrid(6, 0);
+    assert_eq!(layout(&cores, &[(32, all)], all, all), (12, false, 0));
+    assert_eq!(layout(&cores, &[(32, all)], all, 0x0ff), (8, false, 0));
+    // Two chiplets, the second with the larger cache.
+    let (cores, all) = hybrid(16, 0);
+    let caches = [(32, 0xffff), (96, 0xffff_0000)];
+    assert_eq!(layout(&cores, &caches, all, all), (32, true, 0xaaaa_0000));
+    // Two alike: nothing is bound, nothing preferred.
+    assert_eq!(layout(&cores, &[(32, 0xffff), (32, 0xffff_0000)], all, all), (32, false, 0));
+    // 64 processors, and a list that leaves some out or names one twice.
+    let (cores, all) = hybrid(24, 16);
+    assert_eq!(layout(&cores, &[], all, all), (64, true, 0xaaaa_aaaa_aaaa));
+    assert_eq!(worker_layout(&cores[..20], all, all, 0xffff).fast_cores, 0);
+    assert_eq!(worker_layout(&[(1, 0b11), (1, 0b110)], 0b111, 0b111, 0b11).fast_cores, 0);
 }
 
 /// With fewer processors, two of them are too large a share to give away.
@@ -492,6 +572,107 @@ fn background_work_gets_two_processors_the_title_needs_least() {
     assert_eq!(background_cpus(&pairs(3), 0x3f, 0x3f, 0), None);
     assert_eq!(background_cpus(&pairs(8), 0xffff, 0x0fff, 0), None);
     assert_eq!(background_cpus(&pairs(7), 0xffff, 0xffff, 0), None);
+}
+
+/// `LARP_BACKGROUND_EFFICIENT`: `None` unless switched on, else whether
+/// pipelines that nothing asked for are background work too (`all`).
+fn parse_background(value: Option<&std::ffi::OsStr>) -> Option<bool> {
+    let all = value.and_then(|v| v.to_str()).and_then(|v| larp_core::switch::match_word(v, &["all"])).is_some();
+    (all || larp_core::switch::asked_in("LARP_BACKGROUND_EFFICIENT", value) == Some(true)).then_some(all)
+}
+
+/// The processors for background work on this PC ([`efficient_cpus`]).
+fn background_cores() -> Option<u64> {
+    let host = topology()?;
+    let cores = classed_cores().ok()?;
+    let (system, allowed, bound) = (host.system as u64, host.allowed as u64, bound_to()? as u64);
+    let quiet = if larp_core::switch::asked("LARP_BACKGROUND_QUIET") == Some(true) {
+        background_cpus(&cores, system, allowed, bound).unwrap_or(0)
+    } else {
+        0
+    };
+    efficient_cpus(&cores, host.placement.hybrid_background & allowed & !bound, quiet)
+}
+
+/// Fewer efficient cores are busy enough with the threads that are bound
+/// nowhere (list translation, shadows).
+const EFFICIENT_CORES: usize = 4;
+
+/// The processors background work keeps to, among those in `open` (cores of a
+/// slower class that the title is not bound to): the faster of these classes,
+/// and the next one only if there are too few. A processor can have a third
+/// class, a few cores for standby. Without those in `quiet`, the two
+/// `LARP_BACKGROUND_QUIET` gives the driver's threads, if enough are left.
+fn efficient_cpus(cores: &[(u8, u64)], open: u64, quiet: u64) -> Option<u64> {
+    let among = |open: u64| {
+        let mut slower: Vec<_> = cores.iter().filter(|core| core.1 & open != 0).collect();
+        slower.sort_by_key(|core| std::cmp::Reverse(core.0));
+        let least = slower.get(EFFICIENT_CORES - 1)?.0;
+        Some(slower.iter().filter(|core| core.0 >= least).fold(0, |all, core| all | core.1 & open))
+    };
+    among(open & !quiet).or_else(|| among(open))
+}
+
+#[cfg(test)]
+#[test]
+fn background_work_gets_the_efficient_cores_of_a_hybrid_only() {
+    /// `fast` cores of two hardware threads, then `slow` and `standby` ones of one.
+    fn hybrid(fast: u32, slow: u32, standby: u32) -> (Vec<(u8, u64)>, u64) {
+        let mut cores: Vec<_> = (0..fast).map(|i| (2, 0b11u64 << (2 * i))).collect();
+        cores.extend((0..slow).map(|i| (1, 1u64 << (2 * fast + i))));
+        cores.extend((0..standby).map(|i| (0, 1u64 << (2 * fast + slow + i))));
+        let all = cores.iter().fold(0, |all, core| all | core.1);
+        (cores, all)
+    }
+    let chosen = |cores: &[(u8, u64)], caches: &[(u64, u64)], system: u64, allowed: u64, quiet: bool| {
+        let host = select(cores, caches, Mode::Fast).unwrap();
+        let bound = host.title & allowed;
+        let quiet = if quiet { background_cpus(cores, system, allowed, bound).unwrap_or(0) } else { 0 };
+        efficient_cpus(cores, host.hybrid_background & allowed & !bound, quiet)
+    };
+    let (cores, all) = hybrid(6, 8, 0);
+    assert_eq!(chosen(&cores, &[], all, all, false), Some(0xf_f000));
+    assert_eq!(chosen(&cores, &[], all, all, true), Some(0x3_f000), "the driver's threads have the last two");
+    // Held to a part of the PC: what is left of the efficient cores.
+    assert_eq!(chosen(&cores, &[], all, 0x0_ffff, false), Some(0xf000));
+    assert_eq!(chosen(&cores, &[], all, 0x0_7fff, false), None, "three");
+    assert_eq!(chosen(&cores, &[], all, 0x0_0fff, false), None, "held to the fast cores");
+    // Four: enough, and too few to give two of them away. Three are not.
+    let (cores, all) = hybrid(4, 4, 0);
+    assert_eq!(chosen(&cores, &[], all, all, false), Some(0xf00));
+    assert_eq!(chosen(&cores, &[], all, all, true), Some(0xf00));
+    let (cores, all) = hybrid(4, 3, 0);
+    assert_eq!(chosen(&cores, &[], all, all, false), None);
+    // Two standby cores are left alone, unless there are too few without them.
+    let (cores, all) = hybrid(6, 8, 2);
+    assert_eq!(chosen(&cores, &[], all, all, false), Some(0xf_f000));
+    let (cores, all) = hybrid(2, 2, 2);
+    assert_eq!(chosen(&cores, &[], all, all, false), Some(0xf0));
+    // Cores all alike, and two chiplets of which one has the larger cache: the
+    // other one's cores are no efficient ones.
+    let (cores, all) = hybrid(6, 0, 0);
+    assert_eq!(chosen(&cores, &[], all, all, false), None);
+    let (cores, all) = hybrid(16, 0, 0);
+    assert_eq!(chosen(&cores, &[(96, 0xffff), (32, 0xffff_0000)], all, all, false), None);
+    // The last processor a mask can name.
+    let (cores, all) = hybrid(24, 16, 0);
+    assert_eq!(chosen(&cores, &[], all, all, false), Some(0xffff << 48));
+}
+
+#[cfg(test)]
+#[test]
+fn background_work_runs_on_every_core_unless_asked_and_pipelines_only_with_all() {
+    let read = |value: &str| parse_background(Some(std::ffi::OsStr::new(value)));
+    assert_eq!(parse_background(None), None);
+    for on in ["1", "on", "true"] {
+        assert_eq!(read(on), Some(false), "{on:?}");
+    }
+    for off in ["", "0", "off", "false", "something"] {
+        assert_eq!(read(off), None, "{off:?}");
+    }
+    for all in ["all", " ALL "] {
+        assert_eq!(read(all), Some(true), "{all:?}");
+    }
 }
 
 /// Only a real lower-efficiency class visible to the process justifies

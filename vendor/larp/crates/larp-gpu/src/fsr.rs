@@ -460,7 +460,7 @@ static CREATED: AtomicU64 = AtomicU64::new(0);
 static DESTROYED: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 /// Since the last report: dispatches recorded, failed, with nothing
-/// recorded (no host list, resource or context), and recorded with the
+/// recorded (no host list, resource, context or device), and recorded with the
 /// history reset (asked by the title, or the dispatch before never ran).
 static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
@@ -538,7 +538,10 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         );
         (Context::new(None), if result == ffx::OK { ffx::ERROR } else { result })
     };
-    let Some(api) = ffx::api(library) else { return refused("no FidelityFX runtime", ffx::ERROR) };
+    let api = match crate::fsrfg::runtime(library) {
+        Ok(api) => api,
+        Err(why) => return refused(&why, ffx::ERROR),
+    };
     let Some(backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let flags = create_flags(title.flags, library, without_auto_exposure(), cfg!(feature = "diagnostics"));
@@ -657,6 +660,14 @@ pub(crate) fn card_name(library: ffx::Library) -> &'static str {
     }
 }
 
+/// The context's runtime with its functions, where a dispatch may use them:
+/// not without a runtime, nor on a removed device ([`crate::fsrfg::runtime`]).
+fn runtime_for(ctx: &Context) -> Result<(Arc<Runtime>, &'static ffx::Api), String> {
+    let runtime = ctx.runtime.clone().ok_or_else(|| "no runtime context".to_owned())?;
+    let api = crate::fsrfg::runtime(runtime.library)?;
+    Ok((runtime, api))
+}
+
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
 /// runtime into the title's host list where the dispatch stands, with the
 /// host list and host resources in place of the title's (each described as
@@ -669,11 +680,10 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
-    let Some(runtime) = ctx.runtime.clone() else {
+    let Ok((runtime, api)) = runtime_for(ctx) else {
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
     };
-    let Some(api) = ffx::api(runtime.library) else { return ffx::ERROR };
     let mut code = ffx::ERROR;
     let mut ran = false;
     crate::list::with_state_for_upscaler(title_list, |list, state| {
@@ -1122,6 +1132,28 @@ mod tests {
         // Dispatch 2 skipped (missing/stale required input): never calls evaluated(2, true).
         assert!(history.skipped(3));
         assert!(history.needs_reset(3, false), "next dispatch after skipped stale required input must reset history");
+    }
+
+    /// The runtime is not looked for (tests have none) once the device is
+    /// gone, neither for a context nor for a dispatch.
+    #[test]
+    fn a_removed_device_is_not_given_to_the_upscaler() {
+        use super::{Arc, Context, Mutex, Relaxed, Runtime, create, dispatch, runtime_for};
+        use crate::fsrfg::{REMOVED, REMOVED_FOR_TEST};
+        let runtime = Runtime { library: ffx::Library::Amd, context: Mutex::new(std::ptr::null_mut()) };
+        let ctx = Context::new(Some(Arc::new(runtime)));
+        // The control: with the device there, the answer is another one.
+        assert!(runtime_for(&ctx).err().is_none_or(|why| why != REMOVED));
+        REMOVED_FOR_TEST.set(true);
+        assert_eq!(runtime_for(&ctx).err().as_deref(), Some(REMOVED));
+        let title = [0u64; 64];
+        assert_eq!(dispatch(&ctx, 0, title.as_ptr().cast(), std::ptr::null()), ffx::ERROR);
+        let (made, code) = create(ffx::Library::Amd, title.as_ptr().cast());
+        REMOVED_FOR_TEST.set(false);
+        assert!(made.runtime.is_none());
+        assert_eq!(code, ffx::ERROR);
+        // Numbered all the same, so that a later one would start its history anew.
+        assert_eq!(ctx.dispatches.load(Relaxed), 1);
     }
 
     #[test]

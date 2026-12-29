@@ -223,13 +223,25 @@ fn check_shader_replace_folder(layout: &Layout, override_value: Option<&OsStr>) 
             )
         }
         Ok(FolderResolution::Found {
-            folder, overridden, ..
+            folder,
+            overridden,
+            expected_built,
+            ..
         }) => {
             if let Err(error) = larp_gpu::shader_replace::check_replacement_folder(&folder) {
                 return Check::fail(
                     "replacement shader folder",
                     error,
                     "Check the folder permissions or set LARP_SHADER_REPLACE to a readable folder.",
+                );
+            }
+            if expected_built
+                && let Some(why) = larp_gpu::shader_replace::emptied_folder(&folder, crate::BUILT_SHADER_REPLACEMENTS)
+            {
+                return Check::fail(
+                    "replacement shader folder",
+                    why,
+                    "Unpack the UPDATE zip of the version and platform you have over your Larp folder again.",
                 );
             }
             let kind = executable_layout(layout);
@@ -345,12 +357,40 @@ mod tests {
         &report.checks[0]
     }
 
+    /// The folder `dir` with one of this build's shaders in it, by name.
+    fn one_shader_in(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        if let Some(name) = crate::BUILT_SHADER_REPLACEMENTS.lines().find(|name| name.ends_with(".dxil")) {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+    }
+
+    #[test]
+    fn an_empty_packaged_shader_folder_fails_and_names_the_zip_to_unpack() {
+        if !crate::BUILT_SHADER_REPLACEMENTS.lines().any(|name| name.ends_with(".dxil")) {
+            return; // A build without the shader compiler has none to miss.
+        }
+        let temp = TempDir::new("emptied");
+        let bin = temp.path().join("bin");
+        let shaders = bin.join("shader-replace");
+        fs::create_dir_all(&shaders).unwrap();
+        // As the runtime finds it, and as Linux' run.sh names the package's own folder.
+        for named in [None, Some(shaders.as_os_str())] {
+            let report = inspect_at(bin.join("larp.exe"), named);
+            let check = only_check(&report);
+            assert_eq!(check.level, Level::Fail, "{}", check.detail);
+            assert!(check.detail.contains("holds none of them"), "{}", check.detail);
+            assert!(report.json().contains("UPDATE zip"), "{}", report.json());
+            assert_eq!(report.exit_code(), 1);
+        }
+    }
+
     #[test]
     fn packaged_bin_resolves_its_shader_folder_case_insensitively() {
         let temp = TempDir::new("packaged");
         let bin = temp.path().join("BIN");
         let shaders = bin.join("shader-replace");
-        fs::create_dir_all(&shaders).unwrap();
+        one_shader_in(&shaders);
 
         let report = inspect_at(bin.join("larp.exe"), None);
         let check = only_check(&report);
@@ -373,7 +413,7 @@ mod tests {
         let temp = TempDir::new("source-target");
         let target = temp.path().join("Target");
         let shaders = target.join("shader-replace");
-        fs::create_dir_all(&shaders).unwrap();
+        one_shader_in(&shaders);
 
         let report = inspect_at(target.join("Debug").join("larp.exe"), None);
         let check = only_check(&report);
@@ -396,7 +436,7 @@ mod tests {
         let temp = TempDir::new("source-triple");
         let target = temp.path().join("target");
         let shaders = target.join("shader-replace");
-        fs::create_dir_all(&shaders).unwrap();
+        one_shader_in(&shaders);
 
         let exe = target
             .join("x86_64-pc-windows-msvc")
@@ -493,7 +533,7 @@ mod tests {
     fn pass_json_reports_ok_and_null_fix() {
         let temp = TempDir::new("pass-json");
         let bin = temp.path().join("bin");
-        fs::create_dir_all(bin.join("shader-replace")).unwrap();
+        one_shader_in(&bin.join("shader-replace"));
 
         let report = inspect_at(bin.join("larp.exe"), None);
         let json = report.json();

@@ -97,6 +97,44 @@ pub fn current_in_files(settings: &Path) -> impl Fn(Place, &str) -> String {
     }
 }
 
+/// Changes for the command line, including overrides that prevent a file
+/// setting from taking effect. Fixed entries are reported but never written.
+pub fn file_changes(p: &Proposal, settings: &Path) -> Vec<Change> {
+    file_changes_with(p, settings, &|name| std::env::var(name).ok())
+}
+
+fn file_changes_with(
+    p: &Proposal,
+    settings: &Path,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Vec<Change> {
+    let files = current_in_files(settings);
+    let mut fixed = std::collections::BTreeMap::new();
+    let mut effective = std::collections::BTreeMap::new();
+    for def in SETTINGS {
+        let Some(var) = def.env else { continue };
+        // Capture the variable that supplied the accepted value, including
+        // the resolution aliases tried before the setting's primary variable.
+        let Some((raw, value, source)) = super::env_with_source(def, var, lookup, &mut Vec::new()) else { continue };
+        fixed.insert(def.key, source.to_owned());
+        effective.insert(def.key, effective_env_text(def, &raw, value));
+    }
+    let mut list = changes(p, &|place, key| {
+        if place == Place::Settings {
+            if let Some(value) = effective.get(key) {
+                return value.clone();
+            }
+        }
+        files(place, key)
+    });
+    for change in &mut list {
+        if change.line.place == Place::Settings {
+            change.fixed = fixed.get(change.line.key).cloned();
+        }
+    }
+    list
+}
+
 /// Writes `changes` to `settings.ini` at `settings` and the menu's file
 /// beside it (`larp recommend --apply`), the other lines kept, and notes
 /// that the first start need not ask. The number written.
@@ -193,8 +231,20 @@ fn shown(place: Place, key: &str, value: &str) -> String {
     }
 }
 
+/// An accepted environment value may be custom rather than a menu choice.
+fn effective_env_text(def: &larp_game::settings::Setting, raw: &str, value: f64) -> String {
+    def.choices.iter().find(|c| (c.value - value).abs() < 1e-4)
+        .map_or_else(|| raw.trim().to_owned(), |c| c.text.to_owned())
+}
+
 /// What the running menu has for a key now.
 fn current_in(s: &State, place: Place, key: &str) -> String {
+    if place == Place::Settings
+        && let Some(o) = s.opts.iter().find(|o| o.def.key == key)
+        && let Some((raw, value, _)) = &o.env
+    {
+        return effective_env_text(o.def, raw, *value);
+    }
     match place {
         _ if super::small_card::on() && let Some(value) = super::small_card::value(key) => value.to_owned(),
         Place::Settings => s
@@ -497,7 +547,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("larp-recommend-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a scratch folder");
         let settings = dir.join("settings.ini");
-        std::fs::write(&settings, "[picture]\nmotion_blur = off\nupscaler_mode = performance ; mine\n").expect("written");
+        std::fs::write(&settings, "[picture]\nmotion_blur = off\nupscaler_mode = quality ; mine\n").expect("written");
         std::fs::write(dir.join("menu_style.ini"), "style = new\nstream_budget = 4000\n").expect("written");
         let p = propose(&pc("NVIDIA GeForce RTX 3070", Vendor::Nvidia, 8192), None);
         let list = changes(&p, &current_in_files(&settings));
@@ -506,15 +556,31 @@ mod tests {
         let menu = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
         let again = changes(&p, &current_in_files(&settings));
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(n, 4, "{list:?}");
+        assert_eq!(n, 5, "{list:?}");
         assert!(text.contains("motion_blur = off"), "{text}");
-        assert!(text.contains("upscaler_mode = performance ; mine"), "{text}");
+        assert!(text.contains("upscaler_mode = balanced ; mine"), "{text}");
         assert!(text.contains("texture_detail = 1 level down"), "{text}");
         assert!(text.contains("texture_level_bias = 0"), "{text}");
         assert!(menu.contains("console = series-s") && menu.contains("style = new"), "{menu}");
         assert!(!menu.contains("stream_budget"), "{menu}");
         assert!(menu.contains("recommend_prompt = done"), "{menu}");
         assert!(again.is_empty(), "{again:?}");
+    }
+
+    #[test]
+    fn applying_low_memory_choices_writes_bias_and_limits_ada_generation() {
+        let dir = std::env::temp_dir().join(format!("larp-recommend-ada-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let settings = dir.join("settings.ini");
+        std::fs::write(&settings, "[picture]\nupscaler_mode = performance\ntexture_detail = 2 levels down\ntexture_level_bias = -1\nframe_generation = 4x\n").expect("written");
+        let p = propose(&pc("NVIDIA GeForce RTX 4060", Vendor::Nvidia, 7957), None);
+        let list = changes(&p, &current_in_files(&settings));
+        assert!(list.iter().all(|c| !matches!(c.line.key, "upscaler_mode" | "texture_detail")));
+        apply_to_files(&settings, &list).expect("applied");
+        let text = std::fs::read_to_string(&settings).expect("settings");
+        assert!(text.contains("texture_level_bias = 0") && text.contains("frame_generation = 2x"), "{text}");
+        assert!(changes(&p, &current_in_files(&settings)).is_empty());
+        std::fs::remove_dir_all(&dir).expect("scratch folder removed");
     }
 
     fn state_in(dir: &Path) -> State {
@@ -530,6 +596,76 @@ mod tests {
             live: false,
             applied: false,
         }
+    }
+
+    #[test]
+    fn custom_scale_and_resolution_alias_are_fixed_in_cli_and_menu() {
+        let dir = std::env::temp_dir().join(format!("larp-recommend-custom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.ini");
+        std::fs::write(&settings, "upscaler_mode = quality\nresolution = 1920x1080\n").unwrap();
+        let p = propose(&pc("NVIDIA GeForce RTX 4060", Vendor::Nvidia, 7957), None);
+        let lookup = |name: &str| match name {
+            "LARP_UPSCALER_SCALE" => Some("0.90".to_owned()),
+            "LARP_NATIVE_OUTPUT" => Some("4k".to_owned()),
+            "LARP_RESOLUTION" => Some("1080p".to_owned()),
+            _ => None,
+        };
+        let list = file_changes_with(&p, &settings, &lookup);
+        let scale = list.iter().find(|c| c.line.key == "upscaler_mode").unwrap();
+        assert_eq!((scale.from.as_str(), scale.fixed.as_deref()), ("0.90", Some("LARP_UPSCALER_SCALE")));
+        let res = list.iter().find(|c| c.line.key == "resolution").unwrap();
+        assert_eq!((res.from.as_str(), res.fixed.as_deref()), ("3840x2160", Some("LARP_NATIVE_OUTPUT")));
+        apply_to_files(&settings, &list).unwrap();
+        let text = std::fs::read_to_string(&settings).unwrap();
+        assert!(text.contains("upscaler_mode = quality") && text.contains("resolution = 1920x1080"), "{text}");
+
+        let mut state = state_in(&dir);
+        let opt = state.opts.iter_mut().find(|o| o.def.key == "upscaler_mode").unwrap();
+        opt.env = Some(("0.90".to_owned(), 0.90, "LARP_UPSCALER_SCALE"));
+        assert_eq!(current_in(&state, Place::Settings, "upscaler_mode"), "0.90");
+        assert_eq!(fixed_by(&state, scale).as_deref(), Some("LARP_UPSCALER_SCALE"));
+        for (native, size, expected) in [
+            ("4k", "1440p", "LARP_NATIVE_OUTPUT"),
+            (" ", "1440p", "LARP_NATIVE_SIZE"),
+            ("invalid", " ", "LARP_RESOLUTION"),
+        ] {
+            let lookup = |name: &str| Some(match name {
+                "LARP_NATIVE_OUTPUT" => native,
+                "LARP_NATIVE_SIZE" => size,
+                "LARP_RESOLUTION" => "1080p",
+                _ => return None,
+            }.to_owned());
+            let opt = state.opts.iter_mut().find(|o| o.def.key == "resolution").unwrap();
+            opt.env = super::super::env_with_source(opt.def, opt.def.env.unwrap(), &lookup, &mut Vec::new());
+            assert_eq!(fixed_by(&state, res).as_deref(), Some(expected));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn overrides_are_reported_and_do_not_get_written() {
+        let dir = std::env::temp_dir().join(format!("larp-recommend-override-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.ini");
+        let original = "[picture]\nframe_generation = 2x\ntexture_level_bias = -1\n";
+        std::fs::write(&settings, original).unwrap();
+        let p = propose(&pc("NVIDIA GeForce RTX 5060", Vendor::Nvidia, 7957), None);
+        let lookup = |name: &str| (name == "LARP_FRAME_GENERATION").then(|| "4x".to_owned());
+        let list = file_changes_with(&p, &settings, &lookup);
+        let fg = list.iter().find(|c| c.line.key == "frame_generation").unwrap();
+        assert_eq!(fg.from, "4x");
+        assert_eq!(fg.fixed.as_deref(), Some("LARP_FRAME_GENERATION"));
+        apply_to_files(&settings, &list).unwrap();
+        let text = std::fs::read_to_string(&settings).unwrap();
+        assert!(text.contains("frame_generation = 2x") && text.contains("texture_level_bias = 0"), "{text}");
+
+        let mut state = state_in(&dir);
+        let opt = state.opts.iter_mut().find(|o| o.def.key == "frame_generation").unwrap();
+        opt.env = Some(("4x".to_owned(), 3.0, "LARP_FRAME_GENERATION"));
+        assert_eq!(current_in(&state, Place::Settings, "frame_generation"), "4x");
+        assert_eq!(fixed_by(&state, fg).as_deref(), Some("LARP_FRAME_GENERATION"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The question changes nothing by itself: the cursor starts on "Not

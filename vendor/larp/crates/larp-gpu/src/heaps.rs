@@ -455,7 +455,56 @@ const SPARE_IDLE: Duration = Duration::from_secs(30);
 const CRITICAL_SPARE_IDLE: Duration = Duration::from_secs(5);
 
 fn local_spare_pressure_trim_in(value: Option<&std::ffi::OsStr>) -> bool {
-    larp_core::switch::asked_in("LARP_LOCAL_SPARE_PRESSURE_TRIM", value).unwrap_or(false)
+    larp_core::switch::asked_in("LARP_LOCAL_SPARE_PRESSURE_TRIM", value).unwrap_or(true)
+}
+
+/// Early retirement is allowed once per pressure episode. Repeated reuse
+/// before a full ordinary idle interval of calm must not trigger another
+/// early retirement of spares.
+#[derive(Default)]
+struct LocalTrim {
+    spent: bool,
+    in_flight: bool,
+    /// First and latest observed calm. Missing presentation intervals
+    /// cannot establish that the card remained calm.
+    calm_since: Option<(Instant, Instant)>,
+}
+
+impl LocalTrim {
+    const NEW: Self = Self { spent: false, in_flight: false, calm_since: None };
+
+    fn begin(&mut self, now: Instant, over: Option<bool>) -> bool {
+        let Some(over) = over else {
+            // An unknown sample cannot establish a continuous calm period.
+            self.calm_since = None;
+            return false;
+        };
+        if !over {
+            let (since, last) = self.calm_since.get_or_insert((now, now));
+            // Meter::frame_at_with calls second after at least one second.
+            // Two seconds can hide a whole unobserved look; never infer
+            // continuous calm across it or a backwards timestamp.
+            if now.checked_duration_since(*last).is_none_or(|gap| gap >= Duration::from_secs(2)) {
+                *since = now;
+            }
+            *last = now;
+            if now.saturating_duration_since(*since) >= SPARE_IDLE {
+                self.spent = false;
+            }
+            return false;
+        }
+        self.calm_since = None;
+        if self.spent || self.in_flight {
+            return false;
+        }
+        self.in_flight = true;
+        true
+    }
+
+    fn finish(&mut self, released: bool) {
+        self.in_flight = false;
+        self.spent |= released;
+    }
 }
 
 fn local_spare_pressure_trim_on() -> bool {
@@ -1424,7 +1473,7 @@ fn make_heap(device: &ID3D12Device, kind: Kind, attempt: Option<u64>, heap_size:
         device,
         &heap,
         if kind.place() == crate::hostmem::Place::Card {
-            crate::residency::Priority::Critical
+            crate::residency::Priority::Elevated
         } else {
             crate::residency::Priority::Low
         },
@@ -1822,17 +1871,26 @@ impl<T, R> Pool<T, R> {
 
 /// Called once a second during presentation (never under a title lock).
 /// Under commit pressure, reclaims all spares idle for [`pressure_idle_limit`].
-/// Opt-in local pressure reclaims only empty card-backed spares idle for five
-/// seconds on a known small local budget over target; the cached sample is
+/// Local pressure reclaims only empty card-backed spares idle for five
+/// seconds on a known small local budget over target, once per pressure
+/// episode. The cached sample is
 /// read before taking POOLS. Otherwise reclaims any sole empty spare heap that has been continuously idle for
 /// at least [`SPARE_IDLE`] and is not retained under `cardmem` (plus the
 /// opt-in `Brief` and `Geometry` spares unconditionally), and ray tracing's own empty
 /// heaps after [`CRITICAL_SPARE_IDLE`]. Inspects only the per-kind `idle_spare`
 /// slots under `POOLS`, sampling `cardmem` only if a budget-sensitive spare is due.
 pub(crate) fn second(now: Instant) {
+    static TRIM: Mutex<LocalTrim> = Mutex::new(LocalTrim::NEW);
     let local_pressure = local_spare_pressure_trim_on()
-        && local_spare_over_target(crate::cardmem::last_figures());
-    second_in(&POOLS, now, crate::commit_pressure::current(), local_pressure, current_spare_budget, release);
+        .then(crate::cardmem::last_figures)
+        .flatten()
+        .filter(|f| f.budget != 0)
+        .map(|f| local_spare_over_target(Some(f)));
+    let early = TRIM.lock().unwrap_or_else(|e| e.into_inner()).begin(now, local_pressure);
+    let released = second_in(&POOLS, now, crate::commit_pressure::current(), early, current_spare_budget, release);
+    if early {
+        TRIM.lock().unwrap_or_else(|e| e.into_inner()).finish(released);
+    }
 }
 
 fn second_in<T, R>(
@@ -1842,7 +1900,8 @@ fn second_in<T, R>(
     local_pressure: bool,
     read_budget: impl FnOnce() -> Option<SpareBudget>,
     mut retire: impl FnMut(Kind, Heap<T, R>),
-) {
+) -> bool {
+    let mut early_released = false;
     let rays = {
         let mut pools = table.lock().unwrap_or_else(|e| e.into_inner());
         pools[Kind::Rays as usize].take_idle(now, CRITICAL_SPARE_IDLE)
@@ -1859,6 +1918,7 @@ fn second_in<T, R>(
             let mut pools = table.lock().unwrap_or_else(|e| e.into_inner());
             trim_idle(&mut pools, now, CRITICAL_SPARE_IDLE, |kind| kind.place() != crate::hostmem::Place::Card)
         };
+        early_released = !released.is_empty();
         for (kind, heap) in released {
             retire(kind, heap);
         }
@@ -1873,9 +1933,10 @@ fn second_in<T, R>(
         for (kind, heap) in released {
             retire(kind, heap);
         }
-        return;
+        return early_released;
     }
     sweep_idle(table, now, None, read_budget, retire);
+    early_released
 }
 
 // Keep the bytes charged until retirement, even after the slot has been reused.
@@ -4293,15 +4354,25 @@ mod tests {
     }
 
     #[test]
-    fn local_spare_pressure_requires_opt_in_and_positive_small_local_shortfall() {
+    fn local_spare_pressure_defaults_on_for_positive_small_local_shortfall() {
         let enabled = |value: Option<&str>| local_spare_pressure_trim_in(value.map(std::ffi::OsStr::new));
-        for value in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("typo")] {
+        // Blanked, or not a switch word: the default, as `asked_in` says in the log.
+        for value in [None, Some(""), Some("typo")] {
+            assert!(enabled(value), "{value:?}");
+        }
+        for value in [Some("0"), Some("off"), Some("false"), Some("no")] {
             assert!(!enabled(value), "{value:?}");
         }
         for value in ["1", "on", "TRUE", "yes"] {
             assert!(enabled(Some(value)), "{value:?}");
         }
         let figures = |budget, used| Some(crate::cardmem::Figures { budget, system: 12 << 30, used });
+        for gib in [4, 6, 8] {
+            let budget = gib << 30;
+            let target = crate::cardmem::Figures { budget, system: budget, used: 0 }.target();
+            assert!(!local_spare_over_target(figures(budget, target)));
+            assert!(local_spare_over_target(figures(budget, target + 1)));
+        }
         let small_target = (4 << 30) - (160 << 20);
         for (f, want) in [
             (None, false),
@@ -4314,6 +4385,127 @@ mod tests {
         ] {
             assert_eq!(local_spare_over_target(f), want);
         }
+    }
+
+    #[test]
+    fn prolonged_pressure_saves_bytes_without_repeated_early_retirement() {
+        use crate::commit_pressure::CommitPressure::Normal;
+        let start = Instant::now();
+        let make_pools = || {
+            let pools = Mutex::new([const { Pool::<u32, ()>::new() }; KINDS]);
+            {
+                let mut table = pools.lock().unwrap();
+                let card = &mut table[Kind::Card as usize];
+                card.heaps.push(Some(Heap { heap: 1, free: Free::first_taken(HEAP, STEP), ahead: None }));
+                assert!(card.put_back(0, 0, STEP, || start).is_none());
+            }
+            pools
+        };
+        let baseline = make_pools();
+        let changed = make_pools();
+        let mut trim = LocalTrim::default();
+        let sweep = |pools: &Mutex<[Pool<u32, ()>; KINDS]>, at, early| {
+            let mut freed = 0;
+            let did_early = second_in(pools, at, Normal, early, || None, |_, heap| {
+                assert!(pools.try_lock().is_ok());
+                freed += heap.free.size;
+            });
+            (freed, did_early)
+        };
+        for seconds in 1..=29 {
+            let now = start + Duration::from_secs(seconds);
+            assert_eq!(sweep(&baseline, now, false), (0, false));
+            let early = trim.begin(now, Some(true));
+            let (freed, did_early) = sweep(&changed, now, early);
+            if early {
+                trim.finish(did_early);
+            }
+            assert_eq!(freed, if seconds == 5 { HEAP } else { 0 });
+        }
+        // A recreated spare cannot be retired early again in this episode.
+        let reused = start + Duration::from_secs(30);
+        {
+            let mut table = changed.lock().unwrap();
+            let card = &mut table[Kind::Card as usize];
+            card.heaps.push(Some(Heap { heap: 2, free: Free::first_taken(HEAP, STEP), ahead: None }));
+            assert!(card.put_back(1, 0, STEP, || reused).is_none());
+        }
+        assert!(!trim.begin(reused + CRITICAL_SPARE_IDLE, Some(true)));
+        assert_eq!(sweep(&changed, reused + CRITICAL_SPARE_IDLE, false), (0, false));
+        // A brief calm is insufficient. A full normal idle interval resets it.
+        let calm = reused + CRITICAL_SPARE_IDLE;
+        for seconds in 0..SPARE_IDLE.as_secs() {
+            assert!(!trim.begin(calm + Duration::from_secs(seconds), Some(false)));
+        }
+        assert!(!trim.begin(calm + SPARE_IDLE - Duration::from_millis(1), Some(false)));
+        assert!(trim.spent, "not yet 30 seconds of observed calm");
+        assert!(!trim.begin(calm + SPARE_IDLE, Some(false)));
+        assert!(trim.begin(reused + CRITICAL_SPARE_IDLE + SPARE_IDLE, Some(true)));
+        trim.finish(false);
+    }
+
+    #[test]
+    fn skipped_calm_looks_never_rearm_a_spent_episode() {
+        let start = Instant::now();
+        let mut trim = LocalTrim { spent: true, ..Default::default() };
+        assert!(!trim.begin(start, Some(false)));
+        assert!(!trim.begin(start + SPARE_IDLE, Some(false)));
+        assert!(!trim.begin(start + SPARE_IDLE + Duration::from_secs(1), Some(true)));
+
+        let start = start + SPARE_IDLE + Duration::from_secs(2);
+        // Even a single missed second restarts the full calm interval.
+        assert!(!trim.begin(start, Some(false)));
+        for second in 2..=SPARE_IDLE.as_secs() {
+            assert!(!trim.begin(start + Duration::from_secs(second), Some(false)));
+        }
+        assert!(!trim.begin(start + SPARE_IDLE + Duration::from_secs(1), Some(true)));
+    }
+
+    #[test]
+    fn regular_jittered_calm_rearms_but_unknown_and_backwards_break_it() {
+        let start = Instant::now() + SPARE_IDLE;
+        let mut trim = LocalTrim { spent: true, ..Default::default() };
+        // One sample each 1.0/1.5 s, neither gap hides a one-second look.
+        assert!(!trim.begin(start, Some(false)));
+        for i in 0..12 {
+            let at = start + Duration::from_millis(i * 2500);
+            assert!(!trim.begin(at + Duration::from_millis(1000), Some(false)));
+            if i == 11 {
+                assert!(trim.spent, "28.5 s is below the re-arm interval");
+            }
+            assert!(!trim.begin(at + Duration::from_millis(2500), Some(false)));
+        }
+        assert!(trim.begin(start + SPARE_IDLE + Duration::from_secs(1), Some(true)));
+        trim.finish(true);
+
+        let start = start + SPARE_IDLE + Duration::from_secs(2);
+        for second in 0..SPARE_IDLE.as_secs() {
+            assert!(!trim.begin(start + Duration::from_secs(second), Some(false)));
+        }
+        assert!(!trim.begin(start + SPARE_IDLE, None));
+        assert!(!trim.begin(start + SPARE_IDLE + Duration::from_secs(1), Some(true)));
+
+        let start = start + SPARE_IDLE + Duration::from_secs(2);
+        for second in 0..=20 {
+            assert!(!trim.begin(start + Duration::from_secs(second), Some(false)));
+        }
+        assert!(!trim.begin(start + Duration::from_secs(10), Some(false)));
+        for second in 11..=SPARE_IDLE.as_secs() {
+            assert!(!trim.begin(start + Duration::from_secs(second), Some(false)));
+        }
+        // Only 20 seconds since the backwards look, not 30 from the old one.
+        assert!(!trim.begin(start + SPARE_IDLE + Duration::from_secs(1), Some(true)));
+    }
+
+    #[test]
+    fn unknown_samples_do_not_reset_the_pressure_episode() {
+        let now = Instant::now();
+        let mut trim = LocalTrim::default();
+        assert!(trim.begin(now, Some(true)));
+        trim.finish(true);
+        assert!(!trim.begin(now, Some(false)));
+        assert!(!trim.begin(now + SPARE_IDLE, None));
+        assert!(!trim.begin(now + SPARE_IDLE * 2, Some(true)));
     }
 
     #[test]

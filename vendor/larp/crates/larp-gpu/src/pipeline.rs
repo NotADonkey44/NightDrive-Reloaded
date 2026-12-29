@@ -76,17 +76,18 @@ pub(crate) struct Shader {
     blake3: [u8; 32],
     container: Arc<[u8]>,
     builder: OnceLock<bool>,
+    // Keep the ordinary hot translation inline; cold variants allocate only on success.
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
-    quad: OnceLock<Option<Translated>>,
+    quad: OnceLock<Option<Box<Translated>>>,
     /// Cached per-program rule & subsystem digest (`larp_shader::emit::rules_for`).
     rules_digest: OnceLock<[u8; 32]>,
     /// Cached per-shader replacement content digest (`crate::shader_replace::entry_identity`).
     replace_identity: OnceLock<[u8; 32]>,
     /// The original translation retained once if a replacement's PSO is refused.
-    unreplaced: OnceLock<Option<Translated>>,
+    unreplaced: OnceLock<Option<Box<Translated>>>,
     /// The original quad-mask translation, when that variant needs the same fallback.
-    unreplaced_quad: OnceLock<Option<Translated>>,
+    unreplaced_quad: OnceLock<Option<Box<Translated>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -379,8 +380,10 @@ pub(crate) fn evict_dxil() -> (usize, usize) {
 fn evict_from(shaders: &[Arc<Shader>]) -> (usize, usize) {
     let (mut slots, mut bytes) = (0, 0);
     for shader in shaders {
-        for cell in [&shader.translated, &shader.quad, &shader.unreplaced, &shader.unreplaced_quad] {
-            let Some(Some(t)) = cell.get() else { continue };
+        for t in published_translations(
+            &shader.translated,
+            [&shader.quad, &shader.unreplaced, &shader.unreplaced_quad],
+        ) {
             if t.replaced {
                 continue;
             }
@@ -608,7 +611,7 @@ impl Shader {
     /// that needs the fallback.
     pub(crate) fn translate_unreplaced(&self, quad: bool) -> Option<&Translated> {
         let cell = if quad { &self.unreplaced_quad } else { &self.unreplaced };
-        timed(cell, || {
+        timed_boxed(cell, || {
             let zone = larp_tracy::zone!("shader translation (PSO fallback)", "{} {}", self.stage, self.hash);
             let done = catch_translation(self.stage, &self.hash, quad, || {
                 translate(&self.container, Some(&self.blake3), quad, true)
@@ -641,7 +644,7 @@ impl Shader {
         use std::sync::atomic::Ordering::Relaxed;
         let plain = [&self.unreplaced, &self.unreplaced_quad]
             .into_iter()
-            .any(|cell| cell.get().and_then(Option::as_ref).is_some_and(|kept| std::ptr::eq(kept, t)));
+            .any(|cell| cold_value(cell).is_some_and(|kept| std::ptr::eq(kept, t)));
         let mut again = false;
         let done = t.code.get_or_reload(|| {
             again = true;
@@ -726,7 +729,7 @@ impl Shader {
         let _ = cell.set(Some(translated));
         let fallback = OnceLock::new();
         if let Some(unreplaced) = unreplaced {
-            let _ = fallback.set(Some(unreplaced));
+            let _ = fallback.set(Some(Box::new(unreplaced)));
         }
         Arc::new(Shader {
             stage,
@@ -752,7 +755,7 @@ impl Shader {
     /// replacement's (a replacement has no variant): its draws with a quad
     /// sample mask are drawn whole. Each is said once.
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
-        timed(
+        timed_boxed(
             &self.quad,
             || {
                 if self.stage != "pixel" || self.translated()?.replaced {
@@ -824,6 +827,29 @@ fn timed<T>(cell: &OnceLock<Option<T>>, init: impl FnOnce() -> Option<T>) -> Opt
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
     t.as_ref()
+}
+
+/// Read each publication only when its eviction turn arrives, as before:
+/// a cold translation published while evicting an earlier cell can still
+/// be visited in this sweep.
+fn published_translations<'a, T>(
+    primary: &'a OnceLock<Option<T>>,
+    cold: [&'a OnceLock<Option<Box<T>>>; 3],
+) -> impl Iterator<Item = &'a T> {
+    std::iter::once_with(move || primary.get().and_then(Option::as_ref))
+        .chain(cold.into_iter().map(cold_value))
+        .flatten()
+}
+
+/// Read the published cold payload without initializing it or acquiring a new owner.
+fn cold_value<T>(cell: &OnceLock<Option<Box<T>>>) -> Option<&T> {
+    cell.get()?.as_deref()
+}
+
+/// Preserve the same once-only timing/terminal refusal as the primary translation.
+/// A box is made only by the initializer and only for a successful translation.
+fn timed_boxed<T>(cell: &OnceLock<Option<Box<T>>>, init: impl FnOnce() -> Option<T>) -> Option<&T> {
+    timed(cell, || init().map(Box::new)).map(Box::as_ref)
 }
 
 fn quad_mask_source(first: &Shader, fallback: bool) -> Option<&Translated> {
@@ -1080,13 +1106,13 @@ pub(crate) fn test_compute(native: &larp_shader::NativeProgram, reads: TestReads
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
-    observed_host_pipeline(this)?.as_ref()
+    observed_host_pipeline(this)?.as_deref()
 }
 
 /// The final observed state of the pipeline, not a second lookup after
 /// the caller has already decided to drop the draw.
 #[inline]
-fn observed_host_pipeline<'a>(this: This) -> Option<&'a Option<host::HostPipeline>> {
+fn observed_host_pipeline<'a>(this: This) -> Option<&'a Option<Box<host::HostPipeline>>> {
     if this.is_null() {
         return None;
     }
@@ -1114,7 +1140,7 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     let p = pipeline(this);
-    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))), || false)?.as_ref()
+    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))), || false)?.as_deref()
 }
 
 /// `p`, the host pipeline of title pipeline `this` or its quad mask variant, with every buffer
@@ -1254,13 +1280,26 @@ mod cullfirst_tests {
             // Read the same OnceLock state as make::ready, then force
             // publication before the caller classifies the observation.
             let observed = made.get();
-            made.set(published).unwrap();
-            assert_eq!(observed_result(observed), Err(Lost::Late));
+            made.set(published.map(Box::new)).unwrap();
+            assert_eq!(observed_result(observed).map(Box::as_ref), Err(Lost::Late));
             assert_eq!(
-                observed_result(made.get()),
+                observed_result(made.get()).map(Box::as_ref),
                 published.as_ref().ok_or(Lost::Refused),
             );
         }
+    }
+
+    #[test]
+    fn boxed_ready_pipeline_keeps_the_same_host_address() {
+        let pipeline = test_ready_pipeline(false, "0123456789abcdef", 1);
+        let this = std::ptr::from_ref(&*pipeline).cast();
+        let first = peek_host_pipeline(this).expect("ready pipeline");
+        let again = make::peek(&pipeline.host).expect("same ready pipeline");
+        assert!(std::ptr::eq(first, again));
+        let retained = pipeline.host.clone();
+        assert!(std::ptr::eq(first, make::peek(&retained).unwrap()));
+        let refused = test_refused_pipeline("0123456789abcdef", false);
+        assert!(peek_host_pipeline(std::ptr::from_ref(&*refused).cast()).is_none());
     }
 
     #[test]
@@ -1371,7 +1410,7 @@ pub(crate) fn host_pipeline_for_draw<'a>(
     this: This,
     in_view: impl FnOnce() -> bool,
 ) -> Result<&'a host::HostPipeline, Lost> {
-    observed_result(if this.is_null() { None } else { make::ready(&pipeline(this).host, in_view) })
+    observed_result(if this.is_null() { None } else { make::ready(&pipeline(this).host, in_view) }).map(Box::as_ref)
 }
 
 /// The shader that makes a pipeline's draws ones the title makes only once.
@@ -1707,7 +1746,6 @@ static FUNCTIONS: Table<24> = {
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 pub(crate) use make::{CardWaitFeed, SinceReport, card_wait_feed, parse_program_hashes, since_report, wake_workers};
-#[cfg(feature = "diagnostics")]
 pub(crate) use make::blocked_us;
 #[cfg(test)]
 pub(crate) use make::testing as make_testing;
@@ -1789,6 +1827,11 @@ pub fn holding_input() -> bool {
 /// (`make::input_given_at`); `None` before.
 pub fn input_given_at() -> Option<std::time::Instant> {
     make::input_given_at()
+}
+
+/// Whether the player is in the world, as far as it is seen (`make::in_play`).
+pub(crate) fn in_play() -> bool {
+    make::in_play()
 }
 
 /// Called at entry to `frame_render_phases_create` (`make::render_phases_begin`).
@@ -2035,6 +2078,86 @@ mod dxil_eviction_tests {
             replaced,
             binding_plan: Mutex::default(),
         }
+    }
+
+    #[test]
+    fn cold_translation_payloads_are_lazy_and_keep_their_identity() {
+        let s = Shader::for_test(
+            "pixel", "0000000000000001", translated(vec![1; 100], false), Some(translated(vec![2; 40], false)),
+        );
+        assert!(s.quad.get().is_none());
+        assert!(s.unreplaced_quad.get().is_none());
+        let quad = timed_boxed(&s.quad, || Some(translated(vec![3; 20], false))).unwrap();
+        let fallback_quad = timed_boxed(&s.unreplaced_quad, || Some(translated(vec![4; 10], false))).unwrap();
+        let fallback = s.translate_unreplaced(false).unwrap();
+        assert!(std::ptr::eq(quad, s.quad_translated().unwrap()));
+        assert!(std::ptr::eq(fallback_quad, s.translate_unreplaced(true).unwrap()));
+        assert!(!std::ptr::eq(quad, fallback_quad));
+        assert!(!std::ptr::eq(fallback, fallback_quad));
+        assert_eq!(&*s.dxil(quad, true).unwrap(), &[3; 20]);
+        assert_eq!(&*s.dxil(fallback_quad, true).unwrap(), &[4; 10]);
+        assert_eq!(evict_from(std::slice::from_ref(&s)), (4, 170));
+        for (t, again) in [
+            (quad, s.quad_translated().unwrap()),
+            (fallback_quad, s.translate_unreplaced(true).unwrap()),
+            (fallback, s.translate_unreplaced(false).unwrap()),
+        ] {
+            assert!(std::ptr::eq(t, again));
+            assert!(t.code.resident().is_none());
+        }
+
+        let refused = OnceLock::<Option<Box<Translated>>>::new();
+        assert!(cold_value(&refused).is_none());
+        assert!(timed_boxed(&refused, || None).is_none());
+        assert!(matches!(refused.get(), Some(None)));
+        assert!(timed_boxed(&refused, || panic!("a refusal is terminal")).is_none());
+
+        let inline = std::mem::size_of::<OnceLock<Option<Translated>>>();
+        let boxed = std::mem::size_of::<OnceLock<Option<Box<Translated>>>>();
+        assert!(inline > boxed);
+        eprintln!("shader metadata: Shader={} HostShader={} Translated={} inline_slot={inline} boxed_slot={boxed}",
+            std::mem::size_of::<Shader>(), std::mem::size_of::<larp_shader::emit::HostShader>(), std::mem::size_of::<Translated>());
+    }
+
+    #[test]
+    fn eviction_observes_cold_publications_after_earlier_slots() {
+        let primary = OnceLock::from(Some(1u32));
+        let quad = OnceLock::new();
+        let plain = OnceLock::new();
+        let plain_quad = OnceLock::new();
+        let mut slots = published_translations(&primary, [&quad, &plain, &plain_quad]);
+        assert_eq!(slots.next(), Some(&1));
+        // The primary's eviction can overlap a successful cold publication.
+        quad.set(Some(Box::new(2))).unwrap();
+        assert_eq!(slots.next(), Some(&2));
+        plain.set(None).unwrap();
+        plain_quad.set(Some(Box::new(4))).unwrap();
+        assert_eq!(slots.next(), Some(&4));
+        assert_eq!(slots.next(), None);
+    }
+
+    #[test]
+    fn concurrent_cold_translation_initializes_and_allocates_one_owner() {
+        let cell = OnceLock::new();
+        let ready = std::sync::Barrier::new(8);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let mut readers = Vec::new();
+            for _ in 0..8 {
+                readers.push(scope.spawn(|| {
+                    ready.wait();
+                    let t = timed_boxed(&cell, || {
+                        calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        Some(translated(vec![9; 32], false))
+                    }).unwrap();
+                    (std::ptr::from_ref(t) as usize, t.code.len())
+                }));
+            }
+            for reader in readers {
+                assert_eq!(reader.join().unwrap(), (std::ptr::from_ref(cold_value(&cell).unwrap()) as usize, 32));
+            }
+        });
+        assert_eq!(calls.into_inner(), 1);
     }
 
     #[test]

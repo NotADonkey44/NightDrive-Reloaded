@@ -330,7 +330,7 @@ pub fn tick_start() {
         return;
     };
     // (The driver holds the tick back in it.)
-    let waited = crate::overlay::waits::wait();
+    let waited = crate::overlay::waits::wait(crate::overlay::waits::Cause::Sleep);
     let hr = update_tick(wanted, run, &GIVEN, &ASKED, &REFUSAL, |data| api.update(data));
     drop(waited);
     if hr != S_OK {

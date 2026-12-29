@@ -4019,6 +4019,83 @@ impl Watches {
     }
 }
 
+/// Keep modest scratch capacity per heap; a full pass over tens of
+/// thousands of slots must not pin its high-water memory indefinitely.
+const KEEP_HEAP_PASS_SLOTS: usize = 4096;
+
+fn recycle_pass_slots(slots: &mut Vec<u32>) -> Vec<u32> {
+    if slots.capacity() > KEEP_HEAP_PASS_SLOTS {
+        Vec::new()
+    } else {
+        slots.clear();
+        std::mem::take(slots)
+    }
+}
+
+fn recycle_pass_changes(mut changed: std::collections::HashSet<u32>) -> std::collections::HashSet<u32> {
+    if changed.capacity() > KEEP_HEAP_PASS_SLOTS {
+        Default::default()
+    } else {
+        changed.clear();
+        changed
+    }
+}
+
+/// Membership during the ascending, unique list of named slots.
+/// The diagnostics sweep appends a different ordered slice after these;
+/// it uses the original binary lookup instead of this cursor.
+#[inline]
+fn written_in_pass(written: &[u32], cursor: &mut usize, index: u32, sorted: bool) -> bool {
+    if !sorted { return written.binary_search(&index).is_ok(); }
+    while let Some(&slot) = written.get(*cursor) {
+        if slot >= index { return slot == index; }
+        *cursor += 1;
+    }
+    false
+}
+
+#[cfg(test)]
+mod heap_pass_scratch_tests {
+    use super::{KEEP_HEAP_PASS_SLOTS, recycle_pass_changes, recycle_pass_slots, written_in_pass};
+
+    #[test]
+    fn heap_pass_membership_matches_binary_search_in_named_and_swept_slots() {
+        for step in [1, 3, 17, 256, 83_001] {
+            let written: Vec<u32> = (0..83_000).step_by(step).collect();
+            let mut cursor = 0;
+            // Some held slots are skipped; the remaining named prefix is ascending.
+            for index in (0..83_000).filter(|i| i % 11 != 0) {
+                assert_eq!(written_in_pass(&written, &mut cursor, index, true), written.binary_search(&index).is_ok());
+            }
+            // Diagnostics may append a separate sweep that goes backwards.
+            for index in [0, 256, 3, 82_999, 17, u32::MAX] {
+                assert_eq!(written_in_pass(&written, &mut cursor, index, false), written.binary_search(&index).is_ok());
+            }
+        }
+        let mut cursor = 0;
+        assert!(!written_in_pass(&[], &mut cursor, 0, true));
+    }
+
+    #[test]
+    fn heap_pass_scratch_retains_only_small_empty_storage() {
+        let mut v = Vec::from([1u32, 3, 9]);
+        let cap = v.capacity();
+        let kept = recycle_pass_slots(&mut v);
+        assert!(v.is_empty() && kept.is_empty());
+        assert_eq!(kept.capacity(), cap);
+        let mut big = Vec::with_capacity(KEEP_HEAP_PASS_SLOTS + 1);
+        assert_eq!(recycle_pass_slots(&mut big).capacity(), 0);
+        assert!(big.capacity() > KEEP_HEAP_PASS_SLOTS); // owner can drop it off-lock
+        let mut changes = std::collections::HashSet::from([2u32, 4, 6]);
+        let cap = changes.capacity();
+        changes = recycle_pass_changes(changes);
+        assert!(changes.is_empty());
+        assert_eq!(changes.capacity(), cap);
+        changes.reserve(KEEP_HEAP_PASS_SLOTS + 1);
+        assert_eq!(recycle_pass_changes(changes).capacity(), 0);
+    }
+}
+
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
@@ -4038,6 +4115,9 @@ struct Picks<T = crate::shadow::Shadow> {
     by_watch: Watches,
     /// Backing changes blocked by an earlier list, distinct from title writes.
     retry: Vec<u32>,
+    pass_changed: std::collections::HashSet<u32>,
+    pass_written: Vec<u32>,
+    pass_slots: Vec<u32>,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -4062,6 +4142,9 @@ impl<T> Default for Picks<T> {
             by_entry: Default::default(),
             by_watch: Default::default(),
             retry: Vec::new(),
+            pass_changed: Default::default(),
+            pass_written: Vec::new(),
+            pass_slots: Vec::new(),
             spans: Default::default(),
             views: 0,
             kept: Default::default(),
@@ -6221,23 +6304,135 @@ impl Sent {
     }
 }
 
-// D3D12 preserves untouched root constants. Keep one call even when
-// unchanged words separate the first and last changed word.
+/// The words of a root parameter that `new` changes, from the first to the last
+/// one: D3D12 keeps the constants a call leaves out. One call even when unchanged
+/// words lie between them.
+///
+/// One pass sets a bit for every word that differs, four words at a time, which
+/// answers "nothing changed", the first and the last word at once. A stage's
+/// parameter has at most 24 words (`larp_shader::emit::user_words_cap`).
+///
+/// No compare of the whole slices before it: in play about 2 blocks of 100 are
+/// unchanged (`RootConstantsSame` in the `LARP_CARD_TIMES` report), and the other
+/// 98 would pay for it.
 fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
-    let Some(old) = old.filter(|v| v.len() == new.len()) else {
+    // A root signature has room for 64 words in all, so the bits hold every
+    // parameter; a longer one is sent whole.
+    let Some(old) = old.filter(|v| v.len() == new.len() && new.len() <= u64::BITS as usize) else {
         return 0..new.len();
     };
-    if old == new {
+    const BLOCK: usize = 4;
+    let ((old_blocks, old_rest), (blocks, rest)) = (old.as_chunks::<BLOCK>(), new.as_chunks::<BLOCK>());
+    let (mut changed, mut at) = (0u64, 0);
+    for (a, b) in old_blocks.iter().zip(blocks) {
+        let bits = u64::from(a[0] != b[0])
+            | u64::from(a[1] != b[1]) << 1
+            | u64::from(a[2] != b[2]) << 2
+            | u64::from(a[3] != b[3]) << 3;
+        changed |= bits << at;
+        at += BLOCK;
+    }
+    for (a, b) in old_rest.iter().zip(rest) {
+        changed |= u64::from(a != b) << at;
+        at += 1;
+    }
+    if changed == 0 {
         return 0..0;
     }
-    let first = old.iter().zip(new).position(|(a, b)| a != b).unwrap();
-    let tail = old[first + 1..]
-        .iter()
-        .rev()
-        .zip(new.iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    first..new.len() - tail
+    changed.trailing_zeros() as usize..(u64::BITS - changed.leading_zeros()) as usize
+}
+
+#[cfg(test)]
+#[test]
+fn constant_span_exact_boundaries() {
+    for len in 1..=64 {
+        let old = vec![0; len];
+        let mut new = old.clone();
+        assert_eq!(constant_span(Some(&old), &new), 0..0);
+        for first in 0..len {
+            for last in first..len {
+                new[first] = 1;
+                new[last] = 2;
+                assert_eq!(constant_span(Some(&old), &new), first..last + 1);
+                new[first] = 0;
+                new[last] = 0;
+            }
+        }
+    }
+}
+
+/// Past the 64 words a root signature holds there is no bit for a word: the
+/// whole parameter is sent, never a part of it.
+#[cfg(test)]
+#[test]
+fn constants_past_a_root_signature_are_sent_whole() {
+    let old = vec![0; 65];
+    let mut new = old.clone();
+    new[64] = 1;
+    assert_eq!(constant_span(Some(&old), &new), 0..65);
+}
+
+/// cargo test --release -p larp-gpu --lib constant_span_throughput -- --ignored --nocapture
+#[cfg(test)]
+#[test]
+#[ignore]
+fn constant_span_throughput() {
+    use std::hint::black_box;
+    /// Whether anything changed, then a search from each end.
+    fn from_both_ends(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
+        let Some(old) = old.filter(|v| v.len() == new.len()) else {
+            return 0..new.len();
+        };
+        if old == new {
+            return 0..0;
+        }
+        let first = old.iter().zip(new).position(|(a, b)| a != b).expect("unequal words remain");
+        let tail = old[first + 1..]
+            .iter()
+            .rev()
+            .zip(new.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        first..new.len() - tail
+    }
+    type Scan = fn(Option<&[u32]>, &[u32]) -> std::ops::Range<usize>;
+    const SCANS: [Scan; 2] = [from_both_ends, constant_span];
+    const CALLS: usize = 100_000;
+    let mut seed = 0x9E37_79B9u32;
+    let mut random = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    println!("words, changed: ns per call from both ends, in one pass (best of 15)");
+    for len in [4usize, 8, 12, 16, 20, 24] {
+        let old = vec![0u32; len];
+        for changes in [0, 1, 2, 4] {
+            // Changed words at random places, as many cases as a predictor cannot learn.
+            let cases: Vec<Vec<u32>> = (0..1024)
+                .map(|_| {
+                    let mut new = old.clone();
+                    for _ in 0..changes {
+                        new[random() as usize % len] = 1;
+                    }
+                    new
+                })
+                .collect();
+            let mut best = [f64::MAX; 2];
+            for _ in 0..15 {
+                for (best, scan) in best.iter_mut().zip(SCANS) {
+                    let scan = black_box(scan);
+                    let start = std::time::Instant::now();
+                    for i in 0..CALLS {
+                        black_box(scan(Some(black_box(&old)), black_box(&cases[i % cases.len()])));
+                    }
+                    *best = best.min(start.elapsed().as_nanos() as f64 / CALLS as f64);
+                }
+            }
+            println!("{len}, {changes}: {:.1} {:.1}", best[0], best[1]);
+        }
+    }
 }
 #[cfg(test)]
 mod name_again_tests {
@@ -9404,11 +9599,17 @@ impl State {
         let ended = crate::descriptor::ended_count();
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
-        let mut slots = host.buffer_changes();
-        let mut written_slots = slots.clone();
-        written_slots.sort_unstable();
-        written_slots.dedup();
-        let written = slots.len();
+        // Swap in an empty change set while holding its lock, then detach its
+        // notifications to reusable vectors outside that lock.
+        let mut changed = std::mem::take(&mut picks.pass_changed);
+        host.take_buffer_changes(&mut changed);
+        let mut written_slots = std::mem::take(&mut picks.pass_written);
+        written_slots.extend(changed.drain());
+        picks.pass_changed = recycle_pass_changes(changed);
+        written_slots.sort_unstable(); // The change set already contains unique slots.
+        let written = written_slots.len();
+        let mut slots = std::mem::take(&mut picks.pass_slots);
+        slots.extend_from_slice(&written_slots);
         slots.append(&mut picks.retry);
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
@@ -9487,6 +9688,8 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        let mut written_cursor = 0;
+        let any_written = !written_slots.is_empty();
         for (n, &index) in slots.iter().enumerate() {
             // A buffer view slot the title freed keeps what it reads until
             // the title's pool has it back (`HostHeap::buffer_slot_freeing`),
@@ -9502,7 +9705,11 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
-            let was_written = written_slots.binary_search(&index).is_ok();
+            #[cfg(feature = "diagnostics")]
+            let sorted = n < named;
+            #[cfg(not(feature = "diagnostics"))]
+            let sorted = true;
+            let was_written = any_written && written_in_pass(&written_slots, &mut written_cursor, index, sorted);
             if picks.defer_taken(
                 index,
                 was_written,
@@ -9590,10 +9797,15 @@ impl State {
         // With `held_as_set` the copies the pass only has the list hold come
         // as one object, kept from pass to pass, and the spans are those of
         // the other copies alone.
+        let slot_count = slots.len();
+        picks.pass_written = recycle_pass_slots(&mut written_slots);
+        picks.pass_slots = recycle_pass_slots(&mut slots);
         let (spans, held) = picks.pass_copies(held_as_set);
         // Refresh can defer work on the list. Let heap destruction acquire
         // HEAP_PICKS independently of that work.
         drop(kept);
+        drop(written_slots);
+        drop(slots);
         drop(slots_zone);
         // What `Shadow::owned_use` does for each of the set's copies in a
         // build without diagnostics (no other build has a copy in the set,
@@ -9624,7 +9836,7 @@ impl State {
         pass.finish();
         let copies = spans.len() + held.as_ref().map_or(0, |(set, _)| set.len());
         let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
+        HEAP_PASS_VIEWS[0].fetch_add(slot_count as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(copies as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(micros, Ordering::Relaxed);
@@ -9640,7 +9852,7 @@ impl State {
         if u64::from(views) > seen + seen / 2 {
             LOGGED.store(u64::from(views), Ordering::Relaxed);
             tracing::debug!(
-                slots = slots.len(),
+                slots = slot_count,
                 views,
                 copies,
                 // (Of the copies brought up to date alone, where the others
@@ -9863,7 +10075,7 @@ impl State {
                 "dispatch: more than 65,535 groups in a dimension, past D3D12's limit, cut to 65,535"
             );
         }
-        // (Nothing on a host that is no Intel adapter's; two programs' dispatches on one.)
+        // (One program's dispatch, and one more on an Intel adapter's host.)
         for stage in &p.stages {
             crate::barriers::exposure_wait(list, &stage.shader.hash);
         }

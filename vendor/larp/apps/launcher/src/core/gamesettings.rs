@@ -15,6 +15,15 @@ use super::replaced::KeptLine;
 use super::settings_schema::{Kind, Setting};
 use std::path::{Path, PathBuf};
 
+// The game's authoritative aliases, without pulling its runtime dependencies
+// into the standalone launcher. Do not normalize spellings in the saved text.
+mod aliases {
+    include!("../../../../crates/larp-game/src/settings_aliases.rs");
+}
+mod values {
+    include!("../../../../crates/larp-game/src/settings_values.rs");
+}
+
 /// Which of the two files a setting is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Store {
@@ -146,6 +155,10 @@ pub const SHARED: &[Shared] = &[
         "perf_overlay",
         &[("small", "mini"), ("medium", "1"), ("large", "full"), ("detailed", "full"), ("off", "0")],
     ),
+    Shared {
+        since: (1, 4, 1, 0),
+        ..shared("LARP_DEPTH_OF_FIELD", Store::Menu, "depth_of_field", SWITCH)
+    },
     shared("LARP_PANEL_OPACITY", Store::Menu, "panel_opacity", &[]),
     shared("LARP_PANEL_COLOR", Store::Menu, "panel_color", &[]),
 ];
@@ -330,31 +343,66 @@ impl GameFile {
         Some((text[..eq].trim(), eq + 1 + at.start..eq + 1 + at.end))
     }
 
+    /// Settings aliases refer to the same option, regardless of spelling.
+    /// Menu-style keys, unlike the game's settings, remain literal.
+    fn matches_key(&self, written: &str, key: &str) -> bool {
+        written == key
+            || (self.store == Store::Settings
+                && aliases::renamed_key(written).unwrap_or(written) == aliases::renamed_key(key).unwrap_or(key))
+    }
+
     fn last_line(&self, key: &str) -> Option<(usize, std::ops::Range<usize>)> {
         self.lines.iter().enumerate().rev().find_map(|(i, line)| {
             let (k, at) = self.entry(line)?;
-            (k == key).then_some((i, at))
+            self.matches_key(k, key).then_some((i, at))
         })
     }
 
-    /// The value of `key` as written: the last line for it, whatever its section.
-    /// `default` and an empty value choose nothing.
+    /// The last applicable value for the key or its old spelling,
+    /// whatever its section. An explicit default chooses nothing. For renamed
+    /// settings the title ignores an empty invalid value, so do not let an empty
+    /// alias hide an earlier explicit choice. Texture bias uses the title's
+    /// exact accepted choices and tolerance. Unrenamed keys behave as before.
     pub fn get(&self, key: &str) -> Option<&str> {
-        let (i, at) = self.last_line(key)?;
-        let raw = &self.lines[i][at];
-        let value = raw
-            .strip_prefix('"')
-            .and_then(|r| r.strip_suffix('"'))
-            .unwrap_or(raw);
-        (!value.is_empty() && !value.eq_ignore_ascii_case("default")).then_some(value)
+        let renamed = self.store == Store::Settings && aliases::RENAMED_KEYS.iter().any(|&(old, new)| key == old || key == new);
+        let bias = self.store == Store::Settings
+            && aliases::renamed_key(key).unwrap_or(key) == "texture_level_bias";
+        for line in self.lines.iter().rev() {
+            let Some((k, at)) = self.entry(line) else { continue };
+            if !self.matches_key(k, key) {
+                continue;
+            }
+            let raw = &line[at];
+            let value = raw
+                .strip_prefix('"')
+                .and_then(|r| r.strip_suffix('"'))
+                .unwrap_or(raw);
+            if bias {
+                if value.eq_ignore_ascii_case("default") {
+                    return None;
+                }
+                if let Some(i) = values::choice_index(values::TEXTURE_LEVEL_BIAS_CHOICES, value, value)
+                {
+                    return Some(values::TEXTURE_LEVEL_BIAS_CHOICES[i].text);
+                }
+                // F10 ignores invalid entries and leaves the prior choice alone.
+                continue;
+            }
+            if renamed && value.is_empty() {
+                continue;
+            }
+            return (!value.is_empty() && !value.eq_ignore_ascii_case("default")).then_some(value);
+        }
+        None
     }
 
-    /// Every line for `key` as it is, with its place.
+    /// Every line for the key, including either spelling, with its place. Undo
+    /// must notice a later user change to either spelling.
     pub(crate) fn lines_of(&self, key: &str) -> Vec<KeptLine> {
-        KeptLine::find(&self.lines, |l| self.entry(l).is_some_and(|(k, _)| k == key))
+        KeptLine::find(&self.lines, |l| self.entry(l).is_some_and(|(k, _)| self.matches_key(k, key)))
     }
 
-    /// Makes `kept` the lines for `key`.
+    /// Makes the kept lines the lines for the key.
     pub(crate) fn put_lines(&mut self, key: &str, kept: &[KeptLine]) {
         let now = self.lines_of(key);
         let nl = self.newline();
@@ -621,6 +669,10 @@ mod tests {
             assert_eq!(key.is_some(), known, "{v}");
         }
         assert_eq!(of(SMALL_CARD, Os::Linux, None), Some("small_card"));
+        // v1.4.0 has the variable and no row in F10.
+        for (v, key) in [("v1.4.0", None), ("v1.4.1", Some("depth_of_field"))] {
+            assert_eq!(of("LARP_DEPTH_OF_FIELD", Os::Windows, Some(v)), key, "{v}");
+        }
         // Whatever the launcher offers for F10's own rows is in the table.
         assert_eq!(
             SETTINGS
@@ -660,6 +712,50 @@ mod tests {
             f.to_string(),
             text.replace("# unknown\r\n", "# unknown\r\nreflex = boost\r\n")
         );
+    }
+
+    #[test]
+    fn renamed_settings_are_read_in_file_order_and_edited_in_place() {
+        let key = "texture_level_bias";
+        let before = "\u{feff}; mine\r\n[picture]\r\ntexture_level_bias = 0.5\r\n[untested]\r\nmanual_mip_bias = default ; keep\r\n";
+        let mut f = GameFile::parse(before, Store::Settings);
+        assert_eq!(f.get(key), None);
+        let lines = f.lines_of(key);
+        assert_eq!(lines.len(), 2);
+        f.set(key, Some("0"));
+        assert_eq!(f.to_string(), before.replace("manual_mip_bias = default", "manual_mip_bias = 0"));
+        assert_eq!(f.get(key), Some("0"));
+        f.put_lines(key, &lines);
+        assert_eq!(f.to_string(), before);
+        for text in [
+            "manual_mip_bias = 0.5\n",
+            "texture_level_bias = default\nmanual_mip_bias = 0.5\n",
+            "manual_mip_bias = 0.5\ntexture_level_bias =\n",
+            "manual_mip_bias = 0.5\ntexture_level_bias = -9\n",
+            "texture_level_bias = 0.5\nmanual_mip_bias = NaN\n",
+            "manual_mip_bias = 0.5\ntexture_level_bias = junk\n",
+            "manual_mip_bias = 0.50001\n",
+        ] {
+            assert_eq!(GameFile::parse(text, Store::Settings).get(key), Some("0.5"));
+        }
+        assert_eq!(GameFile::parse("manual_mip_bias = 0.5\n", Store::Menu).get(key), None);
+        assert_eq!(GameFile::parse("Manual_mip_bias = 0.5\n", Store::Settings).get(key), None);
+    }
+
+    #[test]
+    fn texture_bias_uses_runtime_choices() {
+        for (raw, expected) in [
+            ("-0.00001", Some("0")),
+            ("-1.00001", Some("-1")),
+            ("-9", None),
+            ("NaN", None),
+            ("Default", None),
+        ] {
+            let text = format!("texture_level_bias = {raw}\n");
+            let f = GameFile::parse(&text, Store::Settings);
+            assert_eq!(f.get("texture_level_bias"), expected);
+            assert_eq!(f.get("manual_mip_bias"), expected);
+        }
     }
 
     #[test]

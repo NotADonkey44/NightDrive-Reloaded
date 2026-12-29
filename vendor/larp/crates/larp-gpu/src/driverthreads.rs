@@ -84,8 +84,7 @@ fn watch(asked: Asked) {
         tracing::info!("driver threads: this process may not use every processor; they are left alone");
         return;
     }
-    let sets = cpu_sets().and_then(|bytes| ids_of(&bytes, asked.cpus));
-    let Some(sets) = sets else {
+    let Some(sets) = sets_of(asked.cpus) else {
         tracing::warn!("driver threads: the system names no free CPU sets for the processors chosen; they are left alone");
         return;
     };
@@ -201,7 +200,7 @@ fn threads() -> Vec<u32> {
 /// Opens thread `tid` if it is one of `process`'s: since the snapshot its
 /// number may have gone to a thread of another program. Gives when it began,
 /// too. While the handle is open, the number is not given out again.
-fn open(tid: u32, process: u32) -> Option<(u64, OwnedHandle)> {
+pub(crate) fn open(tid: u32, process: u32) -> Option<(u64, OwnedHandle)> {
     // SAFETY: a plain call; the handle it returns is checked before it is owned.
     let thread = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION, 0, tid) };
     if thread.is_null() {
@@ -255,6 +254,12 @@ fn name(thread: &OwnedHandle) -> String {
         LocalFree(text.cast());
         name
     }
+}
+
+/// The CPU sets of the processors in `cpus` (processor group 0): none unless
+/// this process may use the set of every one.
+pub(crate) fn sets_of(cpus: usize) -> Option<Vec<u32>> {
+    ids_of(&cpu_sets()?, cpus)
 }
 
 /// The system's description of its CPU sets, as bytes.

@@ -5,8 +5,12 @@ const GIB: u64 = 1 << 30;
 
 /// The words with this label of the 1 % low.
 fn low(low: &str) -> Words<'_> {
-    Words { cpu: "CPU (tahmini)", low, without_generated: "Graph and 1% low without generated frames" }
+    Words { cpu: "CPU (tahmini)", low, without_generated: "Graph and 1% low without generated frames", limit: None }
 }
+
+/// One of the longest sentences.
+const LONG: &str = "Ein Limit außerhalb des Spiels hält die Bilder zurück: ein Bildlimit oder V-Sync des \
+    Grafiktreibers oder eines anderen Programms.";
 
 fn pink() -> Look {
     Look::of(None, 0.875)
@@ -92,7 +96,8 @@ fn texts_are_apart() {
         (slow(900.0), 1.148),
     ] {
         for (label, memory) in lows.iter().zip(memory) {
-            let pen = draw(&f, memory, &look, low(label), k);
+            let limit = (label.len() % 2 == 0).then_some(LONG);
+            let pen = draw(&f, memory, &look, Words { limit, ..low(label) }, k);
             let (w, h) = (pen.canvas.w as f32, pen.canvas.h as f32);
             for (i, a) in pen.texts.iter().enumerate() {
                 assert!(a[0] >= 0.0 && a[1] >= 0.0 && a[2] <= w - 14.0 * k && a[3] <= h, "{a:?} of {w} x {h}");
@@ -120,6 +125,19 @@ fn no_chips_leave_no_row() {
     let look = pink();
     let tall = |f: &Figures| draw(f, None, &look, low("1% low"), 1.0).canvas.h;
     assert_eq!((tall(&generated()), tall(&Figures::default())), (237, 204));
+}
+
+/// The sentence has the room its lines need under the card's memory, and none without one.
+#[test]
+fn the_sentence_makes_the_card_as_much_higher_as_it_has_lines() {
+    let look = pink();
+    let card = |limit| draw(&generated(), None, &look, Words { limit, ..low("1% low") }, 1.0);
+    let (without, short, long) = (card(None), card(Some("A few words.")), card(Some(LONG)));
+    let texts = |pen: &Pen| pen.texts.len() - without.texts.len();
+    assert_eq!((without.canvas.h, short.canvas.h, texts(&short)), (237, 260, 1));
+    let lines = texts(&long);
+    assert!((2..=4).contains(&lines), "{lines} lines");
+    assert_eq!(long.canvas.h, (H + CHIPS + SENTENCE + LINE * lines as f32).ceil() as u32);
 }
 
 #[test]
@@ -290,10 +308,14 @@ fn medium_panel_pictures() {
     let chosen = |name: &str| panels::COLOURS.iter().find(|c| c.0 == name).map(|c| c.1);
     let shade = 0.875;
     let mem = |used: f64, budget: f64| Some(((used * GIB as f64) as u64, (budget * GIB as f64) as u64));
-    let english = Words { cpu: "CPU est.", ..low("1% low") };
-    let german = Words { cpu: "CPU ca.", low: "1%-Tiefstwert (Bildrate)", without_generated: "Graph und 1%-Low ohne erzeugte Bilder" };
-    let russian = Words { cpu: "CPU (оценка)", low: "1% самых медленных", without_generated: "График и 1% low без сгенерированных кадров" };
-    let chinese = Words { cpu: "CPU（估算）", low: "1% 低帧", without_generated: "图表和 1% 低帧不含生成帧" };
+    let english = Words {
+        cpu: "CPU est.",
+        limit: Some("The processor holds the frames back: one game thread is busy 97% of the time, the card 71%."),
+        ..low("1% low")
+    };
+    let german = Words { cpu: "CPU ca.", low: "1%-Tiefstwert (Bildrate)", without_generated: "Graph und 1%-Low ohne erzeugte Bilder", limit: Some(LONG) };
+    let russian = Words { cpu: "CPU (оценка)", low: "1% самых медленных", without_generated: "График и 1% low без сгенерированных кадров", limit: None };
+    let chinese = Words { cpu: "CPU（估算）", low: "1% 低帧", without_generated: "图表和 1% 低帧不含生成帧", limit: Some("处理器限制了帧率：一个游戏线程有 97% 的时间在忙，显卡为 71%。") };
     let fast_untimed = Figures { title_only: true, ..fast.clone() };
     for (name, height, f, memory, look, words, scale) in [
         ("fg", 1080, &generated(), mem(8.3, 10.5), Look::of(None, shade), english, 1.0),

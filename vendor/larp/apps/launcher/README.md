@@ -36,6 +36,7 @@ It finds your graphics card, offers the LARP build made for it, downloads and ch
 | Launcher updates | A notice only, from an address already configured; it never downloads or replaces the launcher. |
 | PC checks | A page that says in plain words what on the PC can make the game crash or stutter (memory Windows can still hand out and the page file, RAM and its speed, card, driver age, NVIDIA shader heap and cache, hard disk or SSD and free space, Windows version, power plan) and what to do about each. Read-only, without administrator rights; what cannot be read is "not known", never a fault. PLAY asks first only when the game would run out of memory or the next save may not fit. |
 | NVIDIA shader heap | Windows with an NVIDIA card: Settings says whether it is set for `larp.exe`, the size recommended for the card's memory, and has the command to copy for an administrator's PowerShell. Home has a note while it is too small. |
+| Large memory pages | Windows, off unless the player turns them on in Settings, for PCs with 32 GB and more: the game's own heap in 2 MiB pages (`MIMALLOC_ALLOW_LARGE_OS_PAGES=1` for the game's start). They need the right "Lock pages in memory", which Settings gives to the player's account through one UAC prompt and takes back the same way. mimalloc takes such memory an arena (1 GiB and more) at a time, and it stays in RAM until the game ends. An administrator account with UAC on can't use them, and Settings says so. A line of the player's own in `user.env` or the environment decides instead. |
 
 ## Accessibility
 
@@ -74,7 +75,7 @@ The cost: egui draws its own widgets, so they do not look like system controls, 
 - No network use except: the release list of the sources in Settings (asked for at the start and in Versions, cached; "anything new?" requests only), the files you choose to install, and the update notice if you configured one.
 - A `GITHUB_TOKEN` in the environment is sent to `api.github.com` and nowhere else.
 - It does not contain, download, unpack or decrypt any game. It names no game: the title, icon and banner on screen come from your own game folder while the program runs.
-- It loads no code from its own folder or from a download: it starts LARP's own `series-x.cmd` / `series-s.cmd` (Linux: `linux/run.sh`), and on Windows with an NVIDIA card `larp.exe nv-profile`, which only reads the driver's shader heap. It asks for no administrator rights.
+- It loads no code from its own folder or from a download: it starts LARP's own `series-x.cmd` / `series-s.cmd` (Linux: `linux/run.sh`), and on Windows with an NVIDIA card `larp.exe nv-profile`, which only reads the driver's shader heap. It asks for no administrator rights, with one exception: the two buttons for the right to large memory pages start the launcher a second time as administrator, for that one change.
 
 ## Build, run, test
 
@@ -127,7 +128,7 @@ Set `LARPCITY_LAUNCHER_HOME` to keep all of it somewhere else (a portable copy).
 - `src/ui/` is the interface: `app` (state and actions), `views` (the window's frame and messages) with one module a screen under `views/`, `widgets`, `theme` (palette, fonts and contrast tests).
 - `src/demo.rs` builds the made-up setup used by tests and `--demo`.
 - `src/core/savecopies.rs` makes the copies of the saves around a session.
-- `src/core/shaderheap.rs` reads NVIDIA's shader heap, as `larp.exe nv-profile` tells it.
+- `src/core/shaderheap.rs` reads NVIDIA's shader heap, as `larp.exe nv-profile` tells it; `src/core/large_pages.rs` reads, gives and takes back the right to large memory pages.
 - `tests/` has the end-to-end test (a local HTTP server and fixture releases), the interface tests and a guard that the tree names no game.
 
 ## Credits
@@ -136,6 +137,7 @@ Set `LARPCITY_LAUNCHER_HOME` to keep all of it somewhere else (a portable copy).
 - **owsware**: the interface design (onboarding, main window, palette) and the LarpCity palm badge and wordmark in `assets/`. The PNGs are scaled-down copies of his exports; the source SVGs should come from him before release.
 - **Inter**, by The Inter Project Authors ([rsms/inter](https://github.com/rsms/inter)), under the SIL Open Font License 1.1: the typeface, in three weights cut down to Latin (about 59 KB each) in `assets/fonts/`, with its licence beside it. egui's own font has a single light weight, which left titles and values without emphasis.
 - **The LarpCity contributors**: LARP itself and its documentation, which the settings list follows.
+- **larp-more-better v0.8.1**: reading and giving the Windows right to large memory pages, adapted under GPL-3.0-or-later.
 
 ## Licence
 

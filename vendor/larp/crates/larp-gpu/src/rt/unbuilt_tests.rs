@@ -10,9 +10,9 @@ pub(crate) fn note_block(at: u64, len: u64) {
     blocks().by_gpu.insert(at, block);
 }
 
-/// A structure built at `at`, noted as the recording of a build notes it ([`record_jobs`]).
-pub(crate) fn note_build(at: u64, top: bool) {
-    let value = Structure {
+/// A structure built at `at`.
+fn built(at: u64, top: bool) -> Structure {
+    Structure {
         resource: mock_resource(),
         gpu: at,
         size: 256,
@@ -29,8 +29,13 @@ pub(crate) fn note_build(at: u64, top: bool) {
         compacted: None,
         updated: None,
         indices: None,
-    };
-    let entry = PendingBuild { job: 0, dest: at, needs_layer_scratch: false, cleared: false, value };
+    }
+}
+
+/// A structure built at `at`, noted as the recording of a build notes it ([`record_jobs`]).
+pub(crate) fn note_build(at: u64, top: bool) {
+    let entry =
+        PendingBuild { job: 0, dest: at, needs_layer_scratch: false, cleared: false, value: built(at, top) };
     publish_builds(map().get_or_insert_with(BTreeMap::new), vec![entry], true, put);
 }
 
@@ -43,6 +48,19 @@ pub(crate) fn note_end(at: u64) {
 /// Dispatches left out so far.
 pub(crate) fn left_out() -> u64 {
     LEFT_OUT.load(Ordering::Relaxed)
+}
+
+#[test]
+fn a_structure_copied_onto_itself_stays_and_any_other_copy_is_made() {
+    const AT: u64 = 0x50_0000_0000;
+    const OTHER: u64 = AT + 0x1_0000;
+    let structures = BTreeMap::from([(AT, built(AT, false))]);
+    for compacts in [false, true] {
+        assert_eq!(copy_of(Some(&structures), AT, AT, compacts), CopyOf::InPlace, "compacts: {compacts}");
+        assert_eq!(copy_of(Some(&structures), OTHER, AT, compacts), CopyOf::Made(None, (AT, 256, false)));
+        assert_eq!(copy_of(Some(&structures), OTHER, OTHER, compacts), CopyOf::Nothing, "nothing stands there");
+        assert_eq!(copy_of(None, AT, AT, compacts), CopyOf::Nothing);
+    }
 }
 
 #[test]

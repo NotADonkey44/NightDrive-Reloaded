@@ -35,14 +35,17 @@ use larp_gpu::mips::Destination;
 
 mod completion;
 mod destinations;
-mod file_io;
+mod drive_wait;
+pub(super) mod file_io;
 mod io_tally;
+mod joined;
 mod packed_reuse;
 mod past_cache;
 mod poll_wait;
 mod ready;
 mod stats;
 mod store;
+mod wake;
 
 use stats::{Phase, Served, Stamp};
 
@@ -422,10 +425,21 @@ impl File {
     }
 }
 
+/// Whether the workers read files on a drive that does not seek
+/// ([`seek_penalty`]) past Windows' file cache ([`past_cache`]).
+pub(super) fn past_cache_wanted() -> bool {
+    past_cache::on()
+}
+
+/// [`file_io::reopen`], for the title's own reads of its archives.
+pub(super) fn reopen(file: &std::fs::File, share: u32, flags: u32) -> std::io::Result<std::fs::File> {
+    file_io::reopen(file, share, flags)
+}
+
 /// Whether the drive under `file` pays for seeks (a spinning disk), where
 /// reads side by side could cost more seeks than they save. `None` if the
 /// host can't tell.
-fn seek_penalty(file: &std::fs::File) -> Option<bool> {
+pub(super) fn seek_penalty(file: &std::fs::File) -> Option<bool> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_GUID,
@@ -611,6 +625,8 @@ struct Scheduler {
     /// Workers that started; zero when every spawn failed, so
     /// [`scheduler`] reports none instead of queueing work no worker runs.
     workers_started: AtomicUsize,
+    /// Neighbouring reads of a file go to one worker ([`joined`]).
+    joins: bool,
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
@@ -696,6 +712,8 @@ struct Job {
     into: Option<Destination>,
     staging: u64,
     queued: Stamp,
+    /// It may take a seat on the efficient cores ([`in_background`]).
+    background: bool,
 }
 
 // SAFETY: as for `Lane`.
@@ -772,6 +790,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 work: Condvar::new(),
                 finished: Condvar::new(),
                 workers_started: AtomicUsize::new(0),
+                joins: joined::on(),
             })
         })
         .as_ref()?;
@@ -866,17 +885,46 @@ fn depth_now() -> (usize, usize) {
 /// It runs at normal priority, a new thread's, not below: below normal, the
 /// title's threads and larp's own busy ones leave a CPU of few cores no time
 /// for it, and the title's scripts skip or mistime what a late read carries
-/// (a line of dialogue, a message on screen).
+/// (a line of dialogue, a message on screen). While it waits for the drive it
+/// stands above normal ([`drive_wait`]).
 fn work(scheduler: &'static Scheduler) {
+    // The reads that go with the one it runs. Empty between two turns.
+    let mut behind = Vec::new();
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(mut job) = joined::start(scheduler, &mut lanes, &mut behind) else {
             lanes = scheduler.wait_for_work(lanes, SCRATCH_IDLE);
             continue;
         };
+        if larp_gpu::seats_given() {
+            let waiting = lanes.lanes.values().map(|lane| lane.reads.len()).sum::<usize>() + behind.len();
+            let workers = scheduler.workers_started.load(Ordering::Relaxed);
+            for job in std::iter::once(&mut job).chain(&mut behind) {
+                let beside = matches!(job.into, Some(Destination::Buffer(_)));
+                job.background = in_background(beside, job.request.options, waiting, workers);
+            }
+        }
         drop(lanes);
-        lanes = run_job(scheduler, job, execute, larp_gpu::mips::landed);
+        lanes = if behind.is_empty() {
+            run_job(scheduler, job, execute, larp_gpu::mips::landed)
+        } else {
+            joined::run(scheduler, job, &mut behind, execute, larp_gpu::mips::landed)
+        };
     }
+}
+
+/// More reads waiting than the workers finish in this many turns: the title
+/// loads a place, and the player waits for it.
+const LOAD_TURNS: usize = 4;
+
+/// Whether only the look of a texture waits for a read, so that it can be
+/// unpacked on the efficient cores of a hybrid PC (`larp_gpu::unpacking`): it
+/// brings larger levels of one (`beside`, into a transient buffer of the mip
+/// store), and no load is under way (`waiting` reads for `workers`). A read
+/// into the title's memory is none: a script or a frame may wait for it, and it
+/// opens guarded blocks under a lock the title's threads take.
+fn in_background(beside: bool, options: u64, waiting: usize, workers: usize) -> bool {
+    beside && options & (ZLIB | BCPACK) != 0 && waiting <= workers * LOAD_TURNS
 }
 
 /// Runs one started job to its finish: the request, the early staging
@@ -896,11 +944,15 @@ fn work(scheduler: &'static Scheduler) {
 fn run_job<'a>(
     scheduler: &'a Scheduler,
     mut job: Job,
-    execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+    execute: impl FnOnce(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
     landed: fn(Destination, bool),
 ) -> MutexGuard<'a, Lanes> {
     stats::started(job.queued);
+    // Given back before the landing, which takes locks of the GPU side that the
+    // title's threads take as well.
+    let seat = job.background.then(larp_gpu::unpacking).flatten();
     let mut result = execute_guarded(&job, execute);
+    drop(seat);
     // Release source staging budget before synchronous mip landing so another
     // queued read can enter staging without waiting on GPU upload scheduling.
     if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -945,7 +997,7 @@ fn run_job<'a>(
 /// table only on a panic.
 fn execute_guarded(
     job: &Job,
-    execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+    execute: impl FnOnce(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
 ) -> Result<Served, HRESULT> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(&job.request, job.into.as_ref()))) {
         Ok(result) => result,
@@ -1151,18 +1203,25 @@ impl Lanes {
                 self.barrier_overrides = 0;
             }
         }
+        let lane = self.lanes.get(&id)?;
+        self.now = self.clock[lane.class];
+        self.lane_now[lane.class] = arrival_floor.unwrap_or(lane.clock);
+        let job = self.begin_front(id);
+        self.refresh_ready(id);
+        job
+    }
+
+    /// Takes the front read of the lane `id` and charges it to its lane, its
+    /// class and the staging buffer. The caller refreshes the ready index.
+    fn begin_front(&mut self, id: u64) -> Option<Job> {
         let lane = self.lanes.get_mut(&id)?;
-        let class = lane.class;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
         let staging = staging_bytes(&request);
         lane.running.start(seq, request.address_destination());
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
-        self.now = self.clock[class];
-        self.clock[class] += size * COST[class];
-        self.lane_now[class] = arrival_floor.unwrap_or(lane.clock);
+        self.clock[lane.class] += size * COST[lane.class];
         lane.clock += size;
-        self.refresh_ready(id);
         Some(Job {
             lane: id,
             seq,
@@ -1170,6 +1229,7 @@ impl Lanes {
             into,
             staging,
             queued,
+            background: false,
         })
     }
 
@@ -1561,8 +1621,8 @@ fn queue(this: QueueRef, command: Command) {
         // Full with commands the title has not submitted: nothing would
         // ever make room. They go now.
         if !lane.unsubmitted.is_empty() {
-            lanes.submit(id);
-            scheduler.work.notify_all();
+            let (_, added) = lanes.submit_counted(id);
+            scheduler.wake_for(added, lanes.starved);
             continue;
         }
         lanes = scheduler
@@ -1592,18 +1652,17 @@ extern "system" fn submit(this: QueueRef) {
 
 impl Scheduler {
     /// Explicit submit always processes status entries, but only signals
-    /// workers when there is a submitted read they could start.
+    /// workers for reads it brings ([`wake`]). Returns whether any wait.
     fn submit_explicit(&self, id: u64) -> bool {
         let mut lanes = self.lock();
         let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
         tracing::trace!(commands = pending, "dstorage: submit");
-        let wake = lanes.submit(id);
+        let (waiting, added) = lanes.submit_counted(id);
+        let starved = lanes.starved;
         // Workers take the same lock before they inspect the predicate.
         drop(lanes);
-        if wake {
-            self.work.notify_all();
-        }
-        wake
+        self.wake_for(added, starved);
+        waiting
     }
 }
 
@@ -2373,6 +2432,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     // it until the request finishes.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let mut reader = state.reader();
+    let _above_normal = drive_wait::raised(out.len());
     if let Some(past) = reader.take_if(|reader| reader.past_cache) {
         let read = io_tally::measure(io_tally::Kind::AssetPastCache, |tally| {
             past_cache::read(&past.file, out, request.offset, tally)
@@ -2432,7 +2492,10 @@ fn into_destination(
             return fill(out).map(drop);
         }
         // (None: a page destination, which `execute` fails before.)
-        Some(Destination::Refused) | None => return Err(E_INVALIDARG),
+        // The title sees such a request complete like any other.
+        Some(Destination::Refused) | None => {
+            return Err(fail(request, None, E_INVALIDARG, "its destination is no memory to write"));
+        }
     }
     // Opens the guarded blocks. `fill` writes from user mode (a file read is
     // read beside first, see `execute`), so a block guarded again meanwhile
@@ -3316,6 +3379,18 @@ mod queue_tests {
     }
 
     #[test]
+    fn only_packed_texture_levels_outside_a_load_are_background_work() {
+        for options in [ZLIB, BCPACK, ZLIB | BCPACK, BCPACK | MEMORY_SOURCE] {
+            assert!(in_background(true, options, 0, 6));
+            assert!(in_background(true, options, 24, 6));
+            assert!(!in_background(true, options, 25, 6), "a load: every core");
+            assert!(!in_background(false, options, 0, 6), "into the title's memory");
+        }
+        assert!(!in_background(true, 0, 0, 6), "nothing to unpack");
+        assert!(!in_background(true, ZLIB, 1, 0), "no count of workers yet");
+    }
+
+    #[test]
     fn scheduler_is_none_when_no_worker_started() {
         // Pure construction: the started count is a field, so no spawn
         // failure needs staging; `available` is the decision `scheduler` makes.
@@ -3325,6 +3400,7 @@ mod queue_tests {
                 work: Condvar::new(),
                 finished: Condvar::new(),
                 workers_started: AtomicUsize::new(started),
+                joins: false,
             }))
         };
         let none: &'static Scheduler = with_workers(0);
@@ -3336,7 +3412,7 @@ mod queue_tests {
         ));
     }
 
-    fn test_lanes(staging: u64) -> Lanes {
+    pub(super) fn test_lanes(staging: u64) -> Lanes {
         Lanes {
             barrier_prio: false,
             barrier_overrides: 0,
@@ -3355,7 +3431,7 @@ mod queue_tests {
         }
     }
 
-    fn test_req(source_size: u32, options: u64) -> Request {
+    pub(super) fn test_req(source_size: u32, options: u64) -> Request {
         Request {
             options,
             destination: std::ptr::null_mut(),
@@ -3409,13 +3485,13 @@ mod queue_tests {
         assert_eq!(lanes.lanes[&1].unsubmitted.capacity(), capacity.unwrap());
     }
 
-    fn status_array_for_test(count: u32) -> Array {
+    pub(super) fn status_array_for_test(count: u32) -> Array {
         let mut raw = std::ptr::null_mut();
         assert_eq!(create_status_array(std::ptr::null(), count, std::ptr::null(), std::ptr::null(), &mut raw), S_OK);
         raw.cast()
     }
 
-    fn test_status(array: Array, index: u32) -> Command {
+    pub(super) fn test_status(array: Array, index: u32) -> Command {
         add_ref_instance(array);
         unsafe { &*array }.state.entries[index as usize].store(E_PENDING, Ordering::Release);
         Command::Status(Status { array, index, submitted: Stamp::now() })
@@ -3432,6 +3508,7 @@ mod queue_tests {
             work: Condvar::new(),
             finished: Condvar::new(),
             workers_started: AtomicUsize::new(0),
+            joins: false,
         };
 
         assert!(!scheduler.submit_explicit(1));
@@ -3578,6 +3655,7 @@ mod queue_tests {
             work: Condvar::new(),
             finished: Condvar::new(),
             workers_started: AtomicUsize::new(1),
+            joins: false,
         };
         let mut lanes = scheduler.lock();
         let job = lanes.start().expect("the submitted read");
@@ -3620,6 +3698,80 @@ mod queue_tests {
         drop(run_job(&scheduler, job, succeeding_execute, quiet_landed));
         assert_lane_freed(&scheduler, array, S_OK);
         release(array);
+    }
+
+    /// How many CPU sets this thread is limited to. Not to be asked under Wine.
+    fn cpu_sets_of_this_thread() -> u32 {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadSelectedCpuSets};
+        let mut n = 0;
+        // SAFETY: this thread's own pseudo handle and a writable count, for a
+        // query that reads no ids.
+        unsafe { GetThreadSelectedCpuSets(GetCurrentThread(), std::ptr::null_mut(), 0, &mut n) };
+        n
+    }
+
+    /// Fails unless the thread has a seat ([`larp_gpu::unpacking`]).
+    fn execute_in_a_seat(_request: &Request, _into: Option<&Destination>) -> Result<Served, HRESULT> {
+        if cpu_sets_of_this_thread() == 2 { Ok(Served::Decoded) } else { Err(E_INVALIDARG) }
+    }
+
+    fn land_on_every_core(_into: Destination, _ok: bool) {
+        assert_eq!(cpu_sets_of_this_thread(), 0, "landed under a seat");
+    }
+
+    #[test]
+    #[ignore = "run by a_background_read_is_unpacked_in_a_seat_and_lands_without_it: it has the title played for good"]
+    fn background_read_probe() {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+        let (mut allowed, mut system) = (0usize, 0usize);
+        // SAFETY: the process's own pseudo handle and two writable masks.
+        assert_ne!(unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut allowed, &mut system) }, 0);
+        let first = allowed & allowed.wrapping_neg();
+        let rest = allowed & !first;
+        if rest == 0 || !larp_gpu::set_efficient_cpus(first | rest & rest.wrapping_neg(), false) {
+            println!("skipped: no two processors with CPU sets of their own");
+            return;
+        }
+        let run = |background| {
+            let (scheduler, mut job, array) = scheduler_with_started_read(Some(Destination::Title));
+            job.background = background;
+            drop(run_job(&scheduler, job, execute_in_a_seat, land_on_every_core));
+            assert_eq!(cpu_sets_of_this_thread(), 0);
+            (scheduler, array)
+        };
+        let check = |background, hr| {
+            let (scheduler, array) = run(background);
+            assert_lane_freed(&scheduler, array, hr);
+            release(array);
+        };
+        assert!(!larp_gpu::seats_given());
+        check(true, E_INVALIDARG); // The title is not played yet: no seat.
+        larp_gpu::pipeline::render_phases_hooked();
+        larp_gpu::pipeline::render_phases_begin();
+        assert!(!larp_gpu::seats_given(), "it loads");
+        larp_gpu::pipeline::wait_until_all_made();
+        assert!(larp_gpu::seats_given());
+        check(true, S_OK);
+        check(false, E_INVALIDARG);
+    }
+
+    #[test]
+    fn a_background_read_is_unpacked_in_a_seat_and_lands_without_it() {
+        if larp_core::wine::on_wine() {
+            return;
+        }
+        let (_, module) = module_path!().split_once("::").expect("the crate's name before it");
+        let name = format!("{module}::background_read_probe");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && said.contains("test result: ok. 1 passed;"),
+            "{said}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     include!("dstorage/submit_bench.rs");
@@ -4659,6 +4811,7 @@ mod queue_tests {
             work: Condvar::new(),
             finished: Condvar::new(),
             workers_started: AtomicUsize::new(1),
+            joins: false,
         };
         let large = 1 << 20;
         drop(ScratchBuf::take(ScratchSlot::Read, large).unwrap());
@@ -5019,7 +5172,7 @@ mod failure_tests {
 
     /// A zlib stream of `b"hello world "` x20, from CPython's zlib (zlib-ng),
     /// not from zlib-rs.
-    const HELLO: &[u8] = &[
+    pub(super) const HELLO: &[u8] = &[
         0x78, 0xda, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0x28, 0xcf, 0x2f, 0xca, 0x49, 0x51, 0xc8,
         0x18, 0x01, 0x6c, 0x00, 0x55, 0x76, 0x59, 0xb1,
     ];

@@ -13,7 +13,7 @@ mod patches;
 #[cfg(test)]
 mod tests;
 
-pub(super) use patches::{place, run};
+pub(super) use patches::{flush, place, run};
 
 const SWITCH: &str = "LARP_REA_SCHED";
 const LIGHT: usize = 0x015B_4AA0;

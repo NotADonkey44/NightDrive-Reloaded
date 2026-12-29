@@ -485,7 +485,7 @@ fn resolve_capture_plan(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PixelEncoding {
+pub(crate) enum PixelEncoding {
     Rgba8,
     Bgra8,
     Rgb10A2Pq,
@@ -496,7 +496,7 @@ enum PixelEncoding {
 impl PixelEncoding {
     // DXGI_FORMAT_R10G10B10A2_UNORM is also used for SDR; the format alone
     // does not say whether the swap chain is presenting PQ or G22.
-    fn from_dxgi(format: DXGI_FORMAT, hdr10_active: bool) -> Option<Self> {
+    pub(crate) fn from_dxgi(format: DXGI_FORMAT, hdr10_active: bool) -> Option<Self> {
         match format {
             DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => Some(Self::Rgba8),
             DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => Some(Self::Bgra8),
@@ -512,7 +512,7 @@ impl PixelEncoding {
         if bgra { Self::Bgra8 } else { Self::Rgba8 }
     }
 
-    fn bpp(self) -> usize {
+    pub(crate) fn bpp(self) -> usize {
         match self {
             Self::Rgba8 | Self::Bgra8 | Self::Rgb10A2Pq | Self::Rgb10A2Sdr => 4,
             Self::Rgba16F => 8,
@@ -573,7 +573,7 @@ fn png_rows(
     png_rows_encoded(width, height, pitch, PixelEncoding::from_bgra(bgra), rows, full)
 }
 
-fn png_rows_encoded(
+pub(crate) fn png_rows_encoded(
     width: u32,
     height: u32,
     pitch: usize,
@@ -801,18 +801,7 @@ fn save_as_with<'a>(
     let path = folder.join(format!("{name}.png"));
     let write = Box::new(move || {
         let _permit = permit;
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut header = Vec::new();
-        header.extend(w.to_be_bytes());
-        header.extend(h.to_be_bytes());
-        header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
-        chunk(&mut png, b"IHDR", &header);
-        let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
-        let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
-        debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
-        chunk(&mut png, b"IDAT", idat);
-        chunk(&mut png, b"IEND", &[]);
-        match std::fs::write(&path, png) {
+        match std::fs::write(&path, png(w, h, &raw)) {
             Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
             Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
         }
@@ -822,6 +811,23 @@ fn save_as_with<'a>(
         return false;
     }
     true
+}
+
+/// The PNG file of `width`x`height` 8-bit RGB pixels, `lines` being its
+/// scanlines, each behind its filter byte.
+pub(crate) fn png(width: u32, height: u32, lines: &[u8]) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::new();
+    header.extend(width.to_be_bytes());
+    header.extend(height.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
+    chunk(&mut png, b"IHDR", &header);
+    let mut compressed = vec![0u8; zlib_rs::compress_bound(lines.len())];
+    let (idat, rc) = zlib_rs::compress_slice(&mut compressed, lines, zlib_rs::DeflateConfig::new(3));
+    debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+    chunk(&mut png, b"IDAT", idat);
+    chunk(&mut png, b"IEND", &[]);
+    png
 }
 
 fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {

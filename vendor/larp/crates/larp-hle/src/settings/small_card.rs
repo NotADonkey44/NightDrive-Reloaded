@@ -38,7 +38,7 @@ pub(super) fn set(on: bool) {
 /// what is decided before the settings are loaded: the console and the budgets.
 pub fn asked(settings: &Path) -> bool {
     let Some(def) = SETTINGS.iter().find(|s| s.target == Target::SmallCard) else { return false };
-    let env = super::env(def, &mut Vec::new()).map(|(_, value)| value);
+    let env = super::env(def, &mut Vec::new()).map(|(_, value, _)| value);
     // As [`super::load`] reads it: the last line with a value of the option counts.
     let file = || {
         let text = super::read_text(settings).ok()?;
@@ -68,6 +68,13 @@ fn is_budget(key: &str) -> bool {
 pub(super) fn hold(opts: &mut [Opt]) {
     for (key, value) in VALUES {
         if let Some(o) = opts.iter_mut().find(|o| o.def.key == *key) {
+            // A positive manual bias already requests coarser mips.
+            if *key == "texture_level_bias"
+                && o.wanted.is_some_and(|i| o.def.choices[i].value > 0.0)
+            {
+                o.held = o.wanted;
+                continue;
+            }
             o.held = choice(o, value);
         }
     }
@@ -140,11 +147,20 @@ mod tests {
     }
 
     #[test]
+    fn the_profile_preserves_a_more_conservative_manual_bias() {
+        for (bias, expected) in [("0.5", 0.5), ("-1", 0.0), ("default", 0.0)] {
+            let mut opts = opts(&format!("texture_level_bias = {bias}\n"));
+            hold(&mut opts);
+            assert_eq!(written(&opts, "texture_level_bias"), Some(expected), "{bias}");
+        }
+    }
+
+    #[test]
     fn a_variable_goes_before_the_profile() {
         let mut opts = opts("");
         hold(&mut opts);
         let o = opts.iter_mut().find(|o| o.def.key == "resolution").unwrap();
-        o.env = Some(("1080p".to_owned(), size(1920, 1080)));
+        o.env = Some(("1080p".to_owned(), size(1920, 1080), "LARP_RESOLUTION"));
         assert_eq!(o.written(), Some(size(1920, 1080)));
         assert_eq!(o.fixed().unwrap().by(), "LARP_RESOLUTION");
     }

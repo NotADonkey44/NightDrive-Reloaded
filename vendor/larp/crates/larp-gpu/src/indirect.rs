@@ -23,7 +23,10 @@
 //! tail slots. Each list has a budget (2^27 vertex instances or threads,
 //! groups counted as 64 threads, mesh groups as 128): active records past it
 //! run empty, saturating without 32-bit wraparound so a list of thousands of
-//! garbage records cannot run for seconds either.
+//! garbage records cannot run for seconds either. A dispatch taken in parts
+//! charges nothing: it is one dispatch of the title's, bounded by the parts
+//! (untried844's find in Darner, git.gtahub.st/TrustNo1/Darner 2228c1f45e,
+//! GPL-3.0-or-later).
 //!
 //! A draw record of 2^23 or more vertices or indices an instance, and a
 //! mesh record over 65,535 groups, is a slot the title has not filled (it
@@ -152,14 +155,20 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint3 g = min(given, uint3(65535u, 65535u, 65535u));
         // In parts: one dimension, and not the garbage of an argument
         // nothing wrote.
-        if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
+        bool in_parts = split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u;
+        if (in_parts) {
             g.x = given.x;
         }
         // x * y fits 32 bits; the whole count may not.
         if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
             g = uint3(0, 0, 0);
         }
-        cost = g.x * g.y * g.z * 64u;
+        // A dispatch taken in parts charges the budget nothing, as the
+        // dispatches executed as the title made them charge nothing: it is
+        // the title's one dispatch, of SPLIT * 65,535 groups in one
+        // dimension at most. Charged, a list with many of them at a large
+        // picture ran its last ones empty.
+        cost = in_parts ? 0u : g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
@@ -648,7 +657,8 @@ pub(crate) enum Bound {
     /// The writer adds once per 16x16 tile of the screen.
     Screen = 2,
     /// No bound is read for it, and nothing read says its record can pass
-    /// the limit (it is not one of [`OVER`]); a diagnostics build checks
+    /// the limit (it is not one of [`OVER`], or it is one whose grid's most
+    /// groups fit the picture, [`Grid::fits`]); a diagnostics build checks
     /// every such record ([`record_check`]).
     Unread = 3,
 }
@@ -658,24 +668,148 @@ enum Grid {
     Tile8,
     FinalGather,
     Content,
+    /// As [`Grid::Tile8`], and in parts only where the picture is large enough for a record
+    /// over [`PART`] groups ([`Grid::most`]).
+    SizedTile8,
+    /// As [`Grid::FinalGather`], and in parts only where the picture is large enough.
+    SizedGather,
+    /// The picture's rays in bins, 32 to a group: as [`Grid::Content`], and in parts only
+    /// where the picture is large enough.
+    SizedRays,
+}
+
+impl Grid {
+    /// The most groups a record of a program of this grid has in a picture of `width` x
+    /// `height`; none for the grids that run in parts at every size.
+    ///
+    /// The tiles: four groups for every 16 x 16 pixels, with a pixel more each way for a size
+    /// rounded down on its way, which is no fewer than one group for 8 x 8 (57,600 by that
+    /// count at 2560x1440, 58,604 by this one). The gathers: eight groups for every 16 x 16,
+    /// 32 pixels to a group of 32 threads; 65,280 at 1920x1080. The binned rays are the
+    /// gathers' rays, and every bin ends in a group that need not be full: room is left for as
+    /// many groups again, so 1920x1080 counts as large and 1280x720 (28,800 rays' groups)
+    /// does not.
+    fn most(self, (width, height): (u32, u32)) -> Option<u64> {
+        let tiles = |more: u64| (u64::from(width) + more).div_ceil(16) * (u64::from(height) + more).div_ceil(16);
+        match self {
+            Self::Tile8 | Self::FinalGather | Self::Content => None,
+            Self::SizedTile8 => Some(tiles(1) * 4),
+            Self::SizedGather => Some(tiles(0) * 8),
+            Self::SizedRays => Some(tiles(0) * 16),
+        }
+    }
+
+    /// Whether no record of a program of this grid passes [`PART`] groups while the title
+    /// renders nothing larger than `bound`. Not so without a bound.
+    fn fits(self, bound: Option<(u32, u32)>) -> bool {
+        match (bound, bound.and_then(|size| self.most(size))) {
+            (Some((width, height)), Some(most)) => width != 0 && height != 0 && most <= u64::from(PART),
+            _ => false,
+        }
+    }
 }
 
 /// Programs that can exceed [`PART`] groups in x, sorted by hash.
+///
+/// The entry only lets a dispatch run in parts: it does so where the program's translation
+/// (or its replacement) takes the number of its first group, which holds for a program that
+/// reads its group's number in x alone. A record of [`PART`] groups or fewer comes out of
+/// the clamp as the title made it, in the first part, and charges the list's budget nothing.
+/// The grid sets how many parts run without a count (a part behind them runs when its own
+/// record is not empty), and for the `Sized` grids whether the dispatch is taken in parts at
+/// all: a dispatch in parts costs a pass of the clamp, a barrier, the bindings set again and
+/// three or five more indirect dispatches, so a program whose record cannot pass [`PART`]
+/// groups at the picture's size runs as the title made it, as a program outside the list
+/// does ([`Grid::fits`]). The picture's size is the bound of
+/// `crate::output_mode::render_bound`: the output size the player chose, which the title
+/// sizes its targets from. The render size is never above it: the render scale's choices
+/// end at 1/1 and an upscaler's render size is at most its output
+/// (`larp_core::upscale::scaled_size`). Without a chosen size the bound is not known and
+/// these programs run in parts as the others do. The entries that were here before the
+/// `Sized` grids keep their parts at every size: they also stand against a record nothing
+/// has filled.
+///
+/// Beside the final gather, the decals, the transmission, the trail map and the wet
+/// in-scattering: the programs of the reflections (the ray pre-passes, the ray budget, the
+/// bins, the rays and their resolves, the temporal resolves, the upscales, the blur and the
+/// history) and the shadow rays, whose records count tiles of the picture (one for 8 x 8
+/// pixels: 129,600 at 3840x2160; eight for 16 x 16: 115,200 at 2560x1440) or rays. The grids
+/// of those are Darner's reading of the tables (trustno1-coder,
+/// git.gtahub.st/TrustNo1/Darner 8a09eb4d1f and 299129fc52, GPL-3.0-or-later); two of the
+/// temporal resolves were here before, with the same grid. The binned rays (`SizedRays`)
+/// are the rays of the unbinned programs beside them, which have the gathers' grid: each
+/// group takes one entry of the ray list by its number
+/// (`shaders/replace/08e50a381bf0a55d.compute.hlsl`). The shadow rays and the screen
+/// probes' rays stay by content at every size: nothing read bounds their lists by the
+/// picture, and the checkerboard shadow rays were here by content before. Left as the title made them: the
+/// two water ray pre-passes Ray Reconstruction takes its water from (it reads their one
+/// record, `water_prepass`), and the tiled transmission volumetrics, whose tiles are those
+/// of the water tile lists: 8 x 8 pixels of the half-size picture by the note in
+/// `shaders/replace/1aa247ed3653b616.compute.hlsl`, 32,400 at 3840x2160.
 const OVER: &[(&str, Grid)] = &[
+    ("03e3e26783a5799b", Grid::SizedTile8),  // RayBudgeting_Cull_RayBinning
+    ("068786c4b7e04851", Grid::SizedTile8),  // TemporalResolveAlpha
+    ("0873f80dd84a3c5c", Grid::Content),     // RaytraceShadows_Mixed
+    ("08e50a381bf0a55d", Grid::SizedRays),   // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
+    ("09a73f5bcb3ee2e8", Grid::SizedTile8),  // RayBudgeting_Fill
     ("0ea6fac38d096770", Grid::Content),     // DenoiseShadowMaskLDSPacked
     ("0f303afc7d91c03a", Grid::Content),     // TrailMapBlitBlurCombineFade_indirect
+    ("0fa0a1fcb90a8d21", Grid::SizedGather), // RaytraceVBuffer_ShaderBinning
+    ("0ffd3b911e35e7d0", Grid::SizedTile8),  // TemporalResolve1_Opaque_FrameStatistics
+    ("1069ceb574bc92ca", Grid::SizedTile8),  // TemporalResolveAlpha
     ("1a90e86251be0059", Grid::Content),     // IndirectApplyDiffusionInScattering
     ("1f1fbd86759b3da2", Grid::Tile8),       // ProjDecalReduceClassification_Scalarized
+    ("2d16a9b30ad8b6bb", Grid::SizedTile8),  // BilateralBlurAndUpdateHistory
     ("2dc364df5d3278b8", Grid::FinalGather), // FinalGather_0_1_1_0
+    ("3257f01e42c55983", Grid::SizedGather), // ResolveVBuffer_Voxels
     ("34992f2b65a789a5", Grid::Tile8),       // TemporalResolve1_Alpha
+    ("381b0f5373ee35d4", Grid::SizedGather), // ResolveVBuffer
+    ("381ef16494cc782d", Grid::SizedGather), // RaytraceVBuffer_ShaderBinning_WithFar
+    ("3b91b8b7fbd36f87", Grid::SizedGather), // ResolveGBuffer_Water
+    ("3c9d23fa83d63d43", Grid::SizedTile8),  // TemporalResolveOpaque2
+    ("4031c6c05fa7ec48", Grid::SizedTile8),  // TemporalResolveOpaque_FrameStatistics
+    ("41d9434155880e8a", Grid::SizedRays),   // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed
+    ("441c0b3940ddfa2d", Grid::SizedTile8),  // TemporalResolveWater
+    ("51ada146938b49a2", Grid::Content),     // RaytraceShadows_Shared
+    ("526c84818961beb6", Grid::SizedGather), // RaytraceVBuffer_Voxels
     ("559d9f0184e15fe3", Grid::Content),     // TraceShadowRays_Checkerboard
+    ("5bd8c98d531f1ffb", Grid::SizedTile8),  // UpscaleOpaque_Standard
+    ("6547aeeef562cc81", Grid::SizedTile8),  // TemporalResolve1_Opaque
+    ("697f2629f7dc5be0", Grid::SizedRays),   // RaytraceVBuffer_Voxels_RayBinning
+    ("6d7fe7745ab9c6d8", Grid::SizedRays),   // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+    ("6fad2980c2774c90", Grid::SizedTile8),  // UpdateHistory
+    ("70b205a9bd63b9f0", Grid::SizedTile8),  // UpscaleAlpha
+    ("7168dd781ca7efb9", Grid::SizedTile8),  // RayPrePass_Opaque_SSR
     ("71883e40620a567a", Grid::Tile8),       // TemporalResolve2_Opaque_FrameStatistics
     ("731a39171b568298", Grid::Content),     // IndirectApplyDiffusionInScattering_HeatHaze
+    ("780546beec578f2c", Grid::SizedTile8),  // TemporalResolveWater
+    ("81c535cf85fd9fd5", Grid::SizedTile8),  // TemporalResolveOpaque
+    ("8673201660135e58", Grid::SizedTile8),  // DeferredFallbacksWater_SkyProbe
+    ("88def822f75bd744", Grid::SizedTile8),  // RayBudgeting_Cull
+    ("89ed0b981f99573c", Grid::SizedTile8),  // ResolveVolumetrics
+    ("8e5d070d8d4793ea", Grid::SizedRays),   // RaytraceVBuffer_RayBinning_ShaderBinning_Shared_WithFar
     ("940c2635dc1312f4", Grid::FinalGather), // FinalGather_1_1_1_0
+    ("9a33a94e28209a2f", Grid::SizedTile8),  // TemporalResolve2_Water
+    ("a1e398046e064c21", Grid::SizedTile8),  // UpscaleWater_Blur
+    ("a6478bc7f3711c07", Grid::SizedGather), // ResolveGBuffer_Opaque
+    ("b1ef93ea4cf24e66", Grid::SizedTile8),  // UpscaleOpaque_FrameStatistics_Standard
+    ("b7953a05b189dfc1", Grid::SizedTile8),  // DeferredFallbacksAlpha_SkyProbe
     ("b96880482a17f632", Grid::Tile8),       // ProjDecalReduceClassification_Vectorized
+    ("bb85ae39b74872a7", Grid::SizedGather), // ResolveGBuffer_Alpha
+    ("c2e79432ea3aa5fe", Grid::SizedTile8),  // UpscaleOpaque
     ("c4183d3cbee28e8e", Grid::Tile8),       // ProjDecalResolve_Vectorized
+    ("c6e25bcbf786246b", Grid::SizedTile8),  // UpscaleOpaque_FrameStatistics
     ("cad2edef5ecea3ba", Grid::Tile8),       // Transmission
+    ("cdaa46da629ca631", Grid::SizedTile8),  // TemporalResolve1_Water
+    ("d2b169b82f67ec5b", Grid::SizedTile8),  // RayPrePass_Alpha
+    ("dce085c07b9414b6", Grid::SizedTile8),  // BilateralBlur
+    ("dd411d22d78b3625", Grid::SizedTile8),  // GenerateRayBins
     ("e4a9f58e3acfcf7b", Grid::Tile8),       // ProjDecalResolve_Scalarized
+    ("edb8e66237fc38e6", Grid::SizedTile8),  // RayPrePass_Alpha_SSR
+    ("efa08e9c39dd660b", Grid::SizedTile8),  // UpscaleWater
+    ("f22a76fcb967ee59", Grid::Content),     // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
+    ("f41afb810c1e29c6", Grid::SizedGather), // GenerateShaderBins_Tiled
+    ("fd8393c7f4e0e3da", Grid::SizedTile8),  // RayPrePass_Opaque
 ];
 
 /// The clamp's capacity and the prefix executed without a count buffer.
@@ -728,11 +862,17 @@ impl FirstStageFacts {
     }
 
     pub(crate) fn split_plan(&self, output: (u32, u32)) -> Option<SplitPlan> {
-        self.plan(split_mode(), output)
+        self.plan_within(split_mode(), output, crate::output_mode::render_bound())
     }
 
+    /// The plan while the bound of what the title renders is not known.
+    #[cfg(test)]
     fn plan(&self, mode: SplitMode, output: (u32, u32)) -> Option<SplitPlan> {
-        mode.plan_grid(self.grid?, output)
+        self.plan_within(mode, output, None)
+    }
+
+    fn plan_within(&self, mode: SplitMode, output: (u32, u32), bound: Option<(u32, u32)>) -> Option<SplitPlan> {
+        mode.plan_grid(self.grid?, output, bound)
     }
 }
 
@@ -741,12 +881,24 @@ fn grid_for(hash: &str) -> Option<Grid> {
 }
 
 impl SplitMode {
+    /// The plan while the bound of what the title renders is not known.
     #[cfg(test)]
     fn plan(self, hash: &str, output: (u32, u32)) -> Option<SplitPlan> {
-        self.plan_grid(grid_for(hash)?, output)
+        self.plan_grid(grid_for(hash)?, output, None)
     }
 
-    fn plan_grid(self, grid: Grid, (width, height): (u32, u32)) -> Option<SplitPlan> {
+    #[cfg(test)]
+    fn plan_within(self, hash: &str, output: (u32, u32), bound: Option<(u32, u32)>) -> Option<SplitPlan> {
+        self.plan_grid(grid_for(hash)?, output, bound)
+    }
+
+    /// `bound`: a size nothing the title renders is larger than, where one is known
+    /// (`crate::output_mode::render_bound`). The swap chain's size is taken into it: a
+    /// picture shown larger than the bound is not held to be within it.
+    fn plan_grid(self, grid: Grid, (width, height): (u32, u32), bound: Option<(u32, u32)>) -> Option<SplitPlan> {
+        if grid.fits(bound.map(|(w, h)| (w.max(width), h.max(height)))) {
+            return None;
+        }
         let mut plan = SplitPlan { mode: self, unconditional: self.capacity() };
         // vkd3d-proton has to emulate count-buffered dispatches. Keep the
         // plain dispatches there and for grids we cannot estimate.
@@ -754,9 +906,9 @@ impl SplitMode {
             return Some(plan);
         }
         let groups = match grid {
-            Grid::Content => return Some(plan),
-            Grid::Tile8 => width.div_ceil(8) * height.div_ceil(8),
-            Grid::FinalGather => width.div_ceil(16) * height.div_ceil(16) * 8,
+            Grid::Content | Grid::SizedRays => return Some(plan),
+            Grid::Tile8 | Grid::SizedTile8 => width.div_ceil(8) * height.div_ceil(8),
+            Grid::FinalGather | Grid::SizedGather => width.div_ceil(16) * height.div_ceil(16) * 8,
         };
         plan.unconditional = groups.div_ceil(PART).min(self.capacity());
         Some(plan)
@@ -1181,6 +1333,10 @@ mod clamp_shader_tests {
         assert!(!SOURCE.contains("InterlockedAdd(budget[6], 1u"));
         assert!(!SOURCE.contains("InterlockedAdd(budget[5], 1u"));
         assert!(SOURCE.contains("if (c > BUDGET - total_cost) {\n                total_cost = BUDGET + 1u;\n                break;\n            }"));
+        // A dispatch taken in parts is not charged; a record with the flag that is not taken
+        // in parts (more than one dimension, or more than the parts hold) is, as before.
+        assert!(SOURCE.contains("bool in_parts = split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u;"));
+        assert!(SOURCE.contains("cost = in_parts ? 0u : g.x * g.y * g.z * 64u;"));
 
         for mode in [SplitMode::Native, SplitMode::Extended] {
             compile_clamp(&mode.source());
@@ -1480,7 +1636,7 @@ mod clamp_shader_tests {
             // Verify Case 2 (compute split: 65535 + 49665 = 115200).
             assert_eq!((*split_dst_p.add(0), *split_dst_p.add(1), *split_dst_p.add(2)), (65_535, 1, 1));
             assert_eq!((*split_dst_p.add(3), *split_dst_p.add(4), *split_dst_p.add(5)), (49_665, 1, 1));
-            assert_eq!(*split_budget_p.add(0), 115_200 * 64);
+            assert_eq!(*split_budget_p.add(0), 0, "a dispatch in parts charges nothing");
             assert_eq!(*split_budget_p.add(5), 0);
             assert_eq!(*split_budget_p.add(6), 1);
 
@@ -1623,6 +1779,150 @@ mod tests {
         assert_eq!(parts(SplitMode::Native, 256 * 256), [65_535, 1, 0, 0]);
         assert_eq!(parts(SplitMode::Native, 484 * 270), [65_535, 65_145, 0, 0]);
         assert!(644 * 270 <= SplitMode::Native.capacity() * PART);
+    }
+
+    /// The programs of the reflections and the shadow rays that joined the list. While the
+    /// bound of what the title renders is not known, each runs in
+    /// parts at every size and in every mode, the parts its grid expects ahead of the counted
+    /// ones as for the programs that were here with that grid, and no bound of its record is
+    /// read. The water ray pre-passes and the tiled transmission volumetrics run as the title
+    /// made them.
+    #[test]
+    fn the_reflection_and_shadow_ray_programs_run_in_parts() {
+        const TILES: [&str; 32] = [
+            "03e3e26783a5799b", "068786c4b7e04851", "09a73f5bcb3ee2e8", "0ffd3b911e35e7d0", "1069ceb574bc92ca",
+            "2d16a9b30ad8b6bb", "3c9d23fa83d63d43", "4031c6c05fa7ec48", "441c0b3940ddfa2d", "5bd8c98d531f1ffb",
+            "6547aeeef562cc81", "6fad2980c2774c90", "70b205a9bd63b9f0", "7168dd781ca7efb9", "780546beec578f2c",
+            "81c535cf85fd9fd5", "8673201660135e58", "88def822f75bd744", "89ed0b981f99573c", "9a33a94e28209a2f",
+            "a1e398046e064c21", "b1ef93ea4cf24e66", "b7953a05b189dfc1", "c2e79432ea3aa5fe", "c6e25bcbf786246b",
+            "cdaa46da629ca631", "d2b169b82f67ec5b", "dce085c07b9414b6", "dd411d22d78b3625", "edb8e66237fc38e6",
+            "efa08e9c39dd660b", "fd8393c7f4e0e3da",
+        ];
+        const GATHERS: [&str; 9] = [
+            "0fa0a1fcb90a8d21", "3257f01e42c55983", "381b0f5373ee35d4", "381ef16494cc782d", "3b91b8b7fbd36f87",
+            "526c84818961beb6", "a6478bc7f3711c07", "bb85ae39b74872a7", "f41afb810c1e29c6",
+        ];
+        const BY_CONTENT: [&str; 8] = [
+            "0873f80dd84a3c5c", "08e50a381bf0a55d", "41d9434155880e8a", "51ada146938b49a2", "697f2629f7dc5be0",
+            "6d7fe7745ab9c6d8", "8e5d070d8d4793ea", "f22a76fcb967ee59",
+        ];
+        assert_eq!(TILES.len() + GATHERS.len() + BY_CONTENT.len(), 49);
+        assert_eq!(OVER.len(), 63);
+        let sizes = [(1280, 720), (1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160), (5120, 2160), (0, 0)];
+        for (hashes, like) in [(&TILES[..], Some("34992f2b65a789a5")), (&GATHERS[..], Some("2dc364df5d3278b8")), (&BY_CONTENT[..], None)] {
+            for &hash in hashes {
+                #[cfg(feature = "diagnostics")]
+                assert_eq!(bounded(hash), Bound::Unread, "{hash} has a read bound");
+                assert!(!water_prepass(hash), "{hash}");
+                for mode in [SplitMode::Native, SplitMode::Extended, SplitMode::Wine] {
+                    for size in sizes {
+                        let plan = mode.plan(hash, size).unwrap_or_else(|| panic!("{hash} {size:?} not split"));
+                        assert_eq!(split_records(0, plan).count() as u32, mode.capacity(), "{hash} {size:?}");
+                        match like {
+                            Some(like) => {
+                                let known = mode.plan(like, size).unwrap().unconditional;
+                                assert_eq!(plan.unconditional, known, "{hash} {size:?}");
+                            }
+                            None => assert!(split_records(0, plan).all(|r| r.count_at.is_none()), "{hash} {size:?}"),
+                        }
+                    }
+                }
+            }
+        }
+        // One group for 8 x 8 pixels at 3840x2160, and eight for 16 x 16 at 2560x1440: two parts.
+        assert_eq!(SplitMode::Native.plan(TILES[0], (3840, 2160)).unwrap().unconditional, 2);
+        assert_eq!(SplitMode::Native.plan(GATHERS[0], (2560, 1440)).unwrap().unconditional, 2);
+        assert_eq!(parts(SplitMode::Native, 129_600), [65_535, 64_065, 0, 0]);
+        assert_eq!(parts(SplitMode::Native, 115_200), [65_535, 49_665, 0, 0]);
+        // A record the host runs in one dispatch is the first part, as the title made it.
+        assert_eq!(parts(SplitMode::Native, 57_600), [57_600, 0, 0, 0]);
+        for hash in ["049459e0c78e0d50", "11276d0c8bbe180a", "5dc3b25986622949", "6f225b641c5b0708", "c7fd991b910dc7fe"] {
+            for mode in [SplitMode::Native, SplitMode::Extended, SplitMode::Wine] {
+                assert!(mode.plan(hash, (3840, 2160)).is_none(), "{hash}");
+            }
+        }
+    }
+
+    /// The programs with a `Sized` grid run in parts only at a picture that can hold a record
+    /// over [`PART`] groups, once the bound of what the title renders is known: the tiles from
+    /// 3840x2160, the gathers from 2560x1440, the binned rays from 1920x1080. At a smaller
+    /// picture they have no plan and run as the title made them. Without a bound they run in
+    /// parts, and the programs that were in the list before do so at every size.
+    #[test]
+    fn the_sized_programs_run_in_parts_only_at_a_large_picture() {
+        let of = |grid: fn(Grid) -> bool| -> Vec<&'static str> {
+            OVER.iter().filter(|&&(_, g)| grid(g)).map(|&(hash, _)| hash).collect()
+        };
+        let tiles = of(|g| matches!(g, Grid::SizedTile8));
+        let gathers = of(|g| matches!(g, Grid::SizedGather));
+        let rays = of(|g| matches!(g, Grid::SizedRays));
+        let always = of(|g| matches!(g, Grid::Tile8 | Grid::FinalGather | Grid::Content));
+        assert_eq!((tiles.len(), gathers.len(), rays.len(), always.len()), (32, 9, 5, 17));
+        // the 14 that were here, and the shadow rays and the screen probes' rays
+        for hash in ["0873f80dd84a3c5c", "51ada146938b49a2", "f22a76fcb967ee59"] {
+            assert!(always.contains(&hash), "{hash}");
+        }
+        let modes = [SplitMode::Native, SplitMode::Extended, SplitMode::Wine];
+        let planned = |hashes: &[&str], size: (u32, u32), bound: Option<(u32, u32)>| -> Option<bool> {
+            let mut plans = hashes.iter().flat_map(|hash| modes.map(|mode| mode.plan_within(hash, size, bound).is_some()));
+            let first = plans.next()?;
+            plans.all(|plan| plan == first).then_some(first)
+        };
+        // (size, the tiles, the gathers, the binned rays in parts)
+        for (size, tiles_split, gathers_split, rays_split) in [
+            ((1280, 720), false, false, false),
+            ((1280, 800), false, false, false),
+            ((1664, 936), false, false, true),
+            ((1920, 1080), false, false, true),
+            ((1920, 1200), false, true, true),
+            ((2560, 1440), false, true, true),
+            ((2560, 1600), false, true, true),
+            ((2880, 1800), true, true, true),
+            ((3440, 1440), true, true, true),
+            ((3840, 1200), true, true, true),
+            ((5120, 1440), true, true, true),
+            ((3840, 2160), true, true, true),
+        ] {
+            assert_eq!(planned(&tiles, size, Some(size)), Some(tiles_split), "tiles at {size:?}");
+            assert_eq!(planned(&gathers, size, Some(size)), Some(gathers_split), "gathers at {size:?}");
+            assert_eq!(planned(&rays, size, Some(size)), Some(rays_split), "binned rays at {size:?}");
+            assert_eq!(planned(&always, size, Some(size)), Some(true), "the others at {size:?}");
+            // the bound not known, or of no size: in parts
+            for hashes in [&tiles, &gathers, &rays, &always] {
+                assert_eq!(planned(hashes, size, None), Some(true), "{size:?} without a bound");
+                assert_eq!(planned(hashes, (0, 0), None), Some(true), "no size");
+                assert_eq!(planned(hashes, (0, 0), Some((0, 0))), Some(true), "no size and an empty bound");
+            }
+            // where a sized program is in parts, its plan is the one without a bound
+            for hash in tiles.iter().chain(&gathers).chain(&rays) {
+                for mode in modes {
+                    if let Some(plan) = mode.plan_within(hash, size, Some(size)) {
+                        assert_eq!(plan.unconditional, mode.plan(hash, size).unwrap().unconditional, "{hash} {size:?}");
+                    }
+                }
+            }
+        }
+        // The chosen size bounds the render size before a swap chain is made: no plan then
+        // either. A swap chain larger than the bound is taken into it.
+        assert_eq!(planned(&tiles, (0, 0), Some((1920, 1080))), Some(false));
+        assert_eq!(planned(&gathers, (0, 0), Some((1920, 1080))), Some(false));
+        assert_eq!(planned(&tiles, (3840, 2160), Some((1920, 1080))), Some(true));
+        assert_eq!(planned(&gathers, (2560, 1440), Some((1920, 1080))), Some(true));
+        assert_eq!(planned(&gathers, (1920, 1080), Some((1920, 1088))), Some(false));
+        assert_eq!(planned(&gathers, (1920, 1080), Some((1921, 1080))), Some(true));
+        // The most groups by the grids' own count.
+        assert_eq!(Grid::SizedTile8.most((2560, 1440)), Some(58_604));
+        assert_eq!(Grid::SizedTile8.most((2560, 1600)), Some(65_044));
+        assert_eq!(Grid::SizedTile8.most((3840, 2160)), Some(131_104));
+        assert_eq!(Grid::SizedGather.most((1920, 1080)), Some(65_280));
+        assert_eq!(Grid::SizedGather.most((2560, 1440)), Some(115_200));
+        assert_eq!(Grid::SizedRays.most((1280, 800)), Some(64_000));
+        assert_eq!(Grid::SizedRays.most((1920, 1080)), Some(130_560));
+        assert_eq!(Grid::SizedTile8.most((u32::MAX, u32::MAX)), Some(288_230_376_151_711_744));
+        for grid in [Grid::Tile8, Grid::FinalGather, Grid::Content] {
+            assert_eq!(grid.most((1, 1)), None);
+            assert!(!grid.fits(Some((1, 1))));
+        }
     }
 
     #[test]
@@ -1903,9 +2203,9 @@ mod first_stage_facts_tests {
             return Some((capacity, capacity));
         }
         let groups = match OVER[i].1 {
-            Grid::Content => return Some((capacity, capacity)),
-            Grid::Tile8 => width.div_ceil(8) * height.div_ceil(8),
-            Grid::FinalGather => width.div_ceil(16) * height.div_ceil(16) * 8,
+            Grid::Content | Grid::SizedRays => return Some((capacity, capacity)),
+            Grid::Tile8 | Grid::SizedTile8 => width.div_ceil(8) * height.div_ceil(8),
+            Grid::FinalGather | Grid::SizedGather => width.div_ceil(16) * height.div_ceil(16) * 8,
         };
         Some((capacity, groups.div_ceil(PART).min(capacity)))
     }

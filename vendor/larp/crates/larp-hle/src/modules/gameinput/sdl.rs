@@ -790,6 +790,16 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
     }
 }
 
+/// A mute or handoff can be the last request. Retry a refused stop once
+/// without renewing the previous effect.
+fn send_rumble((left, right): (u16, u16), mut send: impl FnMut(u16, u16, u32) -> bool) -> bool {
+    if (left, right) == (0, 0) {
+        send(0, 0, 0) || send(0, 0, 0)
+    } else {
+        send(left, right, RUMBLE_HOLD_MS)
+    }
+}
+
 impl Thread<'_> {
     fn tick(&mut self) {
         self.tick_with_clock(Instant::now);
@@ -971,21 +981,15 @@ impl Thread<'_> {
             let Some(motors @ Motors { low, high, triggers }) = asked[slot].or(held) else {
                 continue;
             };
-            let stop = (low, high) == (0, 0);
-            // SAFETY: an open gamepad.
-            let sent = unsafe {
-                (self.api.rumble_gamepad)(
-                    pad.gamepad,
-                    low,
-                    high,
-                    if stop { 0 } else { RUMBLE_HOLD_MS },
-                )
-            };
+            let sent = send_rumble((low, high), |left, right, ms| {
+                // SAFETY: an open gamepad on the SDL thread.
+                unsafe { (self.api.rumble_gamepad)(pad.gamepad, left, right, ms) }
+            });
             if !sent && !self.rumble_refused {
                 self.rumble_refused = true;
                 tracing::warn!(
                     slot,
-                    "host pads: SDL refused a rumble, the pad stays still: {}",
+                    "host pads: SDL refused body rumble: {}",
                     self.api.error()
                 );
             }
@@ -1034,6 +1038,26 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn body_rumble_retries_only_a_refused_stop() {
+        for (levels, failures, expected) in [
+            ((42, 24), 1, 1),
+            ((0, 0), 0, 1),
+            ((0, 0), 1, 2),
+            ((0, 0), 2, 2),
+        ] {
+            let mut attempts = 0;
+            let sent = send_rumble(levels, |low, high, duration| {
+                assert_eq!((low, high), levels);
+                assert_eq!(duration, if levels == (0, 0) { 0 } else { RUMBLE_HOLD_MS });
+                attempts += 1;
+                attempts > failures
+            });
+            assert_eq!(attempts, expected);
+            assert_eq!(sent, expected > failures);
+        }
+    }
 
     unsafe extern "C" fn no_steam(_: Gamepad) -> u64 { 0 }
 

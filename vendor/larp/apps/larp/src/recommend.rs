@@ -56,7 +56,7 @@ pub fn run(exe: Option<&Path>, apply: bool, heap: Option<HeapRead>) -> Result<()
     let changes = match &settings {
         Ok(path) => {
             println!("settings       {}", path.display());
-            recommend::changes(&proposal, &recommend::current_in_files(path))
+            recommend::file_changes(&proposal, path)
         }
         // Without the title's files: against a new install's (nothing set).
         Err(e) => {
@@ -73,6 +73,9 @@ pub fn run(exe: Option<&Path>, apply: bool, heap: Option<HeapRead>) -> Result<()
         println!("  {} : {} -> {}", c.line.key, c.from, c.line.value);
         println!("      {}", larp_core::i18n::text(c.line.why));
         println!("      [{}]", c.line.evidence);
+        if let Some(by) = &c.fixed {
+            println!("      (fixed by {by}; this line will not be written)");
+        }
         if c.line.key == "console" {
             println!("      (the series-s.cmd and series-x.cmd launchers name the console themselves: start {}.cmd)", c.line.value);
         }

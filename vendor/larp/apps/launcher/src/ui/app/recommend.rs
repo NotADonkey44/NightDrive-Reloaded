@@ -662,16 +662,7 @@ mod tests {
         app.set_setting(switch, None);
         f.app = app;
         let keys: Vec<_> = reviewed(&mut f.app).items.iter().map(|i| i.change.line.key).collect();
-        assert_eq!(
-            keys,
-            [
-                "console",
-                "resolution",
-                "texture_detail",
-                "texture_level_bias",
-                "stream_budget",
-            ]
-        );
+        assert_eq!(keys, ["console", "resolution", "upscaler_mode", "texture_detail", "texture_level_bias", "stream_budget"]);
     }
 
     #[test]

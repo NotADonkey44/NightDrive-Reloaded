@@ -2262,14 +2262,7 @@ fn recommended_settings_are_shown_first_then_set_and_can_be_undone() {
     let keys: Vec<&str> = review.items.iter().map(|i| i.change.line.key).collect();
     assert_eq!(
         keys,
-        [
-            "console",
-            "resolution",
-            "upscaler_mode",
-            "texture_detail",
-            "texture_level_bias",
-            "stream_budget",
-        ]
+        ["console", "resolution", "upscaler_mode", "texture_detail", "texture_level_bias", "stream_budget"]
     );
     assert!(review.items.iter().all(|i| i.left.is_none()));
     // There are saves, so the player decides about the console. All else is ticked.
@@ -2312,6 +2305,36 @@ fn recommended_settings_are_shown_first_then_set_and_can_be_undone() {
     assert_eq!(read(&options), "frame_rate = 60\nstream_budget = 5000\n");
     assert!(app.cfg.recommended_undo.is_empty());
     assert!(app.notices.last().unwrap().text.contains("left as they are"));
+}
+
+#[test]
+fn low_memory_recommendations_write_bias_and_generation_and_undo() {
+    let (d, mut app) = windows_app("recommended-ada");
+    app.gpu = GpuInfo::from_adapters(vec![Adapter {
+        name: "NVIDIA GeForce RTX 4060".into(),
+        vendor: Vendor::Nvidia,
+        vram: 8 << 30,
+        driver: String::new(),
+    }]);
+    let own = d.larp_root.join("data").join(demo::PROFILE).join("settings.ini");
+    let settings = "[picture]\nupscaler_mode = performance\ntexture_detail = 2 levels down\ntexture_level_bias = -1\nframe_generation = 4x\n";
+    std::fs::write(&own, settings).unwrap();
+    let env = d.larp_root.join("user.env");
+    let overrides = read(&env).replace("LARP_FRAME_GENERATION=2x\r\n", "");
+    std::fs::write(&env, &overrides).unwrap();
+    app.reload_files();
+    let review = reviewed(&mut app);
+    assert!(review.items.iter().all(|i| !matches!(i.change.line.key, "upscaler_mode" | "texture_detail")));
+    assert!(review.items.iter().any(|i| i.change.line.key == "frame_generation" && i.left.is_none()));
+    app.apply_recommended(&review);
+    let text = read(&own);
+    assert!(text.contains("texture_level_bias = 0") && text.contains("frame_generation = 2x"), "{text}");
+    app.undo_recommended();
+    if let Some(confirm) = app.confirm.take() {
+        app.confirmed(confirm);
+    }
+    assert_eq!(read(&own), settings);
+    assert_eq!(read(&env), overrides);
 }
 
 #[test]
@@ -2365,12 +2388,55 @@ fn recommended_settings_leave_alone_what_is_unticked_or_fixed() {
     assert_eq!(app.cfg.profile, ConsoleProfile::SeriesS);
 }
 
+
+#[test]
+fn legacy_mip_bias_is_a_player_choice_and_the_recommendation_undo_uses_both_spellings() {
+    let (d, mut app) = windows_app("recommended-legacy-bias");
+    app.gpu = card_8_gb();
+    let own = d.larp_root.join("data").join(demo::PROFILE).join("settings.ini");
+
+    for text in [
+        "[untested]\nmanual_mip_bias = 0.5 ; mine\n",
+        "[picture]\ntexture_level_bias = default\n[untested]\nmanual_mip_bias = 0.5\n",
+        "[untested]\nmanual_mip_bias = 0.5\ntexture_level_bias =\n",
+        "[untested]\nmanual_mip_bias = 0.5\ntexture_level_bias = -9\n",
+        "[untested]\ntexture_level_bias = 0.5\nmanual_mip_bias = NaN\n",
+    ] {
+        std::fs::write(&own, text).unwrap();
+        app.reload_files();
+        let review = reviewed(&mut app);
+        assert!(!review.items.iter().any(|i| i.change.line.key == "texture_level_bias"));
+        assert_eq!(read(&own), text, "preview never writes");
+    }
+
+    // The later spelling is the actual default, so the review may offer zero.
+    let before = "[picture]\ntexture_level_bias = 0.5\n[untested]\nmanual_mip_bias = default ; keep\n";
+    let after = before.replace("manual_mip_bias = default", "manual_mip_bias = 0");
+    for newer in [false, true] {
+        std::fs::write(&own, before).unwrap();
+        app.reload_files();
+        let mut review = reviewed(&mut app);
+        for item in &mut review.items {
+            item.on = item.change.line.key == "texture_level_bias";
+        }
+        assert!(review.items.iter().any(|i| i.on && i.change.from == "default"));
+        app.apply_recommended(&review);
+        assert_eq!(read(&own), after);
+        let changed = after.clone() + "texture_level_bias = 1 ; player changed it\n";
+        if newer {
+            std::fs::write(&own, &changed).unwrap();
+        }
+        app.undo_recommended();
+        assert_eq!(read(&own), if newer { &changed } else { before });
+    }
+}
+
 #[test]
 fn a_second_recommendation_still_goes_back_to_the_players_own_values() {
     let (d, mut app) = windows_app("recommended-twice");
     let own = d.larp_root.join("data").join(demo::PROFILE).join("settings.ini");
-    std::fs::write(&own, "[picture]\nupscaler_mode = performance\n").unwrap();
-    for (name, gb, mode) in [("3070", 8, "performance"), ("4080", 16, "quality")] {
+    std::fs::write(&own, "[picture]\nupscaler_mode = quality\n").unwrap();
+    for (name, gb, mode) in [("3070", 8, "balanced"), ("4080", 16, "quality")] {
         app.gpu = GpuInfo::from_adapters(vec![Adapter {
             name: format!("NVIDIA GeForce RTX {name}"),
             vendor: Vendor::Nvidia,
@@ -2382,6 +2448,492 @@ fn a_second_recommendation_still_goes_back_to_the_players_own_values() {
         assert!(read(&own).contains(&format!("upscaler_mode = {mode}\n")));
     }
     app.undo_recommended();
-    assert!(read(&own).contains("upscaler_mode = performance\n"));
+    assert!(read(&own).contains("upscaler_mode = quality\n"));
     assert_eq!(app.cfg.profile, ConsoleProfile::SeriesX);
+}
+
+#[cfg(windows)]
+#[test]
+fn benchmark_end_to_end_complete_no_result_and_interrupted() {
+    use larpcity_launcher::core::benchmark::{self, FgShown, Outcome, Phase, UNSUPPORTED_RUNNER_MESSAGE};
+    use larpcity_launcher::core::safemode::SafeMode;
+
+    let (d, mut app) = windows_app("benchmark-e2e");
+    app.cfg.auto_save_copies = true;
+    let env_path = d.larp_root.join("user.env");
+    let opts_path = d.larp_root.join("options.ini");
+    let ps1_path = d.larp_root.join("user.ps1");
+    let game_dir_txt = d.larp_root.join("game-dir.txt");
+    let play_log = d.larp_root.join("logs/play.log");
+    let save_slot = d.larp_root.join("data").join(demo::PROFILE).join("saves/0001/slot.bin");
+    let storage_cfg = d.larp_root.join("data").join(demo::PROFILE).join("storage/settings/user.cfg");
+    let stats_path = app.dirs.stats_file();
+    let cfg_path = app.dirs.config_file();
+    std::fs::write(
+        &env_path,
+        "# keep verbatim\r\nLARP_FRAME_GENERATION=2x\r\nLARP_LOG=warn\r\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &opts_path,
+        "frame_rate = 40\r\nstream_budget = 3000\r\n",
+    )
+    .unwrap();
+    std::fs::write(&ps1_path, "# custom script\r\n").unwrap();
+    std::fs::write(&game_dir_txt, "unchanged\r\n").unwrap();
+    std::fs::write(&play_log, "previous play.log untouched\r\n").unwrap();
+    app.reload_files();
+
+    let mock_src = d.home.join("mock_larp.rs");
+    let mock_exe = d.larp_root.join("bin/larp.exe");
+    std::fs::write(
+        &mock_src,
+        r#"
+use std::io::Write;
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("config")
+        && args.get(2).map(String::as_str) == Some("--get")
+        && args.get(3).map(String::as_str) == Some("cache_dir")
+    {
+        assert!(std::env::var_os("LARP_CACHE_DIR").is_none(), "empty override must stay unset");
+        let resolved = std::env::current_dir().unwrap().join("default-resolved-cache");
+        println!("{}", resolved.display());
+        return;
+    }
+    let mode = std::fs::read_to_string("mock-mode.txt").unwrap_or_default();
+    let mode = mode.trim();
+    if mode == "old-runner" {
+        if args.iter().any(|a| a == "--bench-route") {
+            eprintln!("error: unexpected argument '--bench-route' found");
+            std::process::exit(2);
+        }
+        panic!("old runner must not continue without rejecting --bench-route");
+    }
+    assert!(args.windows(2).any(|w| w[0] == "--bench-route" && w[1] == "downtown"));
+    assert_eq!(std::env::var("LARP_BENCH_ROUTE").as_deref(), Ok("downtown"));
+    assert_eq!(std::env::var("LARP_FRAME_GENERATION").as_deref(), Ok("2x"));
+    assert_eq!(std::env::var("LARP_FRAME_RATE").as_deref(), Ok("40"));
+    assert_eq!(std::env::var("LARP_TRAINER").as_deref(), Ok("1"), "as launch.ps1 sets it");
+    let large_pages = std::env::var("MIMALLOC_ALLOW_LARGE_OS_PAGES").as_deref() == Ok("1");
+    assert_eq!(large_pages, mode == "large-pages", "{mode}: as the player chose in Settings");
+    if matches!(mode, "empty-cache-stop" | "empty-cache-stop-other" | "empty-cache-crash") {
+        assert!(std::env::var_os("LARP_CACHE_DIR").is_none(), "empty override must stay unset");
+        let resolved = std::env::current_dir().unwrap().join("default-resolved-cache");
+        std::fs::create_dir_all(&resolved).unwrap();
+        let run_id = if mode == "empty-cache-stop-other" {
+            "other-run-b".to_owned()
+        } else {
+            std::env::var("LARP_SAFE_MODE_RUN_ID").expect("LARP_SAFE_MODE_RUN_ID")
+        };
+        std::fs::write(
+            resolved.join("safe-mode.marker"),
+            format!("larp-safe-mode-marker=1\npath=C:\\Game\\title.exe\nsize=1\nmodified=none\nrun={run_id}\n"),
+        )
+        .unwrap();
+        let mut out = std::io::stdout();
+        writeln!(out, "2026-12-26T10:00:00Z INFO bench route: downtown: start (corner -2600 -1000, 2400 m square, 40 m up, 30 m/s, a lap about 320 s, save deadbeef1234)").unwrap();
+        out.flush().unwrap();
+        if mode == "empty-cache-crash" {
+            std::process::exit(1);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        return;
+    }
+    let cache = std::env::var("LARP_CACHE_DIR").unwrap_or_default();
+    assert!(
+        cache.ends_with("\\cache") || cache.ends_with("/cache") || cache.ends_with("custom-cache"),
+        "cache={cache}"
+    );
+    let log_filter = std::env::var("LARP_LOG").unwrap_or_default();
+    let route_info_on = log_filter.contains("larp_hle::benchroute=info");
+    assert!(args.windows(2).any(|w| w[0] == "--console" && w[1] == "series-x"));
+    assert!(args.windows(2).any(|w| w[0] == "--stream-budget" && w[1] == "3000"));
+    let mut out = std::io::stdout();
+    match mode {
+        "complete" | "warn-log" | "large-pages" => {
+            if !route_info_on {
+                return;
+            }
+            writeln!(out, "larp           build dev (a development build, not a release), commit 0123456").unwrap();
+            writeln!(out, "gpu            Example Logged GPU (vendor 0x10de, device 0x2204), driver 591.44").unwrap();
+            writeln!(out, "2026-12-26T10:00:00Z INFO bench route: downtown: natives checked; the route runs from the script tick (PLAYER_PED_ID), on a copy of the save").unwrap();
+            writeln!(out, "2026-12-26T10:00:05Z INFO bench route: downtown: the player is in the world; setup starts in 15 s").unwrap();
+            writeln!(out, "2026-12-26T10:00:20Z INFO bench route: downtown: start (corner -2600 -1000, 2400 m square, 40 m up, 30 m/s, a lap about 320 s, save deadbeef1234)").unwrap();
+            writeln!(out, "2026-12-26T10:05:40Z INFO larp_gpu::dlssfg: frame generation shown: 118.4 pictures/s (1000 generated, 1000 the title's, 0 late and left out)").unwrap();
+            writeln!(out, "2026-12-26T10:05:40Z INFO bench route: downtown: lap 1: frames=19000 seconds=320.0 fps=59.38 low1_fps=42.00 median_ms=16.80 p95_ms=19.00 p99_ms=23.00 p999_ms=30.00 longest_ms=49.0 change_p95_ms=2.00 over_50ms=0 save=deadbeef1234 (warm-up, does not count)").unwrap();
+            writeln!(out, "2026-12-26T10:11:00Z INFO bench route: downtown: lap 2: frames=19200 seconds=320.0 fps=60.00 low1_fps=44.00 median_ms=16.60 p95_ms=18.00 p99_ms=21.50 p999_ms=28.00 longest_ms=45.0 change_p95_ms=1.90 over_50ms=0 save=deadbeef1234").unwrap();
+            writeln!(out, "2026-12-26T10:16:20Z INFO bench route: downtown: lap 3: frames=18800 seconds=320.0 fps=58.75 low1_fps=43.00 median_ms=16.95 p95_ms=18.90 p99_ms=22.50 p999_ms=29.00 longest_ms=52.0 change_p95_ms=2.10 over_50ms=2 save=deadbeef1234").unwrap();
+            writeln!(out, "2026-12-26T10:16:20Z INFO bench route: downtown: result of laps 2 to 3: frames=38000 seconds=640.0 fps=59.38 low1_fps=43.50 median_ms=16.75 p95_ms=18.45 p99_ms=22.00 p999_ms=28.50 longest_ms=52.0 change_p95_ms=2.00 over_50ms=2 fg_shown=yes save=deadbeef1234").unwrap();
+        }
+        "safe-mode" => {
+            writeln!(out, "SAFE MODE: crash-recovery overrides for this run only").unwrap();
+            writeln!(out, "  reason   the previous run of this executable ended without a clean exit (crash marker)").unwrap();
+            writeln!(out, "2026-12-26T10:00:00Z INFO bench route: downtown: start (corner -2600 -1000, 2400 m square, 40 m up, 30 m/s, a lap about 320 s, save deadbeef1234)").unwrap();
+            writeln!(out, "2026-12-26T10:16:20Z INFO bench route: downtown: result of laps 2 to 3: frames=1000 seconds=20.0 fps=50.00 low1_fps=40.00 median_ms=20.00 p95_ms=22.00 p99_ms=24.00 p999_ms=25.00 longest_ms=26.0 change_p95_ms=1.00 over_50ms=0 fg_shown=no save=deadbeef1234").unwrap();
+        }
+        "no-result" => {
+            writeln!(out, "2026-12-26T10:00:00Z INFO bench route: downtown: start (corner -2600 -1000, 2400 m square, 40 m up, 30 m/s, a lap about 320 s, save deadbeef1234)").unwrap();
+            writeln!(out, "2026-12-26T10:16:20Z INFO bench route: downtown: no result: a scored route gap lacks matching long presents (pause/menu or unobserved timing). Start the game again").unwrap();
+        }
+        "route-stopped" => {
+            writeln!(out, "2026-12-26T10:00:00Z INFO bench route: downtown: start (corner -2600 -1000, 2400 m square, 40 m up, 30 m/s, a lap about 320 s, save deadbeef1234)").unwrap();
+            writeln!(out, "2026-12-26T10:03:00Z WARN bench route: stopped: the ground at the corner did not load in 180 s").unwrap();
+        }
+        "refused" => {
+            eprintln!("Error: LARP_BENCH_ROUTE: the route knows game build 1.0.2.1 only");
+            std::process::exit(1);
+        }
+        "live-completed-still-running" => {
+            writeln!(out, "larp           build dev (a development build, not a release), commit 0123456").unwrap();
+            writeln!(out, "2026-12-26T10:00:00Z INFO bench route: downtown: start (corner -2600 -1000, 2400 m square, 40 m up, 30 m/s, a lap about 320 s, save deadbeef1234)").unwrap();
+            writeln!(out, "2026-12-26T10:01:00Z INFO larp_gpu::dlssfg: frame generation shown: 120.0 pictures/s (100 generated, 100 the title's, 0 late and left out)").unwrap();
+            writeln!(out, "2026-12-26T10:16:20Z INFO bench route: downtown: result of laps 2 to 3: frames=1000 seconds=20.0 fps=50.00 low1_fps=40.00 median_ms=20.00 p95_ms=22.00 p99_ms=24.00 p999_ms=25.00 longest_ms=26.0 change_p95_ms=1.00 over_50ms=0 fg_shown=no save=deadbeef1234").unwrap();
+            out.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
+        "live-stop" | "live-stop-other" => {
+            let run_id = if mode == "live-stop" {
+                std::env::var("LARP_SAFE_MODE_RUN_ID").expect("LARP_SAFE_MODE_RUN_ID")
+            } else {
+                "other-run-b".to_owned()
+            };
+            std::fs::create_dir_all(&cache).unwrap();
+            let marker = std::path::Path::new(&cache).join("safe-mode.marker");
+            std::fs::write(
+                marker,
+                format!("larp-safe-mode-marker=1\npath=C:\\Game\\title.exe\nsize=1\nmodified=none\nrun={run_id}\n"),
+            )
+            .unwrap();
+            writeln!(out, "2026-12-26T10:00:00Z INFO bench route: downtown: start (corner -2600 -1000, 2400 m square, 40 m up, 30 m/s, a lap about 320 s, save deadbeef1234)").unwrap();
+            out.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
+        "interleaved-a" | "interleaved-b" => {
+            let (gpu, fps, save) = if mode == "interleaved-a" {
+                ("Card A (vendor 0x10de, device 0x0001)", "59.38", "aaaa1111")
+            } else {
+                ("Card B (vendor 0x1002, device 0x0002)", "41.10", "bbbb2222")
+            };
+            writeln!(out, "gpu            {gpu}").unwrap();
+            out.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            writeln!(out, "2026-12-26T10:00:00Z INFO bench route: downtown: start (corner -2600 -1000, 2400 m square, 40 m up, 30 m/s, a lap about 320 s, save {save})").unwrap();
+            out.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            writeln!(out, "2026-12-26T10:16:20Z INFO bench route: downtown: result of laps 2 to 3: frames=1000 seconds=20.0 fps={fps} low1_fps=30.00 median_ms=16.00 p95_ms=18.00 p99_ms=22.00 p999_ms=25.00 longest_ms=30.0 change_p95_ms=1.50 over_50ms=0 save={save}").unwrap();
+        }
+        other => panic!("unexpected mode: {other}"),
+    }
+}
+"#,
+    )
+    .unwrap();
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let compiled = std::process::Command::new(rustc)
+        .args(["--edition=2024", "-o"])
+        .arg(&mock_exe)
+        .arg(&mock_src)
+        .status()
+        .unwrap();
+    assert!(compiled.success(), "mock larp.exe must compile");
+
+    let watched = [
+        env_path.clone(),
+        opts_path.clone(),
+        ps1_path.clone(),
+        game_dir_txt.clone(),
+        play_log.clone(),
+        save_slot.clone(),
+        storage_cfg.clone(),
+        stats_path.clone(),
+        cfg_path.clone(),
+    ];
+    let before: Vec<Vec<u8>> = watched.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let stats_count_before = app.stats.count();
+    let backups_before = app.backups.len();
+
+    let run_mode = |app: &mut App, mode: &str| {
+        std::fs::write(d.larp_root.join("mock-mode.txt"), mode).unwrap();
+        app.benchmark();
+        assert!(app.benchmark.active, "{mode}: benchmark should start: {:?}", app.notices);
+        assert!(app.benchmark.user_ps1_note, "{mode}: user.ps1 note should be set");
+        assert!(!app.copies.starting() && !app.sync.starting(), "{mode}: must skip save copies/sync");
+        wait(app, mode, |a| a.running.is_none());
+        app.benchmark.last.clone().expect("benchmark outcome")
+    };
+
+    // Acceptance 1: Old runner rejects --bench-route without opening saves.
+    match run_mode(&mut app, "old-runner") {
+        Outcome::Interrupted { reason, .. } => {
+            assert_eq!(reason, UNSUPPORTED_RUNNER_MESSAGE);
+        }
+        other => panic!("expected old runner rejection, got {other:?}"),
+    }
+
+    // A PC that can end the game is asked about first, as at PLAY; the answer starts the
+    // benchmark and not a session on the player's own save.
+    {
+        use larp_pccheck::{PageFile, SystemCommit};
+        app.pc.made_up = Some(larpcity_launcher::core::pccheck::Reading {
+            commit: Some(SystemCommit { used: 0, limit: 8 << 30 }),
+            page_files: Some(vec![PageFile { drive: Some(b'C'), size: 1 << 30, most: 1 << 30 }]),
+            page_drives: vec![(b'C', 100 << 30)],
+            ..Default::default()
+        });
+        std::fs::write(d.larp_root.join("mock-mode.txt"), "old-runner").unwrap();
+        app.benchmark();
+        assert!(app.pc.question.is_some() && app.running.is_none() && !app.benchmark.active);
+        app.play_on_this_pc();
+        assert!(app.pc.question.is_none() && app.benchmark.active, "{:?}", app.notices);
+        wait(&mut app, "asked", |a| a.running.is_none());
+        assert_eq!(app.stats.count(), stats_count_before);
+    }
+
+    // Acceptance 3: WARN config still produces a complete score while user.env stays LARP_LOG=warn.
+    match run_mode(&mut app, "warn-log") {
+        Outcome::Completed(res) => {
+            assert_eq!(res.fps, 59.38);
+            assert_eq!(res.low1_fps, 43.50);
+            assert_eq!(res.p99_ms, 22.00);
+            assert_eq!(res.save_id, "deadbeef1234");
+            assert_eq!(res.title, demo::TITLE);
+            assert_eq!(res.build, "dev / 0123456");
+            assert!(res.gpu.as_deref().is_some_and(|g| g.contains("Example Logged GPU")));
+            assert_eq!(res.fg_shown, FgShown::Yes);
+            // Mutate live game title and GPU after completion; result_card must stay frozen.
+            app.game.as_mut().unwrap().title = "Different Title".into();
+            app.gpu = GpuInfo::from_adapters(vec![Adapter {
+                name: "Wrong Recommended Card".into(),
+                vendor: Vendor::Amd,
+                vram: 16 << 30,
+                driver: "9.9".into(),
+            }]);
+            let card = benchmark::result_card(&res);
+            assert!(card.contains("Build: dev / 0123456"), "{card}");
+            assert!(card.contains(&format!("Title: {}", demo::TITLE)), "{card}");
+            assert!(card.contains("Graphics card: Example Logged GPU"), "{card}");
+            assert!(card.contains("Frame generation (laps 2-3): active"), "{card}");
+            assert!(!card.contains("Different Title"), "{card}");
+            assert!(!card.contains("Wrong Recommended Card"), "{card}");
+        }
+        other => panic!("expected completed under LARP_LOG=warn, got {other:?}"),
+    }
+
+    // Safe-mode banner written only to bench-*.log (never play.log) is still detected.
+    match run_mode(&mut app, "safe-mode") {
+        Outcome::Completed(res) => {
+            assert_eq!(res.fg_shown, FgShown::No);
+            assert_eq!(app.safe_mode, Some(SafeMode::AfterCrash));
+        }
+        other => panic!("expected completed in safe mode, got {other:?}"),
+    }
+
+    // Large memory pages reach the benchmark as they reach PLAY.
+    {
+        use larpcity_launcher::core::large_pages::LargePageStatus;
+        app.sys.ram_mb = 32 << 10;
+        app.large_pages.status = LargePageStatus::Available;
+        app.cfg.large_pages = true;
+        assert!(app.uses_large_pages());
+        let outcome = run_mode(&mut app, "large-pages");
+        assert!(matches!(outcome, Outcome::Completed(_)), "{outcome:?}");
+        app.cfg.large_pages = false;
+    }
+
+    match run_mode(&mut app, "no-result") {
+        Outcome::NoResult { reason, .. } => {
+            assert!(reason.contains("lacks matching long presents"), "{reason}");
+        }
+        other => panic!("expected no-result, got {other:?}"),
+    }
+
+    match run_mode(&mut app, "route-stopped") {
+        Outcome::Interrupted { reason, last_phase, .. } => {
+            assert_eq!(last_phase, Phase::WarmUp);
+            assert!(reason.contains("ground at the corner"), "{reason}");
+        }
+        other => panic!("expected interrupted, got {other:?}"),
+    }
+
+    match run_mode(&mut app, "refused") {
+        Outcome::Interrupted { reason, .. } => {
+            assert!(reason.contains("1.0.2.1"), "{reason}");
+        }
+        other => panic!("expected interrupted on build refusal, got {other:?}"),
+    }
+
+    // Acceptance 2: Two interleaved concurrent benchmark runs keep separate logs, GPUs, and scores.
+    // Note: this proves log isolation only; real larp.exe enforces save-lease exclusivity via benchsave.rs.
+    let mut app_b = App::new(d.dirs.clone(), Net::new(false), GpuInfo::default());
+    app_b.dry_open = true;
+    app_b.os = Os::Windows;
+    std::fs::write(d.larp_root.join("mock-mode.txt"), "interleaved-a").unwrap();
+    app.benchmark();
+    let log_a = app.benchmark.log_name().unwrap().to_owned();
+    let log_a_path = d.larp_root.join("logs").join(&log_a);
+    let wait_a_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let content = std::fs::read_to_string(&log_a_path).unwrap_or_default();
+        if content.contains("Card A") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < wait_a_deadline,
+            "timed out waiting for interleaved-a to read mock-mode.txt; log_a={content:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::fs::write(d.larp_root.join("mock-mode.txt"), "interleaved-b").unwrap();
+    app_b.benchmark();
+    let log_b = app_b.benchmark.log_name().unwrap().to_owned();
+    assert_ne!(log_a, log_b, "concurrent runs must reserve distinct log files");
+    wait(&mut app, "interleaved-a", |a| a.running.is_none());
+    wait(&mut app_b, "interleaved-b", |a| a.running.is_none());
+    let log_a_text = std::fs::read_to_string(&log_a_path).unwrap();
+    let log_b_text = std::fs::read_to_string(d.larp_root.join("logs").join(&log_b)).unwrap();
+    assert!(log_a_text.contains("Card A") && !log_a_text.contains("Card B"));
+    assert!(log_b_text.contains("Card B") && !log_b_text.contains("Card A"));
+    match (app.benchmark.last.clone().unwrap(), app_b.benchmark.last.clone().unwrap()) {
+        (Outcome::Completed(a), Outcome::Completed(b)) => {
+            assert_eq!((a.fps, a.save_id.as_str()), (59.38, "aaaa1111"));
+            assert_eq!((b.fps, b.save_id.as_str()), (41.10, "bbbb2222"));
+            assert!(a.gpu.as_deref().is_some_and(|g| g.contains("Card A")));
+            assert!(b.gpu.as_deref().is_some_and(|g| g.contains("Card B")));
+            assert_eq!(a.log_name, log_a);
+            assert_eq!(b.log_name, log_b);
+        }
+        other => panic!("expected two isolated completed runs, got {other:?}"),
+    }
+
+    // Live warm-up state followed by user Stop: own marker removed, another run's marker kept.
+    let marker = d.larp_root.join("cache/safe-mode.marker");
+    std::fs::write(d.larp_root.join("mock-mode.txt"), "live-stop").unwrap();
+    app.benchmark();
+    wait(&mut app, "live warm-up", |a| a.benchmark.phase() == Some(Phase::WarmUp));
+    assert!(marker.is_file(), "mock should have written this run's marker");
+    app.stop();
+    wait(&mut app, "stop completed", |a| a.running.is_none());
+    assert!(!marker.exists(), "STOP must remove this run's own marker");
+    match app.benchmark.last.clone().unwrap() {
+        Outcome::Interrupted { reason, last_phase, .. } => {
+            assert_eq!(last_phase, Phase::WarmUp);
+            assert_eq!(reason, "Stopped before laps 2-3 finished.");
+        }
+        other => panic!("expected interrupted after Stop, got {other:?}"),
+    }
+
+    std::fs::write(d.larp_root.join("mock-mode.txt"), "live-stop-other").unwrap();
+    app.benchmark();
+    wait(&mut app, "live-stop-other warm-up", |a| a.benchmark.phase() == Some(Phase::WarmUp));
+    assert!(marker.is_file(), "mock should have written another run's marker");
+    app.stop();
+    wait(&mut app, "stop-other completed", |a| a.running.is_none());
+    assert!(marker.is_file(), "STOP must never remove another run's marker");
+    let _ = std::fs::remove_file(&marker);
+
+    // Completed result is available immediately while the game is still flying.
+    std::fs::write(d.larp_root.join("mock-mode.txt"), "live-completed-still-running").unwrap();
+    app.benchmark();
+    wait(&mut app, "live completed while running", |a| a.benchmark.completed_result().is_some());
+    assert!(app.running.is_some(), "result must appear before process exits");
+    let live_res = app.benchmark.completed_result().unwrap().clone();
+    assert_eq!(live_res.fps, 50.00);
+    assert_eq!(live_res.fg_shown, FgShown::No);
+    assert_eq!(live_res.build, "dev / 0123456");
+    app.stop();
+    wait(&mut app, "stop after live completed", |a| a.running.is_none());
+
+    // Lowercase larp_cache_dir=custom-cache: STOP removes the marker in custom-cache, not default cache.
+    let custom_env = d.larp_root.join("user.env");
+    let saved_env = std::fs::read(&custom_env).unwrap();
+    let mut env_with_lower = String::from_utf8(saved_env.clone()).unwrap();
+    env_with_lower.push_str("larp_cache_dir=custom-cache\r\n");
+    std::fs::write(&custom_env, env_with_lower).unwrap();
+    let custom_marker = d.larp_root.join("custom-cache/safe-mode.marker");
+    std::fs::write(d.larp_root.join("mock-mode.txt"), "live-stop").unwrap();
+    app.benchmark();
+    wait(&mut app, "lowercase cache warm-up", |a| a.benchmark.phase() == Some(Phase::WarmUp));
+    assert!(custom_marker.is_file(), "mock should write marker to custom-cache");
+    app.stop();
+    wait(&mut app, "stop lowercase cache", |a| a.running.is_none());
+    assert!(!custom_marker.exists(), "STOP must remove marker from child's actual lowercase cache dir");
+
+    // Explicit empty LARP_CACHE_DIR=: keep override unset, query default cache via
+    // `larp.exe config --get cache_dir`, remove own marker on STOP, and preserve
+    // both another run's marker and a real crash marker.
+    let mut env_with_empty_cache = String::from_utf8(saved_env.clone()).unwrap();
+    env_with_empty_cache.push_str("LARP_CACHE_DIR=\r\n");
+    std::fs::write(&custom_env, env_with_empty_cache).unwrap();
+    let default_marker = d.larp_root.join("default-resolved-cache/safe-mode.marker");
+
+    std::fs::write(d.larp_root.join("mock-mode.txt"), "empty-cache-stop").unwrap();
+    app.benchmark();
+    wait(&mut app, "empty cache warm-up", |a| a.benchmark.phase() == Some(Phase::WarmUp));
+    assert!(default_marker.is_file(), "mock should write marker to default-resolved-cache");
+    app.stop();
+    wait(&mut app, "stop empty cache", |a| a.running.is_none());
+    assert!(!default_marker.exists(), "STOP must remove own marker in default-resolved-cache");
+
+    std::fs::write(d.larp_root.join("mock-mode.txt"), "empty-cache-stop-other").unwrap();
+    app.benchmark();
+    wait(&mut app, "empty cache other warm-up", |a| a.benchmark.phase() == Some(Phase::WarmUp));
+    assert!(default_marker.is_file(), "mock should write other run's marker");
+    app.stop();
+    wait(&mut app, "stop empty cache other", |a| a.running.is_none());
+    assert!(default_marker.is_file(), "STOP must preserve another run's marker");
+    let _ = std::fs::remove_file(&default_marker);
+
+    std::fs::write(d.larp_root.join("mock-mode.txt"), "empty-cache-crash").unwrap();
+    app.benchmark();
+    wait(&mut app, "empty cache crash", |a| a.running.is_none());
+    assert!(default_marker.is_file(), "real crash marker must stay untouched");
+    let _ = std::fs::remove_file(&default_marker);
+
+    std::fs::write(&custom_env, saved_env).unwrap();
+
+    let after: Vec<Vec<u8>> = watched.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    for (path, (old, new)) in watched.iter().zip(before.iter().zip(after.iter())) {
+        assert_eq!(old, new, "benchmark must not modify {}", path.display());
+    }
+    assert_eq!(app.stats.count(), stats_count_before);
+    assert!(app.last_session.is_none());
+    assert_eq!(app.backups.len(), backups_before);
+}
+
+#[test]
+fn linux_collect_logs_includes_external_benchmark_log() {
+    use larpcity_launcher::core::ziputil::extract;
+    use std::sync::atomic::AtomicBool;
+
+    let (d, mut app) = app_here("benchmark-linux-collect");
+    app.os = Os::Linux;
+    app.reload_files();
+    let at = app.places();
+    let bench_log = at.logs_dir().join("bench-20261226-100000-1-0.log");
+    std::fs::create_dir_all(at.logs_dir()).unwrap();
+    std::fs::write(&at.play_log, "regular play log\n").unwrap();
+    std::fs::write(&bench_log, "bench route: stopped: terrain timeout\n").unwrap();
+    app.benchmark.set_last_log_for_test(bench_log);
+
+    app.collect_logs();
+    wait(&mut app, "linux benchmark report", |a| {
+        a.notices.iter().any(|n| n.text.starts_with("Report written"))
+    });
+    let zip = std::fs::read_dir(app.dirs.reports())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "zip"))
+        .expect("report zip");
+    let out = d.home.join("unzipped-bench-report");
+    extract(&zip, &out, None, &|_, _| {}, &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(out.join("linux/play.log")).unwrap(),
+        "regular play log\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(out.join("linux/bench-20261226-100000-1-0.log")).unwrap(),
+        "bench route: stopped: terrain timeout\n"
+    );
 }

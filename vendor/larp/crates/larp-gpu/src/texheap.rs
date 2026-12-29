@@ -9,7 +9,7 @@
 //! is there already asks the kernel for nothing.
 //!
 //! The heaps and their pieces are D3D12 Memory Allocator's (`d3d12ma/`,
-//! built by `build.rs`), behind the functions here: heaps of [`BLOCK`]
+//! built by `build.rs`), behind the functions here: heaps of [`block`]
 //! bytes in two pools of the layer's, by what they may hold
 //! (`d3d12ma/shim.cpp` has why the pools are the layer's and their heaps of
 //! one size), and a piece taken back when the host destroys the texture
@@ -173,10 +173,10 @@ pub(crate) const SMALL_CARD_BLOCK: u64 = 32 << 20;
 /// Cards under this have heaps of [`SMALL_CARD_BLOCK`].
 const SMALL_CARD: u64 = 10 << 30;
 
-/// The heap size for a card of `dedicated` bytes of its own memory (0:
-/// unknown, the default).
-pub(crate) fn block_for(dedicated: u64) -> u64 {
-    if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_BLOCK } else { BLOCK }
+/// The heap size for the known card memory, limited by the launch budget
+/// where lower. Zero means unknown and retains the usual heap size.
+pub(crate) fn block_for(memory: u64) -> u64 {
+    if memory != 0 && memory < SMALL_CARD { SMALL_CARD_BLOCK } else { BLOCK }
 }
 
 /// `LARP_TEXHEAP_MB=<MiB>`: the heap size in place of [`block_for`]'s, a power
@@ -833,11 +833,8 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
             let adapter: IDXGIAdapter =
                 CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                     .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
-            let dedicated = adapter
-                .GetDesc()
-                .map_or(0, |d| d.DedicatedVideoMemory as u64);
             let block = asked_block(std::env::var("LARP_TEXHEAP_MB").ok().as_deref())
-                .unwrap_or_else(|| block_for(dedicated));
+                .unwrap_or_else(|| block_for(crate::cardmem::known_card_memory(host)));
             CHOSEN.store(block, std::sync::atomic::Ordering::Relaxed);
             let mut allocator = std::ptr::null_mut();
             larp_d3d12ma_create(
@@ -1045,7 +1042,7 @@ pub(crate) fn title_piece(
     desc: &mut windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1,
     casts: &[u32],
 ) -> Option<Piece> {
-    if !title_textures_in_heaps() {
+    if !title_textures_in_heaps() || is_target(desc.Flags) {
         return None;
     }
     let allocator = allocator(host)?;
@@ -1056,6 +1053,9 @@ pub(crate) fn title_piece(
     } else {
         crate::poolheap::castable_info(host, &plain_desc(desc), casts)?
     };
+    if !fits_a_heap(size, alignment, block()) {
+        return None;
+    }
     let piece = piece_for(
         allocator,
         &host.device,
@@ -1177,6 +1177,15 @@ fn granted_small(info: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_ALL
         && info.SizeInBytes < size
 }
 
+/// Render and depth targets stay committed because their first use requires
+/// a discard or clear and the committed path provides their residency priority.
+fn is_target(flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    };
+    (flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)).0 != 0
+}
+
 /// Whether a texture of `size` on `alignment` (as the device answered) can
 /// be a piece of a heap of `block` bytes, the pools' heap size this run
 /// ([`block`]); larger ones stay committed.
@@ -1197,20 +1206,13 @@ fn piece_for(
     uncast: bool,
     grow: bool,
 ) -> Option<Piece> {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-        D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT, ID3D12Heap,
-    };
+    use windows::Win32::Graphics::Direct3D12::{D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT, ID3D12Heap};
     if !fits_a_heap(size, alignment, block()) {
         return None;
     }
-    let target =
-        (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)).0 != 0;
-    // Render and depth targets stay committed: a placed target needs a
-    // discard or clear before its first use and the residency priority the
-    // committed path gives it; the late reads of #1181 are of textures the
-    // title samples, not of its targets.
-    if target {
+    // Keep this check at the placement boundary as well as before the
+    // caller's allocation-info query.
+    if is_target(desc.Flags) {
         return None;
     }
     // The same slice/volume test and pool selection as for streamed textures.
@@ -1232,7 +1234,7 @@ fn piece_for(
             allocator.0,
             size,
             alignment,
-            target.into(),
+            0,
             small.into(),
             grow.into(),
             &mut piece,
@@ -2437,6 +2439,11 @@ mod tests {
 
     #[test]
     fn small_cards_get_smaller_heaps() {
+        assert_eq!(block_for(1), SMALL_CARD_BLOCK);
+        assert_eq!(block_for(4 << 30), SMALL_CARD_BLOCK);
+        assert_eq!(block_for((4 << 30) + 1), SMALL_CARD_BLOCK);
+        assert_eq!(block_for((10 << 30) - 1), SMALL_CARD_BLOCK);
+        assert_eq!(block_for(10 << 30), BLOCK);
         assert_eq!(block_for(6 << 30), SMALL_CARD_BLOCK);
         assert_eq!(block_for(8 << 30), SMALL_CARD_BLOCK);
         assert_eq!(block_for(12 << 30), BLOCK);
@@ -2448,6 +2455,9 @@ mod tests {
         }
         assert!(asked_fit(Some("On")) && !asked_fit(Some("0")) && !asked_fit(None));
         assert_eq!(SMALL_CARD_BLOCK & 0xFFFF, 0);
+        assert!(fits_a_heap(24 << 20, 64 << 10, block_for(4 << 30)));
+        assert!(fits_a_heap(24 << 20, 64 << 10, block_for(6 << 30)));
+        assert!(!fits_a_heap(24 << 20, 64 << 10, asked_block(Some("16")).expect("explicit override")));
     }
 
     /// A failure at t=0 still rests: the stored stamp is `max(1)`, so it
@@ -2703,6 +2713,18 @@ mod tests {
             .is_none()
         );
         assert_eq!(tries.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn title_targets_stay_committed() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+        };
+        assert!(!is_target(D3D12_RESOURCE_FLAG_NONE));
+        assert!(!is_target(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+        assert!(is_target(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET));
+        assert!(is_target(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
     }
 
     /// A title texture is a piece only where it fits a heap of this run's
@@ -3290,3 +3312,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod pressure_test;

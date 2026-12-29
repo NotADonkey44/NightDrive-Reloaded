@@ -187,12 +187,39 @@ pub(super) fn values(setting: &Setting) -> String {
             setting.choices[setting.choices.len() - 1].text
         );
     }
+    if let Some(scale) = long_scale(setting) {
+        return scale;
+    }
     let mut out = String::from("default");
     for c in setting.choices {
         out.push_str(", ");
         out.push_str(c.text);
     }
     out
+}
+
+/// The values of an option with a long list of numbers, by their ends:
+/// "default, off, 0.05 to 1 in steps of 0.05".
+fn long_scale(setting: &Setting) -> Option<String> {
+    /// A list up to this long is written out.
+    const LISTED: usize = 14;
+    let off = setting.choices.first().filter(|c| c.text == "off");
+    let numbers = &setting.choices[usize::from(off.is_some())..];
+    if numbers.len() <= LISTED || !numbers.iter().all(|c| c.text.trim_end_matches('%').parse::<f64>().is_ok()) {
+        return None;
+    }
+    let first = numbers[0];
+    let last = numbers[numbers.len() - 1];
+    let percent = if first.text.ends_with('%') { "%" } else { "" };
+    let shown = |c: &larp_game::settings::Choice| c.text.trim_end_matches('%').parse::<f64>().unwrap_or(c.value);
+    let step = shown(&numbers[1]) - shown(&numbers[0]);
+    let even = numbers.windows(2).all(|w| (shown(&w[1]) - shown(&w[0]) - step).abs() < 1e-6);
+    let steps = if even {
+        format!(" in steps of {}{percent}", (step * 1e4).round() / 1e4)
+    } else {
+        " (F10 has every step)".to_owned()
+    };
+    Some(format!("default, {}{} to {}{steps}", if off.is_some() { "off, " } else { "" }, first.text, last.text))
 }
 
 /// When a change takes effect, as the file's comments say it (always English).

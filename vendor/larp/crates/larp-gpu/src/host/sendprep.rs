@@ -326,28 +326,57 @@ fn worth_planning(in_flight: usize) -> bool {
     true
 }
 
+/// Contiguous views of a submission's host lists, with a boundary for every
+/// title list (including empty ones). Small batches need no heap allocation;
+/// larger ones spill only the two buffers, not one Vec per title list.
+struct GroupViews<T> {
+    hosts: smallvec::SmallVec<[T; 16]>,
+    starts: smallvec::SmallVec<[usize; 8]>,
+}
+
+impl<T> GroupViews<T> {
+    fn collect<G: IntoIterator<Item = I>, I: IntoIterator<Item = T>>(groups: G) -> Self {
+        let groups = groups.into_iter();
+        let expected = groups.size_hint().0;
+        // Most title lists have one host list. Reserve from the known group
+        // count to avoid repeated spills; some groups may still be empty.
+        let mut views = Self {
+            hosts: smallvec::SmallVec::with_capacity(expected),
+            starts: smallvec::SmallVec::with_capacity(expected.saturating_add(1)),
+        };
+        views.starts.push(0);
+        for group in groups {
+            views.hosts.extend(group);
+            views.starts.push(views.hosts.len());
+        }
+        views
+    }
+
+    fn groups(&self) -> impl Iterator<Item = &[T]> {
+        self.starts.windows(2).map(|w| &self.hosts[w[0]..w[1]])
+    }
+}
+
 /// Whether the host lists `hosts` together reach `min_weight`: no further
 /// list is asked for once they do. The collected views are reused for the
 /// summary pass, avoiding a second allocation and traversal.
-fn reaches_min_weight(hosts: &[Vec<&super::HostList>], min_weight: u64) -> bool {
+fn reaches_min_weight(hosts: &[&super::HostList], min_weight: u64) -> bool {
     let mut weight = 0u64;
-    for group in hosts {
-        for h in group {
-            let d = h.deferred();
-            weight += 1 + d.copies.len() as u64;
-            if weight >= min_weight {
-                return true;
-            }
-            for step in &d.copies {
-                match step {
-                    &super::Step::Copy(_, _, len, _) | &super::Step::Fill(_, _, len, _) => {
-                        weight += (len >> 16) as u64;
-                        if weight >= min_weight {
-                            return true;
-                        }
+    for h in hosts {
+        let d = h.deferred();
+        weight += 1 + d.copies.len() as u64;
+        if weight >= min_weight {
+            return true;
+        }
+        for step in &d.copies {
+            match step {
+                &super::Step::Copy(_, _, len, _) | &super::Step::Fill(_, _, len, _) => {
+                    weight += (len >> 16) as u64;
+                    if weight >= min_weight {
+                        return true;
                     }
-                    _ => {}
                 }
+                _ => {}
             }
         }
     }
@@ -453,7 +482,7 @@ fn execute_locked(
     // Collect each title list's host views once: the weight pre-check and
     // summary pass share them, while the in-flight fast path above allocates none.
     // They are dropped before any group is detached.
-    let Some(bounds) = bounds_of(lists.iter().map(|&l| crate::list::host_lists_of(l)).collect()) else {
+    let Some(bounds) = bounds_of(GroupViews::collect(lists.iter().map(|&l| crate::list::host_list_views(l)))) else {
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
     };
@@ -472,9 +501,9 @@ fn execute_locked(
 /// Where a submission of the title's lists with the host lists `hosts` is cut
 /// ([`plan_bounds`]). None where it weighs too little to be summed up. With the
 /// submission lock held, for what the flights in the line write.
-fn bounds_of(hosts: Vec<Vec<&super::HostList>>) -> Option<Vec<usize>> {
+fn bounds_of(hosts: GroupViews<&super::HostList>) -> Option<Vec<usize>> {
     let threshold = min_weight();
-    if !reaches_min_weight(&hosts, threshold) {
+    if !reaches_min_weight(&hosts.hosts, threshold) {
         return None;
     }
     let (written, by_copy) = {
@@ -482,7 +511,7 @@ fn bounds_of(hosts: Vec<Vec<&super::HostList>>) -> Option<Vec<usize>> {
         (line.written.clone(), line.by_copy.clone())
     };
     let sums: Vec<Summary> = hosts
-        .iter()
+        .groups()
         .map(|h| summary(h, Some((&written, &by_copy))))
         .collect();
     Some(plan_bounds(&sums, threshold))
@@ -511,12 +540,9 @@ pub(crate) fn execute_detached(
         {
             None
         } else {
-            bounds_of(
-                starts
-                    .windows(2)
-                    .map(|list| taken[list[0]..list[1]].iter().map(crate::list::Detached::host).collect())
-                    .collect(),
-            )
+            bounds_of(GroupViews::collect(
+                starts.windows(2).map(|list| taken[list[0]..list[1]].iter().map(crate::list::Detached::host)),
+            ))
         };
         let Some(bounds) = bounds else {
             return host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
@@ -668,6 +694,65 @@ mod tests {
         K_COPY, K_REFRESH, MIN_WEIGHT, SPLIT_IN_FLIGHT_MAX, Summary, min_weight_for,
         page_align, plan_bounds, worth_planning,
     };
+
+    #[test]
+    fn grouped_views_preserve_empty_title_lists_and_host_part_order() {
+        let groups: &[&[u32]] = &[&[], &[1, 2], &[], &[3], &[4, 5, 6], &[]];
+        let views = super::GroupViews::collect(groups.iter().map(|g| g.iter().copied()));
+        assert_eq!(views.hosts.as_slice(), &[1, 2, 3, 4, 5, 6]);
+        assert!(views.groups().eq(groups.iter().copied()));
+        assert!(!views.hosts.spilled() && !views.starts.spilled());
+
+        let groups: Vec<Vec<_>> = (0..32)
+            .map(|i| (0..i % 3).map(|part| i * 10 + part).collect())
+            .collect();
+        let views = super::GroupViews::collect(groups.iter().map(|g| g.iter().copied()));
+        assert!(views.hosts.spilled() && views.starts.spilled());
+        assert!(views.groups().eq(groups.iter().map(Vec::as_slice)));
+        let empty = super::GroupViews::<u32>::collect(std::iter::empty::<Vec<u32>>());
+        assert_eq!(empty.groups().count(), 0);
+    }
+
+    /// Compare only construction of host-list views, not GPU work or the cut planner.
+    /// cargo test -p larp-gpu --release --lib grouped_views_construction_bench -- --ignored --nocapture --test-threads=1
+    #[test]
+    #[ignore = "manual host-list view construction benchmark"]
+    fn grouped_views_construction_bench() {
+        const N: usize = 20_000;
+        for (count, parts) in [(7, 1), (16, 1), (32, 1), (88, 1), (32, 2), (88, 2)] {
+            let inputs: Vec<Vec<usize>> = (0..count)
+                .map(|i| (0..parts).map(|p| i * parts + p).collect())
+                .collect();
+            let measure = |new| {
+                let t = std::time::Instant::now();
+                for _ in 0..N {
+                    let groups = std::hint::black_box(&inputs);
+                    if new {
+                        let views = super::GroupViews::collect(groups.iter().map(|g| g.iter().copied()));
+                        std::hint::black_box(views);
+                    } else {
+                        let views: Vec<Vec<_>> = groups.iter().map(|g| g.iter().copied().collect()).collect();
+                        std::hint::black_box(views);
+                    }
+                }
+                t.elapsed().as_nanos() / N as u128
+            };
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            for run in 0..6 {
+                if run % 2 == 0 {
+                    old.push(measure(false));
+                    new.push(measure(true));
+                } else {
+                    new.push(measure(true));
+                    old.push(measure(false));
+                }
+            }
+            old.sort_unstable();
+            new.sort_unstable();
+            println!("{count} title lists x {parts}: nested median {} ns, grouped median {} ns", old[3], new[3]);
+        }
+    }
 
     #[test]
     fn early_prefix_rejects_shared_writes_readbacks_and_fence_marks() {

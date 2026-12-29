@@ -6,11 +6,11 @@ use eframe::egui;
 use larpcity_launcher::core::config::{AppDirs, Theme};
 use larpcity_launcher::core::links;
 use larpcity_launcher::core::startup::{PATIENCE, Startup, Step};
-use larpcity_launcher::core::{gpu, net::Net, sysinfo};
+use larpcity_launcher::core::{gpu, large_pages, net::Net, sysinfo};
 use larpcity_launcher::core::savesync::{Last, Question, Side, decide::Why, places::Place};
 use larpcity_launcher::ui::app::sync::{Dialog, Status};
 use larpcity_launcher::ui::app::{Action, ModsTab, Page, SYNC_SECTION};
-use larpcity_launcher::ui::{App, Shell, widgets};
+use larpcity_launcher::ui::{App, Shell, widgets, window_fit};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -297,6 +297,128 @@ struct Launcher {
     startup: Arc<Startup>,
     /// The number of the first picture. A picture can take more than one `update`.
     first: Option<u64>,
+    /// Actual window decoration state captured at startup (changing the setting takes effect next start).
+    decorations: bool,
+    /// Tracks scale synchronization and post-drag settle timing across frames.
+    fit_tracker: window_fit::FitTracker,
+}
+
+impl Launcher {
+    fn fit_to_work_area(&mut self, ctx: &egui::Context) {
+        if self.tour.is_some() {
+            return;
+        }
+        let vp = ctx.input(|i| i.viewport().clone());
+        if vp.minimized == Some(true) || vp.maximized == Some(true) || vp.fullscreen == Some(true) {
+            return;
+        }
+        let zoom = ctx.zoom_factor();
+        let native_scale = ctx.native_pixels_per_point().unwrap_or(1.0);
+        // Skip the transition frame after native_scale or zoom changes because eframe collects
+        // viewport rects before egui applies the new pixels_per_point.
+        if !self.fit_tracker.sync_scale(native_scale, zoom) {
+            ctx.request_repaint();
+            return;
+        }
+        let ppp = native_scale * zoom;
+        let current_inner_px = vp.inner_rect.map(|r| [r.width() * ppp, r.height() * ppp]);
+        let current_outer_pos_px = vp.outer_rect.map(|r| [r.left() * ppp, r.top() * ppp]);
+
+        #[cfg(windows)]
+        let (work, fit_scale, insets_px, send_position) = {
+            let (point_px, primary_fallback) = match vp.outer_rect {
+                Some(outer) => {
+                    let c = outer.center();
+                    (((c.x * ppp).round() as i32, (c.y * ppp).round() as i32), false)
+                }
+                None => ((0, 0), true),
+            };
+            let Some(area) = monitor_work_area(point_px, primary_fallback) else {
+                return;
+            };
+            let insets = if !self.decorations {
+                [0.0, 0.0]
+            } else if let (Some(outer), Some(inner)) = (vp.outer_rect, vp.inner_rect) {
+                [
+                    ((outer.width() - inner.width()) * ppp).max(0.0),
+                    ((outer.height() - inner.height()) * ppp).max(0.0),
+                ]
+            } else {
+                framed_window_insets_px(area.dpi)
+            };
+            (area.work, area.native_scale, insets, true)
+        };
+
+        #[cfg(not(windows))]
+        let (work, fit_scale, insets_px, send_position) = {
+            let Some(monitor) = vp.monitor_size else {
+                return;
+            };
+            (
+                window_fit::WorkArea::from_size(monitor.x * ppp, monitor.y * ppp),
+                native_scale,
+                [0.0, 0.0],
+                false,
+            )
+        };
+
+        let dragging = ctx.input(|i| i.pointer.any_down()) || {
+            #[cfg(windows)]
+            {
+                mouse_button_down()
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        };
+
+        match self.fit_tracker.step(window_fit::FitInput {
+            now: Instant::now(),
+            work,
+            fit_scale,
+            native_scale,
+            zoom,
+            insets_px,
+            current_inner_px,
+            current_outer_pos_px,
+            send_position,
+            has_outer: vp.outer_rect.is_some(),
+            dragging,
+        }) {
+            window_fit::FitDecision::None => {}
+            window_fit::FitDecision::RepaintNextFrame => ctx.request_repaint(),
+            window_fit::FitDecision::RepaintAfter(delay) => ctx.request_repaint_after(delay),
+            window_fit::FitDecision::Apply { clamp, send_min } => {
+                if send_min {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
+                        window_fit::px_to_egui_points(clamp.min_inner_size_px, ppp).into(),
+                    ));
+                }
+                if let Some(size_px) = clamp.inner_size_px {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                        window_fit::px_to_egui_points(size_px, ppp).into(),
+                    ));
+                }
+                if let Some(pos_px) = clamp.outer_pos_px {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                        window_fit::px_to_egui_points(pos_px, ppp).into(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Before the shell and the app in it, which wait a moment for a copy of the saves or a
+/// sync that runs.
+impl Drop for Launcher {
+    fn drop(&mut self) {
+        // (An error in the launcher has a line of its own.)
+        if !std::thread::panicking() {
+            self.startup.closes();
+        }
+    }
 }
 
 impl eframe::App for Launcher {
@@ -339,6 +461,7 @@ impl eframe::App for Launcher {
             tour.step(ctx, &mut self.shell.app);
         }
         self.shell.ui(ctx);
+        self.fit_to_work_area(ctx);
         if let Some((file, started, frames)) = &mut self.measure {
             *frames += 1;
             if *frames == 3 {
@@ -353,6 +476,11 @@ impl eframe::App for Launcher {
 fn main() -> eframe::Result {
     let started = Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The launcher's own second start, as administrator, for one change of one right.
+    if let Some(change) = args.first().and_then(|arg| large_pages::Change::of_flag(arg)) {
+        let sid = args.get(1).map_or("", String::as_str);
+        std::process::exit(large_pages::apply_elevated(change, sid) as i32);
+    }
     let value = |flag: &str| {
         args.iter()
             .position(|a| a == flag)
@@ -428,14 +556,43 @@ fn main() -> eframe::Result {
     let viewport = egui::ViewportBuilder::default()
         .with_title(larpcity_launcher::APP_NAME)
         .with_app_id("larpcity-launcher")
-        .with_inner_size([1400.0, 800.0])
-        .with_min_inner_size([860.0, 560.0])
+        .with_inner_size(window_fit::DEFAULT_INNER_SIZE)
+        .with_min_inner_size(window_fit::DEFAULT_MIN_INNER_SIZE)
         .with_decorations(decorations)
         .with_icon(widgets::window_icon());
-    let options = eframe::NativeOptions {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut options = eframe::NativeOptions {
         viewport,
         ..Default::default()
     };
+    #[cfg(windows)]
+    {
+        options.window_builder = Some(Box::new(move |mut vb| {
+            // winit has already enabled Per-Monitor V2 DPI awareness before invoking this hook.
+            if let Some(area) = monitor_work_area((0, 0), true) {
+                let insets = if decorations {
+                    framed_window_insets_px(area.dpi)
+                } else {
+                    [0.0, 0.0]
+                };
+                let fit = window_fit::fit_window(area.work, area.native_scale, insets);
+                vb = vb
+                    .with_inner_size(window_fit::px_to_egui_points(
+                        fit.inner_size_px,
+                        area.native_scale,
+                    ))
+                    .with_min_inner_size(window_fit::px_to_egui_points(
+                        fit.min_inner_size_px,
+                        area.native_scale,
+                    ))
+                    .with_position(window_fit::px_to_egui_points(
+                        fit.outer_pos_px,
+                        area.native_scale,
+                    ));
+            }
+            vb
+        }));
+    }
     let measure = value("--measure-start").map(|f| (f, started, 0));
     // On X11 the window library ends the program without a word when this library
     // is missing: say what to install, in the terminal and in a dialog if there is one.
@@ -467,6 +624,8 @@ fn main() -> eframe::Result {
                 measure,
                 startup: opening,
                 first: None,
+                decorations,
+                fit_tracker: window_fit::FitTracker::default(),
             }))
         }),
     );
@@ -484,7 +643,108 @@ fn main() -> eframe::Result {
         eprintln!("{text}");
         links::show_error(&text);
     }
+    startup.ends();
     shown
+}
+
+#[cfg(windows)]
+struct MonitorWorkArea {
+    work: window_fit::WorkArea,
+    native_scale: f32,
+    dpi: u32,
+}
+
+#[cfg(windows)]
+fn monitor_work_area(point_px: (i32, i32), primary_fallback: bool) -> Option<MonitorWorkArea> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+        MonitorFromPoint,
+    };
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+    let flags = if primary_fallback {
+        MONITOR_DEFAULTTOPRIMARY
+    } else {
+        MONITOR_DEFAULTTONEAREST
+    };
+    // SAFETY: `MONITORINFO` is zeroed and initialized with its exact byte size before
+    // calling `GetMonitorInfoW`; a null `HMONITOR` returns early without dereferencing.
+    unsafe {
+        let monitor = MonitorFromPoint(
+            POINT {
+                x: point_px.0,
+                y: point_px.1,
+            },
+            flags,
+        );
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return None;
+        }
+        let mut dpi_x: u32 = 96;
+        let mut dpi_y: u32 = 96;
+        let dpi = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0
+            && dpi_x > 0
+        {
+            dpi_x
+        } else {
+            96
+        };
+        let r = info.rcWork;
+        Some(MonitorWorkArea {
+            work: window_fit::WorkArea {
+                left: r.left as f32,
+                top: r.top as f32,
+                right: r.right as f32,
+                bottom: r.bottom as f32,
+            },
+            native_scale: dpi as f32 / 96.0,
+            dpi,
+        })
+    }
+}
+
+#[cfg(windows)]
+fn framed_window_insets_px(dpi: u32) -> [f32; 2] {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
+    use windows_sys::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `rect` points to a valid mutable `RECT` for the duration of the call.
+    let ok = unsafe { AdjustWindowRectExForDpi(&mut rect, WS_OVERLAPPEDWINDOW, 0, 0, dpi) };
+    if ok != 0 {
+        [
+            (rect.right - rect.left).max(0) as f32,
+            (rect.bottom - rect.top).max(0) as f32,
+        ]
+    } else {
+        let scale = dpi as f32 / 96.0;
+        [16.0 * scale, 40.0 * scale]
+    }
+}
+
+#[cfg(windows)]
+fn mouse_button_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+    };
+
+    // These are the buttons of the mouse itself: the right one drags where they are swapped.
+    [VK_LBUTTON, VK_RBUTTON].into_iter().any(|button| {
+        // SAFETY: `GetAsyncKeyState` reads global button state with no pointers or lifetimes.
+        unsafe { GetAsyncKeyState(i32::from(button)) < 0 }
+    })
 }
 
 /// Whether the system can load the library of this file name.

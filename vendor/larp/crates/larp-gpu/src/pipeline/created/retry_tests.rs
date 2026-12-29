@@ -107,13 +107,10 @@ fn retry_replaces_a_partial_shader_write_before_publishing_recipes() {
         check_containers(&partial, &[&existing, &first]),
         complete_prefix
     );
-    assert_eq!(
-        shader_index(&shaders_path).unwrap(),
-        (
-            HashSet::from([existing.hash.clone(), first.hash.clone()]),
-            complete_prefix
-        )
-    );
+    let mut expected = HexIndex::<8>::default();
+    assert!(expected.insert(&existing.hash));
+    assert!(expected.insert(&first.hash));
+    assert_eq!(shader_index(&shaders_path).unwrap(), (expected, complete_prefix));
     assert_eq!(fs::read(&recipes_path).unwrap(), recipes_before);
 
     assert_eq!(

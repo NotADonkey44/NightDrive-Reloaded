@@ -268,6 +268,7 @@ impl Folder {
         for name in REQUIRED {
             folder.write(name, &archive(0x2000));
         }
+        folder.write(MANIFEST, b"<Game/>");
         folder
     }
 
@@ -367,6 +368,20 @@ fn a_renamed_copy_is_named() {
             ("data.rpf", &Verdict::Missing { renamed: None }),
         ]
     );
+}
+
+#[test]
+fn a_missing_manifest_is_named_and_one_that_is_there_is_not_listed() {
+    let folder = Folder::complete("manifest");
+    assert_eq!(folder.check().unwrap().files.len(), REQUIRED.len());
+    let path = folder.0.join(MANIFEST);
+    // As another system may have written it.
+    fs::rename(&path, folder.0.join("microsoftgame.CONFIG")).unwrap();
+    assert_eq!(folder.check().unwrap().problems().count(), 0);
+    fs::rename(folder.0.join("microsoftgame.CONFIG"), folder.0.join("MicrosoftGame.config.bak")).unwrap();
+    let report = folder.check().unwrap();
+    let missing: Vec<_> = report.problems().map(|f| (&*f.name, &f.verdict)).collect();
+    assert_eq!(missing, [(MANIFEST, &Verdict::Missing { renamed: None })]);
 }
 
 #[test]

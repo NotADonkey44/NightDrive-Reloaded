@@ -358,9 +358,385 @@ pub struct LaunchPlan {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: PathBuf,
+    pub env: Vec<(String, String)>,
+    pub clear_larp_env: bool,
+    pub log_file: Option<PathBuf>,
+    /// The game's own heap may use large memory pages (`large_pages`).
+    pub large_pages: bool,
 }
 
-/// The command that starts the game. Nothing is passed through the environment.
+const STREAM_BUDGET_MAX_MB: u64 = 1_048_576;
+// The package's `bin/launch.ps1` accepts only 30, 40, or 60 (and defaults to 60 when the
+// key is absent).
+const VALID_WINDOWS_FRAME_RATES: &[&str] = &["30", "40", "60"];
+const DEFAULT_WINDOWS_FRAME_RATE: &str = "60";
+static BENCH_LOG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BENCH_MARKER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Generates a unique `LARP_SAFE_MODE_RUN_ID` for one benchmark launch so STOP
+/// only deletes the crash marker written by this run.
+pub fn next_benchmark_marker_run_id(now_unix: u64) -> String {
+    let seq = BENCH_MARKER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("bench-{}-{now_unix}-{seq}", std::process::id())
+}
+
+fn unquoted_env_path(raw: &str) -> &str {
+    raw.trim().trim_matches('"').trim()
+}
+
+/// Returns the cache directory actually handed to a Windows benchmark child via
+/// `plan.env` (case-insensitive, unquoted, relative to `plan.cwd`), or `None` if
+/// `LARP_CACHE_DIR` was left unset.
+pub fn cache_dir_from_plan(plan: &LaunchPlan) -> Option<PathBuf> {
+    plan.env
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case("LARP_CACHE_DIR"))
+        .map(|(_, v)| unquoted_env_path(v))
+        .filter(|v| !v.is_empty())
+        .map(|v| plan.cwd.join(v))
+}
+
+fn apply_plan_env(cmd: &mut Command, plan: &LaunchPlan) {
+    cmd.current_dir(&plan.cwd).stdin(Stdio::null());
+    if plan.clear_larp_env {
+        let stale: Vec<_> = std::env::vars_os()
+            .map(|(k, _)| k)
+            .filter(|k| is_larp_env_key(k))
+            .collect();
+        for key in stale {
+            cmd.env_remove(key);
+        }
+    }
+    for (k, v) in &plan.env {
+        cmd.env(k, v);
+    }
+}
+
+fn parse_single_path_output(bytes: &[u8], cwd: &Path) -> Option<PathBuf> {
+    let text = std::str::from_utf8(bytes).ok()?.trim();
+    if text.is_empty() || text.contains(['\n', '\r']) {
+        return None;
+    }
+    Some(cwd.join(text))
+}
+
+/// Asks `larp.exe config --get cache_dir` using the exact working directory and
+/// environment prepared for the benchmark child, so explicit empty
+/// `LARP_CACHE_DIR=` overrides still tell STOP where `safe-mode.marker` lives.
+/// Returns `None` if the runner is too old, fails, times out, or does not print
+/// a single path line.
+pub fn query_cache_dir_for_plan(plan: &LaunchPlan) -> Option<PathBuf> {
+    let mut cmd = Command::new(&plan.program);
+    cmd.args(["config", "--get", "cache_dir"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    apply_plan_env(&mut cmd, plan);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(64 * 1024).read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + STOP_GRACE;
+    let status = loop {
+        match child.try_wait().ok()? {
+            Some(status) => break status,
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    let bytes = reader.join().ok()?;
+    if !status.success() {
+        return None;
+    }
+    parse_single_path_output(&bytes, &plan.cwd)
+}
+
+/// Validates Windows `options.ini` `frame_rate` strictly before reading `user.env`
+/// (matching the package's `bin/launch.ps1`: absent -> `60`,
+/// only `30`/`40`/`60` accepted, anything else errors), then lets an explicit
+/// empty `LARP_FRAME_RATE=` line in `user.env` clear the override for F10.
+fn resolve_windows_frame_rate(
+    env_file: &KeyValueFile,
+    options_file: &KeyValueFile,
+) -> Result<Option<String>, String> {
+    let opts_rate = match options_file.get("frame_rate") {
+        None => DEFAULT_WINDOWS_FRAME_RATE,
+        Some(raw) => valid_frame_rate(&raw).ok_or_else(|| {
+            format!(
+                "options.ini has an invalid frame_rate ({:?}). It must be 30, 40 or 60; without the line it is 60.",
+                raw.trim()
+            )
+        })?,
+    };
+    if let Some(val) = env_file.get_ignore_case("LARP_FRAME_RATE") {
+        return Ok((!val.trim().is_empty()).then_some(val));
+    }
+    Ok(Some(opts_rate.to_owned()))
+}
+
+/// Checks whether an environment variable name starts with `LARP_` (ASCII
+/// case-insensitive) without slicing UTF-8/WTF-8 strings at byte offset 5.
+fn is_larp_env_key(key: &std::ffi::OsStr) -> bool {
+    key.as_encoded_bytes()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"LARP_"))
+}
+
+/// Ensures `larp_hle::benchroute=info` is kept for the benchmark child process
+/// without altering the player's saved `LARP_LOG` setting.
+fn with_bench_route_info(raw: &str) -> String {
+    let trimmed = raw.trim();
+    format!("{trimmed},{}", super::benchmark::BENCH_ROUTE_LOG_DIRECTIVE)
+}
+
+/// Atomically reserves an empty, unique log file for one benchmark run so
+/// concurrent runs never truncate `play.log` or collide with each other.
+pub fn reserve_benchmark_log(logs_dir: &Path, now_unix: u64) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(logs_dir)
+        .map_err(|e| format!("Could not create {}: {e}", logs_dir.display()))?;
+    let stamp = super::timefmt::stamp(now_unix);
+    let pid = std::process::id();
+    for _ in 0..1024 {
+        let seq = BENCH_LOG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = logs_dir.join(format!("bench-{stamp}-{pid}-{seq}.log"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Could not create {}: {e}", path.display())),
+        }
+    }
+    Err(format!(
+        "Could not reserve a unique benchmark log file in {}.",
+        logs_dir.display()
+    ))
+}
+
+fn has_env_key(env: &[(String, String)], key: &str) -> bool {
+    env.iter().any(|(k, _)| k.eq_ignore_ascii_case(key))
+}
+
+fn valid_stream_budget(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mb = trimmed.parse::<u64>().ok()?;
+    (1..=STREAM_BUDGET_MAX_MB).contains(&mb).then_some(trimmed)
+}
+
+fn valid_frame_rate(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    VALID_WINDOWS_FRAME_RATES
+        .iter()
+        .copied()
+        .find(|&v| v == trimmed)
+}
+
+/// The command that starts the built-in `downtown` benchmark route without
+/// writing to any player settings file.
+///
+/// Both platforms pass the explicit CLI flag `--bench-route downtown` so older
+/// runners (such as v1.4-rc.3) reject it at argument-parsing time instead of
+/// launching the regular game against the player's real save.
+///
+/// On Linux, `linux/run.sh` preserves caller-provided `LARP_*` variables, so we
+/// reuse `launch_plan`, insert `--bench-route downtown` before the title's `--`,
+/// and point `LARP_LINUX_LOG` at the run's reserved log file.
+///
+/// On Windows, `series-x.cmd` / `series-s.cmd` clear inherited `LARP_*`
+/// variables, so we invoke `bin/larp.exe run` directly, clear stray inherited
+/// `LARP_*` variables, load `user.env` and `options.ini` read-only, align
+/// default `LARP_CACHE_DIR` with `places().cache`, redirect stdout/stderr to
+/// the run's reserved log file (never truncating `play.log`), and preserve
+/// `larp_hle::benchroute=info` when `LARP_LOG` is configured.
+#[allow(clippy::too_many_arguments)]
+pub fn benchmark_launch_plan(
+    root: &Path,
+    os: Os,
+    profile: ConsoleProfile,
+    keep_intro: bool,
+    game_exe: &Path,
+    env_file: &KeyValueFile,
+    options_file: &KeyValueFile,
+    log_file: PathBuf,
+    marker_run_id: &str,
+) -> Result<LaunchPlan, String> {
+    match os {
+        Os::Linux => {
+            let mut plan = launch_plan(root, os, profile, keep_intro, game_exe)?;
+            // Insert `--bench-route downtown` after `--console <profile>`,
+            // before the title's own `-- -skipToIIS` separator if present.
+            let insert_at = plan
+                .args
+                .iter()
+                .position(|a| a == "--console")
+                .map_or(plan.args.len(), |i| (i + 2).min(plan.args.len()));
+            plan.args.splice(
+                insert_at..insert_at,
+                ["--bench-route".to_owned(), super::benchmark::ROUTE.to_owned()],
+            );
+            // Leave `LARP_LOG` to `linux/run.sh` so caller environment > `linux.env`
+            // > `launch.ini` precedence stays intact; the runner keeps
+            // `larp_hle::benchroute=info` on its own.
+            plan.env = vec![
+                (
+                    "LARP_BENCH_ROUTE".to_owned(),
+                    super::benchmark::ROUTE.to_owned(),
+                ),
+                (
+                    "LARP_LINUX_LOG".to_owned(),
+                    log_file.to_string_lossy().into_owned(),
+                ),
+                (
+                    super::benchmark::SAFE_MODE_RUN_ID_ENV.to_owned(),
+                    marker_run_id.to_owned(),
+                ),
+            ];
+            Ok(plan)
+        }
+        Os::Windows => {
+            let larp_exe = root.join("bin").join("larp.exe");
+            if !larp_exe.is_file() {
+                return Err(format!(
+                    "{} is missing from the Larp folder. Install or repair LARP first.",
+                    larp_exe.display()
+                ));
+            }
+            // Validate options.ini frame_rate before reading user.env, as launch.ps1 does.
+            let frame_rate = resolve_windows_frame_rate(env_file, options_file)?;
+            let console = match profile {
+                ConsoleProfile::SeriesX => "series-x",
+                ConsoleProfile::SeriesS => "series-s",
+            };
+            let mut args = vec![
+                "run".to_owned(),
+                game_exe.to_string_lossy().into_owned(),
+                "--execute".to_owned(),
+                "--console".to_owned(),
+                console.to_owned(),
+                "--bench-route".to_owned(),
+                super::benchmark::ROUTE.to_owned(),
+            ];
+            if let Some(mb) = options_file
+                .get("stream_budget")
+                .as_deref()
+                .and_then(valid_stream_budget)
+            {
+                args.extend(["--stream-budget".to_owned(), mb.to_owned()]);
+            }
+            if !keep_intro {
+                args.extend(["--".to_owned(), "-skipToIIS".to_owned()]);
+            }
+            let mut env = Vec::new();
+            for key in env_file.keys() {
+                if key.eq_ignore_ascii_case("LARP_BENCH_ROUTE")
+                    || key.eq_ignore_ascii_case(super::benchmark::SAFE_MODE_RUN_ID_ENV)
+                    || key.eq_ignore_ascii_case("LARP_FRAME_RATE")
+                    || key.eq_ignore_ascii_case("LARP_DATA_DIR")
+                    || key.eq_ignore_ascii_case("LARP_CACHE_DIR")
+                {
+                    continue;
+                }
+                if let Some(value) = env_file.get(&key).filter(|v| !v.is_empty()) {
+                    if key.eq_ignore_ascii_case("LARP_LOG") {
+                        env.push((key, with_bench_route_info(&value)));
+                    } else {
+                        env.push((key, value));
+                    }
+                }
+            }
+            // Respect explicit empty overrides (`LARP_DATA_DIR=` / `LARP_CACHE_DIR=`):
+            // only supply the package-local default when the key is absent from user.env.
+            match env_file.get_ignore_case("LARP_DATA_DIR") {
+                None => env.push((
+                    "LARP_DATA_DIR".to_owned(),
+                    root.join("data").to_string_lossy().into_owned(),
+                )),
+                Some(raw) if !unquoted_env_path(&raw).is_empty() => {
+                    env.push(("LARP_DATA_DIR".to_owned(), raw));
+                }
+                Some(_) => {}
+            }
+            match env_file.get_ignore_case("LARP_CACHE_DIR") {
+                None => env.push((
+                    "LARP_CACHE_DIR".to_owned(),
+                    root.join("cache").to_string_lossy().into_owned(),
+                )),
+                Some(raw) if !unquoted_env_path(&raw).is_empty() => {
+                    env.push(("LARP_CACHE_DIR".to_owned(), raw));
+                }
+                Some(_) => {}
+            }
+            // What `launch.ps1` sets before it reads user.env, so that the route runs with
+            // what PLAY runs with. A line in user.env wins, an empty one leaves the variable out.
+            for (key, value) in [
+                ("LARP_DS_TRIGGERS", "1"),
+                ("LARP_PROMPTS", "auto"),
+                ("LARP_TRAINER", "1"),
+            ] {
+                if env_file.get_ignore_case(key).is_none() {
+                    env.push((key.to_owned(), value.to_owned()));
+                }
+            }
+            for (key, rel) in [("LARP_DLSS_PATH", "bin/dlss"), ("LARP_FSR_PATH", "bin/fsr")] {
+                let dir = root.join(rel);
+                if env_file.get_ignore_case(key).is_none() && dir.is_dir() {
+                    env.push((key.to_owned(), dir.to_string_lossy().into_owned()));
+                }
+            }
+            let controls = root.join("controls.ini");
+            if !has_env_key(&env, "LARP_CONTROLS_INI") && controls.is_file() {
+                env.push((
+                    "LARP_CONTROLS_INI".to_owned(),
+                    controls.to_string_lossy().into_owned(),
+                ));
+            }
+            if let Some(rate) = frame_rate {
+                env.push(("LARP_FRAME_RATE".to_owned(), rate));
+            }
+            env.push((
+                super::benchmark::SAFE_MODE_RUN_ID_ENV.to_owned(),
+                marker_run_id.to_owned(),
+            ));
+            env.push((
+                "LARP_BENCH_ROUTE".to_owned(),
+                super::benchmark::ROUTE.to_owned(),
+            ));
+            Ok(LaunchPlan {
+                program: larp_exe.to_string_lossy().into_owned(),
+                args,
+                cwd: root.to_owned(),
+                env,
+                clear_larp_env: true,
+                log_file: Some(log_file),
+                large_pages: false,
+            })
+        }
+    }
+}
+
+/// The command that starts the game. Nothing is passed through the environment, but for
+/// `LaunchPlan::large_pages`, which the caller sets.
 pub fn launch_plan(
     root: &Path,
     os: Os,
@@ -393,6 +769,10 @@ pub fn launch_plan(
                 program: std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into()),
                 args,
                 cwd: root.to_owned(),
+                env: Vec::new(),
+                clear_larp_env: false,
+                log_file: None,
+                large_pages: false,
             })
         }
         Os::Linux => {
@@ -424,6 +804,10 @@ pub fn launch_plan(
                 program: "bash".into(),
                 args,
                 cwd: root.to_owned(),
+                env: Vec::new(),
+                clear_larp_env: false,
+                log_file: None,
+                large_pages: false,
             })
         }
     }
@@ -581,17 +965,48 @@ impl Running {
         wake: Wake,
     ) -> Result<Running, String> {
         let mut cmd = Command::new(&plan.program);
-        cmd.args(&plan.args)
-            .current_dir(&plan.cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(&plan.args);
+        // Before the plan's own variables, where a line of the player's wins.
+        if plan.large_pages {
+            cmd.env(super::large_pages::ENV_MIMALLOC_LARGE_PAGES, "1");
+        }
+        apply_plan_env(&mut cmd, plan);
+        let began = std::time::SystemTime::now();
+        let piped = if let Some(log_path) = &plan.log_file {
+            if let Some(parent) = log_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+            }
+            let out = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(log_path)
+                .map_err(|e| format!("Could not open {}: {e}", log_path.display()))?;
+            let existing_len = out
+                .metadata()
+                .map_err(|e| format!("Could not inspect {}: {e}", log_path.display()))?
+                .len();
+            if existing_len != 0 {
+                return Err(format!(
+                    "Refusing to overwrite non-empty log file {}.",
+                    log_path.display()
+                ));
+            }
+            let err = out
+                .try_clone()
+                .map_err(|e| format!("Could not clone handle for {}: {e}", log_path.display()))?;
+            cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
+            false
+        } else {
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            true
+        };
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0); // Its own group, so Stop reaches what it starts.
         }
-        let began = std::time::SystemTime::now();
         let failed = |e| format!("Could not start {}: {e}", plan.program);
         #[cfg(windows)]
         let (mut child, job, start_warning) = win::spawn(&mut cmd, win::job_for).map_err(failed)?;
@@ -602,11 +1017,13 @@ impl Running {
         }
         #[cfg(not(windows))]
         let mut child = cmd.spawn().map_err(failed)?;
-        if let Some(s) = child.stdout.take() {
-            pump(s, console.clone(), wake.clone());
-        }
-        if let Some(s) = child.stderr.take() {
-            pump(s, console.clone(), wake);
+        if piped {
+            if let Some(s) = child.stdout.take() {
+                pump(s, console.clone(), wake.clone());
+            }
+            if let Some(s) = child.stderr.take() {
+                pump(s, console.clone(), wake);
+            }
         }
         Ok(Running {
             child,
@@ -1741,6 +2158,36 @@ mod tests {
         assert!(win::active_processes(1).is_err());
     }
 
+    /// Without them the start says nothing of large pages, so nothing changes for the game.
+    #[cfg(windows)]
+    #[test]
+    fn only_a_start_with_large_pages_tells_the_game_of_them() {
+        use super::super::large_pages::ENV_MIMALLOC_LARGE_PAGES as NAME;
+        for (large_pages, expected) in [(false, 0), (true, 1)] {
+            let plan = LaunchPlan {
+                program: "cmd.exe".into(),
+                args: ["/d", "/c", "set", NAME].map(String::from).into(),
+                cwd: std::env::temp_dir(),
+                env: Vec::new(),
+                clear_larp_env: false,
+                log_file: None,
+                large_pages,
+            };
+            let console = ConsoleBuffer::default();
+            let mut run = Running::start(&plan, &console, Arc::new(|| {})).unwrap();
+            run.child.wait().unwrap();
+            let t0 = std::time::Instant::now();
+            while run.poll().is_none() {
+                assert!(t0.elapsed().as_secs() < 20, "the job is empty");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // The reader of the output can be a moment behind.
+            std::thread::sleep(Duration::from_millis(200));
+            let said = console.snapshot().iter().filter(|line| **line == format!("{NAME}=1")).count();
+            assert_eq!(said, expected, "{:?}", console.snapshot());
+        }
+    }
+
     /// The answer is missing, not zero: the run goes on until Windows says that the job
     /// is empty, also after Stop, and nothing but Stop asks for an end.
     #[cfg(windows)]
@@ -1750,6 +2197,10 @@ mod tests {
             program: "cmd.exe".into(),
             args: ["/d", "/c", "exit 7"].map(String::from).into(),
             cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            clear_larp_env: false,
+            log_file: None,
+            large_pages: false,
         };
         let console = ConsoleBuffer::default();
         let mut run = Running::start(&plan, &console, Arc::new(|| {})).unwrap();
@@ -1817,5 +2268,409 @@ mod tests {
             win::job_for(child)
         });
         assert!(error.raw_os_error().is_some(), "{error}");
+    }
+
+    #[test]
+    fn benchmark_launch_plan_sets_route_without_touching_settings() {
+        let dir = temp_dir("bench-plan");
+        let exe = Path::new("D:\\Game\\title.exe");
+        let log_win = dir.join("logs").join("bench-test-win.log");
+        let log_lin = dir.join("logs").join("bench-test-lin.log");
+        let env_text = "# mine\r\nLARP_BENCH_ROUTE=other\r\nLARP_FRAME_GENERATION=2x\r\nLARP_DATA_DIR=D:\\CustomData\r\nLARP_LOG=warn\r\n";
+        let env_file = KeyValueFile::parse(env_text, Dialect::Env);
+        let options_file =
+            KeyValueFile::parse("frame_rate = 40\r\nstream_budget = 3000\r\n", Dialect::Ini);
+
+        assert!(
+            benchmark_launch_plan(
+                &dir,
+                Os::Windows,
+                ConsoleProfile::SeriesS,
+                false,
+                exe,
+                &env_file,
+                &options_file,
+                log_win.clone(),
+                "bench-test-1",
+            )
+            .unwrap_err()
+            .contains("larp.exe")
+        );
+        std::fs::create_dir_all(dir.join("bin/shader-replace")).unwrap();
+        std::fs::write(dir.join("bin/larp.exe"), b"").unwrap();
+        std::fs::write(dir.join("controls.ini"), b"").unwrap();
+
+        let win = benchmark_launch_plan(
+            &dir,
+            Os::Windows,
+            ConsoleProfile::SeriesS,
+            false,
+            exe,
+            &env_file,
+            &options_file,
+            log_win.clone(),
+            "bench-test-1",
+        )
+        .unwrap();
+        assert!(win.program.ends_with("larp.exe"));
+        assert_eq!(
+            win.args,
+            [
+                "run",
+                "D:\\Game\\title.exe",
+                "--execute",
+                "--console",
+                "series-s",
+                "--bench-route",
+                "downtown",
+                "--stream-budget",
+                "3000",
+                "--",
+                "-skipToIIS"
+            ]
+        );
+        assert!(win.clear_larp_env);
+        assert_eq!(win.log_file, Some(log_win.clone()));
+        assert_eq!(
+            win.env.last().map(|(k, v)| (k.as_str(), v.as_str())),
+            Some(("LARP_BENCH_ROUTE", "downtown"))
+        );
+        assert_eq!(
+            win.env
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("LARP_BENCH_ROUTE"))
+                .count(),
+            1
+        );
+        assert!(
+            win.env
+                .iter()
+                .any(|(k, v)| k == "LARP_DATA_DIR" && v == "D:\\CustomData")
+        );
+        assert!(
+            win.env
+                .iter()
+                .any(|(k, v)| k == "LARP_CACHE_DIR" && *v == dir.join("cache").to_string_lossy()),
+            "Windows default cache dir must match places().cache"
+        );
+        assert!(
+            win.env
+                .iter()
+                .any(|(k, v)| k == "LARP_LOG" && v == "warn,larp_hle::benchroute=info"),
+            "{:?}",
+            win.env
+        );
+        assert!(
+            win.env
+                .iter()
+                .any(|(k, v)| k == "LARP_FRAME_GENERATION" && v == "2x")
+        );
+        assert!(
+            win.env
+                .iter()
+                .any(|(k, v)| k == "LARP_FRAME_RATE" && v == "40")
+        );
+        assert!(
+            !win.env.iter().any(|(k, _)| k == "LARP_SHADER_REPLACE"),
+            "larp.exe finds the folder beside itself, as at PLAY"
+        );
+        for (key, value) in [("LARP_DS_TRIGGERS", "1"), ("LARP_PROMPTS", "auto"), ("LARP_TRAINER", "1")] {
+            assert!(
+                win.env.iter().any(|(k, v)| k == key && v == value),
+                "{key} as launch.ps1 sets it: {:?}",
+                win.env
+            );
+        }
+        assert!(
+            win.env
+                .iter()
+                .any(|(k, v)| k == "LARP_CONTROLS_INI" && v.ends_with("controls.ini"))
+        );
+        assert!(
+            !win.env.iter().any(|(k, _)| k == "LARP_DLSS_PATH"),
+            "missing folders are not forced"
+        );
+
+        assert!(
+            win.env
+                .iter()
+                .any(|(k, v)| k == "LARP_SAFE_MODE_RUN_ID" && v == "bench-test-1")
+        );
+        let own_cache = dir.join("own-cache");
+        let own_cache_text = own_cache.to_string_lossy().into_owned();
+        let env_rate = KeyValueFile::parse(
+            &format!(
+                "LARP_FRAME_RATE=120\r\nLARP_CACHE_DIR={own_cache_text}\r\nLARP_SAFE_MODE_RUN_ID=stale\r\n"
+            ),
+            Dialect::Env,
+        );
+        let bad_budget = KeyValueFile::parse("stream_budget = 2000000\r\n", Dialect::Ini);
+        let keep = benchmark_launch_plan(
+            &dir,
+            Os::Windows,
+            ConsoleProfile::SeriesX,
+            true,
+            exe,
+            &env_rate,
+            &bad_budget,
+            log_win.clone(),
+            "bench-test-2",
+        )
+        .unwrap();
+        assert!(!keep.args.iter().any(|a| a == "--stream-budget" || a == "-skipToIIS"));
+        assert!(
+            keep.env
+                .iter()
+                .any(|(k, v)| k == "LARP_FRAME_RATE" && v == "120"),
+            "user.env wins over options.ini"
+        );
+        assert!(
+            keep.env
+                .iter()
+                .any(|(k, v)| k == "LARP_SAFE_MODE_RUN_ID" && v == "bench-test-2")
+                && keep
+                    .env
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("LARP_SAFE_MODE_RUN_ID"))
+                    .count()
+                    == 1,
+            "launcher run id must replace user.env value"
+        );
+        assert!(
+            keep.env
+                .iter()
+                .any(|(k, v)| k == "LARP_CACHE_DIR" && v == &own_cache_text),
+            "explicit LARP_CACHE_DIR is preserved"
+        );
+        assert_eq!(cache_dir_from_plan(&keep), Some(own_cache));
+
+        // What launch.ps1 does:
+        // - absent options.ini frame_rate -> 60
+        // - 15/20/25/99/empty options.ini frame_rate -> error BEFORE reading user.env
+        // - explicit empty LARP_FRAME_RATE= in user.env clears the override for F10.
+        let empty_env = KeyValueFile::parse("", Dialect::Env);
+        let def = benchmark_launch_plan(
+            &dir,
+            Os::Windows,
+            ConsoleProfile::SeriesX,
+            true,
+            exe,
+            &empty_env,
+            &KeyValueFile::parse("", Dialect::Ini),
+            log_win.clone(),
+            "bench-def",
+        )
+        .unwrap();
+        assert!(
+            def.env
+                .iter()
+                .any(|(k, v)| k == "LARP_FRAME_RATE" && v == "60"),
+            "{:?}",
+            def.env
+        );
+        for bad_rate in ["15", "20", "25", "99", ""] {
+            let opts = KeyValueFile::parse(&format!("frame_rate = {bad_rate}\r\n"), Dialect::Ini);
+            for env in [&empty_env, &env_rate] {
+                let err = benchmark_launch_plan(
+                    &dir,
+                    Os::Windows,
+                    ConsoleProfile::SeriesX,
+                    true,
+                    exe,
+                    env,
+                    &opts,
+                    log_win.clone(),
+                    "bench-bad",
+                )
+                .unwrap_err();
+                assert!(err.contains("30, 40 or 60"), "bad_rate={bad_rate:?}: {err}");
+            }
+        }
+
+        // Lowercase larp_cache_dir resolves relative to plan.cwd; empty LARP_DATA_DIR=
+        // and LARP_CACHE_DIR= stay unset instead of being refilled with package defaults.
+        let lower_env = KeyValueFile::parse(
+            "larp_cache_dir=\"custom cache\"\r\nLARP_DATA_DIR=\r\n",
+            Dialect::Env,
+        );
+        let lower = benchmark_launch_plan(
+            &dir,
+            Os::Windows,
+            ConsoleProfile::SeriesX,
+            true,
+            exe,
+            &lower_env,
+            &KeyValueFile::parse("", Dialect::Ini),
+            log_win.clone(),
+            "bench-lower",
+        )
+        .unwrap();
+        assert_eq!(cache_dir_from_plan(&lower), Some(dir.join("custom cache")));
+        assert!(
+            !lower
+                .env
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("LARP_DATA_DIR")),
+            "empty LARP_DATA_DIR= must not fall back to package data/: {:?}",
+            lower.env
+        );
+        let empty_cache_env = KeyValueFile::parse("LARP_CACHE_DIR=\r\n", Dialect::Env);
+        let empty_cache = benchmark_launch_plan(
+            &dir,
+            Os::Windows,
+            ConsoleProfile::SeriesX,
+            true,
+            exe,
+            &empty_cache_env,
+            &KeyValueFile::parse("", Dialect::Ini),
+            log_win.clone(),
+            "bench-empty-cache",
+        )
+        .unwrap();
+        assert_eq!(cache_dir_from_plan(&empty_cache), None);
+        assert!(
+            !empty_cache
+                .env
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("LARP_CACHE_DIR")),
+            "empty LARP_CACHE_DIR= must not fall back to package cache/: {:?}",
+            empty_cache.env
+        );
+        // Output parser for `larp.exe config --get cache_dir`: accepts a single path
+        // line (absolute or relative to cwd) and rejects empty, multi-line, or invalid UTF-8.
+        let default_cache = dir.join("default-cache");
+        let default_cache_line = format!("{}\r\n", default_cache.display());
+        assert_eq!(
+            parse_single_path_output(default_cache_line.as_bytes(), &dir),
+            Some(default_cache)
+        );
+        assert_eq!(
+            parse_single_path_output(b"rel-cache\n", &dir),
+            Some(dir.join("rel-cache"))
+        );
+        for bad in [&b""[..], b"   \r\n", b"line1\nline2\n", &[0xFF, 0xFE]] {
+            assert_eq!(parse_single_path_output(bad, &dir), None, "{bad:?}");
+        }
+        // Old runner / missing config --get cache_dir fails cleanly to None.
+        assert_eq!(query_cache_dir_for_plan(&empty_cache), None);
+        let sixty = KeyValueFile::parse("frame_rate = 60\r\n", Dialect::Ini);
+        for clearing in [
+            "LARP_FRAME_RATE=\r\n",
+            "LARP_FRAME_RATE=   \r\n",
+            "LARP_FRAME_RATE=120\r\nlarp_frame_rate=\r\n",
+        ] {
+            let cleared_env = KeyValueFile::parse(clearing, Dialect::Env);
+            let cleared = benchmark_launch_plan(
+                &dir,
+                Os::Windows,
+                ConsoleProfile::SeriesX,
+                true,
+                exe,
+                &cleared_env,
+                &sixty,
+                log_win.clone(),
+                "bench-clear",
+            )
+            .unwrap();
+            assert!(
+                !cleared
+                    .env
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("LARP_FRAME_RATE")),
+                "clearing {clearing:?} must leave LARP_FRAME_RATE unset: {:?}",
+                cleared.env
+            );
+        }
+
+        std::fs::create_dir_all(dir.join("linux")).unwrap();
+        std::fs::write(dir.join("linux/run.sh"), "").unwrap();
+        let lin = benchmark_launch_plan(
+            &dir,
+            Os::Linux,
+            ConsoleProfile::SeriesX,
+            false,
+            Path::new("/g/title.exe"),
+            &env_file,
+            &options_file,
+            log_lin.clone(),
+            "bench-lin-1",
+        )
+        .unwrap();
+        assert_eq!(lin.program, "bash");
+        assert!(!lin.clear_larp_env);
+        assert_eq!(lin.log_file, None);
+        assert_eq!(
+            lin.args[1..],
+            [
+                "/g/title.exe",
+                "--",
+                "--console",
+                "series-x",
+                "--bench-route",
+                "downtown",
+                "--",
+                "-skipToIIS"
+            ]
+        );
+        assert!(lin.env.contains(&("LARP_BENCH_ROUTE".to_owned(), "downtown".to_owned())));
+        assert!(lin.env.contains(&("LARP_LINUX_LOG".to_owned(), log_lin.to_string_lossy().into_owned())));
+        assert!(lin.env.contains(&("LARP_SAFE_MODE_RUN_ID".to_owned(), "bench-lin-1".to_owned())));
+        assert!(
+            !lin.env.iter().any(|(k, _)| k.eq_ignore_ascii_case("LARP_LOG")),
+            "Linux launch.ini LARP_LOG must not override parent env: {:?}",
+            lin.env
+        );
+
+        // Safe prefix check must never panic on multi-byte env var names.
+        for non_larp in ["", "LARP", "中文变量名", "汉LARP_X", "PATH"] {
+            assert!(!is_larp_env_key(std::ffi::OsStr::new(non_larp)), "{non_larp}");
+        }
+        for larp_var in ["LARP_", "LARP_TEST", "larp_foo"] {
+            assert!(is_larp_env_key(std::ffi::OsStr::new(larp_var)), "{larp_var}");
+        }
+
+        // Consecutive log reservations create distinct empty files.
+        let logs = dir.join("logs");
+        let a = reserve_benchmark_log(&logs, 1_700_000_000).unwrap();
+        let b = reserve_benchmark_log(&logs, 1_700_000_000).unwrap();
+        assert_ne!(a, b);
+        assert!(a.is_file() && b.is_file());
+
+        // Refuses to overwrite a non-empty log file.
+        std::fs::write(&a, b"existing run").unwrap();
+        let refuse = Running::start(
+            &LaunchPlan {
+                program: "cmd.exe".into(),
+                args: ["/d", "/c", "exit 0"].map(String::from).into(),
+                cwd: dir.clone(),
+                env: Vec::new(),
+                clear_larp_env: false,
+                log_file: Some(a.clone()),
+                large_pages: false,
+            },
+            &ConsoleBuffer::default(),
+            Arc::new(|| {}),
+        );
+        assert!(refuse.err().is_some_and(|e| e.contains("non-empty")));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "existing run");
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn benchmark_stream_budget_and_frame_rate_validation() {
+        assert_eq!(valid_stream_budget("default"), None);
+        assert_eq!(valid_stream_budget("0"), None);
+        assert_eq!(valid_stream_budget("1048577"), None);
+        assert_eq!(valid_stream_budget("2 500"), None);
+        assert_eq!(valid_stream_budget("3000"), Some("3000"));
+        assert_eq!(valid_stream_budget("1048576"), Some("1048576"));
+        assert_eq!(valid_frame_rate("15"), None);
+        assert_eq!(valid_frame_rate("20"), None);
+        assert_eq!(valid_frame_rate("25"), None);
+        assert_eq!(valid_frame_rate("30"), Some("30"));
+        assert_eq!(valid_frame_rate("40"), Some("40"));
+        assert_eq!(valid_frame_rate("60"), Some("60"));
+        assert_eq!(valid_frame_rate("45"), None);
     }
 }

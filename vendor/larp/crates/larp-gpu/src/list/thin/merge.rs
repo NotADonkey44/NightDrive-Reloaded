@@ -595,7 +595,7 @@ impl Counts {
     pub(super) fn finish(self, out: &[This]) {
         let hosts = out
             .iter()
-            .flat_map(|&p| host_lists_of(p))
+            .flat_map(|&p| host_list_views(p))
             .filter(|h| !h.is_skippable())
             .count();
         let runtime_splits: usize = out

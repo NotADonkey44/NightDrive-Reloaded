@@ -24,6 +24,7 @@ mod extra;
 mod bindings;
 mod keys;
 mod file;
+mod guide;
 mod look;
 mod menu;
 pub mod pause;
@@ -37,7 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, SHADOW_TEXTURE_KEYS, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, SHADOW_TEXTURE_KEYS, Setting, Target, When, retired_key, size, size_of};
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
@@ -110,9 +111,9 @@ struct Opt {
     /// The choice the profile for small cards holds for this run
     /// ([`small_card`]); the player's own stays in `wanted`.
     held: Pick,
-    /// The environment's value, when a variable fixes the option: its text
-    /// and the number.
-    env: Option<(String, f64)>,
+    /// The environment's value, when a variable fixes the option, includes its text,
+    /// the number, and the variable that supplied it.
+    env: Option<(String, f64, &'static str)>,
 }
 
 /// What fixes an option for this run: the menu shows it and changes nothing.
@@ -170,8 +171,8 @@ impl Opt {
 
     /// What fixes the option for this run, if anything does.
     fn fixed(&self) -> Option<Fixed> {
-        if let Some((text, value)) = &self.env {
-            return Some(Fixed { text: text.clone(), value: *value, var: Some(self.def.env.unwrap_or_default()) });
+        if let Some((text, value, var)) = &self.env {
+            return Some(Fixed { text: text.clone(), value: *value, var: Some(*var) });
         }
         self.held.map(|i| Fixed { text: self.display_text(Some(i)), value: self.def.choices[i].value, var: None })
     }
@@ -394,6 +395,37 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Runs `check` with a state of its own in place, its files in `dir`; for the
+/// tests of the host's input, which reach the menu as the game does.
+#[cfg(test)]
+pub(crate) fn with_menu_state(dir: &Path, check: impl FnOnce(&dyn Fn() -> MenuSeen)) {
+    // The mouse lock before the settings one, as mapmouse's tests take them.
+    let _mouse = crate::modules::gameinput::mouse::test_lock();
+    let _globals = test_globals();
+    let before = state().replace(look::tests::state_for_input(dir));
+    check(&|| {
+        let guard = state();
+        let s = guard.as_ref().expect("the state");
+        let (tab, row, size, asking) = look::tests::seen(s);
+        MenuSeen { open: s.menu.is_open(), tab, row, size, asking, size_row: look::tests::size_row(s) }
+    });
+    set_menu_open(false);
+    *state() = before;
+}
+
+/// What the menu shows, for those tests.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct MenuSeen {
+    pub(crate) open: bool,
+    pub(crate) tab: usize,
+    pub(crate) row: usize,
+    pub(crate) size: u16,
+    pub(crate) asking: bool,
+    /// The tab and the row of the menu's size.
+    pub(crate) size_row: (usize, usize),
+}
+
 /// Held by every test that installs [`STATE`] or reads or writes the LOD
 /// hold's globals ([`LOD_WANT`], [`LOD_SCALE_AT`], [`QUEUED`]): the test
 /// harness runs tests on parallel threads, and these are the process's.
@@ -441,34 +473,34 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     } else {
         value
     };
-    if let Some(i) = s
-        .choices
-        .iter()
-        .position(|c| c.text.eq_ignore_ascii_case(lookup))
-    {
-        return Some(Some(i));
-    }
-    let n = value.parse::<f64>().ok()?;
-    s.choices
-        .iter()
-        .position(|c| (c.value - n).abs() < 1e-4)
-        .map(Some)
+    larp_game::settings::choice_index(s.choices, lookup, value).map(Some)
 }
 
 /// The environment's value for `s`, if a variable fixes it.
-fn env(s: &Setting, rejected: &mut Vec<String>) -> Option<(String, f64)> {
+fn env(s: &Setting, rejected: &mut Vec<String>) -> Option<(String, f64, &'static str)> {
     let var = s.env?;
-    env_with(s, var, &|name| std::env::var(name).ok(), rejected)
+    env_with_source(s, var, &|name| std::env::var(name).ok(), rejected)
 }
 
-/// [`env`] with the variable's text taken by `lookup` (a closure, so a test
-/// can inject it and no process-global variable is set).
+/// Pair-only view for tests of environment parsing.
+#[cfg(test)]
 fn env_with(
     s: &Setting,
     var: &str,
     lookup: &dyn Fn(&str) -> Option<String>,
     rejected: &mut Vec<String>,
 ) -> Option<(String, f64)> {
+    env_with_source(s, var, lookup, rejected).map(|(text, value, _)| (text, value))
+}
+
+/// Read the variable's text using `lookup` and return the name that supplied
+/// the accepted value. Tests can inject a lookup without changing the environment.
+fn env_with_source<'a>(
+    s: &Setting,
+    var: &'a str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    rejected: &mut Vec<String>,
+) -> Option<(String, f64, &'a str)> {
     let text = if matches!(s.target, Target::OutputSize { .. }) {
         // The first variable that is set and whose trimmed text is a value
         // this option takes; empty/blank values are treated as unset, and
@@ -483,7 +515,7 @@ fn env_with(
                 continue;
             }
             if let Some(value) = output_size_value(s, trimmed) {
-                return Some((trimmed.to_owned(), value));
+                return Some((trimmed.to_owned(), value, name));
             }
             rejected.push(format!(
                 "{name}={trimmed:?} (accepted: {})",
@@ -596,7 +628,7 @@ fn env_with(
         }
     };
     match value {
-        Some(v) => Some((text.trim().to_owned(), v)),
+        Some(v) => Some((text.trim().to_owned(), v, var)),
         // Blank (cmd keeps the space of `set LARP_UPSCALER= && ...`): unset,
         // as the start options' variables take it (`extra::env_chooses`).
         None if text.trim().is_empty() => None,
@@ -807,7 +839,7 @@ fn ours_status(target: Target) -> String {
 }
 
 pub use extra::{
-    HeapRead, HeapTarget, NV_PROFILE_EXISTING_PROFILE_EXIT, env_chooses, nv_heap_command,
+    HeapRead, HeapTarget, NV_PROFILE_EXISTING_PROFILE_EXIT, env_chooses, nv_heap_command, start_value,
     set_by_menu, shader_heap_is,
 };
 
@@ -899,6 +931,33 @@ mod fixed_note_tests {
         let launcher = include_str!("../../../apps/launcher/src/core/gamesettings.rs");
         assert!(launcher.contains(LAUNCHER_FILE));
     }
+}
+
+/// The files the menu writes copied beside themselves, before all of its
+/// options are set back: `settings.before-reset.ini` and the like, then
+/// `settings.before-reset-2.ini` and so on. An older copy is never written
+/// over: after a second reset it is the one with the player's own values.
+/// The name of the first file's copy, for the player.
+fn keep_copies(settings: &Path) -> std::io::Result<String> {
+    let files = [settings.to_owned(), menu_path(settings), crate::modules::gameinput::mouse::controls_path()];
+    let copy = |path: &Path, n: u32| match n {
+        1 => path.with_extension("before-reset.ini"),
+        _ => path.with_extension(format!("before-reset-{n}.ini")),
+    };
+    // One number for all of them, so that copies made together are known by it.
+    let mut n = 1;
+    while files.iter().map(|path| copy(path, n).try_exists()).collect::<Result<Vec<_>, _>>()?.contains(&true) {
+        n += 1;
+    }
+    for path in &files {
+        match std::fs::copy(path, copy(path, n)) {
+            Ok(_) => {}
+            // Nothing was ever set in it.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(copy(settings, n).file_name().unwrap_or_default().to_string_lossy().into_owned())
 }
 
 /// The menu's own file beside the settings file (`menu::menu_file`).
@@ -1233,6 +1292,13 @@ fn from_launcher(text: &str) -> Option<String> {
     Some(full.text())
 }
 
+/// Whether [`load`] passes the file's `key` over without a word, though it is
+/// no option: the start view, which `larp run` reads before the title starts,
+/// the layer's own keys, and the options that are gone.
+fn passed_over(key: &str) -> bool {
+    key == "first_person" || LAYER_KEYS.contains(&key) || retired_key(key)
+}
+
 pub fn load(path: PathBuf) {
     let text = match read_text(&path) {
         // Still the first start of a new install, with some choices made.
@@ -1310,11 +1376,7 @@ pub fn load(path: PathBuf) {
         );
     }
     for e in file.entries() {
-        if e.key == "first_person" {
-            // Read by `larp run` before the title starts.
-            continue;
-        }
-        if LAYER_KEYS.contains(&e.key) {
+        if passed_over(e.key) {
             continue;
         }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
@@ -1364,7 +1426,7 @@ pub fn load(path: PathBuf) {
         .filter_map(|o| {
             o.env
                 .as_ref()
-                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
+                .map(|(t, _, var)| format!("{}={t} ({var})", o.def.key))
         })
         .collect();
     println!(
@@ -1606,8 +1668,8 @@ fn lod_say(said: &AtomicU8) -> bool {
 /// the next frame; from a thread's loop when that condition is not watched
 /// (no hook of it in this build).
 ///
-/// With `LARP_LOD_GOVERNOR` the value held is that one, or the title's own where nothing is asked
-/// for, times the governor's factor ([`lod_governed`]).
+/// Under streaming pressure, or with a frame-rate target in `LARP_LOD_GOVERNOR`, the value held is
+/// the player's distance or the title's own, times the governor's factor ([`lod_governed`]).
 pub fn lod_scale_once() {
     let want = LOD_WANT.load(Ordering::Relaxed);
     if let Some(factor) = larp_gpu::lod_governor::factor(crate::vehicle::playing()) {
@@ -2328,6 +2390,42 @@ mod tests {
         for c in scale.choices {
             let (n, d) = render_scale(scale, Some(c.value)).unwrap_or_else(|| panic!("{} is a fraction", c.text));
             assert!(n > 0 && n <= d, "{}", c.text);
+        }
+    }
+
+    #[test]
+    fn texture_bias_aliases_keep_the_last_valid_choice_in_file_order() {
+        let def = SETTINGS.iter().find(|s| s.key == "texture_level_bias").expect("texture bias");
+        let value_in = |text: &str| {
+            let file = file::File::parse(text);
+            let mut wanted = None;
+            // Keep the same per-entry parse contract as the settings loader,
+            // without initializing the title, reading the environment or applying settings.
+            for e in file.entries().filter(|e| e.key == def.key) {
+                if let Some(pick) = parse(def, e.value) {
+                    wanted = pick;
+                }
+            }
+            wanted.map(|i| def.choices[i].value)
+        };
+        for (text, expected) in [
+            ("[untested]\nmanual_mip_bias = 0.5 ; mine\n", Some(0.5)),
+            ("manual_mip_bias = -1\ntexture_level_bias = 0.5\n", Some(0.5)),
+            ("texture_level_bias = -1\nmanual_mip_bias = 0.5\n", Some(0.5)),
+            ("manual_mip_bias = 0.5\ntexture_level_bias = -9\n", Some(0.5)),
+            ("texture_level_bias = 0.5\nmanual_mip_bias = NaN\n", Some(0.5)),
+            ("texture_level_bias = 0.5\nmanual_mip_bias =\n", Some(0.5)),
+            ("texture_level_bias = 0.5\nmanual_mip_bias = DEFAULT\n", None),
+            ("manual_mip_bias = default\ntexture_level_bias = 0.50009\n", Some(0.5)),
+            ("manual_mip_bias = -1\ntexture_level_bias = 0.50011\n", Some(-1.0)),
+            ("texture_distance_all = 0.5\nmanual_mip_bias = inf\n", None),
+        ] {
+            assert_eq!(value_in(text), expected, "{text}");
+        }
+        // Independent expected runtime choices, including negative values and zero.
+        for (text, expected) in [("-2", -2.0), ("-1", -1.0), ("-0.5", -0.5), ("0", 0.0), ("0.5", 0.5), ("1", 1.0)] {
+            let line = format!("manual_mip_bias = {text}\n");
+            assert_eq!(value_in(&line), Some(expected), "{line}");
         }
     }
 
@@ -3199,7 +3297,7 @@ mod tests {
         };
         // SAFETY: only this test reads or writes this variable.
         unsafe { std::env::set_var(VAR, value) };
-        let got = env(&s, &mut Vec::new());
+        let got = env(&s, &mut Vec::new()).map(|(text, value, _)| (text, value));
         // SAFETY: as above.
         unsafe { std::env::remove_var(VAR) };
         got
@@ -3212,7 +3310,7 @@ mod tests {
         let s = Setting { env: Some(var), ..*def };
         // SAFETY: only the one test that names this variable reads or writes it.
         unsafe { std::env::set_var(var, value) };
-        let got = env(&s, &mut Vec::new()).map(|(_, v)| v);
+        let got = env(&s, &mut Vec::new()).map(|(_, v, _)| v);
         // SAFETY: as above.
         unsafe { std::env::remove_var(var) };
         got
@@ -3403,7 +3501,7 @@ mod tests {
         };
         // SAFETY: only this call reads or writes this variable.
         unsafe { std::env::set_var(var, value) };
-        let got = env(&s, &mut Vec::new());
+        let got = env(&s, &mut Vec::new()).map(|(text, value, _)| (text, value));
         // SAFETY: as above.
         unsafe { std::env::remove_var(var) };
         got
@@ -3686,6 +3784,41 @@ mod tests {
             resolution_from_env(&[("LARP_NATIVE_OUTPUT", Some("junk"))]),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod retired_key_tests {
+    use super::*;
+
+    /// What [`load`] warns of by [`passed_over`]: the keys that are neither an
+    /// option nor passed over.
+    fn unknown(file: &file::File) -> Vec<String> {
+        file.entries()
+            .filter(|e| !passed_over(e.key) && SETTINGS.iter().all(|s| s.key != e.key))
+            .map(|e| e.key.to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_file_with_options_that_are_gone_loads_without_a_word_and_keeps_their_lines() {
+        let text = "[picture]\nfirst_person = on\n[untested]\ntexture_quality = high ; mine\ndesired_fps = 60\n\
+                    graphics_quality_preset = 2\nsharpen_intensity = 0.5\nasync_compute_enabled = off\n\
+                    reflection_quality = high\nno_such_option = 1\n[layer]\npreload_threads = low\n";
+        let mut file = file::File::parse(text);
+        assert_eq!(unknown(&file), ["no_such_option"]);
+        // The menu's save of another row leaves them as they were.
+        file.set("reflection_quality", "default", larp_game::settings::Page::Untested);
+        assert_eq!(file.text(), text.replace("reflection_quality = high", "reflection_quality = default"));
+    }
+
+    #[test]
+    fn a_new_file_has_no_line_for_an_option_that_is_gone() {
+        let text = file::default_text();
+        for key in larp_game::settings::RETIRED_KEYS {
+            assert!(file::File::parse(&text).entries().all(|e| e.key != key), "{key}");
+        }
+        assert_eq!(unknown(&file::File::parse(&text)), [""; 0]);
     }
 }
 

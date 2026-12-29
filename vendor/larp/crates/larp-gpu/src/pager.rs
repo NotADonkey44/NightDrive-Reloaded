@@ -4606,6 +4606,8 @@ fn refuse(why: Refusal, bytes: u64) {
     REFUSED_TOTAL.fetch_add(1, Relaxed);
     if why == Refusal::Budget {
         REFUSED_FOR_BUDGET.fetch_add(1, Relaxed);
+    } else {
+        REFUSED_OTHER.fetch_add(1, Relaxed);
     }
     add(summed, bytes);
 }
@@ -4615,19 +4617,22 @@ fn refuse(why: Refusal, bytes: u64) {
 static REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// Of them, those for the title's budget.
 static REFUSED_FOR_BUDGET: AtomicU64 = AtomicU64::new(0);
+/// Refusals for room or commit, sampled independently of budget refusals.
+static REFUSED_OTHER: AtomicU64 = AtomicU64::new(0);
 
 /// The streamed pool as the streaming pressure reads it: hand-outs refused
-/// since the start (all, and those for the budget), and the title's pool use
-/// and budget in bytes. `None` before the arena is open (the title's counters
+/// since the start (for budget, and for other reasons), and the title's pool
+/// use and budget in bytes. `None` before the arena is open (the title's counters
 /// are not known yet).
 pub(crate) fn pressure_sample() -> Option<([u64; 2], u64, u64)> {
     if ARENA[1].load(Relaxed) == 0 {
         return None;
     }
     let (used, budget) = title_use();
-    // The part first: read after the whole it could pass it.
-    let for_budget = REFUSED_FOR_BUDGET.load(Relaxed);
-    Some(([REFUSED_TOTAL.load(Relaxed), for_budget], used, budget))
+    // Independent counters avoid subtracting two samples taken during a
+    // concurrent refusal, which could misclassify a budget refusal.
+    let refused = [REFUSED_FOR_BUDGET.load(Relaxed), REFUSED_OTHER.load(Relaxed)];
+    Some((refused, used, budget))
 }
 
 /// The shortest time between two INFO lines of refused hand-outs.

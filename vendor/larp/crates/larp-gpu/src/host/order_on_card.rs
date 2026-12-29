@@ -38,6 +38,14 @@ uint walk() {
 [RootSignature(ROOT)] [numthreads(1, 1, 1)] void load() {
     result.Store2(0, uint2(read.Load(0), read.Load(tail)));
 }
+// The title's exposure histograms: one group clears the bins, 15 groups add into them.
+[RootSignature(ROOT)] [numthreads(256, 1, 1)] void late_clear(uint bin : SV_GroupIndex) {
+    uint word = walk();
+    object.Store(bin * 4, word == steps ? 0 : tail);
+}
+[RootSignature(ROOT)] [numthreads(256, 1, 1)] void add(uint bin : SV_GroupIndex) {
+    object.InterlockedAdd(bin * 4, 1);
+}
 [RootSignature(ROOT)] [numthreads(1, 1, 1)] void late_draw() {
     uint word = walk();
     image[uint2(0, 0)] = word;
@@ -52,6 +60,8 @@ const LATE_STORE: usize = 0;
 const LOAD: usize = 1;
 const LATE_DRAW: usize = 2;
 const LOOK: usize = 3;
+const LATE_CLEAR: usize = 4;
+const ADD: usize = 5;
 
 /// What `late_store` and `late_draw` leave for `steps`, with its complement.
 fn walked(steps: u32) -> [u32; 2] {
@@ -82,7 +92,7 @@ struct Rig<'a> {
     host: &'a Host,
     queue: ID3D12CommandQueue,
     root: ID3D12RootSignature,
-    shaders: [ID3D12PipelineState; 4],
+    shaders: [ID3D12PipelineState; 6],
     object: ID3D12Resource,
     result: ID3D12Resource,
     large: [ID3D12Resource; 2],
@@ -101,6 +111,8 @@ impl<'a> Rig<'a> {
             windows::core::s!("load"),
             windows::core::s!("late_draw"),
             windows::core::s!("look"),
+            windows::core::s!("late_clear"),
+            windows::core::s!("add"),
         ]
         .map(|entry| compile(SHADERS, entry, windows::core::s!("cs_5_1")).unwrap());
         // SAFETY: plain creations on the live device; every description and code lives through its
@@ -209,6 +221,10 @@ impl<'a> Rig<'a> {
 
     /// One dispatch of `shader` over `object`, whose last word is at `tail`.
     fn dispatch(&self, list: &HostList, shader: usize, object: &ID3D12Resource, tail: u64, steps: u32) {
+        self.dispatch_groups(list, shader, object, tail, steps, 1);
+    }
+
+    fn dispatch_groups(&self, list: &HostList, shader: usize, object: &ID3D12Resource, tail: u64, steps: u32, groups: u32) {
         // SAFETY: an open list; every buffer, view and pipeline outlives the wait for it.
         unsafe {
             let list = &list.list;
@@ -220,7 +236,7 @@ impl<'a> Rig<'a> {
             list.SetComputeRootUnorderedAccessView(2, self.result.GetGPUVirtualAddress());
             list.SetComputeRoot32BitConstants(3, 2, [steps, tail as u32].as_ptr().cast(), 0);
             list.SetComputeRootDescriptorTable(4, self.views.GetGPUDescriptorHandleForHeapStart());
-            list.Dispatch(1, 1, 1);
+            list.Dispatch(groups, 1, 1);
         }
     }
 
@@ -415,4 +431,89 @@ fn waits_hold() {
         // which a global barrier does not change.
         debug.assert_nothing_but(&[538]);
     }
+}
+
+const SUMMING_GROUPS: u32 = 15;
+
+/// What the first and the last bin of the exposure's histograms hold after a clear that comes to
+/// its stores late and the groups that add, with `between` recorded between the two.
+fn histograms(rig: &mut Rig, between: &dyn Fn(&HostList)) -> [u32; 2] {
+    const LAST: u64 = 255 * 4;
+    let (steps, _) = rig.next();
+    rig.put(&rig.object, LAST, [7; 2]);
+    let list = rig.list();
+    // (The clear stores 0 either way, as `tail` is 0; the compiler does not know.)
+    rig.dispatch(&list, LATE_CLEAR, &rig.object, 0, steps);
+    between(&list);
+    rig.dispatch_groups(&list, ADD, &rig.object, 0, 0, SUMMING_GROUPS);
+    rig.run_one(&list);
+    rig.look_at(&rig.object, 0, LAST)
+}
+
+/// Nanoseconds the card takes for `frames` pairs of a clear and the sums, a barrier after each pair,
+/// with or without the exposure's wait inside it.
+fn histograms_take(rig: &Rig, frames: u32, waits: bool) -> f64 {
+    let list = rig.list();
+    // SAFETY: an open list on the live device; the heap, the buffers and the list live through `run_one`;
+    // two stamps of 8 bytes fit the mapped readback buffer.
+    unsafe {
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        rig.host
+            .device
+            .CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut heap)
+            .unwrap();
+        let heap = heap.unwrap();
+        list.list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        for _ in 0..frames {
+            rig.dispatch(&list, LATE_CLEAR, &rig.object, 0, 1);
+            if waits {
+                crate::barriers::exposure_wait(&list, crate::barriers::EXPOSURE_SUMS);
+            }
+            rig.dispatch_groups(&list, ADD, &rig.object, 0, 0, SUMMING_GROUPS);
+            list.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        }
+        list.list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+        list.list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &rig.back.0, 0);
+        rig.run_one(&list);
+        let [from, to] = rig.back.1.cast::<[u64; 2]>().read_volatile();
+        (to - from) as f64 * 1e9 / rig.queue.GetTimestampFrequency().unwrap() as f64
+    }
+}
+
+/// The exposure's bins are cleared before anything is added to them, and what the wait costs.
+#[test]
+#[ignore = "requires a hardware D3D12 adapter with enhanced barriers"]
+fn the_exposure_is_summed_behind_its_clear_on_hardware() {
+    const NAME: &str = "the_exposure_is_summed_behind_its_clear_on_hardware";
+    alone_in_process::alone(module_path!(), NAME, &[], || {
+        let Some(host) = host() else {
+            eprintln!("skipped: no host GPU here");
+            return;
+        };
+        eprintln!("D3D12 adapter: {}", wait_test_support::adapter_name(host));
+        let mut rig = Rig::new(host);
+        let whole = [SUMMING_GROUPS; 2];
+        let (mut early, mut wrong) = (0, 0);
+        for _ in 0..50 {
+            early += u32::from(histograms(&mut rig, &|_| {}) != whole);
+            let wait = |list: &HostList| crate::barriers::exposure_wait(list, crate::barriers::EXPOSURE_SUMS);
+            wrong += u32::from(histograms(&mut rig, &wait) != whole);
+        }
+        eprintln!("sums of 50 that lost to the clear: {early} with nothing between, {wrong} with the wait");
+        assert_eq!(wrong, 0);
+        assert!(early > 0, "the control: the clear is late enough to be overtaken");
+        const FRAMES: u32 = 1000;
+        histograms_take(&rig, FRAMES, true);
+        let mut took = [Vec::new(), Vec::new()];
+        for _ in 0..15 {
+            for (waits, took) in [false, true].into_iter().zip(&mut took) {
+                took.push(histograms_take(&rig, FRAMES, waits) / f64::from(FRAMES));
+            }
+        }
+        let [without, with] = took.map(|mut t| {
+            t.sort_by(f64::total_cmp);
+            t[t.len() / 2]
+        });
+        eprintln!("a frame's clear and sums: {without:.0} ns without the wait, {with:.0} ns with it");
+    });
 }

@@ -63,6 +63,23 @@
     // 0x7b90).
     (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
     (0x12b0_005a_30bc_18a9, Rule::WaveWide),
+    // CS_GenerateShadowMasksHairOnly_SampleHairScreenSpace and
+    // CS_GenerateShadowMasks_SampleHairScreenSpace: entry points of the source of
+    // CS_GenerateShadowMasks_HairOnly (0a5ecfee6b79e13b) and CS_GenerateShadowMasks
+    // (bc76c37f9fa3672b), reading the same entries of the same two tables, with the hair
+    // looked up in the picture. Without the rule both come out in a form with skips left out,
+    // the two host waves meeting twice around their LDS: every lane walks through all that
+    // its pixel has no part in, where the three above keep their skips. As Darner reads them
+    // (trustno1-coder, git.gtahub.st/TrustNo1/Darner 30d2ac9764, GPL-3.0-or-later): one
+    // 8 x 8-pixel tile per console wave as well, and the wave-wide values of the three above,
+    // the reductions over the tile's 64 lanes, the walk over the lights of the whole tile (in
+    // `888a` the first and last word of the tile's light bits at 0x98-0xd4, a word at a time
+    // at 0x11d0-0x1204, a bit at a time at 0x1220-0x50d4) and the first-lane atomics with
+    // counts over the tile's lanes. The rule holds for a group of one console wave only
+    // (`widen_can_run`); a program [`widen`] refuses goes on to the forms it has without the
+    // rule, as every program of this table does.
+    (0x888a_f37a_584a_cf98, Rule::WaveWide),
+    (0x2889_c213_28c6_9e58, Rule::WaveWide),
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask
@@ -257,7 +274,18 @@
     // the transmission target was black in blocks of 8 x 4 tiles on
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
-    (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // Its second form, each host wave as a wave of its own with its own reservations
+    // (`Rule::LocalWaves`), lost tiles as well. The note in
+    // `shaders/replace/1aa247ed3653b616.compute.hlsl`, which stands in for this program unless
+    // replacements are off, has the translation with a reservation per host wave leave the
+    // water lit by local lights dark on an RTX 4080 under vkd3d-proton, and untried844 found
+    // in Darner (git.gtahub.st/TrustNo1/Darner f58e7f12fa, GPL-3.0-or-later) tiles never
+    // written on this program's group grid, most at the first tiles of a host wave's rows,
+    // and none lost as lane pairs. So lane pairs come first: the group is one console wave,
+    // the one host wave makes each list's one reservation for all 64 lanes, and nothing
+    // crosses between host waves. Where the pairing does not take the program it stays in its
+    // second form.
+    (0x1aa2_47ed_3653_b616, Rule::PairsOrLocalWaves),
     // CS_RTConstantCostShadowsTileClassificationNormalCones (8 x 8 x 1: one console wave, a
     // thread per 2 x 2 tiles): the tile classifier of the ray-traced local shadows above Low.
     // Wave-wide values: the first lanes of its light loops and of its lists' reservations. With

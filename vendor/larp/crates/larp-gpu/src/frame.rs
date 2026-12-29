@@ -248,6 +248,12 @@ fn current_pacing() -> Pacing {
     paced(asked, CAP.load(Ordering::Relaxed), spin_margin)
 }
 
+/// The rate the title's frames are paced to now: its cap's, or that of the interval it asked for.
+pub(crate) fn paced_fps() -> f64 {
+    let _clock = clock();
+    1.0 / current_pacing().interval.as_secs_f64().max(1e-6)
+}
+
 /// The title's settings are about to be applied with this cap.
 pub fn set_cap(fps: u32) {
     let mut clock = clock();
@@ -318,6 +324,12 @@ pub(crate) extern "system" fn schedule(
 /// Frames begun so far (frame waits that ended).
 pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
+}
+
+/// As if `frame` frames had begun, for a test in a process of its own.
+#[cfg(test)]
+pub(crate) fn set_current(frame: u64) {
+    FRAME.store(frame, Ordering::Relaxed);
 }
 
 /// The event kinds told apart: origin, vblank, flip with any later kind.
@@ -396,7 +408,7 @@ pub(crate) extern "system" fn wait(
     let plan = pacing.split_wait(wait, limit);
     let slept = plan.slept_us();
     crate::framewaits::slept(slept);
-    let waited = crate::overlay::waits::wait();
+    let waited = crate::overlay::waits::wait(crate::overlay::waits::Cause::Pace);
     plan.run(pacing.reaches_blocking_tick(wait, limit));
     drop(waited);
     let hr = if wait > limit {

@@ -74,6 +74,8 @@ pub struct Config {
     /// The findings of the PC checks that Home need not mention any more, by their names.
     pub pc_checks_seen: Vec<String>,
     pub keep_intro: bool,
+    /// The player wants large memory pages for the game (`large_pages`), where it can have them.
+    pub large_pages: bool,
     /// Release sources, tried in order. `https://` only.
     pub sources: Vec<String>,
     pub show_prereleases: bool,
@@ -126,6 +128,7 @@ impl Default for Config {
             small_card_declined: false,
             pc_checks_seen: Vec::new(),
             keep_intro: false,
+            large_pages: false,
             sources: vec![DEFAULT_SOURCE.to_owned()],
             show_prereleases: true,
             own_folder_declined: Vec::new(),

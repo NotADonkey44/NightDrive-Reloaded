@@ -27,6 +27,10 @@ pub const REQUIRED: [&str; 6] = [
     "pack/story000_restofworld/story000_restofworld.rpf",
 ];
 
+/// The file beside the game's program that gives it its title id and its storage;
+/// without it the game can crash as it starts.
+pub const MANIFEST: &str = "MicrosoftGame.config";
+
 /// What to do about a file that is not fine.
 pub const ADVICE: &str = "Copy that file again from your own backup of the game, then check again. If the new copy has the same problem, the backup is damaged too.";
 
@@ -164,7 +168,8 @@ pub enum Stopped {
 }
 
 /// Checks every `.rpf` under `folder` and that the [`REQUIRED`] ones are
-/// there. `progress` gets the bytes looked at so far and in all.
+/// there; the [`MANIFEST`] is in the report only where it is missing.
+/// `progress` gets the bytes looked at so far and in all.
 pub fn check_folder(
     folder: &Path,
     mode: Mode,
@@ -207,6 +212,13 @@ pub fn check_folder(
             });
         }
     }
+    if !has_manifest(folder) {
+        files.push(Checked {
+            name: MANIFEST.to_owned(),
+            size: 0,
+            verdict: Verdict::Missing { renamed: None },
+        });
+    }
     for archive in found.archives {
         let step = |bytes: u64| {
             progress(before + bytes, total);
@@ -232,6 +244,18 @@ pub fn check_folder(
     progress(total, total);
     files.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(Report { mode, files })
+}
+
+/// Whether [`MANIFEST`] is in `folder`, in any case of its letters; also
+/// where the system would not say.
+fn has_manifest(folder: &Path) -> bool {
+    let missing = |e: io::Error| e.kind() == io::ErrorKind::NotFound;
+    if !std::fs::metadata(folder.join(MANIFEST)).is_err_and(missing) {
+        return true;
+    }
+    std::fs::read_dir(folder).map_or(true, |mut entries| {
+        entries.any(|entry| entry.map_or(true, |e| e.file_name().eq_ignore_ascii_case(MANIFEST)))
+    })
 }
 
 struct Archive {

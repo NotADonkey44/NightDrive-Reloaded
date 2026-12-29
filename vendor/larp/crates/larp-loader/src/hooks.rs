@@ -89,8 +89,8 @@ const KNOWN_ENDS: &[KnownEnd] = &[
     },
     KnownEnd {
         rvas: &[0x2237178, 0x2237320],
-        cause: "the title could not mount its packages: appdata0.rpf is missing, damaged or renamed, or game_scarlett_master.exe is not in the folder of the .rpf files",
-        what_helps: "run `bin\\larp.exe check-files` (or Check game files in the launcher's Settings), which names missing and damaged .rpf files; keep game_scarlett_master.exe in the same folder as appdata0.rpf and the other .rpf files, then run configure.cmd again",
+        cause: "the title could not mount its packages: appdata0.rpf is missing, damaged or renamed, game_scarlett_master.exe is not in the folder of the .rpf files, or MicrosoftGame.config is not beside it, so the title has no id and no storage",
+        what_helps: "run `bin\\larp.exe check-files` (or Check game files in the launcher's Settings), which names missing and damaged .rpf files and a missing MicrosoftGame.config; keep game_scarlett_master.exe and MicrosoftGame.config in the same folder as appdata0.rpf and the other .rpf files, then run configure.cmd again",
     },
     KnownEnd {
         rvas: &[0x1ce6e13, 0x29defb1],
@@ -120,7 +120,7 @@ const KNOWN_ENDS: &[KnownEnd] = &[
     KnownEnd {
         rvas: &[0x2215c35, WATCHDOG_TRAP],
         cause: "the title's 30-second watchdog ended the run because its main loop stood still (usually pipelines compiling for the first time, or a slow disk)",
-        what_helps: "start again: the pipelines compiled so far are kept. LARP_STACKS_AT_KILL=1 shows what stood still; LARP_TITLE_WATCHDOG=0 tells the watchdog to quit",
+        what_helps: "start again: the pipelines compiled so far are kept. play.log lists where every thread stood (`stacks of ... threads as the title ends itself`), so add your zip-logs to a report; LARP_TITLE_WATCHDOG=0 tells the watchdog to quit",
     },
 ];
 
@@ -158,6 +158,11 @@ mod tests {
         assert!(boot.cause.contains("zeros at its expected size"));
         assert!(boot.what_helps.contains("verified original archive for the same build"));
         assert!(boot.what_helps.contains("compare size first, then SHA-256"));
+        // Every file this end can come from is named, in the cause and in what helps.
+        let mount = known_end(IMAGE, 0x2237178).expect("the package mount");
+        for file in ["appdata0.rpf", "game_scarlett_master.exe", "MicrosoftGame.config"] {
+            assert!(mount.cause.contains(file) && mount.what_helps.contains(file), "{file}");
+        }
         // Windows hands the file name back as the disk has it.
         assert!(known_end("LARP-IMAGE-B99F876B74D4A77F.DLL", WATCHDOG_TRAP).is_some());
     }

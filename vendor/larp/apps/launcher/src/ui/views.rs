@@ -39,6 +39,9 @@ pub struct Shell {
     attached: bool,
     /// The page drawn last frame: a page that is newly opened starts at its top.
     shown: Option<Page>,
+    /// Last `cfg.text_scale` percentage pushed to `egui`, kept separate from `theme_applied`
+    /// so focus/theme toggles do not wipe out keyboard zoom (`Ctrl++`/`Ctrl+-`/`Ctrl+0`).
+    zoom_applied: Option<u32>,
 }
 
 /// Notes and confirmations leave after this long; problems stay until dismissed.
@@ -53,6 +56,7 @@ impl Shell {
             art: None,
             attached: false,
             shown: None,
+            zoom_applied: None,
         }
     }
 
@@ -87,16 +91,20 @@ impl Shell {
             self.app.keyboard_focus = false;
         }
         let cfg = &self.app.cfg;
+        let text_scale_pct = (cfg.text_scale * 100.0).round() as u32;
         let key = (
             cfg.theme,
             cfg.reduced_motion,
-            (cfg.text_scale * 100.0).round() as u32,
+            text_scale_pct,
             self.app.keyboard_focus,
         );
         if self.app.theme_applied != Some(key) {
             theme::apply(ctx, cfg.theme, cfg.reduced_motion, self.app.keyboard_focus);
-            ctx.set_zoom_factor(cfg.text_scale);
             self.app.theme_applied = Some(key);
+        }
+        if self.zoom_applied != Some(text_scale_pct) {
+            ctx.set_zoom_factor(cfg.text_scale);
+            self.zoom_applied = Some(text_scale_pct);
         }
         if self.app.poll() {
             ctx.request_repaint_after(Duration::from_secs(1));
@@ -143,7 +151,11 @@ impl Shell {
                 .frame(egui::Frame::new().fill(p.bg))
                 .show(ctx, |ui| {
                     task_strip(ui, app, &p);
-                    if app.page == Page::Settings {
+                    // On very short viewports (e.g. high DPI combined with large text),
+                    // let Settings jump links scroll with the page instead of squeezing it away.
+                    let pin_settings_links =
+                        app.page == Page::Settings && ctx.content_rect().height() >= 420.0;
+                    if pin_settings_links {
                         settings::links(ui, app, &p);
                     }
                     let mut area = w::scroll().auto_shrink([false, false]);
@@ -158,7 +170,12 @@ impl Shell {
                             Page::Achievements => {
                                 padded(ui, |ui| pages::achievements(ui, app, art, &p))
                             }
-                            Page::Settings => padded(ui, |ui| settings::page(ui, app, &p)),
+                            Page::Settings => {
+                                if !pin_settings_links {
+                                    settings::links(ui, app, &p);
+                                }
+                                padded(ui, |ui| settings::page(ui, app, &p))
+                            }
                             Page::Console => padded(ui, |ui| pages::console(ui, app, &p)),
                             Page::Versions => padded(ui, |ui| pages::versions(ui, app, &p)),
                             Page::PcChecks => padded(ui, |ui| pc_checks::page(ui, app, &p)),
@@ -347,6 +364,7 @@ fn top_bar(ctx: &egui::Context, app: &mut App, art: &Art, p: &Palette) {
                     if search.clicked() {
                         app.search_open = true;
                         app.search_query.clear();
+                        app.search_selected = 0;
                         app.focus_search = true;
                     }
                 });

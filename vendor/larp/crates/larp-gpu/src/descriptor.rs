@@ -753,12 +753,14 @@ pub(crate) fn rebind_pending(fresh: &mut host::Refreshes) {
 }
 
 /// The view slots, as (title heap, index), that show a resource placed in
-/// one of `heaps`, by address those of replaced layouts of the title's alias
-/// pool (`crate::poolheap`), which their records do not name any more. The
-/// title releases the resources before it places the pool again, and writes
-/// its views into other slots; a slot it neither frees nor writes goes on
-/// showing one.
-pub(crate) fn slots_placed_in(heaps: &[usize]) -> Vec<(usize, u32)> {
+/// one of `heaps` (replaced layouts of the title's alias pool,
+/// `crate::poolheap`) or, with the frame of a stale sweep in `stale_at`, any
+/// non-pool texture the title released long enough before that frame
+/// (`crate::released`) whose record no longer names it. The title releases its resources on a
+/// frame reset and writes views of the new ones into other slots; a slot it
+/// neither frees nor rewrites goes on pinning the old resource.
+pub(crate) fn slots_placed_in(heaps: &[usize], stale_at: Option<u64>) -> Vec<(usize, u32)> {
+    let live_tex = stale_at.map(crate::resource::LiveTextures::snapshot);
     let live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut slots = Vec::new();
     for &(start, _, at) in live.iter() {
@@ -766,7 +768,9 @@ pub(crate) fn slots_placed_in(heaps: &[usize]) -> Vec<(usize, u32)> {
         // waits for the lock held here).
         let heap = unsafe { &*(at as *const Heap) };
         if let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) {
-            let there = host.slots_placed_in(heaps, |index| start + u64::from(index) * u64::from(step));
+            let there = host.slots_placed_in(heaps, live_tex.as_ref(), |index| {
+                start + u64::from(index) * u64::from(step)
+            });
             slots.extend(there.into_iter().map(|index| (at, index)));
         }
     }
@@ -774,28 +778,37 @@ pub(crate) fn slots_placed_in(heaps: &[usize]) -> Vec<(usize, u32)> {
 }
 
 /// Makes each of `slots` ([`slots_placed_in`]) again from its record, as a
-/// placed buffer view with its new backing, or null if the record names
-/// no view, one that has ended, or a texture, whose view is made by what
-/// reads the slot next. One made again
-/// since it was found is left.
-/// How many let go of a resource in each of `heaps`. No submission in flight
-/// may read the slots.
-pub(crate) fn remake_placed_in(slots: &[(usize, u32)], heaps: &[usize], fresh: &mut host::Refreshes) -> Vec<usize> {
+/// placed buffer view when a registered backing exists there, or null if the
+/// record names no view, one that has ended, an unbacked buffer, or a texture
+/// (remade by what reads the slot next). One made again since it was found is
+/// left. Returns how many let go of a resource in each of `heaps` and how
+/// many non-pool stale slots let go. No submission in flight may read the slots.
+pub(crate) fn remake_placed_in(
+    slots: &[(usize, u32)],
+    heaps: &[usize],
+    stale_at: Option<u64>,
+    fresh: &mut host::Refreshes,
+) -> (Vec<usize>, usize) {
+    let live_tex = stale_at.filter(|_| !slots.is_empty()).map(crate::resource::LiveTextures::snapshot);
     let live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut let_go = vec![0; heaps.len()];
+    let mut stale_let_go = 0usize;
     for &(at, index) in slots {
         if !live.iter().any(|h| h.2 == at) {
             continue;
         }
         // SAFETY: as in `slots_placed_in`.
         let heap = unsafe { &*(at as *const Heap) };
-        if let (Some(Some(host)), Some(handle)) = (heap.host.get(), heap.handle(index))
-            && let Some(which) = host.remake_placed_in(index, handle, heaps, fresh)
-        {
-            let_go[which] += 1;
+        if let (Some(Some(host)), Some(handle)) = (heap.host.get(), heap.handle(index)) {
+            let (which, changed) = host.remake_placed_in(index, handle, heaps, live_tex.as_ref(), fresh);
+            if let Some(w) = which {
+                let_go[w] += 1;
+            } else if changed {
+                stale_let_go += 1;
+            }
         }
     }
-    let_go
+    (let_go, stale_let_go)
 }
 
 /// The title address of the top level that the structure view at `handle`

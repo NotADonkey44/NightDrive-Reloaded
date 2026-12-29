@@ -20,21 +20,51 @@ const LONG_US: u32 = 1_000_000;
 static ON: AtomicBool = AtomicBool::new(false);
 static TIMES: Mutex<Times> = Mutex::new(Times::new());
 
+/// Whether frame generation actually presented a generated frame during a lap.
+/// `Yes` wins over `Unknown`, which wins over `No`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FgShown {
+    #[default]
+    No,
+    Unknown,
+    Yes,
+}
+
+impl FgShown {
+    pub fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Yes, _) | (_, Self::Yes) => Self::Yes,
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            (Self::No, Self::No) => Self::No,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::No => "no",
+            Self::Unknown => "unknown",
+            Self::Yes => "yes",
+        }
+    }
+}
+
 struct Times {
     us: Vec<u32>,
     long: Vec<(Instant, u32)>,
+    fg_shown: FgShown,
     /// The next time began before the first lap did.
     skip: bool,
 }
 
 impl Times {
     const fn new() -> Times {
-        Times { us: Vec::new(), long: Vec::new(), skip: false }
+        Times { us: Vec::new(), long: Vec::new(), fg_shown: FgShown::No, skip: false }
     }
 
     fn start(&mut self) {
         self.us.clear();
         self.long.clear();
+        self.fg_shown = FgShown::No;
         self.us.reserve(ROOM);
         self.skip = true;
     }
@@ -48,8 +78,18 @@ impl Times {
         }
     }
 
+    fn note_fg(&mut self, state: FgShown) {
+        if !self.skip {
+            self.fg_shown = self.fg_shown.combine(state);
+        }
+    }
+
     fn take(&mut self) -> Lap {
-        Lap { us: std::mem::replace(&mut self.us, Vec::with_capacity(ROOM)), long: std::mem::take(&mut self.long) }
+        Lap {
+            us: std::mem::replace(&mut self.us, Vec::with_capacity(ROOM)),
+            long: std::mem::take(&mut self.long),
+            fg_shown: std::mem::replace(&mut self.fg_shown, FgShown::No),
+        }
     }
 }
 
@@ -74,6 +114,7 @@ pub fn stop() {
     let mut times = times();
     times.us = Vec::new();
     times.long = Vec::new();
+    times.fg_shown = FgShown::No;
 }
 
 /// The time from the present before to this one, from the frame meter.
@@ -83,17 +124,49 @@ pub(crate) fn note(us: u32, at: Instant) {
     }
 }
 
+/// Records that a generated frame was actually presented during the active lap.
+pub(crate) fn note_fg_shown() {
+    if ON.load(Relaxed) {
+        times().note_fg(FgShown::Yes);
+    }
+}
+
+/// Records that an active frame-generation path could not report whether a
+/// generated frame was actually presented during the active lap.
+pub(crate) fn note_fg_unknown() {
+    if ON.load(Relaxed) {
+        times().note_fg(FgShown::Unknown);
+    }
+}
+
+/// Combined generated-frame presentation state across `laps`.
+pub fn fg_shown(laps: &[Lap]) -> FgShown {
+    laps.iter().fold(FgShown::No, |acc, lap| acc.combine(lap.fg_shown))
+}
+
 /// The times of one lap, in microseconds and in the order of the presents.
 #[derive(Debug, Clone, Default)]
 pub struct Lap {
     us: Vec<u32>,
     long: Vec<(Instant, u32)>,
+    fg_shown: FgShown,
 }
 
 impl Lap {
     /// A lap of these times.
     pub fn of(us: &[u32]) -> Lap {
-        Lap { us: us.to_vec(), long: Vec::new() }
+        Lap { us: us.to_vec(), long: Vec::new(), fg_shown: FgShown::No }
+    }
+
+    /// A lap with a known generated-frame presentation state (for tests).
+    pub fn with_fg_shown(mut self, fg_shown: FgShown) -> Lap {
+        self.fg_shown = fg_shown;
+        self
+    }
+
+    /// Whether frame generation presented generated frames during this lap.
+    pub fn fg_shown(&self) -> FgShown {
+        self.fg_shown
     }
 
     /// A lap with known presentation endpoints for long-frame correlation.
@@ -101,6 +174,7 @@ impl Lap {
         Lap {
             us: intervals.iter().map(|&(_, us)| us).collect(),
             long: intervals.iter().copied().filter(|&(_, us)| us > LONG_US).collect(),
+            fg_shown: FgShown::No,
         }
     }
 
@@ -232,5 +306,30 @@ mod tests {
         assert_eq!(figures(&[]), None);
         assert_eq!(figures(&[Lap::default()]), None);
         assert!(figures(&[lap(&[16_000])]).unwrap().contains("p99_ms=16.00"));
+    }
+
+    #[test]
+    fn fg_shown_is_per_lap_and_ignores_pre_lap_frames() {
+        let mut times = Times::new();
+        times.start();
+        let at = Instant::now();
+        // Before the first lap's opening interval completes, nothing counts.
+        times.note_fg(FgShown::Yes);
+        times.note(90_000, at);
+        assert_eq!(times.take().fg_shown(), FgShown::No);
+
+        // Lap 1 (warm-up) shows generated frames; take() must reset for lap 2.
+        times.note_fg(FgShown::Yes);
+        let warm = times.take();
+        assert_eq!(warm.fg_shown(), FgShown::Yes);
+        let lap2 = times.take();
+        assert_eq!(lap2.fg_shown(), FgShown::No);
+
+        // Priority: Yes > Unknown > No.
+        times.note_fg(FgShown::Unknown);
+        let unk = times.take();
+        assert_eq!(fg_shown(&[lap2.clone(), unk.clone()]), FgShown::Unknown);
+        assert_eq!(fg_shown(&[unk, warm]), FgShown::Yes);
+        assert_eq!(fg_shown(&[lap2]), FgShown::No);
     }
 }

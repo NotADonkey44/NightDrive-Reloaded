@@ -1102,10 +1102,10 @@ pub(super) fn rumble_report_with_lightbar(
     r
 }
 
-/// The rest before a report that did not go out is sent again: a try can hold
-/// the pad's reader up for `host::WRITE_MS`, and with it the pad's input.
-/// Counted from the end of the failed try, which may have taken all of that
-/// time. Doubled at each failure in a row, up to [`RESEND_MOST`].
+/// The rest before a report that did not go out is sent again, so a pad that
+/// takes none is not kept busy with them. Counted from the end of the failed
+/// try, which may have taken all of `host::WRITE_MS`. Doubled at each failure
+/// in a row, up to [`RESEND_MOST`].
 #[cfg(any(windows, test))]
 const RESEND_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
 #[cfg(any(windows, test))]
@@ -1135,7 +1135,8 @@ struct Output {
     /// The light bar may show a colour of the title's.
     lit: bool,
     /// The reports that did not go out since the last one that did, the
-    /// state the last of them asked for, and when that state is sent again.
+    /// state the last report asked for ([`Output::due`]), and when that state
+    /// is sent again if the report did not go out.
     failed: u32,
     tried: ((u16, u16), Triggers, Option<[u8; 3]>),
     again: Option<std::time::Instant>,
@@ -1164,28 +1165,26 @@ impl Output {
         }
     }
 
-    /// Sends the state the title wants through `write` (`false`: the report
-    /// did not go out) if the pad was not sent it yet. `None`: nothing was
-    /// sent; else whether the report went out.
+    /// The report that gives the pad the state the title wants, `None` if the
+    /// pad has it. The caller sends it and says how that ended
+    /// ([`Output::ended`]) before it asks for the next.
     ///
-    /// After one that did not, what the pad has is not known (it may have
-    /// taken the report all the same), so the state wanted is owed even where
-    /// it is the one sent before: a stop is never left out. The same state
-    /// rests first ([`RESEND_AFTER`]); another goes at once, as ever.
-    /// `clock` is read again behind a failed write: the rest starts there.
-    fn sync(
+    /// After one that did not go out, what the pad has is not known (it may
+    /// have taken the report all the same), so the state wanted is owed even
+    /// where it is the one sent before: a stop is never left out. The same
+    /// state rests first ([`RESEND_AFTER`]); another goes at once, as ever.
+    fn due(
         &mut self,
         speeds: (u16, u16),
         triggers: Triggers,
         lightbar: Option<[u8; 3]>,
-        clock: impl Fn() -> std::time::Instant,
-        write: impl FnOnce(&[u8]) -> bool,
-    ) -> Option<bool> {
+        now: std::time::Instant,
+    ) -> Option<Vec<u8>> {
         let new_lightbar = lightbar.is_some() && lightbar != self.lightbar;
         let changed = speeds != self.speeds || triggers != self.triggers || new_lightbar;
         let wanted = (speeds, triggers, lightbar);
         match self.again {
-            Some(at) if wanted == self.tried && clock() < at => return None,
+            Some(at) if wanted == self.tried && now < at => return None,
             None if !changed => return None,
             _ => {}
         }
@@ -1202,18 +1201,41 @@ impl Output {
         if self.enhanced {
             apply_enhanced_rumble(&mut report, self.bluetooth);
         }
-        let out = write(&report);
-        if out {
-            (self.speeds, self.triggers, self.lightbar) = wanted;
-            self.lit = lightbar.is_some();
+        self.tried = wanted;
+        Some(report)
+    }
+
+    /// How the report of the last [`Output::due`] ended, at `now`: whether it
+    /// went out. The rest before it is sent again starts here.
+    fn ended(&mut self, went: bool, now: std::time::Instant) {
+        let lit = self.tried.2.is_some();
+        if went {
+            (self.speeds, self.triggers, self.lightbar) = self.tried;
+            self.lit = lit;
             (self.failed, self.again) = (0, None);
         } else {
             let rest = RESEND_AFTER.saturating_mul(1 << self.failed.min(16)).min(RESEND_MOST);
-            self.lit |= lightbar.is_some();
+            self.lit |= lit;
             self.failed = self.failed.saturating_add(1);
-            (self.tried, self.again) = (wanted, Some(clock() + rest));
+            self.again = Some(now + rest);
         }
-        Some(out)
+    }
+
+    /// [`Output::due`] and [`Output::ended`] around a `write` that is waited
+    /// for: `None` when nothing was due, else whether the report went out.
+    #[cfg(test)]
+    fn sync(
+        &mut self,
+        speeds: (u16, u16),
+        triggers: Triggers,
+        lightbar: Option<[u8; 3]>,
+        clock: impl Fn() -> std::time::Instant,
+        write: impl FnOnce(&[u8]) -> bool,
+    ) -> Option<bool> {
+        let report = self.due(speeds, triggers, lightbar, clock())?;
+        let went = write(&report);
+        self.ended(went, clock());
+        Some(went)
     }
 }
 
@@ -1379,7 +1401,7 @@ mod host {
         HidD_GetSerialNumberString, HidP_GetCaps,
     };
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+        CloseHandle, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
         INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Storage::FileSystem::{
@@ -1406,8 +1428,7 @@ mod host {
     /// switched off or out of range, and a read then waits for ever.
     const QUIET_MS: u32 = 500;
 
-    /// The longest a reader waits for a rumble report to go out before it
-    /// gives up on it and reads on.
+    /// The longest a rumble report may take to go out before it is given up.
     const WRITE_MS: u32 = 100;
 
     struct Pad {
@@ -1797,37 +1818,231 @@ mod host {
         report: &[u8],
         out_of_time: impl FnOnce(),
     ) -> bool {
-        // SAFETY: plain data; only the event is set.
-        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-        overlapped.hEvent = event;
-        let mut put = 0;
-        // SAFETY: the report and `overlapped` outlive the write: every way
-        // out below waits for it to end first.
-        let started = unsafe {
-            WriteFile(
-                handle,
-                report.as_ptr(),
-                report.len() as u32,
-                std::ptr::null_mut(),
-                &mut overlapped,
-            )
-        };
-        // SAFETY: plain query.
-        if started == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
-            return false;
-        }
-        // SAFETY: the write started above.
-        let ended = unsafe {
-            // Out of time, cancel the write and wait for it to end, so nothing
-            // reads the report once we return. The cancel can lose to the
-            // write: that one ended well, and says so here.
-            GetOverlappedResultEx(handle, &overlapped, &mut put, WRITE_MS, 0) != 0 || {
+        let mut sending = Sending::new(handle, event);
+        sending.start(report.to_vec())
+            && sending.wait(WRITE_MS).unwrap_or_else(|| {
                 out_of_time();
-                CancelIoEx(handle, &overlapped);
-                GetOverlappedResult(handle, &overlapped, &mut put, 1) != 0
+                sending.give_up()
+            })
+    }
+
+    /// One output report on its way to the pad, while the pad's reader reads
+    /// on. In a fight the motors, the trigger effects and the light bar change
+    /// nearly every frame, and over Bluetooth a report can take as long as
+    /// many input reports: a reader that waited for each would hand on the
+    /// presses later the more the pad has to shake.
+    struct Sending {
+        handle: HANDLE,
+        /// A manual-reset event nothing else uses while a report is on its way.
+        event: HANDLE,
+        /// Boxed, for Windows writes to it, and reads `report`, until the
+        /// write ends: neither moves or changes before that.
+        overlapped: Box<OVERLAPPED>,
+        report: Vec<u8>,
+        /// When the report on its way was started.
+        since: Option<Instant>,
+        /// How long one may take ([`WRITE_MS`]).
+        limit: Duration,
+    }
+
+    impl Sending {
+        fn new(handle: HANDLE, event: HANDLE) -> Self {
+            Self {
+                handle,
+                event,
+                // SAFETY: plain data.
+                overlapped: Box::new(unsafe { std::mem::zeroed() }),
+                report: Vec::new(),
+                since: None,
+                limit: Duration::from_millis(u64::from(WRITE_MS)),
             }
+        }
+
+        /// Starts to send `report`, with none on its way; `false` when it
+        /// cannot be sent.
+        fn start(&mut self, report: Vec<u8>) -> bool {
+            assert!(self.since.is_none(), "one output report at a time");
+            self.report = report;
+            // SAFETY: plain data; only the event is set.
+            *self.overlapped = unsafe { std::mem::zeroed() };
+            self.overlapped.hEvent = self.event;
+            // SAFETY: the report and `overlapped` stay as they are until the
+            // write ended: `since` is cleared behind its end alone, and a drop
+            // before it waits for it.
+            let started = unsafe {
+                WriteFile(
+                    self.handle,
+                    self.report.as_ptr(),
+                    self.report.len() as u32,
+                    std::ptr::null_mut(),
+                    &mut *self.overlapped,
+                )
+            };
+            // SAFETY: plain query.
+            if started == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
+                return false;
+            }
+            self.since = Some(Instant::now());
+            true
+        }
+
+        /// Whether the report on its way went out, waiting at most `ms` for
+        /// its end; `None` when it is on its way still.
+        fn wait(&mut self, ms: u32) -> Option<bool> {
+            let mut put = 0;
+            // SAFETY: the write started in `start`.
+            let ended = unsafe { GetOverlappedResultEx(self.handle, &*self.overlapped, &mut put, ms, 0) } != 0;
+            // SAFETY: plain query.
+            if !ended && matches!(unsafe { GetLastError() }, WAIT_TIMEOUT | ERROR_IO_INCOMPLETE) {
+                return None;
+            }
+            self.since = None;
+            Some(super::went_out(self.report.len(), ended.then_some(put)))
+        }
+
+        /// Cancels the report on its way and waits for it to end, so nothing
+        /// reads it from here on. The cancel can lose to the write: that one
+        /// ended well, and `true` says so.
+        fn give_up(&mut self) -> bool {
+            let mut put = 0;
+            // SAFETY: the write started in `start`.
+            let ended = unsafe {
+                CancelIoEx(self.handle, &*self.overlapped);
+                GetOverlappedResult(self.handle, &*self.overlapped, &mut put, 1) != 0
+            };
+            self.since = None;
+            super::went_out(self.report.len(), ended.then_some(put))
+        }
+
+        /// Whether the last report went out, once: `None` with none on its way
+        /// or one that is on its way still. One past `limit` is given up.
+        fn look(&mut self) -> Option<bool> {
+            let since = self.since?;
+            match self.wait(0) {
+                None if since.elapsed() >= self.limit => Some(self.give_up()),
+                went => went,
+            }
+        }
+    }
+
+    impl Drop for Sending {
+        fn drop(&mut self) {
+            if self.since.is_some() {
+                self.give_up();
+            }
+        }
+    }
+
+    /// Notes in `sent` how the report on its way ended, if it has, and starts
+    /// the one that is due. While one is on its way the newest state waits
+    /// here, not those between. Whether the report that ended, or the one that
+    /// would not start, went out.
+    fn send(
+        sending: &mut Sending,
+        sent: &mut super::Output,
+        speeds: (u16, u16),
+        triggers: super::Triggers,
+        lightbar: Option<[u8; 3]>,
+    ) -> Option<bool> {
+        let mut went = sending.look();
+        if let Some(went) = went {
+            sent.ended(went, Instant::now());
+        }
+        if sending.since.is_none()
+            && let Some(report) = sent.due(speeds, triggers, lightbar, Instant::now())
+            && !sending.start(report)
+        {
+            sent.ended(false, Instant::now());
+            went = Some(false);
+        }
+        went
+    }
+
+    /// A pipe whose far end has not read yet stands for a pad with a busy link.
+    #[cfg(test)]
+    #[test]
+    fn a_report_on_its_way_holds_up_neither_the_input_nor_the_newest_state() {
+        // Declared here: `Win32_System_Pipes` is not among the crate's features.
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateNamedPipeW(
+                name: *const u16,
+                open: u32,
+                mode: u32,
+                instances: u32,
+                out: u32,
+                into: u32,
+                wait: u32,
+                security: *const std::ffi::c_void,
+            ) -> HANDLE;
+        }
+        const PIPE_ACCESS_DUPLEX: u32 = 3;
+        const LENGTH: usize = 32;
+        let name = format!(r"\\.\pipe\larp-pad-sending-{}", std::process::id());
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: the name ends with a zero; no security attributes, unnamed events.
+        let (pad, far, event, wrote) = unsafe {
+            let open = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+            let pad = CreateNamedPipeW(name.as_ptr(), open, 0, 1, 0, 0, 0, std::ptr::null());
+            assert_ne!(pad, INVALID_HANDLE_VALUE, "{}", GetLastError());
+            let access = GENERIC_READ | GENERIC_WRITE;
+            let far = CreateFileW(name.as_ptr(), access, 0, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut());
+            assert_ne!(far, INVALID_HANDLE_VALUE, "{}", GetLastError());
+            let event = || CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+            (pad, far, event(), event())
         };
-        super::went_out(report.len(), ended.then_some(put))
+        let taken = || {
+            let (mut report, mut count) = ([0u8; LENGTH], 0);
+            // SAFETY: the buffer is as long as said.
+            let ok = unsafe { ReadFile(far, report.as_mut_ptr(), LENGTH as u32, &mut count, std::ptr::null_mut()) };
+            assert_ne!(ok, 0, "{}", unsafe { GetLastError() });
+            assert_eq!(count as usize, LENGTH);
+            (report[4], report[5])
+        };
+        let mut sending = Sending::new(pad, wrote);
+        sending.limit = Duration::MAX;
+        let mut sent = super::Output::new(Sony::DualShock4, false, LENGTH, false);
+        let mut ask = |sending: &mut Sending, strong: u16| send(sending, &mut sent, (strong << 8, 0), Default::default(), None);
+        assert_eq!(ask(&mut sending, 1), None, "on its way");
+
+        // An input report gets through meanwhile.
+        // SAFETY: the buffer and `overlapped` outlive the read, which is waited for.
+        unsafe {
+            let (mut overlapped, mut input): (OVERLAPPED, _) = (std::mem::zeroed(), [0u8; 8]);
+            overlapped.hEvent = event;
+            let mut count = 0;
+            ReadFile(pad, input.as_mut_ptr(), 8, std::ptr::null_mut(), &mut overlapped);
+            assert_ne!(WriteFile(far, [7u8; 8].as_ptr(), 8, &mut count, std::ptr::null_mut()), 0);
+            assert_ne!(GetOverlappedResult(pad, &overlapped, &mut count, 1), 0);
+            assert_eq!((count, input), (8, [7; 8]));
+        }
+
+        // Two more states while it is on its way: the newest alone goes next.
+        assert_eq!((ask(&mut sending, 2), ask(&mut sending, 3)), (None, None));
+        assert_eq!(taken(), (0, 1));
+        let ended = |sending: &mut Sending, ask: &mut dyn FnMut(&mut Sending) -> Option<bool>| {
+            (0..5_000).find_map(|_| {
+                std::thread::sleep(Duration::from_millis(1));
+                ask(sending)
+            })
+        };
+        assert_eq!(ended(&mut sending, &mut |s| ask(s, 3)), Some(true));
+        assert_eq!(taken(), (0, 3));
+        assert_eq!(ended(&mut sending, &mut |s| ask(s, 4)), Some(true));
+
+        // One past its time is given up; a stop then goes at once.
+        sending.limit = Duration::ZERO;
+        assert_eq!(ask(&mut sending, 0), Some(false));
+        sending.limit = Duration::MAX;
+        assert_eq!(taken(), (0, 0));
+
+        drop(sending);
+        // SAFETY: ours, and nothing uses them any more.
+        unsafe {
+            for handle in [event, wrote, far, pad] {
+                CloseHandle(handle);
+            }
+        }
     }
 
     /// How a report's write ends, with Windows' own overlapped writes: a pipe
@@ -2058,8 +2273,9 @@ mod host {
 
     /// Reads reports until the pad goes away, then forgets it. Between
     /// reports it sends the pad the motor speeds the title asked for, when
-    /// they changed: here rather than on the title's thread, which a write
-    /// to a pad that went quiet would hold up.
+    /// they changed, and does not wait for them to go out ([`Sending`]): here
+    /// rather than on the title's thread, which a write to a pad that went
+    /// quiet would hold up.
     fn read(handle: HANDLE, id: u64, link: Link, mut reports: Reports) {
         let Link {
             pad: kind,
@@ -2107,6 +2323,7 @@ mod host {
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
         release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output, enhanced_rumble);
+        let mut sending = Sending::new(handle, wrote);
         let why = 'pad: loop {
             if RELEASING.load(Ordering::Acquire) {
                 break 'pad "exiting";
@@ -2117,9 +2334,7 @@ mod host {
             let wanted_triggers = triggers();
             let lightbar = lightbar();
             if reports.output > 0 && !wrote.is_null() {
-                let out = sent.sync(wanted, wanted_triggers, lightbar, Instant::now, |report| {
-                    write(handle, wrote, report)
-                });
+                let out = send(&mut sending, &mut sent, wanted, wanted_triggers, lightbar);
                 if out == Some(false) && !write_failed && !RELEASING.load(Ordering::Acquire) {
                     write_failed = true;
                     tracing::info!(
@@ -2185,6 +2400,11 @@ mod host {
                 // pad may be gone without the read failing.
                 touchpad.reset();
                 set(None, Some(None));
+                // One on its way is long past its time by now, and the
+                // question below is not to wait behind it.
+                if let Some(went) = sending.look() {
+                    sent.ended(went, Instant::now());
+                }
                 if !full_reports(handle, kind, &mut reports.feature) {
                     // SAFETY: cancel the read and wait for it to end, so
                     // nothing writes into the input buffer once we return.
@@ -2251,6 +2471,11 @@ mod host {
                 wanted = asked;
             }
         };
+        // The reports below use its event, and the handles close behind them.
+        if sending.since.is_some() {
+            sent.ended(sending.give_up(), Instant::now());
+        }
+        drop(sending);
         if RELEASING.load(Ordering::Acquire) {
             if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
                 pad.releasing = true;

@@ -8,6 +8,15 @@ const PART: [Proof; 2] = [[7; 8], [9; 8]];
 const GIVEN: Record = Record::Whole { seen: false };
 const SEEN: Record = Record::Whole { seen: true };
 
+/// With nothing known of earlier losses, and the driver's folders as they were.
+fn verdict(record: Option<Record>, cold: bool) -> Verdict {
+    super::verdict(record, cold, false, false)
+}
+
+fn encode(place: &[u8; 32], record: Record, given: &[Proof]) -> Vec<u8> {
+    super::encode(place, record, Past::default(), given)
+}
+
 fn key(first: u8) -> Key {
     let mut key = [0; 16];
     key[0] = first;
@@ -76,8 +85,9 @@ fn the_ways_to_write_one_path_are_one_place_and_another_folder_is_not() {
 fn a_record_is_read_back_only_whole_and_only_for_its_place() {
     for record in [Record::Pending, Record::Filling, GIVEN, SEEN, Record::NotKept] {
         let given: &[Proof] = if record == Record::Filling { &PART[..] } else { &[] };
-        let bytes = encode(&PLACE_A, record, given);
-        assert_eq!(decode(&bytes, &PLACE_A), Some((record, given.to_vec())));
+        let past = Past { lost: true, held: [0x0102_0304_0506_0708, 9], word: u64::MAX - 1 };
+        let bytes = super::encode(&PLACE_A, record, past, given);
+        assert_eq!(decode(&bytes, &PLACE_A), Some((record, past, given.to_vec())));
         assert_eq!(decode(&bytes, &PLACE_B), None, "another path's");
         for len in 0..bytes.len() {
             assert_eq!(decode(&bytes[..len], &PLACE_A), None, "cut to {len}");
@@ -108,6 +118,9 @@ fn summed(mut bytes: Vec<u8>) -> Vec<u8> {
 fn a_record_of_an_unknown_form_is_none() {
     let mut bytes = encode(&PLACE_A, GIVEN, &[]);
     bytes[MAGIC.len() + 32] = 9;
+    assert_eq!(decode(&summed(bytes), &PLACE_A), None);
+    let mut bytes = encode(&PLACE_A, GIVEN, &[]);
+    bytes[MAGIC.len() + 33] = 2;
     assert_eq!(decode(&summed(bytes), &PLACE_A), None);
     let mut bytes = encode(&PLACE_A, Record::Filling, &PART);
     bytes.push(0);
@@ -194,7 +207,7 @@ fn an_updated_folder_is_left_alone_and_a_moved_one_is_filled() {
     assert_eq!(verdict(None, true), Verdict::Fill);
     // Part of them given: on with the rest, unless the driver lost that part.
     assert_eq!(verdict(part, false), Verdict::Fill);
-    assert_eq!(verdict(part, true), Verdict::NotKept);
+    assert_eq!(verdict(part, true), Verdict::Again);
     for cold in [false, true] {
         assert_eq!(verdict(Some(Record::NotKept), cold), Verdict::NotKept);
     }
@@ -209,7 +222,11 @@ fn a_cache_lost_later_is_filled_again_and_one_never_kept_is_not() {
         assert_eq!(verdict(Some(record), false), Verdict::Whole);
     }
     assert_eq!(verdict(Some(SEEN), true), Verdict::Fill, "it was there, and is gone");
-    assert_eq!(verdict(Some(GIVEN), true), Verdict::NotKept, "gone at the first look");
+    assert_eq!(verdict(Some(GIVEN), true), Verdict::Again, "gone at the first look");
+    for record in [Record::Filling, GIVEN] {
+        assert_eq!(super::verdict(Some(record), true, true, false), Verdict::NotKept, "and once more");
+        assert_eq!(super::verdict(Some(record), true, true, true), Verdict::Again, "somebody emptied it");
+    }
     // All again: a record of the whole names none that is left out.
     assert_eq!(split(keys(9), &[], rules), (vec![], keys(9)));
 }
@@ -425,6 +442,51 @@ fn each_set_of_translation_settings_has_its_own_record() {
     }
 }
 
+const RUN_IN: &str = "TEST_LARP_REFILL_RUN_IN";
+const RUN_LEAVES: &str = "TEST_LARP_REFILL_RUN_LEAVES";
+
+/// One run: writes down the record it finds and its file, then leaves another.
+#[test]
+#[ignore = "started by a_translation_setting_taken_back_finds_its_record in a fresh process"]
+fn a_run_with_its_own_settings() {
+    let Some(dir) = std::env::var_os(RUN_IN).map(PathBuf::from) else { return };
+    // (without a card, as `manifest::tests::translation_key_probe`)
+    assert!(crate::host::host_cell().set(None).is_ok());
+    let place = place_now(&dir, r"D:\Larp\bin\larp.exe", false);
+    let found = format!("{:?} {}", place.at_start, place.path.file_name().unwrap().to_string_lossy());
+    let leaves = if std::env::var(RUN_LEAVES).unwrap() == "given" { GIVEN } else { Record::NotKept };
+    assert!(place.save(leaves, &[]));
+    std::fs::write(dir.join("found.txt"), found).unwrap();
+}
+
+/// By Tang000010: `LARP_PROMOTE_SRVS` turned on and off again between three starts, each a
+/// process of its own that reads its settings as the game's does.
+#[test]
+fn a_translation_setting_taken_back_finds_its_record() {
+    let dir = Scratch::new();
+    let run = |promote: Option<&str>, leaves: &str| {
+        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        run.args(["--exact", "pipeline::refill::tests::a_run_with_its_own_settings", "--ignored"])
+            .env(RUN_IN, &dir.0)
+            .env(RUN_LEAVES, leaves)
+            .env_remove("LARP_PROMOTE_SRVS")
+            .envs(promote.map(|v| ("LARP_PROMOTE_SRVS", v)));
+        let output = run.output().unwrap();
+        assert!(output.status.success(), "{promote:?}: {}", String::from_utf8_lossy(&output.stdout));
+        let found = std::fs::read_to_string(dir.0.join("found.txt")).unwrap();
+        std::fs::remove_file(dir.0.join("found.txt")).unwrap();
+        let (record, file) = found.rsplit_once(' ').unwrap();
+        (record.to_owned(), file.to_owned())
+    };
+    let (none, own) = run(None, "given");
+    assert_eq!(none, "None");
+    let (none, other) = run(Some("1"), "not kept");
+    assert_eq!(none, "None", "the other settings know nothing yet");
+    assert_ne!(own, other);
+    assert_eq!(run(None, "given"), (format!("{:?}", Some(GIVEN)), own), "taken back");
+    assert_eq!(run(Some("1"), "not kept"), (format!("{:?}", Some(Record::NotKept)), other));
+}
+
 /// The list grows with every session: a record that ended with that would let a
 /// driver that keeps nothing be given everything at every start. So the
 /// configuration a record is found by has no part of the list in it.
@@ -463,6 +525,277 @@ fn old_record_formats_cannot_authorize_progress_in_the_new_format() {
         assert_eq!(Place::at(&dir.0, exe, &SETTINGS, false).at_start, None, "old format renamed");
         std::fs::remove_file(&place.path).unwrap();
     }
+}
+
+/// The format before this one: what it says still holds, but for the verdict it gave
+/// after a single loss.
+#[test]
+fn a_record_without_a_past_is_read_and_its_not_kept_is_judged_anew() {
+    let old = |record: Record, given: &[Proof]| {
+        let mut bytes = encode(&PLACE_A, record, given);
+        bytes[..MAGIC.len()].copy_from_slice(WITHOUT_PAST);
+        bytes.drain(MAGIC.len() + 33..MAGIC.len() + 58);
+        decode(&summed(bytes), &PLACE_A)
+    };
+    assert_eq!(old(Record::Filling, &PART), Some((Record::Filling, Past::default(), PART.to_vec())));
+    for record in [Record::Pending, GIVEN, SEEN] {
+        assert_eq!(old(record, &[]), Some((record, Past::default(), vec![])));
+    }
+    assert_eq!(old(Record::NotKept, &[]), None);
+}
+
+/// A driver and larp's record of it, over several starts.
+struct Pc {
+    /// larp's cache folder.
+    dir: Scratch,
+    /// Where the drivers keep theirs.
+    local: Scratch,
+    driver: Driver,
+}
+
+impl Pc {
+    const EXE: &str = r"D:\Larp\bin\larp.exe";
+
+    const FILE: &str = "0002a9db001caae5.nvph";
+
+    fn new() -> Self {
+        Self::with(Driver::Nvidia)
+    }
+
+    fn with(driver: Driver) -> Self {
+        Self { dir: Scratch::new(), local: Scratch::new(), driver }
+    }
+
+    fn holds(&self, bytes: usize) {
+        self.has(Self::FILE, bytes);
+    }
+
+    fn has(&self, file: &str, bytes: usize) {
+        std::fs::write(self.local.0.join(file), vec![0; bytes]).unwrap();
+    }
+
+    fn stores(&self) -> Stores {
+        Stores { driver: self.driver, usual: self.local.0.clone(), cache: self.dir.0.clone(), program: "larp.exe".to_owned() }
+    }
+
+    fn place(&self) -> Place {
+        Place::at(&self.dir.0, Self::EXE, &SETTINGS, false).beside(Some(self.stores()))
+    }
+
+    /// The launcher empties the store of `driver` and says so.
+    fn emptied_by_the_launcher(&self, driver: Driver) {
+        driver_store::tell_emptied(&self.dir.0, driver).unwrap();
+        if driver == self.driver {
+            self.holds(0);
+        }
+    }
+
+    /// A start whose sample finds the driver without them or not. It then gives the
+    /// driver what is asked of it, up to `until`, and leaves `bytes` in its folder.
+    fn start(&self, cold: bool, until: Record, bytes: usize) -> Verdict {
+        let (verdict, next) = self.place().judged(Some(cold));
+        self.holds(bytes);
+        match verdict {
+            Verdict::Fill | Verdict::Again => {
+                let given: &[Proof] = if until == Record::Filling { &PART } else { &[] };
+                assert!(next.given.is_empty() || verdict == Verdict::Fill, "nothing it had counts as given");
+                assert!(next.save(until, given));
+            }
+            Verdict::Whole => assert!(next.save(SEEN, &[])),
+            Verdict::NotKept => assert!(next.save(Record::NotKept, &[])),
+        }
+        verdict
+    }
+}
+
+#[test]
+fn a_store_emptied_while_it_is_filled_or_right_after_is_filled_again_each_time() {
+    for until in [Record::Filling, GIVEN] {
+        let pc = Pc::new();
+        assert_eq!(pc.start(true, until, 4000), Verdict::Fill);
+        for _ in 0..5 {
+            // Another program had a file open, so some of it is left.
+            pc.holds(900);
+            assert_eq!(pc.start(true, until, 4000), Verdict::Again, "{until:?}");
+            assert!(!pc.place().past.lost, "{until:?}: no loss of the driver's");
+        }
+        let kept = if until == GIVEN { Verdict::Whole } else { Verdict::Fill };
+        assert_eq!(pc.start(false, until, 4000), kept);
+    }
+}
+
+#[test]
+fn a_driver_that_keeps_nothing_is_filled_twice_and_no_more() {
+    // Its cache is off, or full and smaller than what it is given.
+    for bytes in [0, 4000] {
+        for until in [Record::Filling, GIVEN] {
+            let pc = Pc::new();
+            assert_eq!(pc.start(true, until, bytes), Verdict::Fill);
+            assert_eq!(pc.start(true, until, bytes), Verdict::Again, "{until:?} {bytes}");
+            for _ in 0..3 {
+                assert_eq!(pc.start(true, until, bytes), Verdict::NotKept, "{until:?} {bytes}");
+            }
+        }
+    }
+}
+
+/// Its driver keeps nothing, so each of the player's tries costs one filling and no more. The last
+/// try finds a driver that keeps them after all, with a larger cache for instance.
+#[test]
+fn a_driver_given_up_gets_one_try_each_time_the_launcher_emptied_its_store() {
+    let pc = Pc::new();
+    for expected in [Verdict::Fill, Verdict::Again, Verdict::NotKept] {
+        assert_eq!(pc.start(true, GIVEN, 4000), expected);
+    }
+    for until in [Record::Filling, GIVEN] {
+        pc.emptied_by_the_launcher(Driver::Nvidia);
+        // A run that ends before it gave the driver anything does not use the try up.
+        for _ in 0..2 {
+            assert_eq!(pc.place().judged(None).0, Verdict::Fill, "{until:?}");
+        }
+        assert_eq!(pc.start(true, until, 4000), Verdict::Fill, "{until:?}");
+        for _ in 0..3 {
+            assert_eq!(pc.start(true, until, 4000), Verdict::NotKept, "{until:?}");
+        }
+    }
+    pc.emptied_by_the_launcher(Driver::Nvidia);
+    assert_eq!(pc.start(true, GIVEN, 4000), Verdict::Fill);
+    assert_eq!(pc.start(false, GIVEN, 4000), Verdict::Whole);
+    assert!(!pc.place().past.lost);
+}
+
+/// One that keeps nothing may empty its store by itself between any two starts.
+#[test]
+fn the_size_alone_gives_no_new_try() {
+    let pc = Pc::new();
+    for expected in [Verdict::Fill, Verdict::Again, Verdict::NotKept] {
+        assert_eq!(pc.start(true, GIVEN, 4000), expected);
+    }
+    for _ in 0..3 {
+        pc.holds(0);
+        assert_eq!(pc.start(true, GIVEN, 4000), Verdict::NotKept);
+    }
+}
+
+/// The launcher can empty a store that other games have filled again before larp starts.
+#[test]
+fn the_launchers_word_counts_whatever_the_size_says() {
+    let pc = Pc::new();
+    assert_eq!(pc.start(true, GIVEN, 4000), Verdict::Fill);
+    for _ in 0..3 {
+        pc.emptied_by_the_launcher(Driver::Nvidia);
+        pc.holds(4000);
+        assert_eq!(pc.start(true, GIVEN, 4000), Verdict::Again);
+        assert!(!pc.place().past.lost);
+        assert!(!pc.place().emptied, "said once");
+    }
+}
+
+/// The word's file is deleted, for instance with everything in the cache folder that is not known,
+/// and comes back with a backup.
+#[test]
+fn a_word_that_is_gone_or_comes_back_is_no_new_one() {
+    let pc = Pc::new();
+    let file = pc.dir.0.join("driver-store-emptied-nvidia.txt");
+    // Known to the record from its first run on, and the first loss is the driver's own.
+    pc.emptied_by_the_launcher(Driver::Nvidia);
+    let word = std::fs::read(&file).unwrap();
+    assert_eq!(pc.start(true, GIVEN, 4000), Verdict::Fill);
+    std::fs::remove_file(&file).unwrap();
+    assert!(!pc.place().emptied);
+    assert_eq!(pc.start(true, GIVEN, 4000), Verdict::Again);
+    assert!(pc.place().past.lost, "a loss of the driver's");
+    assert_eq!(pc.start(true, GIVEN, 4000), Verdict::NotKept);
+    // Given up, it gets no try for the file going or coming back.
+    for there in [false, true, false, true] {
+        if there {
+            std::fs::write(&file, &word).unwrap();
+        } else {
+            let _ = std::fs::remove_file(&file);
+        }
+        assert_eq!(pc.start(true, GIVEN, 4000), Verdict::NotKept, "there: {there}");
+    }
+    // A new one gives one.
+    pc.emptied_by_the_launcher(Driver::Nvidia);
+    assert_eq!(pc.start(true, GIVEN, 4000), Verdict::Fill);
+}
+
+#[test]
+fn another_drivers_or_programs_store_says_nothing() {
+    // The launcher emptied the store of the other card.
+    let pc = Pc::new();
+    assert_eq!(pc.start(true, GIVEN, 4000), Verdict::Fill);
+    pc.emptied_by_the_launcher(Driver::Amd);
+    assert!(!pc.place().emptied);
+    assert_eq!(pc.start(true, GIVEN, 4000), Verdict::Again);
+    assert!(pc.place().past.lost, "the driver's own loss");
+    // AMD's has files for each program: another one's neither count nor hide that ours went.
+    let pc = Pc::with(Driver::Amd);
+    let [ours, other] = ["66eda424.0.parc", "12345678.0.parc"];
+    pc.has(ours, 1000);
+    pc.has(other, 9000);
+    assert!(pc.place().save(GIVEN, &[]));
+    pc.has(other, 0);
+    assert!(!pc.place().emptied);
+    pc.has(other, 9000);
+    pc.has(ours, 100);
+    assert!(pc.place().emptied);
+}
+
+/// `larp nv-profile` moved larp's part out of NVIDIA's usual store, which other games fill.
+#[test]
+fn the_store_larp_has_to_itself_is_the_one_looked_at() {
+    let pc = Pc::new();
+    let own = pc.dir.0.join("nv-dxcache");
+    std::fs::create_dir(&own).unwrap();
+    pc.holds(9000);
+    std::fs::write(own.join(Pc::FILE), [0; 1000]).unwrap();
+    assert!(pc.place().save(GIVEN, &[]));
+    pc.holds(0);
+    assert!(!pc.place().emptied);
+    pc.holds(9000);
+    std::fs::remove_dir_all(&own).unwrap();
+    assert!(pc.place().emptied, "a folder that is gone has nothing in it");
+}
+
+#[test]
+fn a_store_that_cannot_be_read_is_not_an_empty_one() {
+    let pc = Pc::new();
+    pc.holds(4000);
+    assert!(pc.place().save(GIVEN, &[]));
+    // A file where the folder should be: neither there nor gone.
+    let store = pc.local.0.join(Pc::FILE);
+    let blocked = Stores { usual: store.clone(), ..pc.stores() };
+    assert_eq!(blocked.held()[0], None);
+    let place = Place::at(&pc.dir.0, Pc::EXE, &SETTINGS, false).beside(Some(blocked));
+    assert!(!place.emptied);
+    // What was known is still known after a run that could not look.
+    assert!(place.save(GIVEN, &[]));
+    assert_eq!(pc.place().past.held[0], 4000);
+    // Nor is a word that cannot be read a new one.
+    std::fs::write(pc.dir.0.join("driver-store-emptied-nvidia.txt"), "?").unwrap();
+    assert!(!pc.place().emptied);
+}
+
+#[test]
+fn a_loss_is_forgotten_once_the_driver_has_kept_what_it_was_given() {
+    let pc = Pc::new();
+    assert_eq!(pc.start(true, GIVEN, 4000), Verdict::Fill);
+    assert_eq!(pc.start(true, Record::Filling, 4000), Verdict::Again);
+    assert!(pc.place().past.lost);
+    // Too few were given for a sample: that shows nothing.
+    assert!(pc.place().judged(None).1.past.lost);
+    assert_eq!(pc.start(false, GIVEN, 4000), Verdict::Fill);
+    assert_eq!(pc.start(true, GIVEN, 4000), Verdict::Again);
+}
+
+#[test]
+fn a_loss_counts_even_if_the_run_ends_before_anything_was_given_again() {
+    let pc = Pc::new();
+    assert_eq!(pc.start(true, GIVEN, 4000), Verdict::Fill);
+    assert_eq!(pc.place().judged(Some(true)).0, Verdict::Again);
+    let next = pc.place();
+    assert_eq!((next.at_start, next.past.lost), (Some(Record::Pending), true));
 }
 
 #[test]

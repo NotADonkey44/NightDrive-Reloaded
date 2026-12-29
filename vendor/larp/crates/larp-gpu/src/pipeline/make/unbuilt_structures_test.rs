@@ -99,7 +99,7 @@ fn title_pipeline(traces: Option<&str>, pso: ID3D12PipelineState, root: ID3D12Ro
         plain: OnceLock::new(),
     };
     let pending = Pending::new(vec![shader.clone()], None);
-    assert!(pending.made.set(Some(made)).is_ok());
+    assert!(pending.made.set(Some(Box::new(made))).is_ok());
     Box::new(super::super::Pipeline {
         object: crate::object::Object::new(&super::super::FUNCTIONS),
         packet: [0; 8],

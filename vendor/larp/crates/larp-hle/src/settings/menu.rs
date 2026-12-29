@@ -47,6 +47,13 @@ pub fn from_pad(pad: bool) {
     }
 }
 
+#[cfg(test)]
+impl Menu {
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+}
+
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
@@ -203,6 +210,8 @@ pub(super) struct Menu {
     swallow: Option<Swallow>,
     /// A line for the next panel (a confirmation or refused change).
     pub(super) note: Option<String>,
+    /// Why the last change of `controls.ini` that failed was not saved.
+    pub(super) controls_unsaved: Option<String>,
     /// The menu's own file (style, console, see-through and the start
     /// options), as key and value; `None` until read.
     values: Option<std::collections::BTreeMap<String, String>>,
@@ -291,9 +300,9 @@ pub(super) fn console_note() -> &'static str {
 }
 
 /// The see-through choices of the new look's background, in percent.
-pub(super) const SEES: [u8; 9] = [0, 10, 20, 30, 40, 50, 60, 70, 80];
-/// Darner's: a fifth of the game shows through.
-pub(super) const SEE_DEFAULT: u8 = 20;
+pub(super) const SEES: [u8; 17] = [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80];
+/// A tenth of the game shows through: enough to see it, and the text stays easy to read.
+pub(super) const SEE_DEFAULT: u8 = 10;
 
 /// How much of the game shows through the new look, in percent.
 pub(super) fn see(s: &State) -> u8 {
@@ -434,6 +443,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     persist_first_person_start(s);
     let now = Instant::now();
     s.menu.last_pad_buttons = pad_buttons;
+    // What was not down at the last poll, for a number typed in the new look.
+    let new_keys: Vec<u8> = raw_vks.iter().copied().filter(|vk| !s.menu.last_vks.contains(vk)).collect();
     s.menu.last_vks.clear();
     s.menu.last_vks.extend_from_slice(raw_vks);
     // The settings import's file dialog ran on a thread of its own: take its
@@ -652,7 +663,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     if act != 0 {
         act_on(s, act);
     }
-    if s.menu.open && (act != 0 || s.menu.playtime != crate::playtime::minutes(now)) {
+    let typed = s.menu.open && !classic(s) && s.menu.review.is_none() && super::look::typed(s, &new_keys);
+    if s.menu.open && (act != 0 || typed || s.menu.playtime != crate::playtime::minutes(now)) {
         show(s);
     }
     true
@@ -662,7 +674,7 @@ pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.reset_hold_until = None;
     s.menu.review = None;
-    s.menu.look.choosing = None;
+    s.menu.look.leave();
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
@@ -994,6 +1006,7 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
         }
         Err(e) => {
             s.menu.note = Some(larp_core::i18n::format("controls.note.save_failed", &[&e]));
+            s.menu.controls_unsaved = Some(e);
         }
     }
 }

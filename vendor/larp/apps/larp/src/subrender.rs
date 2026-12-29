@@ -49,7 +49,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, Built, By, Fill, Site, Subrender, Table};
 
+mod room;
 mod schedule;
+
+pub use room::install as wait_for_ring_room;
 
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;

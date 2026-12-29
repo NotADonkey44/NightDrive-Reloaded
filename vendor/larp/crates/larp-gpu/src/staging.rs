@@ -114,6 +114,18 @@ fn staging_card_cap_on() -> bool {
     *ON.get_or_init(|| larp_core::switch::asked("LARP_STAGING_CARD_CAP").unwrap_or(false))
 }
 
+/// Idle card-local arenas may be released under pressure by default. An
+/// explicit off value restores the normal idle policy without enabling the
+/// separate allocation cap.
+fn idle_card_trim_for(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_STAGING_CARD_CAP", value).unwrap_or(true)
+}
+
+fn idle_card_trim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| idle_card_trim_for(std::env::var_os("LARP_STAGING_CARD_CAP").as_deref()))
+}
+
 fn staging_card_cap(known: u64, budget: u64) -> Option<u64> {
     [known, budget].into_iter().any(|b| b != 0 && b <= CARD_CAP_BUDGET).then_some(ARENA)
 }
@@ -591,7 +603,7 @@ impl<B: Clone> RingCore<B> {
 
     /// The cached small-card pressure check does not wait or call the driver.
     fn trim_staging(&mut self, finished: u64, now: u64) -> Vec<B> {
-        if staging_card_cap_on() && crate::cardmem::small_card_full() {
+        if idle_card_trim_on() && crate::cardmem::small_card_full() {
             self.trim_with_pressure(finished, now, true)
         } else {
             self.trim(finished, now)
@@ -1984,6 +1996,34 @@ mod tests {
                 assert!(own_buf[start..start + row_bytes].iter().all(|&b| b == 0x3C));
             }
         }
+    }
+
+    #[test]
+    fn idle_card_trim_defaults_on_and_an_explicit_zero_restores_normal_retirement() {
+        assert!(idle_card_trim_for(None));
+        for value in ["1", "", "invalid"] {
+            assert!(idle_card_trim_for(Some(value.as_ref())), "{value:?}");
+        }
+        for value in ["0", "off"] {
+            assert!(!idle_card_trim_for(Some(value.as_ref())), "{value}");
+        }
+    }
+
+    #[test]
+    fn without_card_pressure_idle_card_arenas_keep_the_normal_policy() {
+        let mut r = RingCore::<u64>::new(16 << 20, TEST_OWN, 16);
+        let mut current = Arena::new(1, std::ptr::null_mut());
+        current.card_local = true;
+        current.idle_since = Some(0);
+        let mut spare = Arena::new(2, std::ptr::null_mut());
+        spare.card_local = true;
+        spare.idle_since = Some(0);
+        r.arenas = vec![Some(current), Some(spare)];
+        r.current = Some(0);
+        assert!(r.trim_with_pressure(10, CARD_IDLE_MS, false).is_empty());
+        assert_eq!(r.trim_with_pressure(10, IDLE_MS, false), [2]);
+        assert_eq!(r.current, Some(0));
+        assert_eq!(r.trim_with_pressure(10, IDLE_MS, true), [1]);
     }
 
     #[test]

@@ -68,7 +68,12 @@
 //! (`crate::cardmem::share_pool`). Where that hangs on what the members
 //! come to (`crate::cardmem::share_pool_of`), it is decided for a whole
 //! placement at the first host copy asked for in it, so no member of it is
-//! made one way and the next another; with room, nothing else here is used.
+//! made one way and the next another. With room each texture has memory of
+//! its own, and is marked with the placement it was made for
+//! ([`on_its_own`]): a view slot keeps such a texture past the title's
+//! release just as it keeps a placed one, and nothing else would look at the
+//! slot. So a replaced placement of them gets the same looks, the last of
+//! them after the last of its title objects is gone.
 //!
 //! D3D12 asks a texture placed in a heap to be cleared, discarded or copied
 //! into whole before anything else uses it, where it is a target or a depth
@@ -148,6 +153,10 @@ struct Replaced {
     /// Held here so that a resource placed in one is known by it
     /// ([`heap_of`]): no other heap has its address meanwhile.
     heaps: Heaps,
+    /// The bytes of the placement's textures with memory of their own
+    /// ([`on_its_own`]), of which this stands for one; it has no heaps then.
+    /// `None`: a layout of heaps.
+    own: Option<u64>,
     /// The view slots that let go of a resource in them, the looks made
     /// for such slots, and when the next is due (`crate::host::now_ms`;
     /// `u64::MAX`: none).
@@ -155,6 +164,14 @@ struct Replaced {
     looks: u64,
     due: u64,
     eviction: Eviction,
+}
+
+impl Replaced {
+    /// What the view slots that show something of it are known by
+    /// ([`place_of`]).
+    fn names(&self) -> impl Iterator<Item = usize> + '_ {
+        self.heaps.iter().map(raw).chain(self.own.map(|_| own_name(self.placement)))
+    }
 }
 
 /// When a replaced layout's heaps are handed to retirement for eviction
@@ -207,6 +224,9 @@ struct State {
     /// release, with the placement in which it was registered.
     objects: HashMap<usize, (usize, u64)>,
     layouts: Vec<Layout>,
+    /// The placements with textures that have memory of their own
+    /// ([`on_its_own`]), and the bytes of those made for each.
+    own: BTreeMap<u64, u64>,
     replaced: Vec<Replaced>,
     /// Reservations (with their placement) whose members each have memory
     /// of their own: no heap could be made, or the card has room. Not tried
@@ -238,7 +258,25 @@ impl State {
             } else {
                 Eviction::Owners(owners)
             };
-            self.replaced.push(Replaced { placement: l.placement, heaps, slots: 0, looks: 0, due: 0, eviction });
+            self.replaced.push(Replaced { placement: l.placement, heaps, own: None, slots: 0, looks: 0, due: 0, eviction });
+        }
+        let since = self.own.split_off(&placement);
+        for (placement, bytes) in std::mem::replace(&mut self.own, since) {
+            let owners: HashSet<_> =
+                self.objects.iter().filter_map(|(&object, &(_, since))| (since == placement).then_some(object)).collect();
+            // Nothing to evict: the textures go with their last holder. A
+            // look that goes on now may have begun before the texture was
+            // made, so the one after it counts.
+            let eviction = if owners.is_empty() { Eviction::Released } else { Eviction::Owners(owners) };
+            // One made for a placement that was replaced already (its title
+            // object outlived it): looked for anew, with the others of it.
+            if let Some(r) = self.replaced.iter_mut().find(|r| r.placement == placement && r.own.is_some()) {
+                r.own = r.own.map(|before| before + bytes);
+                (r.looks, r.due, r.eviction) = (0, 0, eviction);
+                continue;
+            }
+            let (heaps, own) = (Heaps::from([]), Some(bytes));
+            self.replaced.push(Replaced { placement, heaps, own, slots: 0, looks: 0, due: 0, eviction });
         }
         due
     }
@@ -283,7 +321,7 @@ impl State {
             if matches!(r.eviction, Eviction::Released) {
                 r.eviction = Eviction::Looking;
             }
-            heaps.extend(r.heaps.iter().map(raw));
+            heaps.extend(r.names());
         }
         heaps
     }
@@ -308,7 +346,9 @@ impl State {
             r.due = now + LOOK_AGAIN_MS * r.looks;
             match r.eviction {
                 Eviction::Looking => {
-                    evict.push(r.heaps.clone());
+                    if r.own.is_none() {
+                        evict.push(r.heaps.clone());
+                    }
                     r.eviction = Eviction::Handed;
                 }
                 // Released while this look went on, which began before it
@@ -339,7 +379,8 @@ impl State {
 
     /// Tells [`replaced_due`] what there is to look at.
     fn publish(&self) {
-        OLDEST.store(self.layouts.iter().map(|l| l.placement).min().unwrap_or(u64::MAX), Relaxed);
+        let oldest = self.layouts.iter().map(|l| l.placement).chain(self.own.keys().copied()).min();
+        OLDEST.store(oldest.unwrap_or(u64::MAX), Relaxed);
         DUE.store(self.replaced.iter().map(|r| r.due).min().unwrap_or(u64::MAX), Relaxed);
     }
 }
@@ -361,7 +402,8 @@ const LAID_OUT: usize = 0;
 const PLACED_TEXTURES: usize = 1;
 const PLACED_BUFFERS: usize = 2;
 /// A host copy asked for at a pool address that the layout does not have
-/// (made after it), and one whose description is not the one laid out.
+/// (made after it) or for an object of an earlier placement or of none, and
+/// one whose description is not the one laid out.
 const LATE: usize = 3;
 const UNLIKE: usize = 4;
 /// The pages could not be asked without waiting; a heap was refused; a
@@ -381,13 +423,16 @@ static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// end)` (a buffer's: its bytes on 64 KiB): a member, if the address is in
 /// the pool.
 /// `casts`: the formats a texture's host copy is made castable to.
+/// Called before anything can find the object: its host copy goes by the
+/// placement told here ([`placement_of`]).
 pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESOURCE_DESC, casts: Box<[u32]>) {
     if crate::regions::pool_range_of(address).is_none() {
         return;
     }
     let mut g = state();
+    let Some((_, placement)) = crate::regions::pool_at(address) else { return };
     let s = g.get_or_insert_with(State::default);
-    s.objects.insert(object, (address, crate::regions::pool_placements()));
+    s.objects.insert(object, (address, placement));
     s.members.insert(address, Member { object, end, desc, casts });
 }
 
@@ -418,9 +463,17 @@ pub(crate) fn gone(object: usize, address: usize) {
 
 /// Where the host copy of the texture at `address`, of host description
 /// `desc`, is placed: the heap and the offset. `None`: it is made with
-/// memory of its own.
-pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
-    let found = place(address, desc);
+/// memory of its own. `of`: the placement its title object is of
+/// ([`placement_of`]); one of none was made before the title had a pool at
+/// that address, and has no place in the one there is now.
+pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC, of: Option<u64>) -> Option<(ID3D12Heap, u64)> {
+    if of.is_none() {
+        if crate::regions::pool_range_of(address).is_some() {
+            COUNT[LATE].fetch_add(1, Relaxed);
+        }
+        return None;
+    }
+    let found = place(address, desc, of);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
     }
@@ -430,7 +483,8 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB).
 pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
-    let found = place(address, &buffer_desc(size));
+    // (A buffer's copy is the memory's, whichever object asked for it.)
+    let found = place(address, &buffer_desc(size), None);
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
     }
@@ -557,6 +611,55 @@ pub(crate) fn heap_of(resource: &ID3D12Resource) -> Option<usize> {
     )
 }
 
+/// The private data under which a texture of the pool with memory of its own
+/// says which placement it was made for ([`on_its_own`]).
+// {2B7C9E14-3F58-4A06-8D61-7E90B4C25FA3}
+const OWN_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x2b7c9e14_3f58_4a06_8d61_7e90b4c25fa3);
+
+/// The placement of the pool that the title made `object` in ([`member`]);
+/// `None`: it is not the pool's. Its host copy may be made much later, when
+/// the title has placed the pool again.
+pub(crate) fn placement_of(object: usize) -> Option<u64> {
+    state().as_ref()?.objects.get(&object).map(|&(_, placement)| placement)
+}
+
+/// `texture`, of `bytes`, was made with memory of its own as the host copy
+/// of an object of `placement` ([`placement_of`]): marked, so that the view
+/// slots that still show it are found once the title has placed the pool
+/// again ([`replaced_due`]), or at the next look if it has already.
+pub(crate) fn on_its_own(texture: &ID3D12Resource, placement: u64, bytes: u64) {
+    // SAFETY: a plain call on a live object, which copies the bytes named.
+    if unsafe { texture.SetPrivateData(&OWN_KEY, size_of::<u64>() as u32, Some((&raw const placement).cast())) }.is_err() {
+        return;
+    }
+    let mut g = state();
+    let s = g.get_or_insert_with(State::default);
+    let new = !s.own.contains_key(&placement);
+    *s.own.entry(placement).or_default() += bytes;
+    if new {
+        s.publish();
+    }
+}
+
+/// What [`Replaced::names`] has for a placement's textures with memory of
+/// their own: odd, so no heap's address.
+fn own_name(placement: u64) -> usize {
+    (placement as usize) << 1 | 1
+}
+
+/// What `resource` of the pool is known by when the slots that show it are
+/// looked for: its heap's address, or its placement's name where it has
+/// memory of its own. `None`: it is not the pool's.
+pub(crate) fn place_of(resource: &ID3D12Resource) -> Option<usize> {
+    heap_of(resource).or_else(|| {
+        let (mut placement, mut size) = (0u64, size_of::<u64>() as u32);
+        // SAFETY: a plain query on a live object, into a place of the size
+        // given.
+        unsafe { resource.GetPrivateData(&OWN_KEY, &mut size, Some((&raw mut placement).cast())) }.ok()?;
+        (size == size_of::<u64>() as u32).then(|| own_name(placement))
+    })
+}
+
 fn pooled_with(
     mut query: impl FnMut(&mut u32, Option<*mut std::ffi::c_void>) -> windows::core::Result<()>,
     release: impl FnOnce(*mut std::ffi::c_void),
@@ -618,7 +721,7 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
 /// in them then holds them, as before.
 pub(crate) fn replaced_looked(now: u64, heaps: &[usize], slots: &[usize]) {
     let of = |r: &Replaced| {
-        let theirs = |heap: usize| r.heaps.iter().any(|own| raw(own) == heap);
+        let theirs = |heap: usize| r.names().any(|name| name == heap);
         heaps.iter().zip(slots).filter(|&(&heap, _)| theirs(heap)).map(|(_, &n)| n).reduce(|a, b| a + b)
     };
     let Looked { ended, evict } = {
@@ -714,8 +817,14 @@ fn evict<T>(heaps: &[T], driver: impl FnOnce(&[T]) -> windows::core::Result<()>)
 
 /// How many resources are placed in the heaps of `layout`: each holds its
 /// heap once ([`hold`]), beside the reference the layout has. (A heap
-/// [`place`] gave for a resource not made yet counts as one too.)
+/// [`place`] gave for a resource not made yet counts as one too.) Textures
+/// with memory of their own are not counted: 1 until a look begun after the
+/// last of their title objects was gone has ended, as no slot shows one
+/// after that.
 fn left(layout: &Replaced) -> usize {
+    if layout.own.is_some() {
+        return usize::from(layout.looks == 0 || !matches!(layout.eviction, Eviction::Handed));
+    }
     layout.heaps.iter().map(|heap| crate::host::references(heap).saturating_sub(1) as usize).sum()
 }
 
@@ -723,7 +832,15 @@ impl Ended {
     /// Lets the layout's heaps go and says so: the line that tells whether
     /// view slots were what kept them.
     fn say(self) {
-        let Replaced { placement, heaps, slots, looks, .. } = self.layout;
+        let Replaced { placement, heaps, own, slots, looks, .. } = self.layout;
+        if let Some(bytes) = own {
+            tracing::info!(
+                "alias pool: the title replaced its placement {placement}, {} MB in textures with memory of their own: \
+                 {slots} view slots let go of one in {looks} look(s)",
+                bytes >> 20,
+            );
+            return;
+        }
         // SAFETY: plain queries of live heaps.
         let bytes: u64 = heaps.iter().map(|heap| unsafe { heap.GetDesc() }.SizeInBytes).sum();
         drop(heaps);
@@ -1344,6 +1461,80 @@ mod replaced_tests {
         assert_eq!(placements(&s).1, []);
     }
 
+    /// Textures with memory of their own are looked for as a layout's are,
+    /// until a look that follows the last release of their title objects.
+    #[test]
+    fn a_replaced_placement_of_separate_textures_is_looked_for_until_its_last_owner_is_gone() {
+        let mut s = State::default();
+        s.own.insert(1, 100 << 20);
+        s.objects.insert(10, (POOL.0, 1));
+        s.objects.insert(11, (POOL.0, 2));
+        assert!(s.replace(1, &[POOL]).is_empty() && s.replaced.is_empty(), "the placement stands");
+        s.own.insert(2, 1);
+        assert!(s.replace(2, &[POOL]).is_empty(), "no heap to evict");
+        assert_eq!((placements(&s).1, s.own.keys().copied().collect::<Vec<_>>()), (vec![1], vec![2]));
+        assert!(s.ended(left).is_empty(), "nothing has looked yet");
+
+        let look = |s: &mut State, now, slots: usize| {
+            let names = s.due(now);
+            let Looked { ended, evict } = s.looked(now, |r| r.names().any(|n| names.contains(&n)).then_some(slots), left);
+            assert!(evict.is_empty());
+            (names, ended)
+        };
+        let (names, ended) = look(&mut s, 0, 3);
+        assert_eq!(names, [own_name(1)]);
+        assert!(ended.is_empty(), "object 10 lives, and a slot may show its texture");
+        assert!(look(&mut s, 1, 0).0.is_empty(), "not due");
+
+        assert!(!s.gone(11, POOL.0), "of the next placement");
+        assert!(s.gone(10, POOL.0), "the last release makes a look due at once");
+        let ended = look(&mut s, 2, 4).1;
+        assert_eq!(ended.iter().map(|e| (e.layout.placement, e.layout.slots, e.layout.looks)).collect::<Vec<_>>(), [(1, 7, 2)]);
+        assert!(s.replaced.is_empty());
+    }
+
+    /// One no title object outlived needs a single look.
+    #[test]
+    fn a_replaced_placement_of_separate_textures_without_owners_needs_one_look() {
+        let mut s = State::default();
+        s.own.insert(1, 1);
+        assert!(s.replace(2, &[POOL]).is_empty());
+        assert!(s.ended(left).is_empty(), "its slots are not looked at yet");
+        assert_eq!(s.due(0), [own_name(1)]);
+        assert_eq!(s.looked(0, |_| Some(5), left).ended.len(), 1);
+        assert!(s.replaced.is_empty() && s.own.is_empty());
+    }
+
+    /// A texture made for an object of a placement that was replaced already
+    /// is looked for as the others of it are, by a look that begins after it.
+    #[test]
+    fn a_texture_made_after_its_placement_was_replaced_is_looked_for() {
+        let end = |s: &mut State, now, names: &[usize]| {
+            s.looked(now, |r| r.names().any(|n| names.contains(&n)).then_some(1), left).ended.len()
+        };
+        let mut s = State::default();
+        s.objects.insert(10, (POOL.0, 1));
+        s.objects.insert(11, (POOL.0, 2));
+        assert!(s.replace(2, &[POOL]).is_empty() && s.replaced.is_empty(), "object 10 has no texture yet");
+        s.own.insert(1, 5);
+        s.own.insert(2, 7);
+        assert!(s.replace(2, &[POOL]).is_empty());
+        assert_eq!((placements(&s).1, s.own.get(&2)), (vec![1], Some(&7)));
+
+        // Another of the same placement, made while a look goes on.
+        let begun = s.due(0);
+        assert_eq!(begun, [own_name(1)]);
+        s.own.insert(1, 3);
+        s.objects.remove(&10);
+        s.replace(2, &[POOL]);
+        assert_eq!(s.replaced.iter().map(|r| (r.placement, r.own)).collect::<Vec<_>>(), [(1, Some(8))]);
+        assert_eq!(end(&mut s, 0, &begun), 0, "that look began before the texture was made");
+        let begun = s.due(0);
+        assert_eq!(begun, [own_name(1)], "the next is due at once");
+        assert_eq!(end(&mut s, 0, &begun), 1);
+        assert_eq!((s.replaced.len(), s.own.len()), (0, 1));
+    }
+
     /// What goes on holding a heap is looked for a number of times, ever
     /// further apart, and the layout is then let go with it; a look for
     /// another layout's slots does not count.
@@ -1405,20 +1596,36 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
-fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
-    let range = crate::regions::pool_range_of(address)?;
+/// The place of the member at `address`. `of`: the placement a texture's title
+/// object is of; `None` for a buffer, whose copy is the memory's.
+fn place(address: usize, desc: &D3D12_RESOURCE_DESC, of: Option<u64>) -> Option<(ID3D12Heap, u64)> {
+    crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool()
         && !crate::cardmem::may_share_by_need()
+        && !crate::cardmem::may_share_for_room()
         && !crate::cardmem::may_share_by_commit()
     {
         return None;
     }
-    let placement = crate::regions::pool_placements();
+    let (range, placement) = crate::regions::pool_at(address)?;
+    // The layout is the present placement's, and an object of it may have
+    // the address and the description of one the title made before: that
+    // one's texture is not placed in the other's memory.
+    if of.is_some_and(|of| of != placement) {
+        COUNT[LATE].fetch_add(1, Relaxed);
+        return None;
+    }
     // A cold cache or a failed previous probe can enter the driver. Keep it outside STATE.
     let one_heap = crate::host::host()?
         .options()
         .is_some_and(|options| options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0);
     let mut g = state();
+    // The title placed its pool again meanwhile: the members are the next
+    // placement's by now, and its layout must not go for one of the last.
+    if crate::regions::pool_at(address) != Some((range, placement)) {
+        COUNT[LATE].fetch_add(1, Relaxed);
+        return None;
+    }
     let s = g.as_mut()?;
     let mut due = Vec::new();
     let placed = place_in(s, address, desc, range, placement, one_heap, &mut due);
@@ -1448,11 +1655,31 @@ fn place_in(
         }
         match lay_out(&s.members, range, placement, one_heap) {
             Ok(layout) => {
-                s.layouts.push(layout);
-                s.publish();
+                #[cfg(test)]
+                if let Some(meanwhile) = LAID_OUT_NOW.lock().unwrap().take() {
+                    meanwhile();
+                }
+                // The title may have placed its pool again since the pages were read. Its
+                // next reservation waits until the layout is known here, and is then the
+                // one to replace it.
+                let mut layout = Some(layout);
+                let stands = crate::regions::while_placed(range, placement, || {
+                    s.layouts.extend(layout.take());
+                    s.publish();
+                });
+                if stands.is_none() {
+                    // Nothing is placed in its heaps: they go outside the lock.
+                    due.extend(layout.map(|l| l.heaps.into()));
+                    COUNT[LATE].fetch_add(1, Relaxed);
+                    return None;
+                }
             }
             Err(Why::Busy) => {
                 COUNT[BUSY].fetch_add(1, Relaxed);
+                return None;
+            }
+            Err(Why::Late) => {
+                COUNT[LATE].fetch_add(1, Relaxed);
                 return None;
             }
             Err(why @ (Why::NoHeap | Why::Room)) => {
@@ -1474,8 +1701,14 @@ fn place_in(
     Some((layout.heaps[place.heap].clone(), place.offset))
 }
 
+/// Done once, when the next layout is made and not known to [`STATE`] yet.
+#[cfg(test)]
+pub(crate) static LAID_OUT_NOW: Mutex<Option<fn()>> = Mutex::new(None);
+
 enum Why {
     Busy,
+    /// The title placed its pool again while the pages were read.
+    Late,
     NoHeap,
     /// The card has room for a host copy each.
     Room,
@@ -1717,7 +1950,10 @@ fn lay_out(
     one_heap: bool,
 ) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
-    let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
+    let pages = crate::regions::pool_pages(range, placement).map_err(|why| match why {
+        crate::regions::NoPages::Busy => Why::Busy,
+        crate::regions::NoPages::Replaced => Why::Late,
+    })?;
     struct One {
         address: usize,
         span: PageSpan,
@@ -1751,7 +1987,8 @@ fn lay_out(
     let own: u64 = ones.iter().map(|o| o.size).sum();
     // The figure [`crate::cardmem::share_pool_of`] goes by, for every run:
     // read once, so the line states the budget the decision was made on.
-    let budget = crate::cardmem::figures().map(|f| f.budget);
+    let figures = crate::cardmem::figures();
+    let budget = figures.map(|f| f.budget);
     let said = format!(
         "alias pool: {} members, {} MiB with separate allocations ({}% of the card's budget of {} MiB)",
         ones.len(),
@@ -1759,8 +1996,8 @@ fn lay_out(
         (u128::from(own) * 100).checked_div(u128::from(budget.unwrap_or(0))).unwrap_or(0),
         budget.unwrap_or(0) >> 20,
     );
-    let Some(why) = crate::cardmem::share_pool_of(own, budget) else {
-        tracing::info!("{said}: not shared, neither card budget nor live commit headroom triggered sharing");
+    let Some(why) = crate::cardmem::share_pool_of(own, figures) else {
+        tracing::info!("{said}: not shared, neither card budget, the card's free memory nor live commit headroom triggered sharing");
         return Err(Why::Room);
     };
     // Separate allocations need no page relation. In the shared case use

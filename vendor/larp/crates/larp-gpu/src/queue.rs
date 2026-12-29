@@ -345,9 +345,9 @@ fn submit_cut(this: This, lists: &[This]) {
         // GPU starts executing earlier groups while later groups prepare.
         crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
     } else if first > 0 {
-        let now: Vec<_> = lists[..first]
+        let now: smallvec::SmallVec<[&crate::host::HostList; 16]> = lists[..first]
             .iter()
-            .flat_map(|&l| crate::list::host_lists_of(l))
+            .flat_map(|&l| crate::list::host_list_views(l))
             .collect();
         host.execute(&now);
         // They have run: their descriptor tables' slots are free again, as
@@ -514,8 +514,11 @@ fn send_held(
     }
     if let Some(host) = host {
         let Batch { lists, order, .. } = batch;
-        let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| lists[i].host()).collect();
-        host.execute(&runs);
+        {
+            let runs: smallvec::SmallVec<[&crate::host::HostList; 16]> =
+                order.iter().map(|&i| lists[i].host()).collect();
+            host.execute(&runs);
+        }
         // They have run: their host lists are used again.
         crate::list::recycle_into(lists, &order, evicted);
     }
@@ -551,7 +554,8 @@ fn drain_held_with(
     let mut at_value;
     loop {
         at_value = false;
-        let queues = lock(&WAITING).clone();
+        // The title has five queues; keep their snapshot inline under WAITING.
+        let queues = smallvec::SmallVec::<[usize; 5]>::from_slice(&lock(&WAITING));
         let mut moved = false;
         for q in queues {
             let force = presenting == Some(q);
@@ -1126,9 +1130,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         if kept {
             return;
         }
-        let host_lists: Vec<_> = lists
+        let host_lists: smallvec::SmallVec<[&crate::host::HostList; 16]> = lists
             .iter()
-            .flat_map(|&l| crate::list::host_lists_of(l))
+            .flat_map(|&l| crate::list::host_list_views(l))
             .collect();
         host.execute(&host_lists);
         crate::list::tables_done(lists);

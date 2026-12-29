@@ -619,6 +619,9 @@ pub fn open(built: &str) -> Result<(), String> {
                             );
                         }
                     }
+                    if expected_built && let Some(why) = emptied_folder(&folder, built) {
+                        return Err(why);
+                    }
                     let mut files = read(&folder, if expected_built { built } else { "" })?;
                     let uncapped = larp_core::switch::word("LARP_VIEW_HEAP", &["uncapped"]).is_some();
                     settle_shadow_atlas(&mut files, |hash, file| {
@@ -880,6 +883,58 @@ fn missing_folder(candidates: &[PathBuf]) -> String {
         "no replacement shaders: none of these folders exists: {} (LARP_SHADER_REPLACE=<folder> names another)",
         looked.join(", ")
     )
+}
+
+/// Why the start ends at `dir`, the folder of this package or build, when it
+/// holds none of the shaders `built` names. It was there and is empty: deleted
+/// for an update after the update was unpacked, or unpacked in part. Without
+/// the shaders the ray tracing programs run as translated, at a fraction of
+/// the frame rate, and ray traced shadows and reflections are missing, so this
+/// ends the start as a missing folder does ([`missing_folder`]).
+///
+/// A folder of HLSL sources is a developer's and is warned about
+/// ([`nothing_usable`]), as is one that lacks only some of the shaders; a
+/// folder that cannot be read is [`read`]'s to report.
+pub fn emptied_folder(dir: &Path, built: &str) -> Option<String> {
+    let mut wanted = built.lines().filter(|name| name.ends_with(".dxil")).peekable();
+    wanted.peek()?;
+    let names = file_names(&replacement_file_paths(replacement_entries(dir).ok()?.map(|e| e.map(|e| e.path()))));
+    if names.iter().any(|name| is_hlsl(name)) || wanted.any(|name| names.iter().any(|n| n == name)) {
+        return None;
+    }
+    Some(format!(
+        "no replacement shaders: this folder holds none of them: {} (unpack the UPDATE zip of this version over the \
+         Larp folder again; LARP_SHADER_REPLACE=0 starts without them, much slower and without ray traced shadows \
+         and reflections)",
+        dir.display()
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn an_emptied_folder_ends_the_start_and_any_other_does_not() {
+    let dir = std::env::temp_dir().join(format!("larp-shader-replace-emptied-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let built = "0000000000000001.pixel.dxil\n0000000000000001.pixel.views\n0000000000000002.compute.dxil\n";
+    let empty = emptied_folder(&dir, built);
+    // A build that lists no shader, and a folder that is not there.
+    let nothing_listed = emptied_folder(&dir, "");
+    let no_folder = emptied_folder(&dir.join("none"), built);
+    // What is no shader of this build does not count; one that is does.
+    std::fs::write(dir.join("0000000000000001.pixel.views"), b"x").unwrap();
+    std::fs::write(dir.join("00000000000000ff.pixel.dxil"), b"x").unwrap();
+    let others_only = emptied_folder(&dir, built);
+    std::fs::write(dir.join("0000000000000002.compute.dxil"), b"x").unwrap();
+    let one_there = emptied_folder(&dir, built);
+    std::fs::remove_file(dir.join("0000000000000002.compute.dxil")).unwrap();
+    std::fs::write(dir.join("0000000000000002.compute.hlsl"), b"x").unwrap();
+    let sources = emptied_folder(&dir, built);
+    std::fs::remove_dir_all(&dir).unwrap();
+    // The launcher knows the case by these words (`core/endreason.rs`).
+    let words = "no replacement shaders: this folder holds none of them: ";
+    assert!(empty.is_some_and(|why| why.starts_with(words) && why.contains("UPDATE zip")));
+    assert!(others_only.is_some_and(|why| why.starts_with(words)));
+    assert_eq!((nothing_listed, no_folder, one_there, sources), (None, None, None, None));
 }
 
 /// Where the replacements' folder is looked for, in order, from the
@@ -2225,6 +2280,37 @@ fn the_shadow_atlas_set_is_used_whole_or_not_at_all() {
     assert_eq!(whole, (8, true));
     assert_eq!(partial, [(1, true, false); 7]);
     assert_eq!(none, (1, false));
+}
+
+/// A flag of a word that is one for the wave is asked of the word whole. The translation the
+/// replacements were made from gave each lane its own bit of a constant (`0x80 >> lane & 1`) where
+/// a register held a number on one way and a lane mask on another, so one lane in 32 had an answer.
+#[cfg(test)]
+#[test]
+fn no_replacement_asks_each_lane_for_its_own_bit_of_a_constant() {
+    // the lane's half of a constant lane set, as the translation writes it: any but every lane
+    let asks = |source: &str| {
+        source.split("(WaveGetLaneIndex() < 32u) ? ").skip(1).any(|rest| {
+            let digits = rest.split(|c: char| !c.is_ascii_digit()).next().unwrap_or_default();
+            digits.parse::<u32>().is_ok_and(|lanes| lanes != u32::MAX)
+        })
+    };
+    assert!(asks("if ((((((WaveGetLaneIndex() < 32u) ? 128u : 0u) >> _580) & 1u) != 0u))"));
+    assert!(!asks("if ((((((WaveGetLaneIndex() < 32u) ? 4294967295u : 0u) >> _580) & 1u) != 0u))"));
+    assert!(!asks("if ((_308 & 128u) != 0u)"));
+    let replace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    let (mut read, mut found) = (0, Vec::new());
+    for entry in std::fs::read_dir(replace).expect("the replacements' folder") {
+        let path = entry.expect("an entry").path();
+        if path.extension().is_some_and(|e| e == "hlsl" || e == "hlsli") {
+            read += 1;
+            if asks(&std::fs::read_to_string(&path).expect("a source")) {
+                found.push(path);
+            }
+        }
+    }
+    assert!(read > 50, "{read} sources");
+    assert!(found.is_empty(), "{found:?}");
 }
 
 #[cfg(test)]

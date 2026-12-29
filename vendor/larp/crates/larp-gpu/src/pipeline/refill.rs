@@ -18,12 +18,19 @@
 //!   first run here): that is recorded and nothing else happens. Slow, they are
 //!   created one after the other in the background.
 //! - A record of a part: the rest is created. Before that a sample of the part
-//!   is timed, and if the driver has not kept it, it gets no more: that would
-//!   be the same work at every start.
+//!   is timed, and if the driver no longer has it, all are created anew.
 //! - A record of the whole: a sample is timed too, as the driver's cache can be
 //!   cleaned or pushed out while larp stays where it is. Quick, nothing else
-//!   happens. Slow, they are all created again, unless this is the first start
-//!   since they were given: then the driver does not keep them.
+//!   happens. Slow, they are all created again.
+//!
+//! A driver that keeps nothing would get the same work at every start. So what is
+//! gone at the first look since it was given counts as a loss ([`Past`]), and
+//! after a second one with none kept in between the driver gets no more. It is no
+//! loss if the driver's own store has been emptied since: the launcher says so
+//! when it did that (`larp_recommend::driver_store`), and after a cleaning tool
+//! the size tells ([`fell`]). The launcher's word also gives a driver that gets
+//! no more one new try. The size alone does not: one that keeps nothing may
+//! empty its store itself, at every start.
 //!
 //! Nothing waits for this: the pipelines are not in the queue of `super::make`,
 //! which the title's loading screen waits for. The menu gets most of the
@@ -43,10 +50,12 @@
 
 use std::collections::BTreeSet;
 use std::hash::BuildHasher;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use larp_recommend::driver_store::{self, Driver};
 
 use super::make::{self, DriverCreation, Pending};
 
@@ -68,6 +77,24 @@ enum Record {
     NotKept,
 }
 
+/// What a record says besides of the runs before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Past {
+    /// What the driver was given was gone once, and it has not been seen to
+    /// keep any since.
+    lost: bool,
+    /// The bytes in the driver's stores when the record was written
+    /// ([`Stores::held`]); 0 where that was not known.
+    held: Held,
+    /// The last word of the launcher's that it emptied the store
+    /// (`driver_store::last_emptied`) that a run has found, also if it is no longer
+    /// there: the same one is not a new one when it comes back.
+    word: u64,
+}
+
+/// Bytes in the driver's usual store, and in the one that larp has to itself.
+type Held = [u64; 2];
+
 /// A pipeline in the record of a part: the start of a hash of its key and of the
 /// rules and replacements its shaders are made by (`Pending::refill_hash`).
 type Proof = [u8; 8];
@@ -79,13 +106,16 @@ fn proof<T>((key, pipeline): &(Key, T), scope: impl Fn(&T, &mut blake3::Hasher))
     *hash.finalize().as_bytes().first_chunk().expect("a hash of 32 bytes")
 }
 
-/// Earlier formats name a place without the whole configuration, or a part by its last key.
-const MAGIC: &[u8; 8] = b"LARPDRC4";
+const MAGIC: &[u8; 8] = b"LARPDRC6";
+/// The format without [`Past`]. It is still read, but for [`Record::NotKept`]:
+/// that came after one loss, of whatever cause. Those before it name a place without
+/// the whole configuration, or a part by its last key.
+const WITHOUT_PAST: &[u8; 8] = b"LARPDRC4";
 const SUM: usize = 16;
 
 /// The magic, the hash of the path and the configuration, the state, the
-/// pipelines of a part and a checksum.
-fn encode(place: &[u8; 32], record: Record, given: &[Proof]) -> Vec<u8> {
+/// [`Past`], the pipelines of a part and a checksum.
+fn encode(place: &[u8; 32], record: Record, past: Past, given: &[Proof]) -> Vec<u8> {
     let state = match record {
         Record::Filling => 1,
         Record::Whole { seen: false } => 2,
@@ -94,23 +124,42 @@ fn encode(place: &[u8; 32], record: Record, given: &[Proof]) -> Vec<u8> {
         Record::Pending => 5,
     };
     let given = given.as_flattened();
-    let mut bytes = Vec::with_capacity(MAGIC.len() + place.len() + 1 + given.len() + SUM);
+    let mut bytes = Vec::with_capacity(MAGIC.len() + place.len() + 26 + given.len() + SUM);
     bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(place);
     bytes.push(state);
+    bytes.push(u8::from(past.lost));
+    for number in [past.held[0], past.held[1], past.word] {
+        bytes.extend_from_slice(&number.to_le_bytes());
+    }
     bytes.extend_from_slice(given);
     let sum = blake3::hash(&bytes);
     bytes.extend_from_slice(&sum.as_bytes()[..SUM]);
     bytes
 }
 
-/// The record in `bytes`, if they are a whole one of `place`, and the pipelines it names.
-fn decode(bytes: &[u8], place: &[u8; 32]) -> Option<(Record, Vec<Proof>)> {
+/// The record in `bytes`, if they are a whole one of `place`, with its past and the
+/// pipelines it names.
+fn decode(bytes: &[u8], place: &[u8; 32]) -> Option<(Record, Past, Vec<Proof>)> {
     let (body, sum) = bytes.split_at_checked(bytes.len().checked_sub(SUM)?)?;
     if sum != &blake3::hash(body).as_bytes()[..SUM] {
         return None;
     }
-    let (&state, given) = body.strip_prefix(MAGIC.as_slice())?.strip_prefix(place.as_slice())?.split_first()?;
+    let (magic, body) = body.split_first_chunk::<8>()?;
+    let (&state, mut given) = body.strip_prefix(place.as_slice())?.split_first()?;
+    let mut past = Past::default();
+    if magic == MAGIC {
+        let (&lost, rest) = given.split_first()?;
+        let (numbers, rest) = rest.split_first_chunk::<24>()?;
+        if lost > 1 {
+            return None;
+        }
+        let [usual, own, word] = std::array::from_fn(|i| u64::from_le_bytes(numbers.as_chunks().0[i]));
+        past = Past { lost: lost == 1, held: [usual, own], word };
+        given = rest;
+    } else if magic != WITHOUT_PAST || state == 3 {
+        return None;
+    }
     let record = match state {
         1 => Record::Filling,
         2 => Record::Whole { seen: false },
@@ -121,7 +170,7 @@ fn decode(bytes: &[u8], place: &[u8; 32]) -> Option<(Record, Vec<Proof>)> {
     };
     let (given, over) = given.as_chunks();
     // Only a part names pipelines, one at least.
-    (over.is_empty() && given.is_empty() != (record == Record::Filling)).then(|| (record, given.to_vec()))
+    (over.is_empty() && given.is_empty() != (record == Record::Filling)).then(|| (record, past, given.to_vec()))
 }
 
 /// One spelling for the ways to write the same path of a program: without case,
@@ -144,7 +193,89 @@ fn place_name(exe: &str, scope: &[u8; 32]) -> [u8; 32] {
     *name.finalize().as_bytes()
 }
 
+/// Where this card's driver keeps what it compiled, and where the launcher says that it
+/// emptied that.
+#[derive(Clone)]
+struct Stores {
+    driver: Driver,
+    /// The folder the driver uses for every program.
+    usual: PathBuf,
+    /// larp's cache folder.
+    cache: PathBuf,
+    /// The file name of this program.
+    program: String,
+}
+
+impl Stores {
+    /// `None` for a card whose driver's store is not known. `entries`: the folder of this
+    /// driver's blobs, two below larp's cache folder.
+    fn of(vendor: u32, entries: &Path, exe: &Path) -> Option<Self> {
+        let driver = Driver::of(larp_recommend::Vendor::of(vendor))?;
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+        Some(Self {
+            driver,
+            usual: local.join(match driver {
+                Driver::Nvidia => r"NVIDIA\DXCache",
+                Driver::Amd => r"AMD\DxcCache",
+            }),
+            cache: entries.ancestors().nth(2)?.to_owned(),
+            program: exe.file_name()?.to_string_lossy().into_owned(),
+        })
+    }
+
+    /// What is in each store now, `None` for one that cannot be read whole. NVIDIA's usual
+    /// one has the entries of every program and does not say whose they are; of AMD's only
+    /// this program's count. `larp nv-profile` can move NVIDIA's into larp's cache folder.
+    fn held(&self) -> [Option<u64>; 2] {
+        let amd = |file: &str| driver_store::amd_file_of(file, &self.program);
+        match self.driver {
+            Driver::Nvidia => [bytes_in(&self.usual, |_| true), bytes_in(&self.cache.join("nv-dxcache"), |_| true)],
+            Driver::Amd => [bytes_in(&self.usual, amd), Some(0)],
+        }
+    }
+
+    /// The launcher's last word, `None` where that cannot be read.
+    fn word(&self) -> Option<u64> {
+        driver_store::last_emptied(&self.cache, self.driver).ok()
+    }
+}
+
+/// The bytes of the files directly in `folder` whose names count. A folder that is not there
+/// has none; `None` if one of them, or the folder, cannot be read.
+fn bytes_in(folder: &Path, counts: impl Fn(&str) -> bool) -> Option<u64> {
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) => return gone(&e).then_some(0),
+    };
+    let mut bytes = 0;
+    for entry in entries {
+        let entry = entry.ok()?;
+        if !counts(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        match entry.metadata() {
+            Ok(file) if file.is_file() => bytes += file.len(),
+            Ok(_) => {}
+            Err(e) if gone(&e) => {}
+            Err(_) => return None,
+        }
+    }
+    Some(bytes)
+}
+
+/// Whether the store in use was emptied while larp did not run: it holds less than a
+/// quarter of what it did (`then`). Not nothing: what another program has open stays, and
+/// other games fill it again. A driver that pushes old entries out for new ones keeps it near
+/// its limit, and one that keeps nothing had nothing in it `then`. The store that larp has to
+/// itself is the one in use if it had anything in it. One that cannot be read says nothing.
+fn fell(then: Held, now: [Option<u64>; 2]) -> bool {
+    let used = usize::from(then[1] > 0);
+    now[used].is_some_and(|now| now < then[used] / 4)
+}
+
 /// The path of `larp.exe` and the configuration in this run, and their record.
+#[derive(Clone)]
 struct Place {
     path: PathBuf,
     name: [u8; 32],
@@ -153,19 +284,61 @@ struct Place {
     at_start: Option<Record>,
     /// The pipelines it names, sorted.
     given: Vec<Proof>,
+    /// What it says of the runs before; `lost` and `word` as known now.
+    past: Past,
+    stores: Option<Stores>,
+    /// The driver's store was emptied since the record.
+    emptied: bool,
 }
 
 static PLACE: OnceLock<Place> = OnceLock::new();
 
 impl Place {
-    fn at(dir: &std::path::Path, exe: &str, scope: &[u8; 32], preload: bool) -> Self {
+    fn at(dir: &Path, exe: &str, scope: &[u8; 32], preload: bool) -> Self {
         let name = place_name(exe, scope);
         let short = blake3::Hash::from_bytes(name).to_hex();
         let path = dir.join(format!("driver-cache-v4-{}.bin", &short[..16]));
-        let (at_start, given) = std::fs::read(&path).ok().and_then(|bytes| decode(&bytes, &name)).unzip();
-        let mut given = given.unwrap_or_default();
+        let found = std::fs::read(&path).ok().and_then(|bytes| decode(&bytes, &name));
+        let at_start = found.as_ref().map(|found| found.0);
+        let (past, mut given) = found.map(|(_, past, given)| (past, given)).unwrap_or_default();
         given.sort_unstable();
-        Self { path, name, preload, at_start, given }
+        Self { path, name, preload, at_start, given, past, stores: None, emptied: false }
+    }
+
+    /// With the driver's `stores`, as they are before this run's first pipeline.
+    fn beside(mut self, stores: Option<Stores>) -> Self {
+        let Some(stores) = stores else { return self };
+        // None there now (0) says nothing: somebody deleted the file, or the cache folder was
+        // copied without it.
+        let told = stores.word().filter(|word| *word != 0 && *word != self.past.word);
+        if let Some(word) = told {
+            self.past.word = word;
+            if self.at_start == Some(Record::NotKept) {
+                // One more try. The losses before it stay: if this one is lost too, it was
+                // the last.
+                self.at_start = Some(Record::Pending);
+                self.past.lost = true;
+            }
+        }
+        self.emptied = told.is_some() || fell(self.past.held, stores.held());
+        self.stores = Some(stores);
+        self
+    }
+
+    /// What follows from the sample (`None`: too little was given for one), and this
+    /// place as it goes on from there.
+    fn judged(&self, cold: Option<bool>) -> (Verdict, Self) {
+        let mut next = self.clone();
+        next.past.lost &= cold != Some(false);
+        let verdict = verdict(self.at_start, cold == Some(true), self.past.lost, self.emptied);
+        if verdict == Verdict::Again {
+            next.past.lost |= !self.emptied;
+            next.given.clear();
+            next.at_start = Some(Record::Pending);
+            // Before the first is created: this loss counts however short the run is.
+            next.save(Record::Pending, &[]);
+        }
+        (verdict, next)
     }
 
     /// Whether it was written. Said once if not: the next start then only
@@ -176,7 +349,10 @@ impl Place {
         static WARNED: AtomicBool = AtomicBool::new(false);
         static SERIAL: AtomicUsize = AtomicUsize::new(0);
         let temp = self.path.with_extension(format!("tmp-{}-{}", std::process::id(), SERIAL.fetch_add(1, Relaxed)));
-        let written = std::fs::write(&temp, encode(&self.name, record, given)).and_then(|()| std::fs::rename(&temp, &self.path));
+        // (What cannot be read now keeps the figure from before.)
+        let now = self.stores.as_ref().map_or([None; 2], Stores::held);
+        let past = Past { held: std::array::from_fn(|i| now[i].unwrap_or(self.past.held[i])), ..self.past };
+        let written = std::fs::write(&temp, encode(&self.name, record, past, given)).and_then(|()| std::fs::rename(&temp, &self.path));
         if written.is_err() {
             let _ = std::fs::remove_file(&temp);
         }
@@ -210,8 +386,14 @@ pub(super) fn load(preload: bool) {
     let (Some(dir), Ok(exe)) = (super::blobs::entries_dir(), std::env::current_exe()) else {
         return;
     };
+    let stores = Stores::of(crate::host::host_vendor(), dir, &exe);
+    let _ = PLACE.set(place_now(dir, &exe.to_string_lossy(), preload).beside(stores));
+}
+
+/// The place of `exe` in this run's configuration, the settings of the translator among it.
+fn place_now(dir: &Path, exe: &str, preload: bool) -> Place {
     let scope = record_scope(super::manifest::refill_identity(dir), larp_shader::scoped_sources().iter().copied());
-    let _ = PLACE.set(Place::at(dir, &exe.to_string_lossy(), &scope, preload));
+    Place::at(dir, exe, &scope, preload)
 }
 
 /// Whether the warm-up creates a pipeline it would otherwise pass over because
@@ -267,17 +449,22 @@ fn cold(taken: usize, slow: usize) -> bool {
 enum Verdict {
     /// The driver has them all.
     Whole,
-    /// It has not kept what an earlier run gave it.
+    /// It has not kept what earlier runs gave it.
     NotKept,
     /// It gets those it was not given yet.
     Fill,
+    /// What it was given is gone: it gets them all once more.
+    Again,
 }
 
-fn verdict(record: Option<Record>, cold: bool) -> Verdict {
+/// `lost`: this driver has lost what it was given before. `emptied`: its folders were
+/// emptied since the record.
+fn verdict(record: Option<Record>, cold: bool, lost: bool, emptied: bool) -> Verdict {
     match (record, cold) {
         (None | Some(Record::Whole { .. }), false) => Verdict::Whole,
-        (Some(Record::NotKept), _) | (Some(Record::Filling | Record::Whole { seen: false }), true) => {
-            Verdict::NotKept
+        (Some(Record::NotKept), _) => Verdict::NotKept,
+        (Some(Record::Filling | Record::Whole { seen: false }), true) => {
+            if lost && !emptied { Verdict::NotKept } else { Verdict::Again }
         }
         (None | Some(Record::Whole { seen: true }), true) | (Some(Record::Filling), false)
         | (Some(Record::Pending), _) => Verdict::Fill,
@@ -480,14 +667,21 @@ fn run(place: &Place) {
     }
     list.sort_unstable_by_key(|(key, _)| *key);
     let total = list.len();
-    let (given, rest) = split(list, &place.given, |pending, hash| pending.refill_hash(hash));
+    let (mut given, mut rest) = split(list, &place.given, |pending, hash| pending.refill_hash(hash));
     let asked = if at_start == Some(Record::Filling) { &given } else { &rest };
     let asked = &asked[..sample_len(at_start, given.len(), rest.len())];
-    let Some(cold) = without(asked) else { return };
-    match verdict(at_start, cold) {
+    let cold = if asked.is_empty() {
+        None
+    } else {
+        let Some(cold) = without(asked) else { return };
+        Some(cold)
+    };
+    let timed_of = asked.len();
+    let (verdict, place) = &place.judged(cold);
+    match verdict {
         Verdict::Whole => {
             let seen = Record::Whole { seen: true };
-            if at_start != Some(seen) {
+            if at_start != Some(seen) || place.emptied {
                 place.save(seen, &[]);
             }
             tracing::info!(passed_over = total, "driver shader cache: the driver has this folder's pipelines");
@@ -495,23 +689,32 @@ fn run(place: &Place) {
         Verdict::NotKept => {
             place.save(Record::NotKept, &[]);
             tracing::warn!(
-                given = asked.len(),
-                "driver shader cache: the driver no longer has the pipelines it was given in an earlier run (its \
-                 cache is full, or was cleaned), it gets no more. A larger Shader Cache Size in the driver's settings \
-                 can help; delete {} afterwards to have them created again",
+                given = timed_of,
+                "driver shader cache: the driver has lost the pipelines it was given in earlier runs twice, with \
+                 its store not emptied in between (its cache is full, or off), it gets no more. A larger Shader Cache Size \
+                 in the driver's settings can help; empty the driver's store in the launcher afterwards, or delete {}, to \
+                 have them created again",
                 place.path.display()
             );
         }
         Verdict::Fill => fill(place, &rest),
+        Verdict::Again => {
+            tracing::info!(
+                given = timed_of,
+                emptied = place.emptied,
+                "driver shader cache: the driver no longer has the pipelines it was given in an earlier run, it gets \
+                 them all once more"
+            );
+            rest.append(&mut given);
+            rest.sort_unstable_by_key(|(key, _)| *key);
+            fill(place, &rest);
+        }
     }
 }
 
 /// Whether the driver is without the pipelines of `list`, by a sample; `None`
 /// if the run ends meanwhile or too few could be timed to tell.
 fn without(list: &[(Key, Arc<Pending>)]) -> Option<bool> {
-    if list.is_empty() {
-        return Some(false);
-    }
     let offset = std::hash::RandomState::new().hash_one(list.len()) as usize;
     let target = list.len().min(SAMPLE);
     let [mut begun, mut taken, mut slow] = [0; 3];

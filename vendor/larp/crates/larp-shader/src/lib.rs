@@ -56,7 +56,7 @@ pub enum ShaderError {
 /// hashing them into every shader's global key (`emit/rayquery.rs` and
 /// `emit/sites/plan.rs` for inline ray-query sites, `emit/alike.rs` for
 /// `by_hash::ALIKE`, `emit/own_bits.rs` for wave64 CS > 32 threads on wave32
-/// hosts, `emit/bitcode/pairs.rs` for `Rule::LanePairs` and for a one-wave
+/// hosts, `emit/bitcode/pairs.rs` for `Rule::LanePairs`, `Rule::PairsOrLocalWaves` and for a one-wave
 /// wave64 CS with a loop on wave32 hosts, `emit/intersect.rs`
 /// for BVH ray-intersection opcodes, `emit/lower/perm.rs` for `v_perm_b32` /
 /// `v_movrel*`, and `emit/counted.rs` for shaders with backward branches).
@@ -89,6 +89,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxil.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/d2.rs"),
+        include_str!("emit/bitcode/mesh_once.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/count_test.rs"),
         include_str!("emit/bitcode/opt/even_meetings.rs"),
@@ -97,6 +98,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt/road.rs"),
         include_str!("emit/bitcode/opt/zero_tests.rs"),
         include_str!("emit/bitcode/opt/closing_count.rs"),
+        include_str!("emit/bitcode/one_row.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/dof.rs"),
@@ -157,6 +159,7 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/host.rs"),
         include_str!("emit/lower_tests.rs"),
         include_str!("emit/loop_exit_tests.rs"),
+        include_str!("emit/number_mask_tests.rs"),
         include_str!("emit/partial_wave_tests.rs"),
         include_str!("emit/sampler_tests.rs"),
         RECT_SOURCE,
@@ -206,9 +209,11 @@ pub const SWITCHES: &[&str] = &[
     "LARP_LOW_LIGHT_HISTORY",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_MESH_FOLD",
+    "LARP_MESH_OUTPUTS_ONCE",
     "LARP_PLAIN_WAVE_COUNTER",
     "LARP_PROMOTE_SRVS",
     "LARP_PS_KEEP_WATERFALL",
+    "LARP_ROW_GROUPS",
     "LARP_SHADER_D2",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",

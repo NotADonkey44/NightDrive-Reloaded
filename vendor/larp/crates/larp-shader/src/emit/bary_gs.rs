@@ -786,10 +786,15 @@ mod tests {
                 }
             }
             s.m.terminate(b, Term::Ret);
+            plain_shader(HwStage::Vs, s)
+        }
+
+        /// `s`, which reads nothing but its inputs, as a shader for the host.
+        fn plain_shader(stage: HwStage, s: Shader) -> HostShader {
             let dxil = s.finish();
             validate(&dxil);
             HostShader {
-                stage: HwStage::Vs,
+                stage,
                 dxil,
                 user_data: Vec::new(),
                 samplers: Vec::new(),
@@ -873,6 +878,20 @@ mod tests {
                 )
             };
             asked.is_ok() && options.BarycentricsSupported.as_bool()
+        }
+
+        /// Whether `host` runs mesh shaders (`D3D12_OPTIONS7`).
+        fn has_mesh_shaders(host: &Host) -> bool {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+            // SAFETY: a valid out pointer of the size given.
+            let asked = unsafe {
+                host.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS7,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            asked.is_ok() && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
         }
 
         fn buffer(
@@ -988,6 +1007,17 @@ mod tests {
             pso: &ID3D12PipelineState,
             mesh: bool,
         ) -> Result<[f32; 4], String> {
+            render_to(device, root, pso, mesh, 1).map(|pixels| pixels[0])
+        }
+
+        /// [`render`] over a target of `side` by `side` pixels (16 at most, one row of a copy).
+        fn render_to(
+            device: &ID3D12Device,
+            root: &ID3D12RootSignature,
+            pso: &ID3D12PipelineState,
+            mesh: bool,
+            side: u32,
+        ) -> Result<Vec<[f32; 4]>, String> {
             // SAFETY: D3D12 calls on live objects with valid descriptions; the list's
             // resources outlive its execution (waited for below).
             unsafe {
@@ -1024,8 +1054,8 @@ mod tests {
                 vb.Unmap(0, None);
                 let target_desc = D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                    Width: 1,
-                    Height: 1,
+                    Width: u64::from(side),
+                    Height: side,
                     DepthOrArraySize: 1,
                     MipLevels: 1,
                     Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
@@ -1062,7 +1092,7 @@ mod tests {
                 device.CreateRenderTargetView(&target, None, rtv);
                 let back = buffer(
                     device,
-                    256,
+                    256 * u64::from(side),
                     D3D12_HEAP_TYPE_READBACK,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 );
@@ -1070,16 +1100,16 @@ mod tests {
                 list.OMSetRenderTargets(1, Some(&rtv), false, None);
                 list.ClearRenderTargetView(rtv, &[0.0; 4], None);
                 list.RSSetViewports(&[D3D12_VIEWPORT {
-                    Width: 1.0,
-                    Height: 1.0,
+                    Width: side as f32,
+                    Height: side as f32,
                     MaxDepth: 1.0,
                     ..Default::default()
                 }]);
                 list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
                     left: 0,
                     top: 0,
-                    right: 1,
-                    bottom: 1,
+                    right: side as i32,
+                    bottom: side as i32,
                 }]);
                 list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 list.IASetVertexBuffers(
@@ -1117,8 +1147,8 @@ mod tests {
                             Offset: 0,
                             Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                                 Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
-                                Width: 1,
-                                Height: 1,
+                                Width: side,
+                                Height: side,
                                 Depth: 1,
                                 RowPitch: 256,
                             },
@@ -1150,7 +1180,8 @@ mod tests {
                 }
                 let mut p = std::ptr::null_mut();
                 back.Map(0, None, Some(&mut p)).map_err(err)?;
-                let out = std::ptr::read(p.cast::<[f32; 4]>());
+                let row = |y: u32| std::slice::from_raw_parts(p.cast::<[f32; 4]>().add(16 * y as usize), side as usize);
+                let out = (0..side).flat_map(|y| row(y).to_vec()).collect();
                 back.Unmap(0, None);
                 Ok(out)
             }
@@ -1204,6 +1235,12 @@ mod tests {
             words.extend([0xF800_08CF, 0x0706_0504]); // exp pos0 v4..v7 done
             words.extend([0xF800_020F, 0x0B0A_0908]); // exp param0 v8..v11
             words.push(S_ENDPGM);
+            mesh_of(&words, 3, 1)
+        }
+
+        /// The console mesh program `words` of 32 lanes and 12 vector registers, which exports a
+        /// position and one parameter, for at most `vertices` and `primitives`.
+        fn mesh_of(words: &[u32], vertices: u32, primitives: u32) -> HostShader {
             let native = NativeProgram {
                 stage: HwStage::Ms,
                 wave64: false,
@@ -1220,8 +1257,8 @@ mod tests {
                     }],
                     clip_cntl: 0,
                     threads: 32,
-                    max_vertices: 3,
-                    max_primitives: 1,
+                    max_vertices: vertices,
+                    max_primitives: primitives,
                     topology: 2,
                     lds_bytes: 0,
                 }),
@@ -1285,16 +1322,7 @@ mod tests {
                         continue;
                     }
                 };
-                let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
-                // SAFETY: a valid out pointer of the size given.
-                let asked = unsafe {
-                    host.device.CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS7,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                };
-                if asked.is_err() || options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
+                if !has_mesh_shaders(&host) {
                     eprintln!("{label}: no mesh shaders; skipped");
                     continue;
                 }
@@ -1315,6 +1343,116 @@ mod tests {
                 ran += 1;
             }
             eprintln!("drawn on {ran} device(s)");
+        }
+
+        /// A console mesh program that draws triangles over a grid of eight by four vertices, one
+        /// of each lane, in 32 lanes and for up to 64 primitives. Of four lanes the second culls
+        /// its triangle (bit 31); of eight, the fifth and sixth export none, and the third and
+        /// fourth export one and then another.
+        fn grid() -> HostShader {
+            const V: u32 = 256;
+            const EXEC: u32 = 126;
+            let vop1 = |op: u32, dst: u32, src0: u32| 0x7E00_0000 | dst << 17 | op << 9 | src0;
+            let vop2 = |op: u32, dst: u32, src0: u32, src1: u32| op << 25 | dst << 17 | src1 << 9 | src0;
+            let vopc = |op: u32, src0: u32, src1: u32| 0x7C00_0000 | op << 17 | src1 << 9 | src0;
+            let s_mov_b32 = |dst: u32, src0: u32| 0xBE80_0300 | dst << 16 | src0;
+            let (mul_f32, add_f32, shr, shl, and, or, add) = (0x08, 0x03, 0x16, 0x1A, 0x1B, 0x1C, 0x25);
+            let inline = |n: u32| 128 + n;
+            let mut words = vec![0xD765_0000, 193 | 128 << 9]; // v0 = the lane
+            // v1, v2 = x, y
+            for (dst, take, by, scale, from) in
+                [(1, and, 7, 0.25f32, -0.875f32), (2, shr, 3, 0.5, -0.75)]
+            {
+                words.push(vop2(take, dst, inline(by), 0));
+                words.push(vop1(0x06, dst, V + dst)); // v_cvt_f32_u32
+                words.extend([vop2(mul_f32, dst, 255, dst), scale.to_bits()]);
+                words.extend([vop2(add_f32, dst, 255, dst), from.to_bits()]);
+            }
+            words.extend([vop1(1, 3, 240), vop1(1, 4, 242)]); // v3, v4 = z, w
+            // v5 = the corners lane, lane + 1, lane + 8; v10 = lane, lane + 1, lane + 9
+            for (dst, third) in [(5, 8), (10, 9)] {
+                words.push(vop2(add, dst, inline(1), 0));
+                words.push(vop2(shl, dst, inline(10), dst));
+                words.push(vop2(or, dst, V, dst));
+                words.push(vop2(add, 6, inline(third), 0));
+                words.push(vop2(shl, 6, inline(20), 6));
+                words.push(vop2(or, dst, V + 6, dst));
+            }
+            words.extend([vop2(or, 8, 255, 5), 1 << 31]);
+            words.push(vop2(and, 7, inline(3), 0));
+            words.push(vopc(0xC2, inline(1), 7)); // v_cmp_eq_u32 vcc, 1, v7
+            words.push(vop2(0x01, 5, V + 5, 8)); // v_cndmask_b32 v5, v5, v8
+            words.push(vop2(and, 7, inline(6), 0));
+            words.push(s_mov_b32(20, EXEC));
+            words.push(vopc(0xD5, inline(4), 7)); // v_cmpx_ne_u32 4, v7
+            words.extend([0xF800_0941, 5]); // exp prim v5 done
+            words.push(s_mov_b32(EXEC, 20));
+            words.push(vopc(0xD2, inline(2), 7)); // v_cmpx_eq_u32 2, v7
+            words.extend([0xF800_0941, 10]); // exp prim v10 done
+            words.push(s_mov_b32(EXEC, 20));
+            words.extend([0xF800_08CF, 0x0403_0201]); // exp pos0 v1..v4 done
+            words.extend([0xF800_020F, 0x0401_0201]); // exp param0 v1, v2, v1, v4
+            words.push(S_ENDPGM);
+            mesh_of(&words, 32, 64)
+        }
+
+        /// A pixel shader that gives its one parameter, interpolated.
+        fn passes_on() -> HostShader {
+            let mut s = Shader::new(true);
+            s.inputs = vec![
+                SigElement { usage: 0, ..element("SV_Position", 3, 9, 4, 0) },
+                element("TEXCOORD", 0, 9, 2, 1),
+            ];
+            s.outputs = vec![element("SV_Target", 16, 9, 0, 0)];
+            let (b, f32t, void) = (s.entry, s.t.f32, s.t.void);
+            for c in 0..4u8 {
+                let args = [s.m.i32(1), s.m.i32(0), s.m.i8(c), s.m.undef(s.t.i32)];
+                let v = s.op(b, "loadInput.f32", Attr::ReadNone, f32t, 4, &args);
+                let args = [s.m.i32(0), s.m.i32(0), s.m.i8(c), v];
+                s.op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &args);
+            }
+            s.m.terminate(b, Term::Ret);
+            plain_shader(HwStage::Ps, s)
+        }
+
+        /// A mesh program with its outputs written in one place draws what it draws with the
+        /// writes where they were: the same triangles, and none for a lane that culls its own or
+        /// exports none. ([`super::super::super::mesh_outputs_once`])
+        #[test]
+        fn outputs_written_once_draw_the_same_picture() {
+            use super::super::super::{TEST_MESH_OUTPUTS_ONCE, shader::LISTING};
+            let [plain, once] = [false, true].map(|on| {
+                let ms = crate::scope::with_cell(&TEST_MESH_OUTPUTS_ONCE, Some(on), grid);
+                (ms, LISTING.with(|l| l.borrow().matches("[Int(169), ").count()))
+            });
+            // (Culled at the top for the lanes and for those past them, and two exports.)
+            assert_eq!((plain.1, once.1), (4, 1), "the places a primitive is written in");
+            if larp_core::agility::tests_lack_shader_model_6_6() {
+                return;
+            }
+            let ps = passes_on();
+            let _one = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            for (label, warp) in [("hardware", false), ("warp", true)] {
+                let host = match device(warp) {
+                    Ok(host) => host,
+                    Err(e) => {
+                        eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                        continue;
+                    }
+                };
+                if !has_mesh_shaders(&host) {
+                    eprintln!("{label}: no mesh shaders; skipped");
+                    continue;
+                }
+                let [was, now] = [&plain.0, &once.0].map(|ms| {
+                    let (root, pso) = host.mesh_pipeline(ms, &ps).unwrap_or_else(|e| panic!("{label}: {e}"));
+                    render_to(&host.device, &root, &pso, true, 16).unwrap_or_else(|e| panic!("{label}: {e}"))
+                });
+                let drawn = was.iter().filter(|p| p[3] != 0.0).count();
+                assert!((32..224).contains(&drawn), "{label}: {drawn} of 256 pixels drawn");
+                assert_eq!(was, now, "{label}");
+                eprintln!("{label}: the same {drawn} pixels");
+            }
         }
 
         /// The values an input reads interpolated, at P10 and P20 and at the provoking vertex

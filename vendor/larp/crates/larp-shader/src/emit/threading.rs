@@ -3,7 +3,7 @@
 //! the other successor, even if an ordinary SSA phi joins their values.
 use crate::gfx10::{Fields, Operand, Valu};
 use crate::ir::{Exit, Program, Reg, Value};
-use crate::structure::{Atom, Bool, LaneExit, Structured};
+use crate::structure::{Atom, Bool, EarliestFirst, LaneExit, Structured};
 use std::collections::HashMap;
 
 fn plain(v: &Valu) -> bool {
@@ -41,6 +41,8 @@ pub(super) fn constant_edges(p: &Program, st: &Structured) -> Vec<(usize, usize,
         }
     }
     let mut edges = Vec::new();
+    // The tests of a branch from the earliest on, whichever is at the root of the table.
+    let mut earliest = EarliestFirst::new(&st.bools);
     for (join, block) in p.blocks.iter().enumerate() {
         let LaneExit::Branch {
             when,
@@ -104,8 +106,10 @@ pub(super) fn constant_edges(p: &Program, st: &Structured) -> Vec<(usize, usize,
             // Restrict the branch's decision diagram to known comparisons.
             // Unknown tests stop the proof. Keep the original join for the
             // other arm, which may still go either way.
-            let mut cond = when;
-            while let Some((Atom::Lane(id), lo, hi)) = st.bools.node(cond) {
+            let Some(mut cond) = earliest.import(when) else {
+                break;
+            };
+            while let Some((Atom::Lane(id), lo, hi)) = earliest.node(cond) {
                 let Some(inst) = block
                     .insts
                     .iter()

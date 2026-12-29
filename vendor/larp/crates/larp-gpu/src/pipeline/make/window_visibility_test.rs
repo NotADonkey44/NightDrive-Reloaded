@@ -174,7 +174,7 @@ fn window_visibility_dispatch_records_its_wait() {
         plain: OnceLock::new(),
     };
     let pending = Pending::new(vec![shader.clone()], None);
-    assert!(pending.made.set(Some(made)).is_ok());
+    assert!(pending.made.set(Some(Box::new(made))).is_ok());
     let mut title = Box::new(super::super::Pipeline {
         object: crate::object::Object::new(&super::super::FUNCTIONS),
         packet: [0; 8],

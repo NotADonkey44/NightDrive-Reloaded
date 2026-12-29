@@ -730,14 +730,16 @@ fn host_for_barriers<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// earlier parts (cut at its value writes and waits), then its current
 /// one. For a submission that runs them at once, which takes only lists
 /// without waits.
-pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
-    if this.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: the title passes one of our lists, closed: nothing records
-    // into it.
-    let list = unsafe { &*this.cast::<List>() };
-    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
+pub(crate) fn host_list_views<'a>(this: This) -> impl Iterator<Item = &'a crate::host::HostList> + 'a {
+    // SAFETY: a non-null title list is ours and closed; nothing records into it
+    // while the submitting caller reads these views.
+    let list = (!this.is_null()).then(|| unsafe { &*this.cast::<List>() });
+    list.into_iter().flat_map(|list| list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()))
+}
+
+#[cfg(test)]
+fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
+    host_list_views(this).collect()
 }
 
 /// Record RT work on a title list. The one recording thread owns the open
@@ -1340,6 +1342,43 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     drop(evicted);
 }
 
+/// Fast path for every detached list having run in duplicate-free order. This
+/// is also the order produced when null or unmade lists were left out.
+fn all_ran_in_order(count: usize, ran: &[usize]) -> bool {
+    count >= 8 && ran.len() == count && ran.iter().copied().eq(0..count)
+}
+
+#[cfg(test)]
+#[test]
+fn recycle_identity_fast_path_preserves_exact_membership() {
+    for count in [0, 1, 7, 8, 9, 32, 127, 128, 129, 256] {
+        let identity: Vec<_> = (0..count).collect();
+        assert_eq!(all_ran_in_order(count, &identity), count >= 8);
+        let mut cases = vec![identity.clone(), Vec::new(), vec![usize::MAX], vec![0; count]];
+        let mut reverse = identity.clone();
+        reverse.reverse();
+        cases.push(reverse);
+        for at in 0..count {
+            let mut gap = identity.clone();
+            gap.remove(at);
+            cases.push(gap.clone());
+            gap.push(usize::MAX);
+            cases.push(gap);
+            let mut duplicate = identity.clone();
+            duplicate.insert(at, at);
+            cases.push(duplicate);
+        }
+        for ran in cases {
+            for keep_all in [false, true] {
+                let all_ran = keep_all || all_ran_in_order(count, &ran);
+                for i in 0..count {
+                    assert_eq!(all_ran || ran.contains(&i), keep_all || ran.contains(&i));
+                }
+            }
+        }
+    }
+}
+
 /// [`recycle`] collecting evicted bind buffers into caller-owned `evicted`
 /// (declared strictly outside any outer mutex) so COM resources drop off-lock
 /// even on unwind.
@@ -1349,6 +1388,7 @@ pub(crate) fn recycle_into(
     evicted: &mut crate::host::RecycledBindBuffers,
 ) {
     let keep_all = keep_command_memory();
+    let all_ran = keep_all || all_ran_in_order(lists.len(), ran);
     // The spare-state byte budget remains active even in keep mode: this pool
     // retains cleared scratch capacity, not command memory.
     if crate::perf_flags::opt_list_reuse() {
@@ -1363,7 +1403,7 @@ pub(crate) fn recycle_into(
                 states.push(state);
             }
             drop(_uploads);
-            if !keep_all && !ran.contains(&i) {
+            if !all_ran && !ran.contains(&i) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
                 continue;
@@ -1402,7 +1442,7 @@ pub(crate) fn recycle_into(
             keep_spare_state(state);
         }
         drop(_uploads);
-        if !keep_all && !ran.contains(&i) {
+        if !all_ran && !ran.contains(&i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
@@ -1828,6 +1868,18 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
 /// are left out, and one `take` added nothing for is asked again where it is
 /// named again.
 fn take_in_order<T>(lists: &[This], mut take: impl FnMut(This, &mut Vec<T>)) -> (Vec<T>, Vec<usize>) {
+    // A one-list submission cannot repeat the list. Keep the same callback
+    // and part order without allocating its duplicate-tracking table.
+    if let [this] = lists {
+        if this.is_null() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut taken = Vec::with_capacity(1);
+        take(*this, &mut taken);
+        let mut order = Vec::with_capacity(1);
+        order.extend(0..taken.len());
+        return (taken, order);
+    }
     let mut taken: Vec<T> = Vec::with_capacity(lists.len());
     let mut order = Vec::with_capacity(lists.len());
     // The lists taken: where in `taken` their parts begin, and how many.
@@ -1870,6 +1922,17 @@ mod take_in_order_tests {
             taken.extend((0..parts[n]).map(|part| n * 10 + part));
         });
         (taken, order, asked)
+    }
+
+    #[test]
+    fn one_list_is_asked_once_with_all_its_parts_in_order() {
+        for parts in 0..=8 {
+            let (taken, order, asked) = run(&[1], &[0, parts]);
+            assert_eq!(asked, [1]);
+            assert_eq!(taken, (10..10 + parts).collect::<Vec<_>>());
+            assert_eq!(order, (0..parts).collect::<Vec<_>>());
+        }
+        assert_eq!(run(&[0], &[8]), (vec![], vec![], vec![]));
     }
 
     #[test]
@@ -5731,6 +5794,7 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod thin;
 #[cfg(feature = "diagnostics")]
 pub(crate) use thin::report_routes;
+pub use thin::{WorkerLayout, set_worker_layout};
 
 /// Whether list calls are written down and translated by threads of ours
 /// (`LARP_DEFER_LISTS=1`).

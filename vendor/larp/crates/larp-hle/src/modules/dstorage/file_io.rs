@@ -6,7 +6,7 @@ use std::sync::{Mutex, OnceLock};
 
 /// `file` opened again for reading, as a file object of its own, with `share`
 /// (`FILE_SHARE_*`) and `flags` (`FILE_FLAG_*`).
-pub(super) fn reopen(file: &std::fs::File, share: u32, flags: u32) -> std::io::Result<std::fs::File> {
+pub(in crate::modules) fn reopen(file: &std::fs::File, share: u32, flags: u32) -> std::io::Result<std::fs::File> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     const GENERIC_READ: u32 = 0x8000_0000;
     // SAFETY: `file` is an open handle; the new one is ours alone.

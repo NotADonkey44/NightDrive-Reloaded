@@ -175,7 +175,7 @@ fn step_folder(ui: &mut Ui, app: &mut App, art: &Art, p: &Palette) {
             app.pick_folder(Pick::Game);
         }
         if w::secondary_pill(ui, "Find it for me")
-            .on_hover_text("Looks in the XboxGames folder of each drive")
+            .on_hover_text(crate::core::game::search_hint(app.os))
             .clicked()
         {
             app.find_game();
@@ -191,7 +191,7 @@ fn step_folder(ui: &mut Ui, app: &mut App, art: &Art, p: &Palette) {
             p,
             "Or type the folder path:",
             &mut app.path_input,
-            "D:\\Games\\MyGame",
+            crate::core::game::example_dir(app.os),
             width,
         );
         go = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -199,7 +199,9 @@ fn step_folder(ui: &mut Ui, app: &mut App, art: &Art, p: &Palette) {
         go |= if found == Some(true) {
             w::primary(ui, p, "Use this folder").clicked()
         } else {
-            ui.button("Use this folder").clicked()
+            let resp = ui.button("Use this folder");
+            w::scroll_into_view_on_focus(&resp);
+            resp.clicked()
         };
     });
     // Said in words under the field while typing, before anything is pressed.
@@ -224,7 +226,9 @@ fn step_folder(ui: &mut Ui, app: &mut App, art: &Art, p: &Palette) {
         let mut chosen = None;
         for g in &app.found_games {
             let text = format!("{}  ·  {}", g.title, g.dir.display());
-            if ui.button(text).clicked() {
+            let resp = ui.button(text);
+            w::scroll_into_view_on_focus(&resp);
+            if resp.clicked() {
                 chosen = Some(g.dir.to_string_lossy().into_owned());
             }
         }

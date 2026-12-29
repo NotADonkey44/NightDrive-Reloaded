@@ -124,9 +124,15 @@ struct SettingsKeyInputs<'a> {
     /// Whether the zero test of a legacy product is one compare
     /// (`larp_shader::emit::legacy_mul_one_compare`).
     legacy_mul_one_compare: bool,
+    /// Whether mesh programs write each output in one place
+    /// (`larp_shader::emit::mesh_outputs_once`).
+    mesh_outputs_once: bool,
     /// Whether the counter of the host's half waves is made without branches
     /// (`larp_shader::emit::plain_wave_counter`).
     plain_wave_counter: bool,
+    /// Whether compute groups of several rows are declared as one row
+    /// (`larp_shader::emit::row_groups`).
+    row_groups: bool,
     /// Whether 16-bit float code is native `half` code (`larp_shader::emit::native_f16`).
     native_f16: bool,
     /// Whether f32 values narrowed toward zero to f16 use the host's conversion
@@ -191,11 +197,11 @@ fn sources_digest_from<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 3
 /// Canonicalizes `larp_shader::SWITCHES` from `lookup`:
 /// - `LARP_SHADER_LOOP_LIMIT`, `LARP_SHADER_OPT`, `LARP_SHADER_D2`,
 ///   `LARP_SHADER_STRUCT_LIFT`, `LARP_LOOP_REPORT`, `LARP_HOST_FLOAT`,
-///   `LARP_FAST_BUF_ADDR`, `LARP_LEGACY_MUL_ONE_COMPARE`,
+///   `LARP_FAST_BUF_ADDR`, `LARP_LEGACY_MUL_ONE_COMPARE`, `LARP_MESH_OUTPUTS_ONCE`,
 ///   `LARP_MESH_EDGE_FLAGS`, `LARP_HOST_NATIVE16`, `LARP_HOST_F32TOF16`,
 ///   `LARP_PLAIN_WAVE_COUNTER`, `LARP_USER_DATA_DENSE`, `LARP_USER_TABLE_WORDS`,
-///   `LARP_PROMOTE_SRVS` and `LARP_W32_BARRIER_OPT` are represented by typed
-///   [`SettingsKeyInputs`] fields rather than raw strings.
+///   `LARP_PROMOTE_SRVS`, `LARP_ROW_GROUPS` and `LARP_W32_BARRIER_OPT` are represented by
+///   typed [`SettingsKeyInputs`] fields rather than raw strings.
 /// - `LARP_WIDE_JOINS_ANY_GROUP`, `LARP_HEAT_HAZE`, `LARP_LAMP_CONTACT_SHADOWS`,
 ///   `LARP_LOW_LIGHT_HISTORY` and `LARP_DEPTH_OF_FIELD` are keyed by
 ///   [`emit::static_rules_for`] and
@@ -219,7 +225,9 @@ fn collect_extra_switches<'a>(
             | "LARP_LOOP_REPORT"
             | "LARP_MESH_EDGE_FLAGS"
             | "LARP_LEGACY_MUL_ONE_COMPARE"
+            | "LARP_MESH_OUTPUTS_ONCE"
             | "LARP_PLAIN_WAVE_COUNTER"
+            | "LARP_ROW_GROUPS"
             | "LARP_HOST_NATIVE16"
             | "LARP_HOST_F32TOF16"
             | "LARP_USER_DATA_DENSE"
@@ -303,9 +311,15 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     if settings.legacy_mul_one_compare {
         hash_tagged(hash, b"opt", b"legacy_mul_one_compare", &[1]);
     }
+    if settings.mesh_outputs_once {
+        hash_tagged(hash, b"opt", b"mesh_outputs_once", &[1]);
+    }
     // Recorded only when on, so the keys of other hosts stay as they were.
     if settings.plain_wave_counter {
         hash_tagged(hash, b"opt", b"plain_wave_counter", &[1]);
+    }
+    if settings.row_groups {
+        hash_tagged(hash, b"opt", b"row_groups", &[1]);
     }
     if settings.native_f16 {
         hash_tagged(hash, b"opt", b"native_f16", &[1]);
@@ -406,7 +420,9 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         mesh_edge_flags: larp_shader::emit::mesh_edge_flags(),
         ps_keep_waterfall_enabled: larp_shader::emit::ps_keep_waterfall_enabled(),
         legacy_mul_one_compare: larp_shader::emit::legacy_mul_one_compare(),
+        mesh_outputs_once: larp_shader::emit::mesh_outputs_once(),
         plain_wave_counter: larp_shader::emit::plain_wave_counter(),
+        row_groups: larp_shader::emit::row_groups(),
         native_f16: larp_shader::emit::native_f16(),
         host_f32tof16: larp_shader::emit::host_f32tof16(),
         barycentrics_emulated: larp_shader::emit::barycentrics_emulated(),

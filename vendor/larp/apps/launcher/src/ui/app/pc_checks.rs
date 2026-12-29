@@ -16,6 +16,8 @@ pub struct PcChecks {
     pending: bool,
     /// What PLAY asks about before the game starts.
     pub question: Option<Vec<Check>>,
+    /// The question came from Benchmark: "Play anyway" starts that and not the game.
+    pub(super) for_benchmark: bool,
     /// What the player started the game with all the same, until the launcher is closed.
     accepted: Vec<String>,
     /// The PC of a made-up player (tests, `--demo`): the real one is never read for them.
@@ -110,7 +112,7 @@ impl App {
         self.save_cfg();
     }
 
-    /// PLAY: whether something found just now can end the game. Asked once per finding
+    /// PLAY and Benchmark: whether something found just now can end the game. Asked once per finding
     /// until the launcher is closed.
     pub(super) fn asks_about_pc(&mut self) -> bool {
         let fresh = if self.user.is_real() {
@@ -120,6 +122,7 @@ impl App {
         };
         let mut found = pccheck::dangers(&fresh);
         found.retain(|c| !self.pc.accepted.contains(&c.id));
+        self.pc.for_benchmark = false;
         self.pc.question = (!found.is_empty()).then_some(found);
         self.pc.question.is_some()
     }
@@ -127,7 +130,11 @@ impl App {
     pub fn play_on_this_pc(&mut self) {
         if let Some(asked) = self.pc.question.take() {
             self.pc.accepted.extend(asked.into_iter().map(|c| c.id));
-            self.play();
+            if self.pc.for_benchmark {
+                self.benchmark();
+            } else {
+                self.play();
+            }
         }
     }
 

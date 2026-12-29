@@ -32,7 +32,8 @@ pub(super) struct Start {
     pub(super) key: &'static str,
     pub(super) store: Store,
     /// Its values as kept and the message key of each one's name (or the
-    /// name itself when it has no key); the first is the default.
+    /// name itself when it has no key); [`default_of`] says which is the
+    /// default.
     pub(super) values: &'static [(&'static str, &'static str)],
     /// The variable or option of the command line that goes first.
     pub(super) first: Option<&'static str>,
@@ -115,17 +116,14 @@ pub(super) const STARTS: &[Start] = &[
         key: "haptics_gain",
         store: Store::Menu,
         values: &[
-            ("8", "+8 dB"),
-            ("0", "0 dB"),
-            ("4", "+4 dB"),
-            ("6", "+6 dB"),
-            ("10", "+10 dB"),
-            ("12", "+12 dB"),
-            ("14", "+14 dB"),
+            ("0", "0 dB"), ("1", "+1 dB"), ("2", "+2 dB"), ("3", "+3 dB"), ("4", "+4 dB"), ("5", "+5 dB"),
+            ("6", "+6 dB"), ("7", "+7 dB"), ("8", "+8 dB"), ("9", "+9 dB"), ("10", "+10 dB"), ("11", "+11 dB"),
+            ("12", "+12 dB"), ("13", "+13 dB"), ("14", "+14 dB"),
         ],
         first: Some("LARP_HAPTICS_GAIN_DB"),
     },
     Start { key: "heat_haze", store: Store::Menu, values: ON_OFF, first: Some("LARP_HEAT_HAZE") },
+    Start { key: "depth_of_field", store: Store::Menu, values: ON_OFF, first: Some("LARP_DEPTH_OF_FIELD") },
     Start {
         key: "lamp_contact_shadows",
         store: Store::Menu,
@@ -162,7 +160,12 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "panel_scale",
         store: Store::Menu,
-        values: &[("50", "50%"), ("60", "60%"), ("70", "70%"), ("80", "80%"), ("90", "90%"), ("100", "100%"), ("110", "110%"), ("120", "120%"), ("130", "130%"), ("140", "140%"), ("150", "150%")],
+        values: &[
+            ("50", "50%"), ("55", "55%"), ("60", "60%"), ("65", "65%"), ("70", "70%"), ("75", "75%"),
+            ("80", "80%"), ("85", "85%"), ("90", "90%"), ("95", "95%"), ("100", "100%"), ("105", "105%"),
+            ("110", "110%"), ("115", "115%"), ("120", "120%"), ("125", "125%"), ("130", "130%"),
+            ("135", "135%"), ("140", "140%"), ("145", "145%"), ("150", "150%"),
+        ],
         first: Some("LARP_PANEL_SCALE"),
     },
     Start {
@@ -180,7 +183,12 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "panel_opacity",
         store: Store::Menu,
-        values: &[("50", "50%"), ("0", "0%"), ("25", "25%"), ("75", "75%"), ("100", "100%")],
+        values: &[
+            ("0", "0%"), ("5", "5%"), ("10", "10%"), ("15", "15%"), ("20", "20%"), ("25", "25%"),
+            ("30", "30%"), ("35", "35%"), ("40", "40%"), ("45", "45%"), ("50", "50%"), ("55", "55%"),
+            ("60", "60%"), ("65", "65%"), ("70", "70%"), ("75", "75%"), ("80", "80%"), ("85", "85%"),
+            ("90", "90%"), ("95", "95%"), ("100", "100%"),
+        ],
         first: Some("LARP_PANEL_OPACITY"),
     },
     Start {
@@ -221,13 +229,33 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "stream_budget",
         store: Store::Menu,
-        values: &[("", "menu.value.default"), ("2000", "2000 MB"), ("3000", "3000 MB"), ("4000", "4000 MB"), ("5000", "5000 MB"), ("6000", "6000 MB")],
+        values: &[
+            ("", "menu.choice.auto"), ("1500", "1500 MB"), ("1750", "1750 MB"), ("2000", "2000 MB"),
+            ("2250", "2250 MB"), ("2500", "2500 MB"), ("2750", "2750 MB"), ("3000", "3000 MB"),
+            ("3250", "3250 MB"), ("3500", "3500 MB"), ("3750", "3750 MB"), ("4000", "4000 MB"),
+            ("4250", "4250 MB"), ("4500", "4500 MB"), ("4750", "4750 MB"), ("5000", "5000 MB"),
+            ("5250", "5250 MB"), ("5500", "5500 MB"), ("5750", "5750 MB"), ("6000", "6000 MB"),
+            ("6250", "6250 MB"), ("6500", "6500 MB"), ("6750", "6750 MB"), ("7000", "7000 MB"),
+            ("7250", "7250 MB"), ("7500", "7500 MB"), ("7750", "7750 MB"), ("8000", "8000 MB"),
+        ],
         first: Some("--stream-budget"),
     },
     Start {
         key: "card_budget",
         store: Store::Menu,
-        values: &[("", "menu.value.default"), ("4096", "4096 MB"), ("6144", "6144 MB"), ("8192", "8192 MB"), ("10240", "10240 MB"), ("12288", "12288 MB")],
+        values: &[
+            ("", "menu.choice.auto"), ("3072", "3072 MB"), ("3584", "3584 MB"), ("4096", "4096 MB"),
+            ("4608", "4608 MB"), ("5120", "5120 MB"), ("5632", "5632 MB"), ("6144", "6144 MB"),
+            ("6656", "6656 MB"), ("7168", "7168 MB"), ("7680", "7680 MB"), ("8192", "8192 MB"),
+            ("8704", "8704 MB"), ("9216", "9216 MB"), ("9728", "9728 MB"), ("10240", "10240 MB"),
+            ("10752", "10752 MB"), ("11264", "11264 MB"), ("11776", "11776 MB"), ("12288", "12288 MB"),
+            ("12800", "12800 MB"), ("13312", "13312 MB"), ("13824", "13824 MB"), ("14336", "14336 MB"),
+            ("14848", "14848 MB"), ("15360", "15360 MB"), ("15872", "15872 MB"), ("16384", "16384 MB"),
+            ("16896", "16896 MB"), ("17408", "17408 MB"), ("17920", "17920 MB"), ("18432", "18432 MB"),
+            ("18944", "18944 MB"), ("19456", "19456 MB"), ("19968", "19968 MB"), ("20480", "20480 MB"),
+            ("20992", "20992 MB"), ("21504", "21504 MB"), ("22016", "22016 MB"), ("22528", "22528 MB"),
+            ("23040", "23040 MB"), ("23552", "23552 MB"), ("24064", "24064 MB"), ("24576", "24576 MB"),
+        ],
         first: Some("--card-budget"),
     },
     Start {
@@ -235,6 +263,15 @@ pub(super) const STARTS: &[Start] = &[
         store: Store::Menu,
         values: &[
             ("performance", "menu.choice.performance"),
+            ("restore", "look.preset.performance.restore"),
+        ],
+        first: None,
+    },
+    Start {
+        key: "high_end_preset",
+        store: Store::Menu,
+        values: &[
+            ("high_end", "look.preset.high_end.apply"),
             ("restore", "look.preset.performance.restore"),
         ],
         first: None,
@@ -257,8 +294,9 @@ pub(super) fn live_now(o: &Start) -> bool {
         Store::Sensitivity | Store::InvertY | Store::WheelInvert | Store::AnalogTriggers => true,
         Store::Menu => matches!(
             o.key,
-            "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
-        ) || o.key.starts_with("panel_")
+            "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
+        ) || preset(o.key).is_some()
+            || o.key.starts_with("panel_")
             || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live()),
     }
 }
@@ -338,7 +376,7 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
             let value = mouse::vehicle_auto_center_mode().ini_value();
             o.values.iter().position(|&(v, _)| v == value).unwrap_or(0)
         }
-        Store::Menu if o.key == "graphics_preset" => usize::from(performance_backup_available(s)),
+        Store::Menu if preset(o.key).is_some() => usize::from(preset(o.key).is_some_and(|p| p.backup_available(s))),
         Store::Menu if o.key == "panel_shown" => larp_gpu::overlay::perf::size() as usize,
         Store::Menu => menu::value(s, o.key)
             .and_then(|k| o.values.iter().position(|(v, _)| *v == k))
@@ -454,10 +492,24 @@ fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
     }
 }
 
-/// The value an option has when the file has none: the first, but for the panels' size, whose
-/// default (100 %) is in the middle so that smaller sizes come before it.
-fn default_of(o: &Start) -> usize {
-    if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
+/// The value an option has when the file has none: the first, but for the
+/// scales, whose default is somewhere along them.
+pub(super) fn default_of(o: &Start) -> usize {
+    let default = match o.key {
+        "panel_scale" => "100",
+        "panel_opacity" => "50",
+        "haptics_gain" => "8",
+        _ => return 0,
+    };
+    o.values.iter().position(|(v, _)| *v == default).expect("a scale has its default")
+}
+
+/// The kept value `v` of the start option `key` as `larp run` hands it on:
+/// none for its default, and for what is no value of it.
+pub fn start_value(key: &str, v: &str) -> Option<&'static str> {
+    let o = &STARTS[start(key)?];
+    let at = o.values.iter().position(|(value, _)| *value == v)?;
+    (at != default_of(o)).then_some(o.values[at].0)
 }
 
 /// Whether what goes first (the environment, the command line, the profile for
@@ -548,6 +600,7 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
                 let note = format!("Could not save controls.ini ({e}).");
                 println!("settings       menu: {note}");
                 s.menu.note = Some(note);
+                s.menu.controls_unsaved = Some(e);
             }
         }
         return;
@@ -617,166 +670,234 @@ pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
     menu::refresh(s);
 }
 
-const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
-    ("upscaler_mode", "ultra performance"),
-    ("texture_detail", "2 levels down"),
-];
-const PERFORMANCE_BACKUP_MARKER: &str = "performance_preset_backup";
-const PERFORMANCE_BACKUP_ACTIVE: &str = "1";
-// Leave the backup itself visible to older readers; finish Restore before
-// downgrading, since those readers do not enforce the pending-recovery guard.
-const PERFORMANCE_RESTORE_PENDING: &str = "performance_preset_restore_pending";
-
-fn performance_restore_pending(s: &State) -> bool {
-    performance_backup_available(s)
-        && menu::value(s, PERFORMANCE_RESTORE_PENDING).as_deref() == Some("1")
+/// A row that sets several options in one press and gives the player's own
+/// values back in another. It keeps those in `menu_style.ini` meanwhile.
+pub(super) struct Preset {
+    /// Its row in [`STARTS`].
+    row: &'static str,
+    /// The options it sets, and to what.
+    settings: &'static [(&'static str, &'static str)],
+    /// Whether it is for cards with speed to spare: it only raises, so an
+    /// option the player has higher stays there, and it does not go with the
+    /// profile for small cards.
+    raises: bool,
+    /// Set in the menu's file while the player's own values are kept there,
+    /// and the start of the keys they are under.
+    backup: &'static str,
+    /// Set in the menu's file while those values are being put back.
+    // Leave the backup itself visible to older readers; finish Restore before
+    // downgrading, since those readers do not enforce the pending-recovery guard.
+    restoring: &'static str,
+    /// What the menu says of it.
+    notes: PresetNotes,
 }
 
-fn performance_backup_key(key: &str) -> String {
-    format!("{PERFORMANCE_BACKUP_MARKER}_{key}")
+/// The catalogue keys of what the menu says of a [`Preset`].
+struct PresetNotes {
+    applied: &'static str,
+    /// Every option of it is fixed by a variable.
+    fixed: &'static str,
+    /// An undo that did not get through goes first.
+    restore_pending: &'static str,
+    /// With the error in place of `{0}`.
+    save_failed: &'static str,
 }
 
-fn saved_performance_pick(s: &State, key: &str) -> Option<(usize, super::Pick)> {
-    let value = menu::value(s, &performance_backup_key(key))?;
-    let index = s.opts.iter().position(|o| o.def.key == key)?;
-    Some((index, super::parse(s.opts[index].def, &value)?))
+/// Only the two graphics options with a documented, direct performance
+/// trade-off.
+const PERFORMANCE: Preset = Preset {
+    row: "graphics_preset",
+    settings: &[("upscaler_mode", "ultra performance"), ("texture_detail", "2 levels down")],
+    raises: false,
+    backup: "performance_preset_backup",
+    restoring: "performance_preset_restore_pending",
+    notes: PresetNotes {
+        applied: "look.preset.performance.applied",
+        fixed: "look.preset.performance.fixed",
+        restore_pending: "look.preset.performance.restore_pending",
+        save_failed: "look.preset.performance.save_failed",
+    },
+};
+
+/// The options whose level above the title's own is known to be drawn with and
+/// to hold. The title's own on Series S and Series X:
+///
+/// - indirect light: medium, medium. Not ultra: the title goes down from it
+///   only at its next start, so an undo would wait too, and it shows noise.
+/// - shadows of the sun: medium, high; of lamps: low, high.
+/// - shadows of see-through things: low, medium, at a quarter and at half of
+///   the size; high is the whole size, and ultra is half of it again.
+/// - fog: the smaller grid on both.
+/// - ray-tracing structures: low, high. Built at the next start.
+///
+/// Left out: every option of which only the value is known to arrive, and
+/// those with a level that breaks something, which are light through thin
+/// surfaces (noise on faces at ultra), trees and their far pictures (whole
+/// trees go missing) and lamp shadows by ray tracing (blocky).
+const HIGH_END: Preset = Preset {
+    row: "high_end_preset",
+    settings: &[
+        ("global_illumination_quality", "high"),
+        ("directional_shadow_quality", "high"),
+        ("local_shadow_quality", "high"),
+        ("shadow_alpha_shadow_quality", "high"),
+        ("volumetrics_raymarch_resolution_unclamped", "on"),
+        ("bvh_quality", "ultra"),
+    ],
+    raises: true,
+    backup: "high_end_preset_backup",
+    restoring: "high_end_preset_restore_pending",
+    notes: PresetNotes {
+        applied: "look.preset.high_end.applied",
+        fixed: "look.preset.high_end.fixed",
+        restore_pending: "look.preset.high_end.restore_pending",
+        save_failed: "look.preset.high_end.save_failed",
+    },
+};
+
+const PRESETS: &[&Preset] = &[&PERFORMANCE, &HIGH_END];
+
+/// The preset behind the start option `key`, if it is one.
+pub(super) fn preset(key: &str) -> Option<&'static Preset> {
+    PRESETS.iter().copied().find(|p| p.row == key)
 }
 
-pub(super) fn performance_backup_available(s: &State) -> bool {
-    menu::value(s, PERFORMANCE_BACKUP_MARKER).as_deref() == Some(PERFORMANCE_BACKUP_ACTIVE)
-        && PERFORMANCE_SETTINGS.iter().any(|&(key, _)| saved_performance_pick(s, key).is_some())
-}
-
-/// Apply only the two graphics options with a documented, direct performance
-/// trade-off. Save their previous values in menu_style.ini for later restore.
-pub(super) fn apply_performance_preset(s: &mut State) {
-    if performance_restore_pending(s) {
-        s.menu.note = Some(
-            larp_core::i18n::text("look.preset.performance.restore_pending").to_owned(),
-        );
-        return;
+impl Preset {
+    fn restore_pending(&self, s: &State) -> bool {
+        self.backup_available(s) && menu::value(s, self.restoring).as_deref() == Some("1")
     }
-    let had_backup = performance_backup_available(s);
-    let targets: Vec<(usize, &str, super::Pick)> = PERFORMANCE_SETTINGS
-        .iter()
-        .filter_map(|&(key, value)| {
-            let index = s.opts.iter().position(|o| o.def.key == key)?;
-            let opt = &s.opts[index];
-            if opt.fixed().is_some() {
-                return None;
-            }
-            Some((index, key, super::parse(opt.def, value)?))
-        })
-        .collect();
 
-    if targets.is_empty() {
-        let held = s.opts.iter().any(|o| o.held.is_some());
-        s.menu.note = Some(
-            larp_core::i18n::text(if held { "menu.note.fixed_by_small_card" } else { "look.preset.performance.fixed" })
-                .to_owned(),
-        );
-        return;
+    fn backup_key(&self, key: &str) -> String {
+        format!("{}_{key}", self.backup)
     }
 
-    if !had_backup {
-        let backups: Vec<(String, String)> = targets
-            .iter()
-            .map(|&(index, key, _)| {
-                let opt = &s.opts[index];
-                let previous = opt.wanted.map_or_else(
-                    || "default".to_owned(),
-                    |i| opt.def.choices[i].text.to_owned(),
-                );
-                (performance_backup_key(key), previous)
-            })
-            .collect();
-        if let Err(e) = menu::set_values(
-            s,
-            backups
-                .iter()
-                .map(|(key, value)| (key.as_str(), Some(value.as_str())))
-                // Older builds can clear the backup but leave a pending flag
-                // they do not recognize. Never carry it into a fresh snapshot.
-                .chain([
-                    (PERFORMANCE_BACKUP_MARKER, Some(PERFORMANCE_BACKUP_ACTIVE)),
-                    (PERFORMANCE_RESTORE_PENDING, None),
-                ]),
-        ) {
-            performance_save_failed(s, e);
+    fn saved_pick(&self, s: &State, key: &str) -> Option<(usize, super::Pick)> {
+        let value = menu::value(s, &self.backup_key(key))?;
+        let index = s.opts.iter().position(|o| o.def.key == key)?;
+        Some((index, super::parse(s.opts[index].def, &value)?))
+    }
+
+    /// Whether it is applied: the player's own values are there to go back to.
+    pub(super) fn backup_available(&self, s: &State) -> bool {
+        menu::value(s, self.backup).as_deref() == Some("1")
+            && self.settings.iter().any(|&(key, _)| self.saved_pick(s, key).is_some())
+    }
+
+    /// Sets its options, the player's own values saved first for
+    /// [`Self::restore`].
+    pub(super) fn apply(&self, s: &mut State) {
+        if self.restore_pending(s) {
+            s.menu.note = Some(larp_core::i18n::text(self.notes.restore_pending).to_owned());
             return;
         }
-    }
-
-    if let Err(e) = menu::change_many(
-        s,
-        targets
-            .into_iter()
-            .map(|(index, _, value)| (index, value)),
-    ) {
-        performance_save_failed(s, e);
-        return;
-    }
-    s.menu.note = Some(larp_core::i18n::text("look.preset.performance.applied").to_owned());
-}
-
-fn performance_save_failed(s: &mut State, error: std::io::Error) {
-    s.menu.note = Some(larp_core::i18n::format(
-        "look.preset.performance.save_failed",
-        &[&error.to_string()],
-    ));
-}
-
-/// Restore the exact values captured before the first preset application.
-pub(super) fn restore_performance_preset(s: &mut State) {
-    if !performance_backup_available(s) {
-        s.menu.note = Some(larp_core::i18n::text("look.preset.performance.no_backup").to_owned());
-        return;
-    }
-
-    // Journal the restore before changing either settings on disk or in
-    // memory. During an interrupted restore, Apply must not reuse this
-    // snapshot as though the preset were still active.
-    if !performance_restore_pending(s)
-        && let Err(e) = menu::set_values(
-            s,
-            [(PERFORMANCE_RESTORE_PENDING, Some("1"))],
-        )
-    {
-        performance_save_failed(s, e);
-        return;
-    }
-
-    let previous: Vec<(usize, super::Pick)> = PERFORMANCE_SETTINGS
-        .iter()
-        .filter_map(|&(key, _)| saved_performance_pick(s, key))
-        .collect();
-
-    if let Err(e) = menu::change_many(s, previous) {
-        performance_save_failed(s, e);
-        return;
-    }
-    let clear_keys: Vec<String> = PERFORMANCE_SETTINGS
-        .iter()
-        .map(|&(key, _)| performance_backup_key(key))
-        .collect();
-    if let Err(e) = menu::set_values(
-        s,
-        clear_keys
+        if self.raises && s.opts.iter().any(|o| o.held.is_some()) {
+            s.menu.note = Some(larp_core::i18n::text("menu.note.fixed_by_small_card").to_owned());
+            return;
+        }
+        let had_backup = self.backup_available(s);
+        let targets: Vec<(usize, &str, super::Pick)> = self
+            .settings
             .iter()
-            .map(|key| (key.as_str(), None))
-            .chain([(PERFORMANCE_BACKUP_MARKER, None), (PERFORMANCE_RESTORE_PENDING, None)]),
-    ) {
-        performance_save_failed(s, e);
-        return;
-    }
-    s.menu.note = Some(larp_core::i18n::text("look.preset.performance.restored").to_owned());
-}
+            .filter_map(|&(key, value)| {
+                let index = s.opts.iter().position(|o| o.def.key == key)?;
+                let opt = &s.opts[index];
+                if opt.fixed().is_some() {
+                    return None;
+                }
+                let to = super::parse(opt.def, value)?;
+                let level = |pick: super::Pick| pick.map(|i| opt.def.choices[i].value);
+                let stays = self.raises && level(opt.wanted) > level(to);
+                Some((index, key, if stays { opt.wanted } else { to }))
+            })
+            .collect();
 
-pub(super) fn toggle_performance_preset(s: &mut State) {
-    if performance_backup_available(s) {
-        restore_performance_preset(s);
-    } else {
-        apply_performance_preset(s);
+        if targets.is_empty() {
+            let held = s.opts.iter().any(|o| o.held.is_some());
+            s.menu.note = Some(
+                larp_core::i18n::text(if held { "menu.note.fixed_by_small_card" } else { self.notes.fixed }).to_owned(),
+            );
+            return;
+        }
+
+        if !had_backup {
+            let backups: Vec<(String, String)> = targets
+                .iter()
+                .map(|&(index, key, _)| {
+                    let opt = &s.opts[index];
+                    let previous =
+                        opt.wanted.map_or_else(|| "default".to_owned(), |i| opt.def.choices[i].text.to_owned());
+                    (self.backup_key(key), previous)
+                })
+                .collect();
+            if let Err(e) = menu::set_values(
+                s,
+                backups
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), Some(value.as_str())))
+                    // Older builds can clear the backup but leave a pending flag
+                    // they do not recognize. Never carry it into a fresh snapshot.
+                    .chain([(self.backup, Some("1")), (self.restoring, None)]),
+            ) {
+                self.save_failed(s, e);
+                return;
+            }
+        }
+
+        if let Err(e) = menu::change_many(s, targets.into_iter().map(|(index, _, value)| (index, value))) {
+            self.save_failed(s, e);
+            return;
+        }
+        s.menu.note = Some(larp_core::i18n::text(self.notes.applied).to_owned());
+    }
+
+    fn save_failed(&self, s: &mut State, error: std::io::Error) {
+        s.menu.note = Some(larp_core::i18n::format(self.notes.save_failed, &[&error.to_string()]));
+    }
+
+    /// Restore the exact values captured before the first preset application.
+    pub(super) fn restore(&self, s: &mut State) {
+        if !self.backup_available(s) {
+            s.menu.note = Some(larp_core::i18n::text("look.preset.performance.no_backup").to_owned());
+            return;
+        }
+
+        // Journal the restore before changing either settings on disk or in
+        // memory. During an interrupted restore, Apply must not reuse this
+        // snapshot as though the preset were still active.
+        if !self.restore_pending(s)
+            && let Err(e) = menu::set_values(s, [(self.restoring, Some("1"))])
+        {
+            self.save_failed(s, e);
+            return;
+        }
+
+        let previous: Vec<(usize, super::Pick)> =
+            self.settings.iter().filter_map(|&(key, _)| self.saved_pick(s, key)).collect();
+
+        if let Err(e) = menu::change_many(s, previous) {
+            self.save_failed(s, e);
+            return;
+        }
+        let clear_keys: Vec<String> = self.settings.iter().map(|&(key, _)| self.backup_key(key)).collect();
+        if let Err(e) = menu::set_values(
+            s,
+            clear_keys
+                .iter()
+                .map(|key| (key.as_str(), None))
+                .chain([(self.backup, None), (self.restoring, None)]),
+        ) {
+            self.save_failed(s, e);
+            return;
+        }
+        s.menu.note = Some(larp_core::i18n::text("look.preset.performance.restored").to_owned());
+    }
+
+    pub(super) fn toggle(&self, s: &mut State) {
+        if self.backup_available(s) {
+            self.restore(s);
+        } else {
+            self.apply(s);
+        }
     }
 }
 
@@ -1361,7 +1482,7 @@ mod tests {
 
     #[test]
     fn performance_preset_only_uses_known_picture_settings() {
-        for &(key, value) in PERFORMANCE_SETTINGS {
+        for &(key, value) in PERFORMANCE.settings {
             let setting = larp_game::settings::SETTINGS
                 .iter()
                 .find(|setting| setting.key == key)
@@ -1373,6 +1494,135 @@ mod tests {
             );
             assert!(super::super::parse(setting, value).is_some(), "{key} must offer {value}");
         }
+    }
+
+    /// The title's own values on Series S and Series X, as its block had them
+    /// in play logs of both consoles.
+    const TITLES_OWN: [(&str, &str, &str); 6] = [
+        ("global_illumination_quality", "medium", "medium"),
+        ("directional_shadow_quality", "medium", "high"),
+        ("local_shadow_quality", "low", "high"),
+        ("shadow_alpha_shadow_quality", "low", "medium"),
+        ("volumetrics_raymarch_resolution_unclamped", "off", "off"),
+        ("bvh_quality", "low", "high"),
+    ];
+
+    #[test]
+    fn the_high_end_preset_is_never_under_the_titles_own_level() {
+        let level = |key: &str, text: &str| {
+            let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key} is no option"));
+            let pick = super::super::parse(def, text).flatten().unwrap_or_else(|| panic!("{key} has no {text}"));
+            def.choices[pick].value
+        };
+        assert_eq!(HIGH_END.settings.iter().map(|s| s.0).collect::<Vec<_>>(), TITLES_OWN.map(|t| t.0));
+        for (&(key, to), (_, series_s, series_x)) in HIGH_END.settings.iter().zip(TITLES_OWN) {
+            assert!(level(key, to) > level(key, series_s), "{key} on Series S");
+            assert!(level(key, to) >= level(key, series_x), "{key} on Series X");
+        }
+        // The two presets can be on together: neither undoes the other's rows.
+        assert!(HIGH_END.settings.iter().all(|(key, _)| PERFORMANCE.settings.iter().all(|(other, _)| key != other)));
+        for p in PRESETS {
+            assert!(start(p.row).is_some_and(|i| live_now(&STARTS[i])), "{} has no row", p.row);
+            assert_eq!(preset(p.row).map(|found| found.backup), Some(p.backup));
+            let same = |own: fn(&Preset) -> &str| PRESETS.iter().filter(|other| own(other) == own(p)).count();
+            assert_eq!((same(|p| p.backup), same(|p| p.restoring)), (1, 1), "{} shares a key of the menu's file", p.row);
+        }
+    }
+
+    fn high_end_test_state(name: &str) -> (std::path::PathBuf, State) {
+        let dir = std::env::temp_dir().join(format!("larp-high-end-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = batch_test_state(&dir);
+        (dir, s)
+    }
+
+    fn picked(s: &State, key: &str) -> &'static str {
+        let o = s.opts.iter().find(|o| o.def.key == key).unwrap();
+        o.wanted.map_or("default", |i| o.def.choices[i].text)
+    }
+
+    /// One press sets the preset's rows and no other, the next brings every
+    /// one back: to the title's own where the player had set nothing.
+    #[test]
+    fn the_high_end_preset_is_undone_in_one_step() {
+        let (dir, mut s) = high_end_test_state("undo");
+        let own = s.opts.iter().position(|o| o.def.key == "directional_shadow_quality").unwrap();
+        let low = super::super::parse(s.opts[own].def, "low").unwrap();
+        menu::change(&mut s, own, low);
+        let before = std::fs::read_to_string(&s.path).unwrap();
+        let row = start("high_end_preset").unwrap();
+        assert_eq!(selection(&s, row).index, 0);
+
+        HIGH_END.toggle(&mut s);
+        assert_eq!(s.menu.note.as_deref(), Some(larp_core::i18n::text("look.preset.high_end.applied")));
+        assert_eq!(selection(&s, row).index, 1);
+        for o in &s.opts {
+            let set = HIGH_END.settings.iter().find(|(key, _)| *key == o.def.key).map(|s| s.1);
+            assert_eq!(picked(&s, o.def.key), set.unwrap_or("default"), "{}", o.def.key);
+        }
+        // Reopened, as after the start its last row waits for.
+        let text = std::fs::read_to_string(&s.path).unwrap();
+        s = batch_test_state_from_disk(s.path.clone(), &text);
+        assert!(HIGH_END.backup_available(&s) && !PERFORMANCE.backup_available(&s));
+
+        HIGH_END.toggle(&mut s);
+        assert_eq!(selection(&s, row).index, 0);
+        assert_eq!(std::fs::read_to_string(&s.path).unwrap(), before);
+        assert_eq!(picked(&s, "directional_shadow_quality"), "low");
+        assert_eq!(picked(&s, "global_illumination_quality"), "default");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_two_presets_are_applied_and_undone_apart() {
+        let (dir, mut s) = high_end_test_state("apart");
+        PERFORMANCE.apply(&mut s);
+        HIGH_END.apply(&mut s);
+        PERFORMANCE.restore(&mut s);
+        assert_eq!((picked(&s, "texture_detail"), picked(&s, "bvh_quality")), ("default", "ultra"));
+        assert!(HIGH_END.backup_available(&s) && !PERFORMANCE.backup_available(&s));
+        PERFORMANCE.apply(&mut s);
+        HIGH_END.restore(&mut s);
+        assert_eq!((picked(&s, "texture_detail"), picked(&s, "bvh_quality")), ("2 levels down", "default"));
+        assert!(!HIGH_END.backup_available(&s) && PERFORMANCE.backup_available(&s));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_high_end_preset_does_not_lower_what_the_player_has_higher() {
+        let (dir, mut s) = high_end_test_state("higher");
+        let gi = s.opts.iter().position(|o| o.def.key == "global_illumination_quality").unwrap();
+        let ultra = super::super::parse(s.opts[gi].def, "ultra").unwrap();
+        menu::change(&mut s, gi, ultra);
+        HIGH_END.apply(&mut s);
+        let applied = (picked(&s, "global_illumination_quality"), picked(&s, "local_shadow_quality"));
+        HIGH_END.restore(&mut s);
+        let restored = (picked(&s, "global_illumination_quality"), picked(&s, "local_shadow_quality"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(applied, ("ultra", "high"));
+        assert_eq!(restored, ("ultra", "default"));
+    }
+
+    /// The profile for small cards holds other rows, some of which this preset
+    /// would work against: with it nothing is written at all.
+    #[test]
+    fn the_high_end_preset_does_not_go_with_the_small_card_profile() {
+        let (dir, mut s) = high_end_test_state("small-card");
+        super::super::small_card::hold(&mut s.opts);
+        let before = std::fs::read(&s.path).unwrap();
+        HIGH_END.apply(&mut s);
+        let (after, menu_file) = (std::fs::read(&s.path).unwrap(), super::super::menu_path(&s.path).exists());
+        let note = s.menu.note.clone();
+        // Without the profile the same press does write.
+        for o in &mut s.opts {
+            o.held = None;
+        }
+        HIGH_END.apply(&mut s);
+        let raised = picked(&s, "local_shadow_quality");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((after, menu_file), (before, false));
+        assert_eq!(note.as_deref(), Some(larp_core::i18n::text("menu.note.fixed_by_small_card")));
+        assert_eq!(raised, "high");
     }
 
     /// Alt+Enter keeps the mode it switched to in the menu's file, the way
@@ -1457,8 +1707,13 @@ mod tests {
     /// pipeline may depend on: an option added later is classified here.
     #[test]
     fn every_start_variable_is_classified_for_the_warm_manifest() {
-        const IN_THE_IDENTITY: [&str; 4] =
-            ["LARP_MFG_UNLOCKER", "LARP_FG_BACKEND", "LARP_HEAT_HAZE", "LARP_LAMP_CONTACT_SHADOWS"];
+        const IN_THE_IDENTITY: [&str; 5] = [
+            "LARP_MFG_UNLOCKER",
+            "LARP_FG_BACKEND",
+            "LARP_HEAT_HAZE",
+            "LARP_DEPTH_OF_FIELD",
+            "LARP_LAMP_CONTACT_SHADOWS",
+        ];
         let vars: Vec<&str> = STARTS.iter().filter_map(|o| o.first).filter(|f| f.starts_with("LARP_")).collect();
         for named in ["LARP_PANEL_COLOR", "LARP_DISPLAY_MODE"].iter().chain(&IN_THE_IDENTITY) {
             assert!(vars.contains(named), "{named} is no start option's variable: {vars:?}");
@@ -1687,7 +1942,7 @@ mod tests {
             std::process::id()
         ));
         let mut s = batch_test_state(&dir);
-        apply_performance_preset(&mut s);
+        PERFORMANCE.apply(&mut s);
         let menu = super::super::menu_path(&s.path);
         let settings_copy = dir.join("settings.saved");
         let menu_copy = dir.join("menu.saved");
@@ -1702,10 +1957,10 @@ mod tests {
         std::fs::rename(&menu, &menu_copy).unwrap();
         std::fs::create_dir(&menu).unwrap();
         super::super::reset_save_count();
-        restore_performance_preset(&mut s);
+        PERFORMANCE.restore(&mut s);
         assert_eq!(super::super::save_count(), 1);
-        assert!(performance_backup_available(&s));
-        assert!(!performance_restore_pending(&s));
+        assert!(PERFORMANCE.backup_available(&s));
+        assert!(!PERFORMANCE.restore_pending(&s));
         assert_eq!(s.opts[index].wanted, applied);
         assert_eq!(std::fs::read(&s.path).unwrap(), applied_file);
         assert_eq!(std::fs::read(&menu_copy).unwrap(), backup);
@@ -1716,8 +1971,8 @@ mod tests {
         // A directory cannot be replaced by the freshly written regular file.
         std::fs::rename(&s.path, &settings_copy).unwrap();
         std::fs::create_dir(&s.path).unwrap();
-        restore_performance_preset(&mut s);
-        assert!(performance_backup_available(&s));
+        PERFORMANCE.restore(&mut s);
+        assert!(PERFORMANCE.backup_available(&s));
         let restoring = std::fs::read_to_string(&menu).unwrap();
         assert_ne!(restoring.as_bytes(), backup);
         assert!(restoring.contains("performance_preset_backup = 1"));
@@ -1731,8 +1986,8 @@ mod tests {
         // backup too, so another restore click retries the cleanup.
         std::fs::rename(&menu, &menu_copy).unwrap();
         std::fs::create_dir(&menu).unwrap();
-        restore_performance_preset(&mut s);
-        assert!(performance_backup_available(&s));
+        PERFORMANCE.restore(&mut s);
+        assert!(PERFORMANCE.backup_available(&s));
         assert_ne!(s.opts[index].wanted, applied);
         assert!(std::fs::read_to_string(&s.path).unwrap().contains("upscaler_mode = default"));
         assert!(s.menu.note.as_deref().is_some_and(|note| note != success));
@@ -1743,13 +1998,13 @@ mod tests {
         // ordinary manual graphics edit. Apply must not use the old snapshot.
         let restored = std::fs::read_to_string(&s.path).unwrap();
         s = batch_test_state_from_disk(s.path.clone(), &restored);
-        assert!(performance_backup_available(&s));
-        assert!(performance_restore_pending(&s));
+        assert!(PERFORMANCE.backup_available(&s));
+        assert!(PERFORMANCE.restore_pending(&s));
         menu::change(&mut s, index, applied);
         let edited = std::fs::read(&s.path).unwrap();
         assert_ne!(edited, restored.as_bytes());
         super::super::reset_save_count();
-        apply_performance_preset(&mut s);
+        PERFORMANCE.apply(&mut s);
         assert_eq!(super::super::save_count(), 0);
         assert_eq!(std::fs::read(&s.path).unwrap(), edited);
         assert_eq!(s.opts[index].wanted, applied);
@@ -1758,11 +2013,11 @@ mod tests {
             Some(larp_core::i18n::text("look.preset.performance.restore_pending"))
         );
 
-        restore_performance_preset(&mut s);
-        assert!(!performance_backup_available(&s));
+        PERFORMANCE.restore(&mut s);
+        assert!(!PERFORMANCE.backup_available(&s));
         let cleared = std::fs::read_to_string(&menu).unwrap();
-        assert!(!cleared.contains(PERFORMANCE_BACKUP_MARKER));
-        assert!(!cleared.contains(PERFORMANCE_RESTORE_PENDING));
+        assert!(!cleared.contains(PERFORMANCE.backup));
+        assert!(!cleared.contains(PERFORMANCE.restoring));
         assert_eq!(s.menu.note.as_deref(), Some(success));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1774,8 +2029,8 @@ mod tests {
     fn the_preset_does_not_reach_past_the_small_card_profile() {
         let dir = std::env::temp_dir().join(format!("larp-performance-small-card-{}", std::process::id()));
         let mut s = batch_test_state(&dir);
-        apply_performance_preset(&mut s);
-        assert!(performance_backup_available(&s));
+        PERFORMANCE.apply(&mut s);
+        assert!(PERFORMANCE.backup_available(&s));
         for o in &mut s.opts {
             // As at the next start, with rows that would take a change at once.
             o.running = o.wanted;
@@ -1783,16 +2038,16 @@ mod tests {
         }
         super::super::small_card::hold(&mut s.opts);
         let values = |s: &State| -> Vec<_> {
-            PERFORMANCE_SETTINGS
+            PERFORMANCE.settings
                 .iter()
                 .map(|&(key, _)| s.opts.iter().find(|o| o.def.key == key).unwrap())
                 .map(|o| (o.wanted, o.running, o.written()))
                 .collect()
         };
         let before = values(&s);
-        restore_performance_preset(&mut s);
+        PERFORMANCE.restore(&mut s);
         let restored = values(&s);
-        apply_performance_preset(&mut s);
+        PERFORMANCE.apply(&mut s);
         let applied = values(&s);
         let note = s.menu.note.clone();
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1815,43 +2070,43 @@ mod tests {
             std::process::id()
         ));
         let mut s = batch_test_state(&dir);
-        apply_performance_preset(&mut s);
+        PERFORMANCE.apply(&mut s);
         let menu = super::super::menu_path(&s.path);
         let index = s.opts.iter().position(|o| o.def.key == "upscaler_mode").unwrap();
         let preset = s.opts[index].wanted;
-        menu::set_values(&mut s, [(PERFORMANCE_RESTORE_PENDING, Some("1"))]).unwrap();
-        assert!(performance_restore_pending(&s));
+        menu::set_values(&mut s, [(PERFORMANCE.restoring, Some("1"))]).unwrap();
+        assert!(PERFORMANCE.restore_pending(&s));
 
         // The older build restored the settings and removed only the legacy
         // backup keys. Its menu writer retained the unknown pending flag.
-        let previous: Vec<_> = PERFORMANCE_SETTINGS.iter().filter_map(|&(key, _)| saved_performance_pick(&s, key)).collect();
+        let previous: Vec<_> = PERFORMANCE.settings.iter().filter_map(|&(key, _)| PERFORMANCE.saved_pick(&s, key)).collect();
         menu::change_many(&mut s, previous).unwrap();
-        let keys: Vec<_> = PERFORMANCE_SETTINGS.iter().map(|&(key, _)| performance_backup_key(key)).collect();
+        let keys: Vec<_> = PERFORMANCE.settings.iter().map(|&(key, _)| PERFORMANCE.backup_key(key)).collect();
         menu::set_values(
             &mut s,
             keys.iter().map(|key| (key.as_str(), None))
-                .chain([(PERFORMANCE_BACKUP_MARKER, None)]),
+                .chain([(PERFORMANCE.backup, None)]),
         ).unwrap();
-        assert!(std::fs::read_to_string(&menu).unwrap().contains(PERFORMANCE_RESTORE_PENDING));
+        assert!(std::fs::read_to_string(&menu).unwrap().contains(PERFORMANCE.restoring));
         let settings = std::fs::read_to_string(&s.path).unwrap();
         s = batch_test_state_from_disk(s.path.clone(), &settings);
-        assert!(!performance_backup_available(&s));
-        assert!(!performance_restore_pending(&s));
+        assert!(!PERFORMANCE.backup_available(&s));
+        assert!(!PERFORMANCE.restore_pending(&s));
 
         let custom = (0..s.opts[index].def.choices.len()).map(Some)
             .find(|&pick| pick != preset).expect("a different valid value");
         menu::change(&mut s, index, custom);
         super::super::reset_save_count();
-        apply_performance_preset(&mut s);
+        PERFORMANCE.apply(&mut s);
         assert_eq!(super::super::save_count(), 2, "one fresh backup and one preset write");
         assert_eq!(s.opts[index].wanted, preset);
-        assert!(performance_backup_available(&s));
-        assert!(!performance_restore_pending(&s));
-        assert!(!std::fs::read_to_string(&menu).unwrap().contains(PERFORMANCE_RESTORE_PENDING));
+        assert!(PERFORMANCE.backup_available(&s));
+        assert!(!PERFORMANCE.restore_pending(&s));
+        assert!(!std::fs::read_to_string(&menu).unwrap().contains(PERFORMANCE.restoring));
 
-        restore_performance_preset(&mut s);
+        PERFORMANCE.restore(&mut s);
         assert_eq!(s.opts[index].wanted, custom);
-        assert!(!performance_backup_available(&s));
+        assert!(!PERFORMANCE.backup_available(&s));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1868,13 +2123,13 @@ mod tests {
         let mut s = batch_test_state(&dir);
 
         super::super::reset_save_count();
-        apply_performance_preset(&mut s);
+        PERFORMANCE.apply(&mut s);
         assert_eq!(
             super::super::save_count(),
             2,
             "applying the preset writes settings.ini and menu_style.ini once each"
         );
-        assert!(performance_backup_available(&s));
+        assert!(PERFORMANCE.backup_available(&s));
         let applied = std::fs::read_to_string(&s.path).expect("read applied performance settings");
         assert!(applied.contains("upscaler_mode = ultra performance"));
         assert!(applied.contains("texture_detail = 2 levels down"));
@@ -1884,15 +2139,15 @@ mod tests {
 
         // An ordinary still-active preset remains restorable after reopening.
         s = batch_test_state_from_disk(s.path.clone(), &applied);
-        assert!(performance_backup_available(&s));
+        assert!(PERFORMANCE.backup_available(&s));
         super::super::reset_save_count();
-        restore_performance_preset(&mut s);
+        PERFORMANCE.restore(&mut s);
         assert_eq!(
             super::super::save_count(),
             3,
             "restoring journals and clears the backup around one settings.ini write"
         );
-        assert!(!performance_backup_available(&s));
+        assert!(!PERFORMANCE.backup_available(&s));
         let restored = std::fs::read_to_string(&s.path).expect("read restored performance settings");
         assert!(restored.contains("upscaler_mode = default"));
         assert!(restored.contains("texture_detail = default"));

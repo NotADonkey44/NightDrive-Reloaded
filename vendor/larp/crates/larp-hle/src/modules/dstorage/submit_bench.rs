@@ -9,6 +9,7 @@ fn benchmark_submit_capacity_with_real_commands() {
             work: Condvar::new(),
             finished: Condvar::new(),
             workers_started: AtomicUsize::new(1),
+            joins: false,
         };
         scheduler.lock().lanes.insert(1, Lane::new(0, 4160));
         let mut growth = 0usize;

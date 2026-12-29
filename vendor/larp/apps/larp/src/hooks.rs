@@ -59,7 +59,7 @@ fn fence_reached(observed: u64, expected: u64) -> bool {
 }
 
 extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
-    let _waited = larp_gpu::overlay::waits::wait();
+    let _waited = larp_gpu::overlay::waits::wait(larp_gpu::overlay::waits::Cause::Card);
     let fallback = || {
         FALLBACKS.fetch_add(1, Ordering::Relaxed);
         type Original = extern "system" fn(*const c_void, u64, *const FenceDesc, u8);

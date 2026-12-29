@@ -21,7 +21,8 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`LIFTED_LIMITS`], [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`CUBE_ARRAYS`], [`BOUNDED_SCALAR_READS`], [`ROUNDED_POINT_SAMPLES`], [`FENCED_MEETINGS`], [`STRIPPED_GONE`]): a
+//!   [`CUBE_ARRAYS`], [`BOUNDED_SCALAR_READS`], [`ROUNDED_POINT_SAMPLES`], [`FENCED_MEETINGS`], [`ROUNDS_OF_NOTHING`],
+//!   [`STRIPPED_GONE`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule_of`], [`idle_lds_reads`],
 //!   [`lowering_of`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
@@ -425,6 +426,15 @@ pub(super) enum Rule {
     /// and the reservation's base through group memory, and loses one host wave's slots on a
     /// host: the entry's comment says what was seen.
     LocalWaves,
+    /// A console wave64 compute program of the allocation idiom whose thread group is one
+    /// console wave, on a host of 32-lane waves: before any other form, the program as the
+    /// console runs it with every thread carrying two console lanes (`lane_pairs` in the parent
+    /// module). The one host wave is the whole console wave, and its first lane reserves the
+    /// slots of all 64 lanes with the console's one atomic add. Where the pairing does not
+    /// take the program, the rule is [`Rule::LocalWaves`]. For a program that loses slots on a
+    /// host with each host wave reserving its own as well: the entry's comment says what was
+    /// seen.
+    PairsOrLocalWaves,
     /// A compute program whose unsplit wave must not emit [`super::lower::lds_wave_fence_on`]
     /// shared-memory fences before its LDS accesses: an emergency per-hash kill-switch.
     NoLdsFence,
@@ -531,6 +541,11 @@ const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
 /// what reading the texel before them breaks.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
 
+/// Programs that go as many rounds of a loop as the place of a number's lowest set bit says, and
+/// do not look first whether it has one: of 0 the console's `s_ff1_i32_b32` gives -1, which as a
+/// count is 4,294,967,295 rounds. In these it is 0 (`lower`). Which programs: with the entries.
+const ROUNDS_OF_NOTHING: &[u64] = include!("by_hash/rounds_of_nothing.rs");
+
 /// (code length, [`code_key`]): programs whose accesses to group memory are each behind a fence
 /// of it (`lower::Fixed::lds_fence`) on every card, as `lower::lds_wave_fence_on` has it for all
 /// programs on some. One lane hands the others a value there with no `s_barrier`, which the
@@ -626,6 +641,8 @@ pub(super) struct Lowering {
     pub rounded_points: bool,
     /// [`FENCED_MEETINGS`].
     pub fenced_meetings: bool,
+    /// [`ROUNDS_OF_NOTHING`].
+    pub rounds_of_nothing: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword,
     /// disabled only by an explicit `LARP_CLASSIFIER_UINT=0`.
     pub uint_buffer: Option<(u8, u32)>,
@@ -680,6 +697,7 @@ fn lowering_of_with_classifier_uint(h: u64, classifier_uint: bool) -> Lowering {
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
         fenced_meetings: FENCED_MEETINGS.contains(&h),
+        rounds_of_nothing: ROUNDS_OF_NOTHING.contains(&h),
         // Keep the classifiers' packed tile flags in R32_UINT as main does; allow an
         // explicit diagnostic opt-out for the reported but unverified tiled-shadow regression.
         uint_buffer: (classifier_uint
@@ -716,6 +734,7 @@ thread_local! {
             bounded_scalar_reads: false,
             rounded_points: false,
             fenced_meetings: false,
+            rounds_of_nothing: false,
             uint_buffer: None,
             uint_image: None,
             lifted_limit: None,
@@ -770,7 +789,8 @@ pub(super) fn rule_of(h: u64) -> Option<Rule> {
 
 /// The programs whose rule `LARP_LIGHT_WAVE_FORMS=1` leaves out
 /// (`super::lower::light_forms`): the ones Intel's compiler for Arc A-series cards was
-/// seen to work on for minutes, or to spill in, under their exact form. The other
+/// seen to work on for minutes, or to spill in, under their exact form, and two whose
+/// rule made them larger still (one to twice the size, one with 83 barriers for 3). The other
 /// programs of [`WHOLE`] keep their rule, `CS_ShadowRenderTiledMiscCB`
 /// (804b342cb4b9d1e9) too: without lane pairs its shadows are 16 x 16-pixel steps.
 pub(super) fn light_on_asking(h: u64) -> bool {
@@ -789,6 +809,8 @@ pub(super) fn light_on_asking(h: u64) -> bool {
             | 0xabd7_a221_0689_8c66
             | 0xab54_55fc_6abb_804f
             | 0xd7db_5773_1ada_919b
+            | 0x2620_6188_6907_2a85 // CS_RTConstantCostShadowsTileClassificationNormalCones
+            | 0xeb9a_057a_81d1_8c42 // CS_TraceShadowRays_ScreenSpaceOnlyFullRes
     )
 }
 
@@ -864,7 +886,7 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
 /// as one digest (tags 1–7 for rules/tables, 40 for wide descriptor joins, 41 for no depth of field, and tags 11–17 for scoped
 /// subsystems: `rayquery.rs` + `sites/plan.rs` for `sites`, `alike.rs` for
 /// `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
-/// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32 and
+/// `bitcode/pairs.rs` for `Rule::LanePairs` and `Rule::PairsOrLocalWaves` on wave64 CS targeting wave32 and
 /// for a one-wave wave64 CS with a loop or multiple returning LDS counter atomics there,
 /// `intersect.rs` for BVH ops, `lower/perm.rs` for `v_perm_b32`/`v_movrel*`,
 /// and `counted.rs` for backward branches); [`NO_RULES`] when none applies.
@@ -1080,6 +1102,7 @@ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (boo
             Rule::WaveWideMade => 3,
             Rule::LocalWaves => 4,
             Rule::NoLdsFence => 5,
+            Rule::PairsOrLocalWaves => 6,
         });
         any = true;
     }
@@ -1089,8 +1112,8 @@ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (boo
         let Lowering {
             cube_array,
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, rounded_points, fenced_meetings, uint_buffer, uint_image,
-            lifted_limit,
+            bounded_scalar_reads, rounded_points, fenced_meetings, rounds_of_nothing, uint_buffer,
+            uint_image, lifted_limit,
         } = l;
         tag(f, 4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1140,6 +1163,9 @@ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (boo
                 f.usize(at);
                 f.bool(is);
             });
+        }
+        if rounds_of_nothing {
+            f.u64(15);
         }
         any = true;
     }
@@ -1251,7 +1277,8 @@ fn rules_digest_with_scoped(
     // multiple returning LDS counter atomics, once it has lowered the program: [`super::one_console_wave`])
     let one_wave_pairs =
         facts.one_wave && (facts.backward_branch || facts.multi_returning_lds_atomics);
-    if host_wave32 && (rule_of(h) == Some(Rule::LanePairs) && facts.pairs_target || one_wave_pairs) {
+    let pairs_rule = matches!(rule_of(h), Some(Rule::LanePairs | Rule::PairsOrLocalWaves));
+    if host_wave32 && (pairs_rule && facts.pairs_target || one_wave_pairs) {
         push_tag!(14);
         f.bytes(scoped_pairs);
         any = true;
@@ -1432,6 +1459,17 @@ mod tests {
         assert!(!lowering_of(0).rounded_points);
     }
 
+    /// Each program [`ROUNDS_OF_NOTHING`] names gets the 0 in its lowering details, and a
+    /// program it does not name does not.
+    #[test]
+    fn rounds_of_nothing_reach_the_lowering() {
+        assert_eq!(ROUNDS_OF_NOTHING.len(), 2);
+        for &h in ROUNDS_OF_NOTHING {
+            assert!(lowering_of(h).rounds_of_nothing, "{h:016x}");
+        }
+        assert!(!lowering_of(0).rounds_of_nothing);
+    }
+
     /// Each program [`CUBE_ARRAYS`] names gets its sample in its lowering details, and a program
     /// it does not name does not.
     #[test]
@@ -1495,7 +1533,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 16] = [
+        let tables: [(&str, Vec<u64>); 17] = [
             ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
@@ -1511,6 +1549,7 @@ mod tests {
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("FENCED_MEETINGS", FENCED_MEETINGS.to_vec()),
+            ("ROUNDS_OF_NOTHING", ROUNDS_OF_NOTHING.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
         ];
         for (name, table) in tables {
@@ -1619,14 +1658,37 @@ mod tests {
 
     #[test]
     fn tag13_includes_local_waves() {
-        // `0x1aa247ed3653b616` has `Rule::LocalWaves` which falls back to `own_bits::find`.
+        // `0x1aa247ed3653b616` has `Rule::PairsOrLocalWaves`: where the pairing does not take
+        // it, it is `Rule::LocalWaves`, which falls back to `own_bits::find`.
         const H: u64 = 0x1aa247ed3653b616;
-        assert_eq!(rule_of(H), Some(Rule::LocalWaves));
+        assert_eq!(rule_of(H), Some(Rule::PairsOrLocalWaves));
         let p = cs_program(true, [128, 1, 1]);
         let mut tags = Vec::new();
         let _ = rules_digest(H, Some(&p), Rules::default(), true, Some(&mut tags));
         assert!(tags.contains(&3));
         assert!(tags.contains(&13), "LocalWaves fallback must keep tag 13");
+    }
+
+    /// The water tile list builder is taken as lane pairs first, on every host and with the
+    /// light forms asked for, and keyed with the pairing's source on a host of 32-lane waves.
+    #[test]
+    fn the_water_tile_builder_is_keyed_with_the_pairing() {
+        const H: u64 = 0x1aa2_47ed_3653_b616;
+        for (nvidia, light) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(rule_for_host(H, nvidia, light), Some(Rule::PairsOrLocalWaves));
+            assert_eq!(rule_for_host(H + 1, nvidia, light), None);
+        }
+        assert!(WHOLE.iter().all(|&(h, rule)| (rule == Rule::PairsOrLocalWaves) == (h == H)));
+        assert!(!WHOLE.iter().any(|&(_, rule)| rule == Rule::LocalWaves));
+        let one_wave = cs_program(true, [64, 1, 1]);
+        let mut tags = Vec::new();
+        let on_32 = rules_digest(H, Some(&one_wave), Rules::default(), true, Some(&mut tags));
+        assert!(tags.contains(&3) && tags.contains(&14), "{tags:?}");
+        tags.clear();
+        let on_64 = rules_digest(H, Some(&one_wave), Rules::default(), false, Some(&mut tags));
+        assert!(tags.contains(&3) && !tags.contains(&14), "{tags:?}");
+        assert_ne!(on_32, on_64);
+        assert_ne!(on_64, NO_RULES);
     }
 
     #[test]
@@ -1987,6 +2049,7 @@ mod tests {
             .chain(EXCHANGED_ADDS.iter().copied())
             .chain(ROUNDED_POINT_SAMPLES.iter().copied())
             .chain(FENCED_MEETINGS.iter().copied())
+            .chain(ROUNDS_OF_NOTHING.iter().copied())
             .chain(STRIPPED_GONE.iter().copied())
             .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])
             .chain([0x6daa342503914b24, 0x2dc300328b06cea3])
@@ -2512,7 +2575,7 @@ mod tiled_shadow_tests {
         }
     }
 
-    /// The light forms take the rule of the thirteen named programs and of no other.
+    /// The light forms take the rule of the fifteen named programs and of no other.
     #[test]
     fn light_forms_leave_out_the_named_rules_only() {
         let mut left_out = 0;
@@ -2527,7 +2590,8 @@ mod tiled_shadow_tests {
                 assert_eq!(light, Some(rule), "{h:#018x}");
             }
         }
-        assert_eq!(left_out, 13);
+        assert_eq!(left_out, 15);
+        assert_eq!(rule_for_host(0xd2b1_69b8_2f67_ec5b, false, true), Some(Rule::WaveWide));
         assert_eq!(rule_for_host(0x804b_342c_b4b9_d1e9, false, true), Some(Rule::LanePairs));
     }
 

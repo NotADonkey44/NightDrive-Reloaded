@@ -3045,6 +3045,9 @@ impl Module {
                             && let Op::Select(c, a, b) = self.insts[s as usize].op
                             && self.can_free_bitcast(a, from, ty)
                             && self.can_free_bitcast(b, from, ty)
+                            // A select between the bits of two floats stays one where the
+                            // median is chosen that way (`lower::med3_bits`).
+                            && !(self.int_bits(from) == Some(32) && crate::emit::lower::med3_bits())
                         {
                             let a2 = self.free_bitcast(a, from, ty).expect("pre-checked a");
                             let b2 = self.free_bitcast(b, from, ty).expect("pre-checked b");
@@ -9144,7 +9147,19 @@ mod tests {
         k.m.terminate(k.b, Term::Ret);
 
         let V::Inst(sel_id) = bc_sel else { unreachable!() };
+        // Where the median is chosen by its bits (`lower::med3_bits`, an Intel card under
+        // Windows) the select between bits stays as it is; anywhere else it is folded.
+        let forms = crate::emit::lower::TEST_INTEL_FORMS.replace(Some(crate::emit::lower::INTEL_MED3_BITS));
+        let mut changed = false;
+        let kept = k.m.simplify(sel_id, &mut changed);
+        let V::Inst(id) = sel else { unreachable!() };
+        let still_bits = k.m.insts[id as usize].ty == i32t
+            && matches!(k.m.insts[id as usize].op, Op::Select(..))
+            && matches!(k.m.insts[sel_id as usize].op, Op::Cast(..));
+        crate::emit::lower::TEST_INTEL_FORMS.set(Some(0));
+        assert!(kept.is_none() && !changed && still_bits, "the select between bits must stay");
         k.m.optimise(FOLD | DEAD);
+        crate::emit::lower::TEST_INTEL_FORMS.set(forms);
         assert!(matches!(
             k.m.insts[sel_id as usize].op,
             Op::Select(c, a, b) if c == cond && a == fa && matches!(b, V::Const(ci) if k.m.consts[ci as usize] == (f32t, Const::Undef))

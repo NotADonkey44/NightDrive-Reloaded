@@ -243,8 +243,32 @@ pub fn linux_roots(top: &Path, user: &UserEnv) -> Vec<PathBuf> {
     out
 }
 
+/// What "Find it for me" does, for its tooltip ([`usual_roots`]).
+pub fn search_hint(os: Os) -> &'static str {
+    match os {
+        Os::Windows => "Looks in the XboxGames folder of each drive",
+        Os::Linux => {
+            "Looks in the XboxGames folder of each mounted drive, and in Games in your home folder"
+        }
+    }
+}
+
+/// The path an empty game folder field shows as an example.
+pub fn example_dir(os: Os) -> &'static str {
+    match os {
+        Os::Windows => "D:\\Games\\MyGame",
+        Os::Linux => "/home/me/Games/MyGame",
+    }
+}
+
+/// The folder of a Wine prefix that holds its drive C.
+const PREFIX_DRIVE: &str = "drive_c";
+/// How far below a prefix's drive a game is looked for: `Program Files/<name>/<folder>`.
+const BELOW_PREFIX_DRIVE: usize = 3;
+
 /// Game folders under `roots`: `<root>/<name>/Content` or `<root>/<name>` when it reads
-/// as a game (a manifest and the executable it names). Which game it is plays no part.
+/// as a game (a manifest and the executable it names), else what [`find_below`] finds in
+/// `<root>/<name>`. Which game it is plays no part.
 pub fn find_under(roots: &[PathBuf]) -> Vec<GameInfo> {
     let mut found = Vec::new();
     for root in roots {
@@ -257,15 +281,50 @@ pub fn find_under(roots: &[PathBuf]) -> Vec<GameInfo> {
             .collect();
         folders.sort();
         for folder in folders {
-            if let Some(info) = [folder.join("Content"), folder]
+            let usual = [folder.join("Content"), folder.clone()]
                 .iter()
-                .find_map(|dir| read(dir).ok())
-            {
-                found.push(info);
+                .find_map(|dir| read(dir).ok());
+            match usual {
+                Some(info) => found.push(info),
+                None if std::fs::symlink_metadata(&folder).is_ok_and(|m| m.file_type().is_dir()) => {
+                    find_below(&folder, 1, true, &mut found);
+                }
+                None => {}
             }
         }
     }
     found
+}
+
+/// Adds the games in the folders of `dir`, at most `levels` down, and in the drive of a
+/// Wine prefix met on the way. The window waits for this, so it stays shallow: links are
+/// not followed (a prefix has some to the whole PC), and neither a game's own folders nor
+/// Wine's `windows` are looked into.
+fn find_below(dir: &Path, levels: usize, looking_for_prefix: bool, found: &mut Vec<GameInfo>) {
+    // At depth zero only the first prefix transition is still allowed.
+    if levels == 0 && !looking_for_prefix {
+        return;
+    }
+    let mut folders: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect();
+    folders.sort();
+    let in_prefix = dir.ends_with(PREFIX_DRIVE);
+    for folder in folders {
+        if looking_for_prefix && folder.ends_with(PREFIX_DRIVE) {
+            find_below(&folder, BELOW_PREFIX_DRIVE, false, found);
+        } else if levels == 0 || (in_prefix && folder.ends_with("windows")) {
+            continue;
+        } else if let Ok(info) = read(&folder) {
+            found.push(info);
+        } else {
+            find_below(&folder, levels - 1, looking_for_prefix, found);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -605,5 +664,73 @@ pub(crate) mod tests {
             [root.join("First").join("Content"), root.join("Second")]
         );
         assert_eq!(found[0].title, "Sample Title");
+    }
+
+    #[test]
+    fn finds_games_inside_wine_prefixes() {
+        let root = temp_dir("game-prefix");
+        let games = [
+            // A prefix of its own, the way launchers make them.
+            "a/drive_c/Program Files (x86)/Sample Title/game",
+            "b/drive_c/Games/Sample Title",
+            "c/drive_c/Sample Title",
+            // Proton's, and umu's default place for them.
+            "d/pfx/drive_c/Program Files/Sample Title/Content",
+            "umu/umu-default/drive_c/Sample Title",
+            // No prefix: any folder of the game's own.
+            "x/game",
+        ];
+        for game in games {
+            fake_game(&root.join(game));
+        }
+        // Too deep, or in Wine's own folder.
+        fake_game(&root.join("e/drive_c/Program Files/Studio/Sample Title/game"));
+        fake_game(&root.join("f/drive_c/windows/Sample Title"));
+        fake_game(&root.join("y/one/two"));
+        // A directory named drive_c below the first prefix is ordinary;
+        // it must not reset the remaining scan depth.
+        fake_game(&root.join("z/drive_c/drive_c/drive_c/drive_c/drive_c/game"));
+        let dirs = |root: &Path| -> Vec<PathBuf> {
+            find_under(&[root.to_owned()])
+                .into_iter()
+                .map(|g| g.dir)
+                .collect()
+        };
+        assert_eq!(dirs(&root), games.map(|game| root.join(game)));
+        // A folder that is a game is not looked into for more.
+        fake_game(&root.join("b"));
+        assert_eq!(dirs(&root)[1], root.join("b"));
+        assert_eq!(dirs(&root).len(), games.len());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_in_a_prefix_are_not_followed() {
+        let root = temp_dir("game-prefix-links");
+        let game = root.join("games/a/drive_c/Sample Title");
+        fake_game(&game);
+        fake_game(&root.join("elsewhere/Sample Title"));
+        let link = |to: &str, at: &str| {
+            std::os::unix::fs::symlink(root.join(to), root.join(at)).unwrap();
+        };
+        // As some launchers make it: the prefix once more under a second name.
+        link("games/a", "games/a/pfx");
+        link("elsewhere", "games/a/drive_c/linked");
+        // Preserve the old direct game check, but do not recursively search
+        // through a linked folder directly below a search root.
+        fake_game(&root.join("elsewhere/drive_c/Sample Title"));
+        link("elsewhere", "games/linked-prefix");
+        let found = find_under(&[root.join("games")]);
+        assert_eq!(found.iter().map(|g| &g.dir).collect::<Vec<_>>(), [&game]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_example_and_the_hint_are_the_systems_own() {
+        assert!(example_dir(Os::Linux).starts_with('/'));
+        assert!(example_dir(Os::Windows).starts_with("D:\\"));
+        assert!(search_hint(Os::Linux).contains("home folder"));
+        assert!(!search_hint(Os::Windows).contains("home folder"));
     }
 }
