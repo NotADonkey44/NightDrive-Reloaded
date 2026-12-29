@@ -22,28 +22,19 @@ use larp_core::config::parse_saturating_u128;
 
 use crate::{HleModule, hle_export, runtime};
 
-const PACER_SAMPLE_AT: u32 = 100;
-const PACER_PROMOTE_AT: u32 = 600;
-const PACER_MAX_BUSY_PERCENT: u64 = 30;
-/// Places in the sound class for pacer threads, unless `LARP_SOUND_PACERS` says another number:
-/// the first [`OPEN_PACER_PLACES`] for any pacer, the others for one that hardly works. Threads
-/// from the title's start ask before its sound's own clocks do, and its job workers sleep the
-/// same way while they have nothing to do. Those work a fifth of the time, the clocks next to
-/// none of it. A worker in the class would run the title's jobs there as well, before its other
-/// threads.
+// A clock candidate must remain below 5% of ONE logical processor in
+// three 500-ms windows. Machine-wide CPU usage is never used here.
+const PACER_WINDOW_US: u64 = 500_000;
+// Tolerate ordinary scheduling jitter; a quarter-second break no longer
+// looks like a continuously running audio clock.
+const PACER_MAX_GAP_US: u64 = 250_000;
+const PACER_MIN_SHORT_SLEEPS: u32 = 32;
+const PACER_GOOD_WINDOWS: u8 = 3;
+const PACER_BUSY_WINDOWS: u8 = 2;
+const PACER_REVOKE_BUSY_PERCENT: u64 = 10;
 const MAX_PACER_THREADS: u32 = 6;
-const OPEN_PACER_PLACES: u32 = 3;
-/// What a pacer for the other places works under.
 const IDLE_PACER_BUSY_PERCENT: u64 = 5;
-/// The most `LARP_SOUND_PACERS` gives.
 const MOST_PACER_THREADS: u32 = 16;
-
-thread_local! {
-    /// This thread's `1..=2 ms` sleep count, CPU time snapshot, and timestamp
-    /// recorded at sleep [`PACER_SAMPLE_AT`].
-    static SHORT: std::cell::Cell<(u32, u64, Option<Instant>)> =
-        const { std::cell::Cell::new((0, 0, None)) };
-}
 
 /// Short-sleep audio pacer threads in `"Pro Audio"` now (at most [`pacer_places`]).
 static PACERS: AtomicU32 = AtomicU32::new(0);
@@ -52,23 +43,21 @@ static PACERS: AtomicU32 = AtomicU32::new(0);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PacerPlaces {
     most: u32,
-    open: u32,
 }
 
 impl PacerPlaces {
     /// Whether a thread that works `busy` percent of the time may have a place with `taken` taken.
     fn admits(self, taken: u32, busy: u64) -> bool {
-        taken < self.most && busy < if taken < self.open { PACER_MAX_BUSY_PERCENT } else { IDLE_PACER_BUSY_PERCENT }
+        taken < self.most && busy < IDLE_PACER_BUSY_PERCENT
     }
 }
 
-/// The places for pacer threads. `LARP_SOUND_PACERS`, 1 to 16, gives so many to any pacer, first
-/// come, first served.
+/// The override changes capacity only, never the low-CPU safety rule.
 fn pacer_places() -> PacerPlaces {
     static PLACES: OnceLock<PacerPlaces> = OnceLock::new();
     *PLACES.get_or_init(|| {
         let places = pacer_places_of(std::env::var_os("LARP_SOUND_PACERS").as_deref());
-        if places.open == places.most {
+        if std::env::var_os("LARP_SOUND_PACERS").is_some() {
             tracing::info!(
                 most = places.most,
                 "audio: places in the sound class for threads that sleep 1 and 2 ms (LARP_SOUND_PACERS)"
@@ -82,9 +71,9 @@ fn pacer_places_of(value: Option<&std::ffi::OsStr>) -> PacerPlaces {
     match larp_core::switch::number_in::<u32>("LARP_SOUND_PACERS", value) {
         Some(n) => {
             let most = n.clamp(1, MOST_PACER_THREADS);
-            PacerPlaces { most, open: most }
+            PacerPlaces { most }
         }
-        None => PacerPlaces { most: MAX_PACER_THREADS, open: OPEN_PACER_PLACES },
+        None => PacerPlaces { most: MAX_PACER_THREADS },
     }
 }
 
@@ -108,9 +97,89 @@ impl Drop for PacerPlace {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PacerDecision { Keep, Promote, Revoke }
+
+#[derive(Default)]
+struct PacerSamples {
+    start_us: Option<u64>,
+    cpu: u64,
+    last_short_us: Option<u64>,
+    short: u32,
+    good: u8,
+    busy: u8,
+}
+
+impl PacerSamples {
+    fn reset(&mut self) { *self = Self::default(); }
+
+    fn observe(&mut self, now_us: u64, cpu: u64, short_sleep: bool) -> PacerDecision {
+        if !short_sleep || self.last_short_us.is_some_and(|last| now_us.saturating_sub(last) > PACER_MAX_GAP_US) {
+            self.reset();
+            return PacerDecision::Revoke;
+        }
+        self.last_short_us = Some(now_us);
+        self.short = self.short.saturating_add(1);
+        let Some(start) = self.start_us else {
+            self.start_us = Some(now_us);
+            self.cpu = cpu;
+            return PacerDecision::Keep;
+        };
+        let wall = now_us.saturating_sub(start);
+        if wall < PACER_WINDOW_US { return PacerDecision::Keep; }
+        let busy = pacer_busy_percent(cpu.saturating_sub(self.cpu), wall.saturating_mul(10));
+        let enough = self.short >= PACER_MIN_SHORT_SLEEPS;
+        self.start_us = Some(now_us);
+        self.cpu = cpu;
+        self.short = 0;
+        let Some(busy) = busy else { self.reset(); return PacerDecision::Revoke; };
+        if !enough { self.reset(); return PacerDecision::Revoke; }
+        if busy < IDLE_PACER_BUSY_PERCENT {
+            self.good = self.good.saturating_add(1);
+            self.busy = 0;
+            if self.good >= PACER_GOOD_WINDOWS { PacerDecision::Promote } else { PacerDecision::Keep }
+        } else {
+            self.good = 0;
+            self.busy = if busy >= PACER_REVOKE_BUSY_PERCENT { self.busy.saturating_add(1) } else { 0 };
+            if self.busy >= PACER_BUSY_WINDOWS { PacerDecision::Revoke } else { PacerDecision::Keep }
+        }
+    }
+}
+
+struct PacerState {
+    epoch: Instant,
+    samples: PacerSamples,
+    eligible: Option<bool>,
+    explicit: bool,
+    place: Option<PacerPlace>,
+}
+
+impl PacerState {
+    fn new() -> Self {
+        Self { epoch: Instant::now(), samples: PacerSamples::default(), eligible: None, explicit: false, place: None }
+    }
+}
+
 thread_local! {
-    /// The place of this thread, to its end.
-    static PLACE: std::cell::OnceCell<PacerPlace> = const { std::cell::OnceCell::new() };
+    // Dropping PLACE and the separate MMCSS guest task at thread exit gives
+    // back both resources, regardless of their TLS destruction order.
+    static PACER: std::cell::RefCell<PacerState> = std::cell::RefCell::new(PacerState::new());
+}
+
+/// Explicit feeder identification supersedes inference immediately. The audio
+/// module has already upgraded the shared task before this drops its slot.
+pub(crate) fn explicit_sound_thread() {
+    let _ = PACER.try_with(|state| {
+        let mut state = state.borrow_mut();
+        state.explicit = true;
+        state.place.take();
+        state.samples.reset();
+    });
+}
+
+fn eligible_clock(name: &str, starts_in_title: bool) -> bool {
+    let name = name.to_ascii_lowercase();
+    starts_in_title && name != "title-main" && !name.contains("worker") && !name.contains("job")
 }
 
 /// The calling thread as the pacer line names it: its name (empty: none given), its priority within
@@ -181,57 +250,57 @@ fn thread_cpu() -> Option<u64> {
     None
 }
 
-/// Detects low-CPU audio timer threads that repeatedly sleep `1..=2 ms` and
-/// promotes those [`pacer_places`] admits into `"Pro Audio"` MMCSS (`LARP_SOUND_THREADS=0` disables).
-fn pacer() {
-    let (n, cpu, at) = SHORT.get();
-    if n >= PACER_PROMOTE_AT {
-        return;
-    }
-    let n = n + 1;
-    if n == PACER_SAMPLE_AT {
-        if let Some(cpu_start) = thread_cpu() {
-            SHORT.set((n, cpu_start, Some(Instant::now())));
-        } else {
-            SHORT.set((PACER_PROMOTE_AT, 0, None));
+/// Reassess inferred clock registrations on their own thread at every Sleep
+/// boundary. This never revokes an explicitly identified feeder or decoder.
+/// Windows' task registration must be reverted by the joining thread: a guest
+/// that stops calling Sleep cannot be forcibly demoted from another thread.
+fn pacer(ms: u32) {
+    if !super::audio::sound_threads() { return; }
+    let _ = PACER.try_with(|state| {
+        let mut state = state.borrow_mut();
+        if state.explicit { return; }
+        let short = (1..=2).contains(&ms);
+        if state.eligible.is_none() && short {
+            let (name, _, start) = who();
+            let eligible = eligible_clock(&name, start.starts_with("title+"));
+            state.eligible = Some(eligible);
+            if !eligible {
+                tracing::info!(name, start, "audio: thread excluded from inferred clock scheduling");
+            }
         }
-        return;
-    }
-    if n < PACER_PROMOTE_AT {
-        SHORT.set((n, cpu, at));
-        return;
-    }
-    SHORT.set((PACER_PROMOTE_AT, 0, None));
-    if !super::audio::sound_threads() {
-        return;
-    }
-    let (Some(at), Some(cpu_now)) = (at, thread_cpu()) else {
-        return;
-    };
-    let wall_100ns = u64::try_from(at.elapsed().as_nanos() / 100).unwrap_or(u64::MAX);
-    let Some(busy) = pacer_busy_percent(cpu_now.saturating_sub(cpu), wall_100ns) else {
-        return;
-    };
-    // (before the class, which raises the priority)
-    let (name, priority, start) = who();
-    let class = PacerPlace::take(&PACERS, pacer_places(), busy)
-        .filter(|_| super::audio::register_sound_thread())
-        .is_some_and(|place| PLACE.try_with(|own| own.set(place).is_ok()).unwrap_or(false));
-    #[cfg(windows)]
-    // SAFETY: queries the calling thread's OS id.
-    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-    #[cfg(not(windows))]
-    let thread = 0u32;
-    tracing::info!(
-        thread,
-        name,
-        start,
-        priority,
-        busy_percent = busy,
-        class,
-        places = pacer_places().most,
-        "a thread of the title sleeps 1 and 2 ms over and over (sound class if `class`)"
-    );
+        if state.eligible != Some(true) { return; }
+        let now = u64::try_from(state.epoch.elapsed().as_micros()).unwrap_or(u64::MAX);
+        // GetThreadTimes is queried only at a sample boundary, not on every
+        // 1-ms sleep. Intermediate observations only count the cadence.
+        let sample_due = state.samples.start_us.is_none_or(|start| now.saturating_sub(start) >= PACER_WINDOW_US);
+        let cpu = if sample_due { thread_cpu() } else { Some(state.samples.cpu) };
+        let decision = match cpu {
+            Some(cpu) => state.samples.observe(now, cpu, short),
+            None => { state.samples.reset(); PacerDecision::Revoke }
+        };
+        match decision {
+            PacerDecision::Promote if state.place.is_none() => {
+                if let Some(place) = PacerPlace::take(&PACERS, pacer_places(), 0)
+                    && super::audio::register_pacer_thread()
+                {
+                    state.place = Some(place);
+                    let (name, priority, start) = who();
+                    tracing::info!(name, priority, start, places = pacer_places().most,
+                        "audio: sustained low-CPU clock joined Pro Audio");
+                }
+            }
+            PacerDecision::Revoke if state.place.is_some() => {
+                if super::audio::revoke_pacer_thread() {
+                    state.place.take();
+                    state.samples.reset();
+                    tracing::info!("audio: inferred clock registration withdrawn; slot returned");
+                } else {
+                    tracing::warn!("audio: inferred clock revoke refused; task and slot retained for retry");
+                }
+            }
+            _ => {}
+        }
+    });
 }
 
 /// `Sleep(ms)`: the return address is the place, and it is on the stack
@@ -248,9 +317,7 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     let place = runtime::main_image()
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
-    if (1..=2).contains(&ms) && super::audio::sound_threads() {
-        pacer();
-    }
+    pacer(ms);
     // SAFETY: plain wait.
     larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
         windows_sys::Win32::System::Threading::Sleep(ms)
@@ -585,6 +652,103 @@ mod tests {
         assert_ne!(unsafe { CloseHandle(event) }, 0);
     }
 
+    fn sample_window(samples: &mut PacerSamples, wall: &mut u64, cpu: &mut u64, busy: u64) -> PacerDecision {
+        let mut decision = PacerDecision::Keep;
+        for _ in 0..50 {
+            *wall += 10_000;
+            *cpu += 100_000 * busy / 100;
+            decision = samples.observe(*wall, *cpu, true);
+        }
+        decision
+    }
+
+    #[test]
+    fn a_clock_needs_three_sustained_low_cpu_windows() {
+        let mut s = PacerSamples::default();
+        let (mut wall, mut cpu) = (0, 0);
+        assert_eq!(s.observe(wall, cpu, true), PacerDecision::Keep);
+        for expected in [PacerDecision::Keep, PacerDecision::Keep, PacerDecision::Promote] {
+            assert_eq!(sample_window(&mut s, &mut wall, &mut cpu, 1), expected);
+        }
+    }
+
+    #[test]
+    fn cpu_usage_is_per_thread_and_a_busy_worker_never_qualifies() {
+        let mut s = PacerSamples::default();
+        let (mut wall, mut cpu) = (0, 0);
+        s.observe(wall, cpu, true);
+        for _ in 0..6 {
+            assert_ne!(sample_window(&mut s, &mut wall, &mut cpu, 20), PacerDecision::Promote);
+        }
+        // No logical-CPU count enters the calculation: 20% stays 20% on32cores.
+        assert_eq!(pacer_busy_percent(1_000_000, 5_000_000), Some(20));
+    }
+
+    #[test]
+    fn a_single_busy_window_is_tolerated_but_sustained_work_revokes() {
+        let mut s = PacerSamples::default();
+        let (mut wall, mut cpu) = (0, 0);
+        s.observe(wall, cpu, true);
+        for _ in 0..3 { sample_window(&mut s, &mut wall, &mut cpu, 1); }
+        assert_eq!(sample_window(&mut s, &mut wall, &mut cpu, 25), PacerDecision::Keep);
+        assert_eq!(sample_window(&mut s, &mut wall, &mut cpu, 25), PacerDecision::Revoke);
+    }
+
+    #[test]
+    fn a_recovered_clock_does_not_flap_after_one_busy_window() {
+        let mut s = PacerSamples::default();
+        let (mut wall, mut cpu) = (0, 0);
+        s.observe(wall, cpu, true);
+        sample_window(&mut s, &mut wall, &mut cpu, 30);
+        assert_ne!(sample_window(&mut s, &mut wall, &mut cpu, 1), PacerDecision::Revoke);
+        assert_eq!(s.busy, 0);
+    }
+
+    #[test]
+    fn a_long_work_gap_or_non_clock_sleep_withdraws_inference() {
+        for ms in [false, true] {
+            let mut s = PacerSamples::default();
+            s.observe(0, 0, true);
+            assert_eq!(s.observe(PACER_MAX_GAP_US + 1, 0, ms), PacerDecision::Revoke);
+            assert_eq!(s.good, 0);
+        }
+        let mut s = PacerSamples::default();
+        s.observe(0, 0, true);
+        assert_eq!(s.observe(1_000, 0, false), PacerDecision::Revoke);
+    }
+
+    #[test]
+    fn too_few_short_sleeps_cannot_create_a_clock_registration() {
+        let mut s = PacerSamples::default();
+        s.observe(0, 0, true);
+        // Still within the gap bound, but under32sleeps over half a second.
+        for i in 1..10 { s.observe(i * 50_000, 0, true); }
+        assert_eq!(s.observe(500_000, 0, true), PacerDecision::Revoke);
+    }
+
+    #[test]
+    fn main_threads_workers_and_unknown_starts_are_not_inferred_clocks() {
+        for name in ["title-main", "TITLE-MAIN", "job pool", "render-worker"] {
+            assert!(!eligible_clock(name, true));
+        }
+        assert!(!eligible_clock("", false));
+        assert!(eligible_clock("", true));
+        assert!(eligible_clock("audio clock", true));
+    }
+
+    #[test]
+    fn explicit_feeder_identification_returns_the_heuristic_slot_immediately() {
+        static TAKEN: AtomicU32 = AtomicU32::new(0);
+        PACER.with(|state| state.borrow_mut().place = PacerPlace::take(&TAKEN, pacer_places_of(None), 0));
+        assert_eq!(TAKEN.load(Ordering::Relaxed), 1);
+        explicit_sound_thread();
+        assert_eq!(TAKEN.load(Ordering::Relaxed), 0);
+        PACER.with(|state| {
+            assert!(state.borrow().explicit);
+            assert!(state.borrow().place.is_none());
+        });
+    }
+
     #[test]
     fn pacer_busy_percent_handles_zero_wall_thresholds_and_large_deltas() {
         assert_eq!(pacer_busy_percent(1_000, 0), None);
@@ -596,15 +760,15 @@ mod tests {
     }
 
     #[test]
-    fn the_pacer_places_are_three_and_three_unless_one_to_sixteen_is_asked_for() {
+    fn pacer_capacity_override_never_relaxes_clock_eligibility() {
         let of = |v: &str| pacer_places_of(Some(std::ffi::OsStr::new(v)));
-        let default = PacerPlaces { most: 6, open: 3 };
+        let default = PacerPlaces { most: 6 };
         assert_eq!(pacer_places_of(None), default);
         for asked in ["", "many", "-1"] {
             assert_eq!(of(asked), default, "{asked:?}");
         }
         for (asked, given) in [("0", 1), ("1", 1), ("8", 8), ("16", 16), ("99", 16)] {
-            assert_eq!(of(asked), PacerPlaces { most: given, open: given }, "{asked:?}");
+            assert_eq!(of(asked), PacerPlaces { most: given }, "{asked:?}");
         }
     }
 
@@ -616,17 +780,13 @@ mod tests {
         let asked = [0, 8, 1, 0, 0, 23, 22, 24, 24, 24, 19, 21, 19];
         let held = asked.map(|busy| PacerPlace::take(&TAKEN, places, busy));
         let got: Vec<u64> = asked.into_iter().zip(&held).filter(|(_, p)| p.is_some()).map(|(b, _)| b).collect();
-        assert_eq!(got, [0, 8, 1, 0, 0]);
-        assert_eq!(TAKEN.load(Ordering::Relaxed), 5);
+        assert_eq!(got, [0, 1, 0, 0]);
+        assert_eq!(TAKEN.load(Ordering::Relaxed), 4);
         drop(held);
         assert_eq!(TAKEN.load(Ordering::Relaxed), 0, "a thread that ends leaves its place");
-        // The first places are for any pacer, the others for an idle one, up to the last.
-        assert!(places.admits(2, 29) && !places.admits(2, 30));
-        assert!(places.admits(3, 4) && !places.admits(3, 5));
-        assert!(places.admits(5, 0) && !places.admits(6, 0));
-        // A number that was asked for is for any pacer.
         let asked_for = pacer_places_of(Some("8".as_ref()));
-        assert!(asked_for.admits(7, 29) && !asked_for.admits(8, 0));
+        assert!(PacerPlace::take(&TAKEN, asked_for, 5).is_none());
+        assert!(PacerPlace::take(&TAKEN, asked_for, 20).is_none());
     }
 
     #[test]

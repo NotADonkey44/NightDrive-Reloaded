@@ -5,6 +5,10 @@
     {
       "patch": "21-cumulative-3d150012.patch.txt",
       "tree": "df264c407c21b835a559e912882260b2625a1d8d"
+    },
+    {
+      "patch": "22-audio-pacer-policy.patch.txt",
+      "tree": "99d67599df18e785c087a3001bc5397514939275"
     }
   ]
 }

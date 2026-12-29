@@ -1668,7 +1668,7 @@ fn xma_priority(
 #[cfg(windows)]
 mod mmcss {
     use super::{OnceLock, XmaPriority};
-    use std::cell::OnceCell;
+    use std::cell::RefCell;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::Threading::{
         AVRT_PRIORITY, AVRT_PRIORITY_HIGH, GetCurrentThread, SetThreadPriority,
@@ -1722,7 +1722,7 @@ mod mmcss {
             if handle.is_null() {
                 return None;
             }
-            Some(Registration { handle, api: self })
+            Some(Registration { handle, api: self, active: true })
         }
     }
 
@@ -1731,12 +1731,24 @@ mod mmcss {
     pub(super) struct Registration {
         handle: HANDLE,
         api: &'static Avrt,
+        active: bool,
+    }
+
+    impl Registration {
+        fn revoke(&mut self) -> bool {
+            if !self.active { return true; }
+            // SAFETY: this task was joined by the calling thread. A refused
+            // revoke keeps the handle and its pacer slot live for a retry.
+            if unsafe { (self.api.revert)(self.handle) } == 0 { return false; }
+            self.active = false;
+            true
+        }
     }
 
     impl Drop for Registration {
         fn drop(&mut self) {
             // SAFETY: join gave this thread sole ownership of a non-null task handle.
-            unsafe { (self.api.revert)(self.handle) };
+            let _ = self.revoke();
         }
     }
 
@@ -1745,23 +1757,51 @@ mod mmcss {
         API.get_or_init(Avrt::load).as_ref()?.join()
     }
 
+    /// Explicit feeders and inferred clock threads share one task, but an
+    /// inferred registration must never own an explicit feeder's lifetime.
+    struct Guest<G> {
+        guard: Option<G>,
+        explicit: bool,
+    }
+
+    impl<G> Guest<G> {
+        const fn new() -> Self { Self { guard: None, explicit: false } }
+
+        fn register_explicit(&mut self, register: impl FnOnce() -> Option<G>) -> bool {
+            self.explicit = true;
+            if self.guard.is_some() { return false; }
+            self.guard = register();
+            self.guard.is_some()
+        }
+
+        fn register_pacer(&mut self, register: impl FnOnce() -> Option<G>) -> bool {
+            if self.explicit || self.guard.is_some() { return false; }
+            self.guard = register();
+            self.guard.is_some()
+        }
+
+        fn revoke_pacer(&mut self, revoke: impl FnOnce(&mut G) -> bool) -> bool {
+            if self.explicit { return true; } // It now belongs to a real feeder.
+            if self.guard.as_mut().is_some_and(|guard| !revoke(guard)) { return false; }
+            self.guard.take();
+            true
+        }
+    }
+
     thread_local! {
-        static GUEST: OnceCell<Registration> = const { OnceCell::new() };
+        static GUEST: RefCell<Guest<Registration>> = const { RefCell::new(Guest::new()) };
     }
 
-    /// A feeder can also be detected as a pacer. Only a new registration costs a pacer slot.
-    fn register_guest_in(
-        slot: &OnceCell<Registration>,
-        register: impl FnOnce() -> Option<Registration>,
-    ) -> bool {
-        slot.get().is_none() && register().is_some_and(|guard| slot.set(guard).is_ok())
-    }
-
-    /// Returns true only for the first successful registration on this guest thread.
     pub(super) fn register_guest() -> bool {
-        GUEST
-            .try_with(|slot| register_guest_in(slot, sound_class))
-            .unwrap_or(false)
+        GUEST.try_with(|slot| slot.borrow_mut().register_explicit(sound_class)).unwrap_or(false)
+    }
+
+    pub(super) fn register_pacer() -> bool {
+        GUEST.try_with(|slot| slot.borrow_mut().register_pacer(sound_class)).unwrap_or(false)
+    }
+
+    pub(super) fn revoke_pacer() -> bool {
+        GUEST.try_with(|slot| slot.borrow_mut().revoke_pacer(Registration::revoke)).unwrap_or(false)
     }
 
     fn apply_priority(
@@ -1837,17 +1877,51 @@ mod mmcss {
         }
 
         #[test]
-        fn feeder_and_pacer_share_one_guard_until_thread_state_drops() {
+        fn explicit_feeder_takes_over_a_pacer_without_another_registration() {
             reset_calls(1);
-            let slot = OnceCell::new();
-            assert!(register_guest_in(&slot, || API.join()));
-            assert!(!register_guest_in(&slot, || panic!(
-                "duplicate registration"
-            )));
-            assert_eq!(PRIORITY.get(), None);
+            let mut slot = Guest::new();
+            assert!(slot.register_pacer(|| API.join()));
+            assert!(!slot.register_explicit(|| panic!("duplicate registration")));
+            assert!(slot.revoke_pacer(|_| panic!("explicit feeder revoked")));
+            assert!(slot.guard.is_some());
             assert_eq!(REVERTS.get().0, 0);
             drop(slot);
             assert_eq!(REVERTS.get(), (1, TASK));
+        }
+
+        #[test]
+        fn explicit_registration_cannot_be_claimed_by_a_pacer() {
+            reset_calls(1);
+            let mut slot = Guest::new();
+            assert!(slot.register_explicit(|| API.join()));
+            assert!(!slot.register_pacer(|| panic!("explicit feeder duplicated")));
+            assert!(slot.revoke_pacer(|_| panic!("explicit feeder revoked")));
+            assert_eq!(REVERTS.get().0, 0);
+            drop(slot);
+            assert_eq!(REVERTS.get().0, 1);
+        }
+
+        #[test]
+        fn heuristic_revoke_is_once_only_and_leaves_room_for_a_later_feeder() {
+            reset_calls(1);
+            let mut slot = Guest::new();
+            assert!(slot.register_pacer(|| API.join()));
+            assert!(slot.revoke_pacer(Registration::revoke));
+            assert_eq!(REVERTS.get().0, 1);
+            assert!(slot.guard.is_none());
+            assert!(slot.register_explicit(|| API.join()));
+            drop(slot);
+            assert_eq!(REVERTS.get().0, 2);
+        }
+
+        #[test]
+        fn refused_heuristic_revoke_keeps_ownership_for_retry() {
+            let mut slot = Guest::new();
+            assert!(slot.register_pacer(|| Some(42)));
+            assert!(!slot.revoke_pacer(|_| false));
+            assert_eq!(slot.guard, Some(42));
+            assert!(slot.revoke_pacer(|_| true));
+            assert_eq!(slot.guard, None);
         }
 
         #[test]
@@ -1902,14 +1976,28 @@ mod mmcss {
     }
 }
 
-/// Retains a new feeder or pacer registration until the calling thread exits.
+/// An explicit packet feeder owns its registration until the thread exits.
 pub(crate) fn register_sound_thread() -> bool {
     #[cfg(windows)]
     {
-        mmcss::register_guest()
+        let registered = mmcss::register_guest();
+        super::waits::explicit_sound_thread();
+        registered
     }
     #[cfg(not(windows))]
     false
+}
+
+/// A heuristic registration is separate from an explicitly identified feeder.
+pub(crate) fn register_pacer_thread() -> bool {
+    #[cfg(windows)] { mmcss::register_pacer() }
+    #[cfg(not(windows))] false
+}
+
+/// Called on the joining thread; never revokes an explicit feeder's task.
+pub(crate) fn revoke_pacer_thread() -> bool {
+    #[cfg(windows)] { mmcss::revoke_pacer() }
+    #[cfg(not(windows))] true
 }
 
 thread_local! {
