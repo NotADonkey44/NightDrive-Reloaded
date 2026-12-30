@@ -179,8 +179,12 @@ internal sealed partial class LarpLauncher {
         if(LogicallyInside(choices["LARP_DSTORAGE_CACHE_CHECK"],settingPages["Performance"].View))throw new Exception("Unavailable diagnostics are attached to the public page.");
         SettingNumber.TestIntegratedInput();
         SettingsPage.TestPublicControls(view);
-        foreach(string text in RuntimeSettingsCatalog.Entries.Select(e=>e.Description).Concat(TitleSettingsCatalog.Entries.Select(e=>e.Description))) {
-            if(new[]{"upstream","the parser","the reader","integrated arrows","untested","raw settings",".dll"}.Any(word=>text.Contains(word,StringComparison.OrdinalIgnoreCase)))throw new Exception("Player-facing settings contain development commentary.");
+        var publicCopy=RuntimeSettingsCatalog.Entries.SelectMany(e=>new[]{e.Label,e.Description,e.Group}.Concat(e.Options.Select(o=>o.Split('|')[0])))
+            .Concat(TitleSettingsCatalog.Entries.SelectMany(e=>new[]{e.Label,e.Description,e.Group}.Concat(e.Options.Select(o=>o.Split('|')[0]))))
+            .Concat(choices.Values.SelectMany(c=>c.Items.Cast<ComboBoxItem>().Select(i=>i.Content as string??"")))
+            .Append(SettingsSearchHint);
+        foreach(string text in publicCopy) {
+            if(new[]{"upstream","the parser","the reader","integrated arrows","untested","raw settings",".dll","pipeline blobs","pipeline worker stack","quad-mask","Ã","â€“"}.Any(word=>text.Contains(word,StringComparison.OrdinalIgnoreCase)))throw new Exception("Player-facing settings contain development commentary: "+text);
         }
         if(RuntimeSettingsCatalog.Entries.Any(e=>SettingDefaults.Value(e.Key)==null)||SettingDefaults.Value("LARP_HAPTICS_GAIN_DB")!="8 dB")throw new Exception("Runtime defaults lack verified display values.");
         var presentationValues=Snapshot();
