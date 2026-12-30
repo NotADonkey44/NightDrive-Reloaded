@@ -82,6 +82,18 @@ pub struct Letterbox {
     pub after: (usize, &'static [u8]),
 }
 
+/// Where the title says which lamps get its fine shadow maps (`apps/larp` `lamp_reach`).
+#[derive(Debug, Clone, Copy)]
+pub struct LampReach {
+    /// `u8 f(float sphere[4], float, float)`: the sphere around the camera (x, y, z, radius) in which
+    /// lamps get fine maps; 0 when there is none.
+    pub sphere: Function,
+    /// `u8 f(u32, float rank, u32 flags, u8 force)`: the tier of maps a lamp of this rank takes from.
+    pub tier: Function,
+    /// The float the title keeps beside the sphere, 2.25 from its start on.
+    pub ratio: usize,
+}
+
 /// Title functions the pieces' replacements call, by offset in the image.
 #[derive(Debug, Clone, Copy)]
 pub struct PiecesCalls {
@@ -457,6 +469,26 @@ pub struct UpscalerMode {
     /// What the frame reset stands at, and its callback that reads through
     /// two pointers of it (`larp_gpu::framereset`).
     pub reset_state: ResetState,
+    pub masks: UpscalerMasks,
+}
+
+/// The FidelityFX object's reactive and transparency masks
+/// (`larp_gpu::dlss`, `LARP_UPSCALER_MASKS`). Its byte `asked` switches them:
+/// the constructor clears it, nothing sets it, and three places compare it
+/// with 1.
+#[derive(Debug, Clone, Copy)]
+pub struct UpscalerMasks {
+    /// Offset in the image of the object, and in the object of the byte.
+    pub object: usize,
+    pub asked: usize,
+    /// The compare and the jump over the making of the two textures, once
+    /// with the object's sizes; without the jump they are always there, so
+    /// the byte can be set at any time.
+    pub textures: Load,
+    /// The compares before the masks are filled and before they are given
+    /// with a dispatch, left as they are.
+    pub filled: Code,
+    pub given: Code,
 }
 
 /// A global of the title and an instruction that names it, whose operand is
@@ -585,8 +617,8 @@ pub struct Code {
 }
 
 /// Rain from the weather calendar (`larp_hle::weather` `rain`): the
-/// calendar's rain types draw a dry type's sky, so the rain map stays
-/// almost empty.
+/// calendar's rain types draw a dry type's sky under a dry type's
+/// atmosphere, so the rain map stays almost empty and nothing falls.
 #[derive(Debug, Clone, Copy)]
 pub struct WeatherRain {
     /// The frame's call of the weather update (in `+0xb0c990`): the
@@ -610,7 +642,12 @@ pub struct WeatherRain {
     /// Right after `script_mutex_use`: `mov rcx, rdi; call` the lock.
     pub script_mutex_call: Code,
     pub types_use: RipUse,
+    /// Instructions of the title that use the weather shown and its owner,
+    /// and the global each reaches: compared like the two above.
+    pub shown_uses: [Reach; 7],
     pub manager: WeatherManager,
+    pub owner: WeatherOwner,
+    pub drops: RainDrops,
     pub coverage: RainCoverage,
 }
 
@@ -622,6 +659,48 @@ pub struct RipUse {
     pub opcode: &'static [u8],
 }
 
+/// A rip-relative instruction and the global (image offset) it reaches.
+#[derive(Debug, Clone, Copy)]
+pub struct Reach {
+    pub by: RipUse,
+    pub to: usize,
+}
+
+/// Whose the weather is: a story mission's, a cutscene's or free roam's.
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherOwner {
+    /// A byte, not 0 while a mission runs.
+    pub on_mission: usize,
+    /// Pointer to the list of atmospheres asked for, null while there is
+    /// none, and where in it the number of its items (`u32`) is.
+    pub atmospheres: usize,
+    pub atmospheres_len: usize,
+    /// Where the title clears that list: `mov rdi, [list+8]; mov dword
+    /// [list+4], 0`, after it let the items go.
+    pub atmospheres_clear: Code,
+}
+
+/// Where the title's rain effect takes the strength of the falling drops
+/// from when one is asked for: floats, negative for none.
+#[derive(Debug, Clone, Copy)]
+pub struct RainDrops {
+    pub asked: usize,
+    /// The title's copy of it over a still scene, which it restores.
+    pub kept: usize,
+    /// Pointer to the camera's state (`u32` at +0), and the state in which
+    /// the effect lets nothing fall but what is asked for (under water).
+    pub camera: usize,
+    pub camera_dry: u32,
+    /// The effect's load of `asked` and of `camera`, and the still scene's
+    /// load of `kept` and store to `asked`.
+    pub uses: [Reach; 4],
+    /// The effect's call of the camera's test, the test (`cmp ecx, 2; sete
+    /// al; ret`), and the branch on it.
+    pub camera_test_call: Code,
+    pub camera_test: Code,
+    pub camera_branch: Code,
+}
+
 /// The weather manager's globals the rain sky reads (image offsets).
 #[derive(Debug, Clone, Copy)]
 pub struct WeatherManager {
@@ -630,17 +709,18 @@ pub struct WeatherManager {
     pub preset_count: usize,
     pub info_count: usize,
     /// Pointers: the sky presets' table; the types' table (0x38 bytes a
-    /// type: name hash at +0, sky preset at +0x28, info at +0x30).
+    /// type: name hash at +0, eight modifiers from +4, sky preset at +0x28,
+    /// info at +0x30).
     pub presets: usize,
     pub types: usize,
-    /// The types shown: the blend's two (u32), the transition's target,
-    /// the pin and the script's pair (i32, -1 for none).
+    /// The types shown: the blend's two (u32) and how far the second has
+    /// come (f32, 0 to 1); the pin, and the type the update puts in the
+    /// place of both (i32, -1 for none).
     pub prev: usize,
     pub next: usize,
-    pub transition_target: usize,
+    pub blend: usize,
     pub pinned: usize,
-    pub script_from: usize,
-    pub script_to: usize,
+    pub instead: usize,
 }
 
 /// The rain map's coverage `K`: the float at +0x82C of the 3424-byte
@@ -955,6 +1035,13 @@ pub struct StreamPager {
     /// in (`larp_gpu::pager` `STREAMING_PAUSE`). `xmem_stream_pressure_frame_update_q`
     /// breaks into the debugger over a starved pool while the byte is over 1.
     pub pause: usize,
+    /// The title's requests for the memory it saves the game into or reads a
+    /// save into, 40 bytes each: the streaming handle at +4, the memory at
+    /// +0x10, the size at +0x20 and at +0x24 whether it comes from the
+    /// streaming pool (`larp_gpu::pager`, **A save's memory**). All that are
+    /// asked for by title+0x289B5C0, with a limit of 100 frames, and looked
+    /// at by title+0x289B630.
+    pub save_buffers: [usize; 5],
     /// That break: an `int3`, behind which the function returns
     /// (`larp_loader::stream_stop`).
     pub stop: usize,
@@ -1523,6 +1610,11 @@ pub struct SpatialAudioInit {
     pub init: Function,
     /// Offset in the image of the title's `u8` force-stereo flag.
     pub force_stereo_rva: usize,
+    /// `aud_spatial_add_object_q(this, type, positions)` (`rcx`, `edx`, `r8`):
+    /// notes an `AudioObjectType` for each stream of the output, to be
+    /// activated when the stream is first filled. Only `init` calls it, after
+    /// it opened the streams.
+    pub add_object: Function,
 }
 
 /// The title's pools whose free places are the set bits of a u64: the events
@@ -1552,6 +1644,15 @@ pub struct BitPool {
 pub struct FenceWait {
     pub wait: Function,
     pub default_compare: usize,
+}
+
+/// The title's save-buffer request and expiry entry points for a supported build.
+#[derive(Debug, Clone, Copy)]
+pub struct BufferRequest {
+    /// Function that requests a save buffer.
+    pub request: Function,
+    /// Function that reports whether a save buffer has expired.
+    pub expired: Function,
 }
 
 /// The hooks of one build.
@@ -1642,6 +1743,25 @@ pub struct Hooks {
     /// Replaced whole (`apps/larp` `hooks.rs`
     /// `stream_band`).
     pub stream_band: Option<Function>,
+    /// Where one of those callers, the entity path, answers without it: a part
+    /// in view nearer than the first threshold ends the search with
+    /// `mov al, 3; add rsp, 1C8h` and the function's return. Compared only; the
+    /// level is the byte at +1, which [`Hooks::stream_band`]'s place never sees
+    /// (`apps/larp` `hooks.rs` `nearest_band`). No branch enters the nine
+    /// bytes, and the other callers have no such way.
+    pub stream_nearest: Option<Function>,
+    /// `tex_stream_band_motion_demote_q(wanted, current, object) -> band`
+    /// (cl, dl, r8; the band in eax): `wanted` as it came (`mov eax, ecx`)
+    /// unless it is above `current`, the title is in a vehicle and the
+    /// vehicle is at the streaming speed threshold or past it
+    /// ([`MipCounts::motion`]). Then 0 for an object under 7.0 (f32 at
+    /// +0xC8) or none, 1 for a larger one while the motion state's byte
+    /// +0x20 is set, else `wanted` or 2, whichever is less: a texture coming
+    /// closer at speed is asked for coarser than it is wanted, and may lose
+    /// levels it has. A leaf. Replaced whole (`larp_hle::stream_speed`);
+    /// `entry` is compared only and holds a relative branch, so it cannot be
+    /// a detour's.
+    pub stream_speed: Option<Function>,
     pub settings: Option<SettingsManager>,
     /// The title's world LOD scale and the metres global beside it, which
     /// the layer's `lod_scale` option holds (`apps/larp` `hooks.rs`
@@ -1671,6 +1791,8 @@ pub struct Hooks {
     /// Where the take of a frame batch context breaks on an empty pool
     /// (issue #2989, `apps/larp` `hooks.rs` `frame_batch_take`).
     pub frame_batch_take: Option<FrameBatchTake>,
+    /// Save-buffer entry points, when their prologues are known for this build.
+    pub buffer_request: Option<BufferRequest>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1686,6 +1808,7 @@ pub struct Hooks {
     pub constant_alignments: &'static [usize],
     pub population: Option<Population>,
     pub letterbox: Option<Letterbox>,
+    pub lamp_reach: Option<LampReach>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -1914,6 +2037,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         // `sys_pause_update_q` at title+0x22264D0 (`or`/`and` of the byte at
         // +0x2226990/+0x22269A0); the kind 2 request at +0x23D5232.
         pause: 0x744_6278,
+        save_buffers: [0x78B_24B8, 0x78C_CD88, 0x78B_2C90, 0x78B_2CE8, 0x78C_B690],
         stop: 0x227_9DAA,
         prereserved: 0x71B_F970,
         prereserved_size: 0x71B_F980,
@@ -2273,6 +2397,22 @@ const HOOKS: &[Hooks] = &[Hooks {
             // push r14, rsi, rdi, rbp.
             pass: Function { rva: 0x577_D3C0, entry: &[0x41, 0x56, 0x56, 0x57, 0x55], rip_relative: &[] },
         },
+        masks: UpscalerMasks {
+            object: 0x7B9_8E08,
+            asked: 0x98,
+            // cmp byte [rsi+98h], 1; jne past the textures (six bytes that do nothing).
+            textures: Load {
+                rva: 0x28F_094E,
+                old: &[0x80, 0xBE, 0x98, 0x00, 0x00, 0x00, 0x01, 0x0F, 0x85, 0x5A, 0x01, 0x00, 0x00],
+                new: &[0x80, 0xBE, 0x98, 0x00, 0x00, 0x00, 0x01, 0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+            },
+            // cmp byte [rdi+98h], 1; jne, twice.
+            filled: Code {
+                rva: 0x28E_F77F,
+                bytes: &[0x80, 0xBF, 0x98, 0x00, 0x00, 0x00, 0x01, 0x0F, 0x85, 0x15, 0x06, 0x00, 0x00],
+            },
+            given: Code { rva: 0x28F_003C, bytes: &[0x80, 0xBF, 0x98, 0x00, 0x00, 0x00, 0x01, 0x75, 0x41] },
+        },
     }),
     // sub rsp, 28h; mov dl, 1.
     bvh_alloc: Some(Function { rva: 0x56A_BF90, entry: &[0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01], rip_relative: &[] }),
@@ -2289,6 +2429,19 @@ const HOOKS: &[Hooks] = &[Hooks {
     // test r8d, r8d; jz short (compared only: the function is replaced, not
     // run).
     stream_band: Some(Function { rva: 0x4F5_0520, entry: &[0x45, 0x85, 0xC0, 0x74, 0x2C], rip_relative: &[] }),
+    // mov al, 3; add rsp, 1C8h (compared only: one byte of it changes).
+    stream_nearest: Some(Function {
+        rva: 0x4F5_0211,
+        entry: &[0xB0, 0x03, 0x48, 0x81, 0xC4, 0xC8, 0x01, 0x00, 0x00],
+        rip_relative: &[],
+    }),
+    // cmp cl, dl; ja +3; mov eax, ecx; ret; cmp byte [the motion state's +0x1D], 1. (Compared only:
+    // the function is replaced, not run.)
+    stream_speed: Some(Function {
+        rva: 0x4FC_AB50,
+        entry: &[0x38, 0xD1, 0x77, 0x03, 0x89, 0xC8, 0xC3, 0x80, 0x3D, 0xBF, 0xCC, 0x90, 0x04, 0x01],
+        rip_relative: &[],
+    }),
     settings: Some(SettingsManager {
         apply: Function {
             rva: 0x1D7_0C40,
@@ -2574,6 +2727,18 @@ const HOOKS: &[Hooks] = &[Hooks {
         script_mutex_use: RipUse { rva: 0x3E9_20DF, opcode: &[0x48, 0x8D, 0x3D] },
         script_mutex_call: Code { rva: 0x3E9_20E6, bytes: &[0x48, 0x89, 0xF9, 0xE8, 0x52, 0x2A, 0x17, 0xFC] },
         types_use: RipUse { rva: 0xB0_C9EC, opcode: &[0x48, 0x8B, 0x0D] },
+        shown_uses: [
+            // mov edx, [prev]; mov eax, [next]; vmovss xmm0, [blend], one after the other.
+            Reach { by: RipUse { rva: 0x5D_CCBE, opcode: &[0x8B, 0x15] }, to: 0xAB4_6190 },
+            Reach { by: RipUse { rva: 0x5D_CCC4, opcode: &[0x8B, 0x05] }, to: 0xAB4_6194 },
+            Reach { by: RipUse { rva: 0x5D_CCCA, opcode: &[0xC5, 0xFA, 0x10, 0x05] }, to: 0xAB4_6198 },
+            // mov ecx, [pinned]; mov eax, [instead].
+            Reach { by: RipUse { rva: 0x237_2043, opcode: &[0x8B, 0x0D] }, to: 0xAB4_61CC },
+            Reach { by: RipUse { rva: 0x237_1079, opcode: &[0x8B, 0x05] }, to: 0xAB4_6418 },
+            // mov al, [on_mission]; ret. mov rsi, [atmospheres].
+            Reach { by: RipUse { rva: 0x190_3370, opcode: &[0x8A, 0x05] }, to: 0x9E4_0E38 },
+            Reach { by: RipUse { rva: 0x334_6C5C, opcode: &[0x48, 0x8B, 0x35] }, to: 0x856_E340 },
+        ],
         manager: WeatherManager {
             type_count: 0xAB4_5E80,
             preset_count: 0xAB4_5E84,
@@ -2582,10 +2747,34 @@ const HOOKS: &[Hooks] = &[Hooks {
             types: 0xAB4_5EB8,
             prev: 0xAB4_6190,
             next: 0xAB4_6194,
-            transition_target: 0xAB4_61B0,
+            blend: 0xAB4_6198,
             pinned: 0xAB4_61CC,
-            script_from: 0xAB4_61E8,
-            script_to: 0xAB4_61EC,
+            instead: 0xAB4_6418,
+        },
+        owner: WeatherOwner {
+            on_mission: 0x9E4_0E38,
+            atmospheres: 0x856_E340,
+            atmospheres_len: 4,
+            atmospheres_clear: Code { rva: 0x334_7000, bytes: &[0x48, 0x8B, 0x7E, 0x08, 0xC7, 0x46, 0x04, 0x00, 0x00, 0x00, 0x00] },
+        },
+        drops: RainDrops {
+            asked: 0x9E6_FFD0,
+            kept: 0x9E6_FFE0,
+            camera: 0xA02_D000,
+            camera_dry: 2,
+            uses: [
+                // vmovaps xmm9, [asked]; mov rax, [camera].
+                Reach { by: RipUse { rva: 0xE5_F923, opcode: &[0xC5, 0x78, 0x28, 0x0D] }, to: 0x9E6_FFD0 },
+                Reach { by: RipUse { rva: 0xE5_F8C2, opcode: &[0x48, 0x8B, 0x05] }, to: 0xA02_D000 },
+                // vmovsd xmm0, [kept]; vmovsd [asked], xmm0.
+                Reach { by: RipUse { rva: 0x336_E760, opcode: &[0xC5, 0xFB, 0x10, 0x05] }, to: 0x9E6_FFE0 },
+                Reach { by: RipUse { rva: 0x336_E771, opcode: &[0xC5, 0xFB, 0x11, 0x05] }, to: 0x9E6_FFD0 },
+            ],
+            // mov ecx, [rax]; call test.
+            camera_test_call: Code { rva: 0xE5_F8C9, bytes: &[0x8B, 0x08, 0xE8, 0x10, 0xC9, 0x08, 0x04] },
+            camera_test: Code { rva: 0x4EE_C1E0, bytes: &[0x83, 0xF9, 0x02, 0x0F, 0x94, 0xC0, 0xC3] },
+            // test bl, bl; jne +1B8h, past what the clouds give.
+            camera_branch: Code { rva: 0xE5_F92B, bytes: &[0x84, 0xDB, 0x0F, 0x85, 0xB8, 0x01, 0x00, 0x00] },
         },
         coverage: RainCoverage {
             owner: Code {
@@ -2656,6 +2845,12 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[],
         },
         force_stereo_rva: 0x9AE_A534,
+        // push r15; push r14; push r12.
+        add_object: Function {
+            rva: 0x5F0_BD40,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54],
+            rip_relative: &[],
+        },
     }),
     first_person: Some(FirstPerson {
         // Call to `title+0x20B9640` inside `view_state::Update`, immediately before the native 1P toggle block.
@@ -2774,6 +2969,18 @@ const HOOKS: &[Hooks] = &[Hooks {
         breaks: 0x8F_67E7,
         empty_rsi: 0xFFFF_FFFF_0000_0000,
     }),
+    buffer_request: Some(BufferRequest {
+        request: Function {
+            rva: 0x142_0E90,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56],
+            rip_relative: &[],
+        },
+        expired: Function {
+            rva: 0x259_67D0,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+    }),
     population: Some(Population {
         // sub rsp, 48h; vmovaps [rsp+30h], xmm7.
         ped_budget: Function {
@@ -2805,6 +3012,23 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05],
             rip_relative: &[4],
         },
+    }),
+    lamp_reach: Some(LampReach {
+        // push rsi, rdi, rbx; sub rsp, 0E0h; vmovaps [rsp+0D0h], xmm15.
+        sphere: Function {
+            rva: 0x2E_E0F0,
+            entry: &[
+                0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xE0, 0, 0, 0, 0xC5, 0x78, 0x29, 0xBC, 0x24, 0xD0, 0, 0, 0,
+            ],
+            rip_relative: &[],
+        },
+        // push r14, rsi, rdi, rbp, rbx; sub rsp, 30h; vmovaps [rsp+20h], xmm6.
+        tier: Function {
+            rva: 0x11_7AB0,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x30, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20],
+            rip_relative: &[],
+        },
+        ratio: 0x849_C024,
     }),
     letterbox: Some(Letterbox {
         // vmovsd xmm2, [rip + 0x7facd92] (0x1914932).
@@ -3058,6 +3282,31 @@ mod tests {
         assert_eq!((r.taken.rva, r.store), (0x4F3_FC06, 0x4F3_FC13));
     }
 
+    /// The level of the nearest textures is the number of a `mov al`, whole in
+    /// one aligned word, so that it can change while the title runs.
+    #[test]
+    fn the_nearest_textures_level_is_one_byte_of_one_instruction() {
+        let h = hooks(crate::KNOWN_BUILDS[0].blake3).unwrap();
+        let (nearest, band) = (h.stream_nearest.unwrap(), h.stream_band.unwrap());
+        assert_eq!(nearest.entry[..2], [0xB0, 3], "mov al, 3");
+        assert_eq!(nearest.rva / 8, (nearest.rva + 1) / 8);
+        assert!(nearest.rva + nearest.entry.len() < band.rva);
+    }
+
+    #[test]
+    fn the_mask_places_all_compare_the_switch_and_only_the_textures_jump_goes() {
+        let m = hooks(crate::KNOWN_BUILDS[0].blake3).unwrap().upscaler_mode.unwrap().masks;
+        for bytes in [m.textures.old, m.textures.new, m.filled.bytes, m.given.bytes] {
+            // cmp byte [register + asked], 1.
+            assert_eq!((bytes[0], bytes[1] & 0xF8), (0x80, 0xB8), "{bytes:x?}");
+            assert_eq!(bytes[2..6], (m.asked as u32).to_le_bytes(), "{bytes:x?}");
+            assert_eq!(bytes[6], 1, "{bytes:x?}");
+        }
+        assert_eq!(m.textures.old[7..9], [0x0F, 0x85], "a jump if it is not");
+        assert_eq!(m.textures.new[7..], [0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00], "one instruction that does nothing");
+        assert_eq!(m.textures.old.len(), m.textures.new.len());
+    }
+
     #[test]
     fn a_named_global_is_told_by_its_instructions_operand() {
         let mode = hooks(crate::KNOWN_BUILDS[0].blake3).unwrap().upscaler_mode.unwrap();
@@ -3128,6 +3377,7 @@ mod tests {
                 "spatial_audio_init prologue must have no RIP-relative operands"
             );
             assert_ne!(s.force_stereo_rva, 0, "force_stereo_rva must be non-zero");
+            assert!(s.add_object.entry.len() >= 5 && s.add_object.rip_relative.is_empty());
         }
         let s = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
             .and_then(|h| h.spatial_audio_init)
@@ -3159,6 +3409,19 @@ mod tests {
             let lock_call = w.script_mutex_call.rva + 3;
             assert_eq!(PREFERRED + lock_call as i64 + 5 + disp(w.script_mutex_call.bytes, 4), PREFERRED + w.script_lock.rva as i64);
             assert_eq!(call(w.update_call), PREFERRED + w.update.rva as i64);
+            // Every global the rain sky reads of the weather shown is one an instruction reaches.
+            let (m, o, d) = (w.manager, w.owner, w.drops);
+            assert_eq!(w.shown_uses.map(|u| u.to), [m.prev, m.next, m.blend, m.pinned, m.instead, o.on_mission, o.atmospheres]);
+            // The list's clear zeroes the number of its items: `mov dword [rsi+len], 0`.
+            assert_eq!(o.atmospheres_clear.bytes[4..6], [0xC7, 0x46]);
+            assert_eq!(usize::from(o.atmospheres_clear.bytes[6]), o.atmospheres_len);
+            assert_eq!(d.uses.map(|u| u.to), [d.asked, d.camera, d.kept, d.asked]);
+            // The camera's load runs into the test's call, which reaches the test for the state.
+            assert_eq!(d.uses[1].by.rva + 7, d.camera_test_call.rva);
+            assert_eq!(d.camera_test_call.rva as i64 + 7 + disp(d.camera_test_call.bytes, 3), d.camera_test.rva as i64);
+            assert_eq!(u32::from(d.camera_test.bytes[2]), d.camera_dry);
+            // The drops' load runs into the branch on what the test said.
+            assert_eq!(d.uses[0].by.rva + 8, d.camera_branch.rva);
             let c = w.coverage;
             let send = PREFERRED + c.send.rva as i64;
             assert_eq!(&c.send.bytes[..3], &[0x4C, 0x8D, 0x85]);
@@ -3193,6 +3456,26 @@ mod tests {
         assert_eq!(reads, [0x6DD_5880, 0x6DD_5884, 0xA4A_7D14, 0xA4A_7D20]);
         assert!(p.ped_budget.rip_relative.is_empty());
         assert!((5..=19).contains(&p.ped_budget.entry.len()));
+    }
+
+    /// The entry's compare reads the vehicle byte of the motion state that
+    /// another part of the table names, so the two entries, found apart, are
+    /// of one image. A build without the one has not the other.
+    #[test]
+    fn the_speed_limits_entry_compares_the_motion_states_vehicle_byte() {
+        let h = hooks(crate::KNOWN_BUILDS[0].blake3).expect("the build's entry");
+        let f = h.stream_speed.expect("the speed limit's entry");
+        assert_eq!(f.entry[..2], [0x38, 0xD1], "cmp cl, dl");
+        assert_eq!(f.entry[2..4], [0x77, 0x03], "ja over the early return");
+        assert_eq!(f.entry[4..7], [0x89, 0xC8, 0xC3], "mov eax, ecx; ret");
+        assert_eq!(f.entry[7..9], [0x80, 0x3D], "cmp byte [rip+disp32], imm8");
+        let disp = i32::from_le_bytes(f.entry[9..13].try_into().unwrap());
+        let read = (f.rva + f.entry.len()).checked_add_signed(disp as isize).unwrap();
+        assert_eq!(read, h.mip_counts.expect("the motion state").motion + 0x1D);
+        assert_eq!(f.entry[13], 1);
+        for h in HOOKS {
+            assert!(h.stream_speed.is_none() || h.mip_counts.is_some(), "{}", h.blake3);
+        }
     }
 
     #[test]

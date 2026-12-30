@@ -117,6 +117,11 @@ pub fn confirm(ctx: &egui::Context, app: &mut App, p: &Palette) {
             crate::ui::app::disk::question(found),
             "Clear them",
         ),
+        Confirm::EmptyDriverStores(found) => (
+            "Empty the graphics driver's store?",
+            crate::ui::app::disk::store_question(found),
+            "Empty it",
+        ),
         Confirm::BringInSaves(found) => (
             "Bring in these saves?",
             format!(

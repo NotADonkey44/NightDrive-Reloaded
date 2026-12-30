@@ -244,6 +244,26 @@ mod tests {
     }
 
     #[test]
+    fn compute_sends_a_taken_page_still_bound_but_skips_a_live_cursor() {
+        use super::{Enqueue, Held};
+        let pool = Pool {
+            base: 0x1000,
+            page: 0x100,
+            marks: Box::new([AtomicUsize::new(0), AtomicUsize::new(0x1180), AtomicUsize::new(0)]),
+            retirements: Box::new([]),
+        };
+        // First page filled and left, second kept by the kick, third released by this batch.
+        let taken = [0, 0x1000, 0x1100, 0x1200, 0x1300];
+        let send = |page| Enqueue::Compute.needs_page(Some(&pool), page, &[0x1200]);
+        assert_eq!(taken.map(send), [false, true, false, false, false]);
+        assert!(!Enqueue::Compute.needs_page(None, 0x1000, &[]));
+        // Graphics knows its kept page directly, even without a pool mark.
+        let graphics = Enqueue::Graphics(Held { kept: 0x1000, left: None });
+        assert!(!graphics.needs_page(None, 0x1000, &[]));
+        assert!(graphics.needs_page(None, 0x1100, &[]));
+    }
+
+    #[test]
     fn retired_prefix_expires_on_release_even_if_the_cursor_repeats() {
         let pool = Pool {
             base: 100,
@@ -461,10 +481,13 @@ fn finish_write_back(
 /// or from the base without one, to the bottom cursor), the buffers of
 /// heaps 4 and 5 as the card's own, the transient pool, and the flip.
 extern "system" fn flipping() -> u64 {
+    larp_loader::spare_jobs::look();
     // SAFETY: the function as it was.
     let original: extern "system" fn() -> u64 = unsafe { original(FLIP) };
+    crate::constant_room::look();
     // The tick's frame is built: its number goes to the render thread.
     larp_hle::reflex::frame_built();
+    crate::object_room::look();
     if !heapfeed::on() {
         return original();
     }
@@ -672,7 +695,30 @@ struct KeptPage {
 /// page's mark until the page is released.
 static LAST_KEPT: Mutex<BTreeMap<usize, KeptPage>> = Mutex::new(BTreeMap::new());
 
-/// The pages a batch of the graphics queue names, at its enqueue. Its freed
+#[derive(Clone, Copy)]
+enum Enqueue {
+    Graphics(Held),
+    Compute,
+}
+
+impl Enqueue {
+    /// The async scheduler can post a batch after its context has resumed.
+    /// The kick already sent the suffix of a marked page. Its prefix can
+    /// still be changing, so only take whole pages the context has left.
+    fn needs_page(&self, pool: Option<&Pool>, memory: usize, freed: &[usize]) -> bool {
+        if memory == 0 {
+            return false;
+        }
+        match self {
+            Self::Graphics(held) => memory != held.kept && !freed.contains(&memory),
+            // Acquire pairs with the cursor swap at the kick before the batch was posted.
+            Self::Compute => !freed.contains(&memory)
+                && pool.and_then(|p| p.mark(memory)).is_some_and(|m| m.load(Ordering::Acquire) == 0),
+        }
+    }
+}
+
+/// The pages a batch names at its enqueue. Its freed
 /// pages are final ([`release_freed`]). So are the pages its context
 /// retired and still holds: a context changes page when the current one is
 /// full and drops only its own reference to the old one
@@ -696,7 +742,7 @@ static LAST_KEPT: Mutex<BTreeMap<usize, KeptPage>> = Mutex::new(BTreeMap::new())
 ///
 /// # Safety
 /// As [`walk_freed`].
-unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
+unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, queue: Enqueue) {
     let tp = &t.transient;
     let mut freed = Vec::new();
     // SAFETY: by the contract.
@@ -705,12 +751,13 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
             freed.push(memory);
             release_page(pool, memory, page);
         });
-        walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
-            if memory != 0 && memory != held.kept && !freed.contains(&memory) {
+        walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |pool, memory, page| {
+            if queue.needs_page(pool, memory, &freed) {
                 heapfeed::written(memory, page, Event::TransientRetired);
             }
         });
     }
+    let Enqueue::Graphics(held) = queue else { return };
     // The page kept at the keep-enqueue before, left since and not released
     // with this batch (its mark is still that cursor).
     if let Some(KeptPage { memory, cursor, generation }) = held.left
@@ -910,13 +957,14 @@ extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
         // on this thread.
         let held = KEEPING.take().map_or_else(Held::default, |keeping| unsafe { kept_at_enqueue(t, *image, keeping) });
         // SAFETY: the batch the title passed, alive for this call.
-        unsafe { enqueue_pages(t, *image, batch, held) };
+        unsafe { enqueue_pages(t, *image, batch, Enqueue::Graphics(held)) };
     }
     original(batch, b, c)
 }
 
-/// In place of `frame_gpuqueue_enqueue_batch(queue, batch, ...)`: the
-/// batch's freed pages are final; then the function.
+/// Compute lists can read constants on a page taken and filled since the
+/// last kick, even when a binding keeps it off the freed chain. Send it
+/// before the scheduler hands the batch to the queue.
 extern "system" fn enqueueing_batch(queue: usize, batch: usize, c: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(ENQUEUE_BATCH) };
@@ -924,8 +972,17 @@ extern "system" fn enqueueing_batch(queue: usize, batch: usize, c: usize) -> u64
         return original(queue, batch, c);
     }
     if let Some((t, image)) = TABLE.get() {
-        // SAFETY: the batch the title passed, alive for this call.
-        unsafe { release_freed(t, *image, batch) };
+        static SEND: OnceLock<bool> = OnceLock::new();
+        let send = *SEND.get_or_init(|| larp_core::switch::asked("LARP_COMPUTE_PAGES") != Some(false));
+        // SAFETY: the hook table gives both queues the same batch chains.
+        // They stay live until the call to the original below.
+        unsafe {
+            if send {
+                enqueue_pages(t, *image, batch, Enqueue::Compute);
+            } else {
+                release_freed(t, *image, batch);
+            }
+        }
     }
     original(queue, batch, c)
 }

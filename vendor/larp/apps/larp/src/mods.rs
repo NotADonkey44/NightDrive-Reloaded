@@ -115,14 +115,34 @@ fn mfg_asked() -> bool {
 /// `larp.exe` is loaded in any case ([`load_winmm`]), and an unlocker
 /// loaded without the Streamline backend refuses DLSS frame generation
 /// (`0xBAD00001`) and holds the menu at 2x. `LARP_MFG_UNLOCKER=0` (or
-/// `false`, `off`, `no`) keeps this out.
+/// `false`, `off`, `no`) keeps this out, and so does larp's own backend
+/// chosen by name ([`own_backend_named`]), which it does not work with.
 fn mfg_installed() -> Option<PathBuf> {
     let found = crate::fgtools::found().unlocker.clone();
-    installed_unlocker(
-        found,
-        larp_hle::mfg::explicitly_off(),
-        larp_hle::mfg::enabled() || larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL").is_some(),
-    )
+    installed_unlocker(found, unlocker_unwanted(), unlocker_asked())
+}
+
+/// An unlocker is asked for by name (`LARP_MFG_UNLOCKER`, or its file).
+fn unlocker_asked() -> bool {
+    larp_hle::mfg::enabled() || larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL").is_some()
+}
+
+/// An unlocker that is merely there is to be kept out.
+fn unlocker_unwanted() -> bool {
+    larp_hle::mfg::explicitly_off() || own_backend_named(std::env::var("LARP_FG_BACKEND").ok().as_deref())
+}
+
+/// `LARP_FG_BACKEND` names larp's own path: the player chose it over the
+/// Streamline one an unlocker or OptiScaler has it pick.
+fn own_backend_named(value: Option<&str>) -> bool {
+    value.is_some_and(|v| larp_core::switch::match_word(v, &["ngx", "larp"]).is_some())
+}
+
+/// Whether [`load_winmm`] takes Windows' own `winmm.dll` over the one beside
+/// `larp.exe`: that one is MFG Unlocker's (`unlocker`), the player keeps it
+/// out (`off`) and did not ask for it (`asked`). Any other proxy is loaded.
+fn winmm_passed_over(unlocker: bool, off: bool, asked: bool) -> bool {
+    unlocker && off && !asked
 }
 
 /// [`mfg_installed`]'s rule: the unlocker `found` in larp's folder, unless
@@ -299,7 +319,7 @@ pub fn load_mfg() {
         if choice.streamline
             && let Ok(dir) = &streamline
         {
-            larp_hle::slfg::prefer();
+            larp_hle::slfg::prefer("MFG Unlocker");
             tracing::info!(
                 streamline = %dir.display(),
                 "frame generation: Streamline backend picked for MFG Unlocker (LARP_FG_BACKEND is not set)"
@@ -327,7 +347,7 @@ pub fn load_mfg() {
             if choice.streamline
                 && let Ok(dir) = &streamline
             {
-                larp_hle::slfg::prefer();
+                larp_hle::slfg::prefer("MFG Unlocker");
                 tracing::info!(
                     streamline = %dir.display(),
                     "frame generation: Streamline backend picked for MFG Unlocker (LARP_FG_BACKEND is not set)"
@@ -382,7 +402,7 @@ fn note_fg_tools() {
         }
     }
     if plan.streamline {
-        larp_hle::slfg::prefer();
+        larp_hle::slfg::prefer("OptiScaler");
     }
     if let Some(note) = plan.note {
         larp_hle::mfg::set_optiscaler(note);
@@ -576,6 +596,33 @@ fn is_system_path(path: &str, system: &str) -> bool {
             .is_some_and(|tail| tail.starts_with(['\\', '/']))
 }
 
+// An empty directory leaves just the name with the System32 search restriction.
+fn system_winmm(system: &str) -> PathBuf {
+    Path::new(system).join("winmm.dll")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Winmm {
+    System,
+    Proxy { unlocker: bool },
+    Unknown,
+}
+
+// Even a restricted search can return a module loaded in the meantime.
+fn loaded_winmm(
+    path: &str,
+    system: &str,
+    identify: impl FnOnce(&Path) -> Option<crate::fgtools::Tool>,
+) -> Winmm {
+    if system.is_empty() || path.is_empty() {
+        Winmm::Unknown
+    } else if is_system_path(path, system) {
+        Winmm::System
+    } else {
+        Winmm::Proxy { unlocker: identify(Path::new(path)) == Some(crate::fgtools::Tool::MfgUnlocker) }
+    }
+}
+
 /// Loads (or finds) `winmm.dll` and says which one it is: the proxy beside
 /// `larp.exe`, loaded by its full path, or Windows' own. Skips loading if
 /// an external MFG Unlocker already loaded.
@@ -617,6 +664,20 @@ fn load_winmm(host_name: Option<&str>) {
     } else {
         adjacent.clone()
     };
+    let kept_out = winmm_passed_over(
+        beside.as_deref().and_then(crate::fgtools::identify) == Some(crate::fgtools::Tool::MfgUnlocker),
+        unlocker_unwanted(),
+        unlocker_asked(),
+    );
+    let system_only = skip_adjacent || kept_out;
+    let mut dir = [0u16; 260];
+    // SAFETY: our own buffer and its length. A short buffer returns the required size.
+    let n = unsafe { GetSystemDirectoryW(dir.as_mut_ptr(), dir.len() as u32) } as usize;
+    let system = if n < dir.len() {
+        String::from_utf16(&dir[..n]).unwrap_or_default()
+    } else {
+        String::new()
+    };
     let name = wide("winmm.dll".as_ref());
     // SAFETY: NUL-terminated name.
     let mut module = unsafe { GetModuleHandleW(name.as_ptr()) };
@@ -628,13 +689,14 @@ fn load_winmm(host_name: Option<&str>) {
         );
     }
     if module.is_null() {
-        if skip_adjacent {
-            // SAFETY: NUL-terminated name; System32 is the only directory searched.
+        if system_only {
+            let target = wide(system_winmm(&system).as_os_str());
+            // SAFETY: NUL-terminated path or name, with a null reserved handle.
             module = unsafe {
-                LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+                LoadLibraryExW(target.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
             };
         } else {
-            let target = beside.as_ref().map_or(name.clone(), |p| wide(p.as_os_str()));
+            let target = beside.as_ref().map_or(name, |p| wide(p.as_os_str()));
             // SAFETY: NUL-terminated path or name.
             module = unsafe { LoadLibraryW(target.as_ptr()) };
         }
@@ -646,30 +708,38 @@ fn load_winmm(host_name: Option<&str>) {
     }
     let mut path = [0u16; 520];
     let path = module_file_name_string(module, &mut path);
-    let mut system = [0u16; 260];
-    // SAFETY: our own buffer and its length.
-    let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };
-    let system = String::from_utf16_lossy(&system[..n as usize]);
-    let is_system = (skip_adjacent && !already) || is_system_path(&path, &system);
-    if skip_adjacent && already && !is_system {
+    let loaded = loaded_winmm(&path, &system, crate::fgtools::identify);
+    let is_system = loaded == Winmm::System;
+    if skip_adjacent && matches!(loaded, Winmm::Proxy { .. }) {
         tracing::warn!(
             "mods: Clean Launch found a winmm.dll proxy already loaded; restart without the non-system proxy (move it aside if adjacent) (said once)"
         );
     }
-    if !is_system {
-        let _ = WINMM_PROXY.set(PathBuf::from(&path));
-    }
-    let kind = if is_system { "Windows' own" } else { "proxy beside larp" };
+    let kind = match loaded {
+        Winmm::System => "Windows' own",
+        Winmm::Unknown => "unknown",
+        Winmm::Proxy { unlocker } => {
+            // A driver can bring in the proxy before the menu choices are read.
+            if unlocker {
+                larp_hle::mfg::set_external_loaded(true);
+            }
+            let _ = WINMM_PROXY.set(PathBuf::from(&path));
+            "proxy"
+        }
+    };
     let when = if already { "already loaded at startup" } else { "loaded now" };
     let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
     tracing::info!(path = %path, kind, when, host = %host, "winmm.dll");
     println!("mods           winmm.dll: {path} ({kind}, {when}); program {host} while it loaded");
-    if !skip_adjacent && !is_system && !mfg_asked() {
+    if !skip_adjacent && matches!(loaded, Winmm::Proxy { .. }) && !mfg_asked() && !mfg_loaded() {
         tracing::info!(
             "if this winmm.dll is MFG Unlocker, enable F10 -> Frames -> MFG Unlocker, under Compatibility mods (or LARP_MFG_UNLOCKER=1) and place Streamline DLLs in bin\\streamline\\"
         );
     }
-    if is_system && beside.is_some() {
+    if is_system && kept_out {
+        tracing::info!("the winmm.dll beside larp.exe is MFG Unlocker's and was kept out: the unlocker is off, or larp's own frame generation path is chosen");
+        println!("mods           winmm.dll beside larp.exe NOT in use: MFG Unlocker is kept out by the settings");
+    } else if is_system && beside.is_some() {
         tracing::warn!("a winmm.dll beside larp.exe exists, but Windows' own is the one loaded");
         println!("mods           winmm.dll beside larp.exe NOT in use: Windows' own was loaded first");
     }
@@ -988,6 +1058,26 @@ mod fg_choice_tests {
         assert_eq!(installed_unlocker(None, false, false), None, "a stock folder");
     }
 
+    /// larp's own path chosen by name keeps an unlocker that is merely there
+    /// out, as it refuses that path; anything else leaves it as it was.
+    #[test]
+    fn only_larps_own_path_by_name_is_a_choice_against_the_unlocker() {
+        for value in ["ngx", " NGX ", "larp"] {
+            assert!(own_backend_named(Some(value)), "{value:?}");
+        }
+        for value in [None, Some(""), Some("auto"), Some("streamline"), Some("sl"), Some("other")] {
+            assert!(!own_backend_named(value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn an_unlocker_beside_larp_that_is_kept_out_gives_way_to_windows_own_winmm() {
+        assert!(winmm_passed_over(true, true, false));
+        assert!(!winmm_passed_over(true, true, true), "asked for");
+        assert!(!winmm_passed_over(true, false, false), "not said off");
+        assert!(!winmm_passed_over(false, true, false), "some other proxy");
+    }
+
     #[test]
     fn builtin_short_circuit_respects_explicit_dll_and_ampere_turing() {
         use larp_hle::mfg::Arch;
@@ -997,6 +1087,24 @@ mod fg_choice_tests {
         assert!(!should_use_builtin_unlocker(false, true, Arch::Ada));
         assert!(!should_use_builtin_unlocker(false, true, Arch::Blackwell));
         assert!(!should_use_builtin_unlocker(true, false, Arch::Ada));
+    }
+
+    #[test]
+    fn winmm_is_identified_by_the_returned_path_even_when_the_unlocker_was_kept_out() {
+        let system = r"C:\Windows\System32";
+        let windows = r"C:\Windows\System32\winmm.dll";
+        let proxy = r"C:\larp\winmm.dll";
+        let identify = |p: &Path| (p == Path::new(proxy)).then_some(crate::fgtools::Tool::MfgUnlocker);
+        #[cfg(windows)]
+        assert_eq!(system_winmm(system), Path::new(windows));
+        assert_eq!(system_winmm(""), Path::new("winmm.dll"));
+        assert_eq!(loaded_winmm(windows, system, identify), Winmm::System);
+        // The same result whether preloaded or returned during the restricted load.
+        assert_eq!(loaded_winmm(proxy, system, identify), Winmm::Proxy { unlocker: true });
+        assert_eq!(loaded_winmm(proxy, system, |_| None), Winmm::Proxy { unlocker: false });
+        assert_eq!(loaded_winmm(windows, "", identify), Winmm::Unknown);
+        assert_eq!(loaded_winmm(proxy, "", identify), Winmm::Unknown);
+        assert_eq!(loaded_winmm("", system, identify), Winmm::Unknown);
     }
 
     #[test]

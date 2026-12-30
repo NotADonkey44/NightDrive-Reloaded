@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::AtomicUsize;
 
-use crate::detour::{DetourError, call_site, detour, patch};
+use crate::detour::{DetourError, call_site, call_stub, detour, patch};
 
 /// The length of a `call rel32`.
 const CALL_LEN: usize = 5;
@@ -38,6 +38,7 @@ pub enum HookSetError {
 enum Kind {
     Detour { rip_relative: &'static [usize], hook: usize, original: &'static AtomicUsize },
     Call { hook: usize },
+    Stub { code: Vec<u8> },
     Patch { new: Vec<u8> },
 }
 
@@ -131,6 +132,11 @@ impl HookSet {
         self.hooks.push(Hook { what, at, old: old.to_vec(), kind: Kind::Call { hook } });
     }
 
+    /// A [`call_stub`] replacing the whole instructions at `at`.
+    pub fn stub(&mut self, what: &'static str, at: usize, old: &[u8], code: &[u8]) {
+        self.hooks.push(Hook { what, at, old: old.to_vec(), kind: Kind::Stub { code: code.to_vec() } });
+    }
+
     /// A [`patch`] at `at`.
     pub fn patch(&mut self, what: &'static str, at: usize, old: &[u8], new: &[u8]) {
         self.hooks.push(Hook { what, at, old: old.to_vec(), kind: Kind::Patch { new: new.to_vec() } });
@@ -214,9 +220,9 @@ impl HookSet {
     /// it are taken out again.
     ///
     /// # Safety
-    /// `[base, base + size)` is the mapped image. Each detour, call and
-    /// patch of the set meets the contract of [`detour`], [`call_site`] and
-    /// [`patch`]; no thread runs the image's code until this returns.
+    /// `[base, base + size)` is the mapped image. Each entry meets the contract
+    /// of [`detour`], [`call_site`], [`call_stub`] or [`patch`]. No thread runs
+    /// the image's code until this returns.
     pub unsafe fn place(self, base: usize, size: usize) -> Result<Placed, HookSetError> {
         // SAFETY: the image, by contract.
         unsafe { self.check(base, size) }?;
@@ -224,7 +230,7 @@ impl HookSet {
         for hook in &self.hooks {
             let target = base + hook.at;
             // SAFETY: this function's contract, hook by hook; the bytes are
-            // compared again by each of the three.
+            // compared again at placement.
             let done = unsafe {
                 match &hook.kind {
                     Kind::Detour { rip_relative, hook: to, original } => {
@@ -234,6 +240,7 @@ impl HookSet {
                         Ok(old) => call_site(target, old, *to),
                         Err(_) => Err(DetourError::Length(hook.old.len())),
                     },
+                    Kind::Stub { code } => call_stub(target, &hook.old, code),
                     Kind::Patch { new } => patch(target, &hook.old, new),
                 }
             };

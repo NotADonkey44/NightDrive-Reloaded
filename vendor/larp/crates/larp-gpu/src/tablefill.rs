@@ -476,6 +476,9 @@ pub(crate) enum N {
     RootViewsSame,
     RootConstants,
     RootConstantsSame,
+    /// Short-lived buffer lookups answered without cloning the shared pointer.
+    #[cfg(feature = "diagnostics")]
+    BorrowedCopies,
     /// Diagnostics builds, with the bind shortcut on (`LARP_FAST_BIND_DIRTY`,
     /// `crate::draw`'s `FastBindMiss`): binds it answered, and the binds it
     /// did not, by reason.
@@ -610,7 +613,7 @@ fn carry_check_text(_v: &[f64; COUNTS]) -> String {
          an ended set of views of per-frame memory; bind shortcut (LARP_FAST_BIND_DIRTY): {:.0} binds answered, not \
          answered {:.0} with something set since or no bind kept, {:.0} with a stage it leaves out, {:.0} with the \
          list's pipeline, root signature or heaps set again, {:.0} with a count moved, {:.0} with a table's list not \
-         idle",
+         idle, {:.0} buffer lookups borrowed without a temporary reference count change",
         _v[N::CarryCompared as usize],
         _v[N::CarryDifferent as usize],
         _v[N::CarrySetEnded as usize],
@@ -620,6 +623,7 @@ fn carry_check_text(_v: &[f64; COUNTS]) -> String {
         _v[N::FastBindHost as usize],
         _v[N::FastBindCounts as usize],
         _v[N::FastBindLists as usize],
+        _v[N::BorrowedCopies as usize],
     );
     #[cfg(not(feature = "diagnostics"))]
     String::new()

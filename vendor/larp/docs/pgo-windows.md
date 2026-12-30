@@ -3,9 +3,28 @@
 The ordinary release and development profiles are unchanged. This optional
 tool builds a controlled native Windows MSVC experiment using the existing
 orderly-shutdown training hook. The matched baseline and PGO use build use
-the same x86-64-v3 target, LTO setting, codegen units, feature set, source,
-Cargo.lock and exact selected Rust/LLVM toolchain. Fat LTO is an explicit
+the same CPU target (x86-64-v3, or znver5 with `--cpu znver5`), LTO setting,
+codegen units, feature set, source, Cargo.lock and exact selected Rust/LLVM toolchain. Fat LTO is an explicit
 experimental choice, not a change to the default release profile.
+
+## What such a build costs and where it runs
+
+- **Time.** A candidate takes three full builds with the chosen LTO and codegen
+  units (instrumented, baseline, use) and the training sessions between them.
+  The ordinary release build is one of these and needs no training.
+- **Repeatable or not.** The profile is an input like the source: the same
+  source, toolchain, flags and merged profile give the same build, but playing
+  the workloads again gives another profile. Keep the merged profile with the
+  receipts of a build that is handed out. A profile fits only the source,
+  compiler and CPU target it was made with, so every release needs new
+  training; the tool refuses anything else.
+- **Processors.** An x86-64-v3 build runs on AMD Excavator, Ryzen and newer and
+  on Intel Haswell and newer. A znver5 build runs on AMD Zen 5 only, needs one
+  for its training, and gets a session of its own. Either one says at its start
+  what the processor lacks and ends with exit code `1313817424`
+  (`apps/larp/src/cpu_guard.rs`), in place of an invalid instruction later on.
+  The ordinary build runs on every x86-64 processor and has no such check, so
+  it stays the one to hand out beside a tuned one.
 
 ## Prepare and train
 

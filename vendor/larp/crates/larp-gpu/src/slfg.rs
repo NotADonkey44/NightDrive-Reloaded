@@ -1446,17 +1446,45 @@ macro_rules! once {
 
 /// Whether DLSS frame generation goes through Streamline: only with
 /// `LARP_FG_BACKEND=streamline` (or `sl`), or when `larp run` picked it for
-/// MFG Unlocker ([`prefer`]). Else larp's own NGX path, on Windows and
+/// a tool that needs it ([`prefer`]). Else larp's own NGX path, on Windows and
 /// under Wine alike.
 pub fn backend_streamline() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    *BACKEND.get_or_init(|| {
+        if crate::dlssfg::xefg_at_start() {
+            return false;
+        }
         let on = asks_streamline(std::env::var_os("LARP_FG_BACKEND").as_deref());
         if on {
             tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
         }
-        on || PREFERRED.load(Acquire)
+        on || PICKED_FOR.get().is_some()
     })
+}
+
+/// What [`backend_streamline`] said when the host device was made.
+static BACKEND: OnceLock<bool> = OnceLock::new();
+
+/// The backend this run's DLSS frame generation has, for the settings menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InForce {
+    /// Through Streamline; else larp's own path.
+    pub streamline: bool,
+    /// The tool Streamline was picked for by itself ([`prefer`]).
+    pub picked_for: Option<&'static str>,
+}
+
+/// The backend of this run, `None` before the host device is made. One that
+/// was asked for and could not start is not in force.
+pub fn in_force() -> Option<InForce> {
+    BACKEND
+        .get()
+        .map(|&asked| in_force_of(asked, WHY_NOT.get().is_some(), live(), PICKED_FOR.get().copied()))
+}
+
+fn in_force_of(asked: bool, failed: bool, live: bool, picked_for: Option<&'static str>) -> InForce {
+    // A proxy can fail after startup without setting WHY_NOT.
+    let streamline = asked && !failed && live;
+    InForce { streamline, picked_for: picked_for.filter(|_| streamline) }
 }
 
 /// `LARP_FG_BACKEND` names Streamline (`streamline` or `sl`), as
@@ -1467,16 +1495,16 @@ fn asks_streamline(value: Option<&std::ffi::OsStr>) -> bool {
     matches!(backend, Some("streamline" | "sl"))
 }
 
-/// [`prefer`] was called.
-static PREFERRED: AtomicBool = AtomicBool::new(false);
+/// The tool [`prefer`] was called for.
+static PICKED_FOR: OnceLock<&'static str> = OnceLock::new();
 
-/// Picks the Streamline backend without `LARP_FG_BACKEND`: `larp run` does
-/// when MFG Unlocker is asked for, the variable is not set and
-/// [`find_runtime`] found Streamline (the unlocker lets DLSS frame
+/// Picks the Streamline backend for `tool` without `LARP_FG_BACKEND`: `larp
+/// run` does when MFG Unlocker or OptiScaler is used, the variable is not set
+/// and [`find_runtime`] found Streamline (the unlocker lets DLSS frame
 /// generation through only after Streamline's start). Call before the host
-/// device is made; later it changes nothing.
-pub fn prefer() {
-    PREFERRED.store(true, Release);
+/// device is made; later it changes nothing. The first tool named stands.
+pub fn prefer(tool: &'static str) {
+    let _ = PICKED_FOR.set(tool);
 }
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
@@ -1828,7 +1856,7 @@ impl Drop for Event {
 /// Waits, in 1 s slices up to [`DRAIN_SLICES`], for `fence` to reach
 /// `target`; says so when it takes long, and stops when the host device is
 /// removed.
-fn wait_fence(device: &ID3D12Device, fence: &ID3D12Fence, target: u64, why: &str) -> Drained {
+pub(crate) fn wait_fence(device: &ID3D12Device, fence: &ID3D12Fence, target: u64, why: &str) -> Drained {
     // SAFETY: a plain query of a live fence.
     let completed = unsafe { fence.GetCompletedValue() };
     if fence_device_removed(completed) {
@@ -1967,6 +1995,17 @@ fn stamp_present(signalled: u64) {
 /// its proxies.
 pub(crate) fn live() -> bool {
     FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire)
+}
+
+/// Whether DLSS-G is on for this present and says that its pictures
+/// can wait for the screen's refresh (`bIsVsyncSupportAvailable`).
+static CAN_WAIT: AtomicBool = AtomicBool::new(false);
+
+/// Whether a present at interval 1 has the generated pictures wait for the
+/// refresh. At interval 0 Streamline lets them tear, whatever the flags of
+/// the title's present say (its guide to DLSS-G, 22.2).
+pub(crate) fn can_wait_for_refresh() -> bool {
+    CAN_WAIT.load(Relaxed)
 }
 
 /// The device was handed to Streamline for frame generation (its swap chain
@@ -2233,6 +2272,32 @@ fn is_wine_rsync_mfg_noise(text: &str) -> bool {
     text.contains("setDynamicMFGParams failed")
 }
 
+// Streamline can count the extras even when its DLSS-G plugin reports an
+// evaluation failure. The callback has no frame ID. Only use errors seen
+// between preparation and the state query of one serialized present.
+#[repr(align(64))]
+struct EvaluationError(AtomicBool);
+
+static FG_ERROR: EvaluationError = EvaluationError(AtomicBool::new(false));
+
+impl EvaluationError {
+    fn begin(&self) {
+        self.0.store(false, Relaxed);
+    }
+
+    fn note(&self, kind: u32, text: &str) {
+        if kind == abi::LOG_ERROR && text.contains("[sl.dlss_g] NGX evaluate feature failed") {
+            self.0.store(true, Relaxed);
+        }
+    }
+
+    // A message count cannot tell how many pictures failed. Treat conflicting
+    // counts like a missing reading so they cannot trigger or cancel a restart.
+    fn count(&self, reported: u32, check: impl FnOnce() -> bool) -> Option<u32> {
+        if reported > 1 && self.0.load(Relaxed) && check() { None } else { Some(reported) }
+    }
+}
+
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     if message.is_null() {
         return;
@@ -2240,6 +2305,7 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     // SAFETY: a NUL-terminated message for the call.
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     let text = text.trim_end();
+    FG_ERROR.note(kind, text);
     // (Every plugin in the folder that was not asked for says so.)
     if text.contains("since it is was not requested by the host") {
         return;
@@ -2271,7 +2337,7 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     }
 }
 
-fn wide(path: &Path) -> Vec<u16> {
+pub(crate) fn wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str().encode_wide().chain([0]).collect()
 }
@@ -2311,6 +2377,15 @@ fn same_path(a: &Path, b: &Path) -> bool {
 
 /// The interposer is NVIDIA's, by its Authenticode signature.
 fn verify_signature(path: &Path) -> Result<(), String> {
+    trusted_file(path, None).map_err(|code| format!(
+        "{} is not validly signed ({code:#x}; LARP_STREAMLINE_VERIFY=0 skips the check)",
+        path.display()
+    ))
+}
+
+/// Offline Authenticode verification. If requested, check the publisher of
+/// the leaf in the very chain WinVerifyTrust selected, before closing it.
+pub(crate) fn trusted_file(path: &Path, publisher: Option<&str>) -> Result<(), u32> {
     use windows_sys::Win32::Security::WinTrust::*;
     let file = wide(path);
     let mut info = WINTRUST_FILE_INFO {
@@ -2332,18 +2407,38 @@ fn verify_signature(path: &Path) -> Result<(), String> {
     let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     // SAFETY: filled structures that live through both calls.
     let code = unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
+    let publisher_matches = code == 0 && publisher.is_none_or(|expected| {
+        use windows_sys::Win32::Security::Cryptography::{CERT_NAME_ATTR_TYPE, CertGetNameStringW};
+        let mut name = [0u16; 128];
+        // SAFETY: only a verified, live trust state. Check each borrowed
+        // element before use. The OID selects the subject organization.
+        unsafe {
+            if data.hWVTStateData.is_null() {
+                return false;
+            }
+            let provider = WTHelperProvDataFromStateData(data.hWVTStateData);
+            if provider.is_null() {
+                return false;
+            }
+            let signer = WTHelperGetProvSignerFromChain(provider, 0, 0, 0);
+            if signer.is_null() {
+                return false;
+            }
+            let cert = WTHelperGetProvCertFromChain(signer, 0);
+            if cert.is_null() || (*cert).pCert.is_null() {
+                return false;
+            }
+            let count = CertGetNameStringW(
+                (*cert).pCert, CERT_NAME_ATTR_TYPE, 0, c"2.5.4.10".as_ptr().cast(),
+                name.as_mut_ptr(), name.len() as u32,
+            ) as usize;
+            count > 1 && count <= name.len() && name[..count - 1].iter().copied().eq(expected.encode_utf16())
+        }
+    });
     data.dwStateAction = WTD_STATEACTION_CLOSE;
     // SAFETY: as above; closes the state the first call opened.
     unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(format!(
-            "{} is not validly signed ({:#x}; LARP_STREAMLINE_VERIFY=0 skips the check)",
-            path.display(),
-            code as u32
-        ))
-    }
+    if publisher_matches { Ok(()) } else { Err(code as u32) }
 }
 
 fn load(path: &Path) -> Result<Sl, String> {
@@ -2852,6 +2947,7 @@ struct State {
     generated: u32,
     /// The most the card generates natively, as DLSS-G reported (0 not asked yet).
     native_most: u32,
+    can_wait: bool,
     /// The most the card generates, within DLSS-G and MFG unlocker limits (0 not asked yet).
     most: u32,
     /// True after `slDLSSGSetOptions` stepped down from a rejected higher count.
@@ -3033,6 +3129,7 @@ struct PresentState(State);
 
 impl Drop for PresentState {
     fn drop(&mut self) {
+        CAN_WAIT.store(self.0.on && self.0.can_wait, Relaxed);
         *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::mem::take(&mut self.0));
     }
 }
@@ -3169,6 +3266,7 @@ fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
 /// generation switched as the layer's setting asks. Call only on a swap
 /// chain that is Streamline's ([`live`]).
 pub(crate) fn before_present(device: &ID3D12Device, frame: u64, size: [u32; 2]) -> bool {
+    FG_ERROR.begin();
     let copy_bare = ui_idle_trim_on() && HUDLESS.lock().unwrap_or_else(|e| e.into_inner()).kind == Some(Bare::Copy);
     // Consume pending resources before any early return. A missing Reflex
     // token or disabled Streamline path must not carry a stale tag forward.
@@ -3190,7 +3288,13 @@ pub(crate) fn before_present(device: &ID3D12Device, frame: u64, size: [u32; 2]) 
         PresentState(state)
     };
     let state = &mut state.0;
-    let wanted = crate::dlssfg::asked_count();
+    // Use the ordinary off path: consume the submission, reset history and
+    // ask for DLSSG_OFF with resources retained before the proxy presents.
+    let wanted = crate::host::screen::dlssg_count(crate::dlssfg::asked_count());
+    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
+    let before = state.on;
+    let last = state.last_present;
+    let now = std::time::Instant::now();
     let apply = |state: &mut State, on| {
         switch(functions, state, on, wanted, size, own_present().is_some(), || {
             if !crate::host::try_settle_for_sync() {
@@ -3201,10 +3305,14 @@ pub(crate) fn before_present(device: &ID3D12Device, frame: u64, size: [u32; 2]) 
             } else {
                 SettleResult::Failed
             }
-        })
+        });
+        // Use the accepted mode, including a refused switch or a restart.
+        if before || state.on {
+            let step = last.map(|at| now.saturating_duration_since(at));
+            crate::dlssfg::low_rate_frame(u32::from(before), u32::from(state.on), step);
+        }
     };
-    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
-    let previous_sizes = state.take_previous(std::time::Instant::now());
+    let previous_sizes = state.take_previous(now);
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
         if wanted != 0 {
@@ -3510,6 +3618,8 @@ fn switch(
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         crate::mfg::try_unlock_loaded_providers();
         let native_most = if accepted(code) { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
+        // The first frame can already generate before after_present runs.
+        state.can_wait = accepted(code) && s.is_vsync_support_available == abi::TRUE;
         state.native_most = native_most;
         state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
         tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
@@ -3879,14 +3989,19 @@ pub(crate) fn after_present(host: &crate::host::Host, own_present: bool, signall
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-    if !accepted(code) {
+    let count = FG_ERROR.count(state.num_frames_actually_presented, || {
+        static CHECK: OnceLock<bool> = OnceLock::new();
+        *CHECK.get_or_init(|| larp_core::switch::asked("LARP_SL_CHECK_COUNT").unwrap_or(true))
+    });
+    let Some(shown) = count.filter(|_| accepted(code)) else {
         if presented {
             crate::laps::note_fg_unknown();
         }
         apply_after_present_state(&FG_PER, None);
         return;
-    }
-    let shown = state.num_frames_actually_presented;
+    };
+    let can_wait = state.is_vsync_support_available == abi::TRUE;
+    once!(info, can_wait, "Streamline: whether DLSS Frame Generation's pictures can wait for the screen's refresh");
     let extra = apply_after_present_state(&FG_PER, Some(shown));
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
@@ -3932,6 +4047,7 @@ pub(crate) fn after_present(host: &crate::host::Host, own_present: bool, signall
     crate::overlay::perf::presented_more(u64::from(extra));
     let counts = shown <= 1 && !optiscaler && in_front;
     if let Some(s) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        s.can_wait = can_wait;
         if shown > 1 && !optiscaler && (silent >= STALLED_PRESENTS || s.restarts != 0) {
             tracing::info!(presents_without = silent, restarts = s.restarts, shown, "Streamline: generated frames are shown again");
         }
@@ -4030,7 +4146,12 @@ pub(crate) fn status() -> Option<String> {
         Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
         _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
     };
+    let on = state.as_ref().is_some_and(|s| s.on);
     drop(state);
+    // First: the menu's box cuts a long status off at its end.
+    if on && let Some(note) = crate::dlssfg::low_rate_note() {
+        said = format!("{note} {said}");
+    }
     if let Some(note) = crate::mfg::status_note() {
         said.push(' ');
         said.push_str(&note);
@@ -4061,6 +4182,18 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    /// The menu's row: Streamline only where it runs, and the tool it was
+    /// picked for only then.
+    #[test]
+    fn a_backend_that_could_not_start_is_not_in_force() {
+        let tool = Some("MFG Unlocker");
+        assert_eq!(in_force_of(true, false, true, tool), InForce { streamline: true, picked_for: tool });
+        assert_eq!(in_force_of(true, false, true, None), InForce { streamline: true, picked_for: None });
+        for (asked, failed, live) in [(true, true, false), (false, false, false), (true, false, false)] {
+            assert_eq!(in_force_of(asked, failed, live, tool), InForce { streamline: false, picked_for: None });
+        }
+    }
 
     #[test]
     fn token_cache_fetches_once_per_interleaved_frame_and_evicts_recycled_pointers() {
@@ -4480,8 +4613,7 @@ pub(super) mod tests {
         assert_eq!(state.stalled, 0);
     }
 
-    #[test]
-    fn a_restart_is_one_present_with_the_resources_released() {
+    fn mock_present(state: &mut State, tagged: bool, wanted: u32, answer: i32) -> Vec<(u32, u32)> {
         use std::cell::{Cell, RefCell};
         thread_local! {
             static CALLS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
@@ -4493,15 +4625,36 @@ pub(super) mod tests {
             CALLS.with_borrow_mut(|calls| calls.push((options.mode, options.flags)));
             ANSWER.get()
         }
-        const KEEP: u32 = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         let functions = Functions { dlssg_set_options: Some(set), ..Functions::default() };
-        let present = |state: &mut State, tagged, wanted, answer| {
-            ANSWER.set(answer);
-            switch(&functions, state, tagged, wanted, [1920, 1080], false, || {
-                panic!("single-queue restarts must not settle")
-            });
-            CALLS.take()
-        };
+        ANSWER.set(answer);
+        switch(&functions, state, tagged, wanted, [1920, 1080], false, || {
+            panic!("single-queue restarts must not settle")
+        });
+        CALLS.take()
+    }
+
+    #[test]
+    fn screen_sleep_retries_off_and_waits_for_fresh_tags_to_restore_3x() {
+        const KEEP: u32 = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        // Fix the accepted limit independently of the machine's live provider.
+        let mut state = State { native_most: 2, most: 2, stepped_down: true, ..State::default() };
+        let ok = abi::RESULT_OK;
+        assert_eq!(mock_present(&mut state, true, 2, ok), [(abi::DLSSG_ON, KEEP)]);
+        state.restart_pending = true;
+        assert_eq!(mock_present(&mut state, false, 0, -1), [(abi::DLSSG_OFF, KEEP)]);
+        assert!(state.on && !state.restart_pending);
+        assert_eq!(mock_present(&mut state, false, 0, ok), [(abi::DLSSG_OFF, KEEP)]);
+        assert!(!state.on);
+        assert!(mock_present(&mut state, false, 0, ok).is_empty());
+        assert!(mock_present(&mut state, false, 2, ok).is_empty());
+        assert_eq!(mock_present(&mut state, true, 2, ok), [(abi::DLSSG_ON, KEEP)]);
+        assert_eq!(state.generated, 2);
+    }
+
+    #[test]
+    fn a_restart_is_one_present_with_the_resources_released() {
+        const KEEP: u32 = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        let present = mock_present;
         let mut state = State { native_most: 1, most: 1, ..State::default() };
         assert_eq!(present(&mut state, true, 1, abi::RESULT_OK), [(abi::DLSSG_ON, KEEP)]);
 
@@ -4684,6 +4837,30 @@ pub(super) mod tests {
         assert_eq!(extra_generated(3), 2);
         assert_eq!(extra_generated(4), 3);
         assert_eq!(shown_per_frame(), 1);
+    }
+
+    #[test]
+    fn a_refused_evaluation_cannot_add_frames_to_the_present_count() {
+        let error = EvaluationError(AtomicBool::new(false));
+        let per = AtomicU32::new(1);
+        let message = "[sl.dlss_g] NGX evaluate feature failed 0xbad00001";
+        error.begin();
+        error.note(abi::LOG_WARN, message);
+        error.note(abi::LOG_ERROR, "[sl.dlss] NGX evaluate feature failed");
+        error.note(abi::LOG_ERROR, "[sl.dlss_g] another error");
+        assert_eq!(apply_after_present_state(&per, error.count(4, || true)), 3);
+        for _ in 0..4 {
+            error.note(abi::LOG_ERROR, message);
+        }
+        assert_eq!(error.count(4, || false), Some(4));
+        assert_eq!(error.count(0, || true), Some(0));
+        assert_eq!(error.count(1, || true), Some(1));
+        let count = error.count(4, || true);
+        assert_eq!(count, None);
+        assert_eq!(apply_after_present_state(&per, count), 0);
+        assert_eq!(shown_per_frame_from(true, &per), 1);
+        error.begin();
+        assert_eq!(apply_after_present_state(&per, error.count(2, || true)), 1);
     }
 
     #[test]

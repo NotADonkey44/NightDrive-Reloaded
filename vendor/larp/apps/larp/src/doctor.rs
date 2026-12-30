@@ -241,7 +241,7 @@ fn check_shader_replace_folder(layout: &Layout, override_value: Option<&OsStr>) 
                 return Check::fail(
                     "replacement shader folder",
                     why,
-                    "Unpack the UPDATE zip of the version and platform you have over your Larp folder again.",
+                    "Use Repair in the launcher or restore bin/shader-replace from the matching FULL zip.",
                 );
             }
             let kind = executable_layout(layout);
@@ -380,7 +380,7 @@ mod tests {
             let check = only_check(&report);
             assert_eq!(check.level, Level::Fail, "{}", check.detail);
             assert!(check.detail.contains("holds none of them"), "{}", check.detail);
-            assert!(report.json().contains("UPDATE zip"), "{}", report.json());
+            assert!(report.json().contains("FULL zip"), "{}", report.json());
             assert_eq!(report.exit_code(), 1);
         }
     }

@@ -50,6 +50,10 @@ fn main() {
         return;
     }
     passes();
+    // The rays of a test of `src/rt.rs` (`rt/update_flag_tests.rs`).
+    if std::env::var_os("CARGO_FEATURE_TEST_SHIM").is_some() {
+        test_rays();
+    }
     let mut build = cc::Build::new();
     build.cpp(true).std("c++17").include("d3d12ma").file("d3d12ma/D3D12MemAlloc.cpp").file("d3d12ma/shim.cpp");
     // The tests' helpers (`test-shim`: on for this crate's tests only, see Cargo.toml).
@@ -161,6 +165,17 @@ fn passes() {
             panic!("frame interpolation pass {name}: {why}");
         }
     }
+}
+
+fn test_rays() {
+    const SOURCE: &str = "src/rt/update_flag_tests.hlsl";
+    println!("cargo:rerun-if-changed={SOURCE}");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("test-rays.dxil");
+    let mut command = Command::new(dxc());
+    command.args(["-nologo", "-T", "cs_6_5", "-E", "main", "-Fo"]).arg(&out);
+    let run = command.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(SOURCE)).output();
+    let run = run.unwrap_or_else(|e| panic!("dxc did not start: {e}; name the compiler in DXC"));
+    assert!(run.status.success(), "{SOURCE}: {}", String::from_utf8_lossy(&run.stderr));
 }
 
 fn pass(dxc: &Path, fsr3: &Path, shader: &str, define: Option<&str>, to: &Path) -> Result<(), String> {

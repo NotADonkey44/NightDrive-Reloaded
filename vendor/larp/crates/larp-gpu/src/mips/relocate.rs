@@ -2,8 +2,22 @@
 //!
 //! When VRAM pressure is high (over OS budget, or over `card.target()` with
 //! >= 256 MiB of fragmented free space in streamed texture heaps), a 64 MiB
-//! D3D12MA block can stay pinned by a handful of live streaming textures.
-//! `maintenance.rs` can only evict 100%-cache-only blocks.
+//! D3D12MA block (32 MiB on a card under 10 GiB) can stay pinned by a handful
+//! of live streaming textures. `maintenance.rs` can only evict
+//! 100%-cache-only blocks.
+//!
+//! On by default for an NVIDIA card under 10 GiB on Windows ([`on_for`]), and
+//! there only with [`SMALL_FREE_FLOOR`] of free space in those heaps, over the
+//! budget too.
+//!
+//! Whether there is need is asked before a heap is begun, not between its
+//! batches: once begun it is finished, though the card may have room by then.
+//! Half a heap moved has cost its copies and gives nothing back. What is left
+//! to do is bounded by the heap: a heap is begun only while at most
+//! [`MAX_OCCUPANCY_MILLI`] of it is taken, 40 % of whatever size the heaps have
+//! (`LARP_TEXHEAP_MB` sets another than the card's), and it is moved in steps of
+//! at most [`MAX_COPY_BYTES`] and [`MAX_COPY_TEXTURES`]. The next heap is begun
+//! only if there is need again.
 //!
 //! This module relocates live, immutable streaming textures out of one sparse
 //! block at a time into existing free space of other non-draining blocks
@@ -13,15 +27,15 @@
 //! - Phase 1 (under `MIPS` lock, pure CPU): pick or continue one sparse
 //!   draining block whose entire `taken` occupancy is accounted for by
 //!   relocatable live textures + evictable cache entries + already-retiring
-//!   bytes, drop its cache entries, and select a bounded copy batch
+//!   bytes, set its cache entries aside, and select a bounded copy batch
 //!   (`<= MAX_COPY_BYTES` and `<= MAX_COPY_TEXTURES` per submission).
 //! - Phase 2 (no locks held, D3D12): allocate destination placed resources in
-//!   non-draining blocks via `texheap::relocate_texture` and wrap each in
+//!   non-draining blocks for the entire batch via `texheap::relocate_texture`, each in
 //!   `Hosted::for_relocate`. Never creates a new heap.
 //! - Phase 3 (under `MIPS` -> `OPS` -> `REGISTRY`, pure CPU): re-verify each
 //!   live handle, queue `Op::Copy` + `Op::Shows` via `exchange`, update
 //!   `Store::by_name`, and mark the old texture `leaving()` so D3D12MA retires
-//!   the block once the GPU fence completes.
+//!   the block once the GPU fence completes. Drop cache entries on the first committed move.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -33,7 +47,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use super::{
     CopySubresources, Mips, Name, Op, StoreTexture, exchange, handle_of, with_mips,
 };
-use crate::cardmem::Figures;
+use crate::cardmem::{Figures, SMALL_CARD};
 use crate::texevents::Hosted;
 use crate::texheap::{self, LiveBlock, Placement};
 
@@ -52,6 +66,13 @@ const MAX_OCCUPANCY_MILLI: u64 = 400;
 /// Minimum fragmented free space in streamed texture heaps to trigger when
 /// `used > target()` (but still `<= budget`).
 const TARGET_FREE_FLOOR: u64 = 256 << 20;
+/// The free space in those heaps from which a card under [`SMALL_CARD`] is
+/// compacted, over the target and over the budget alike: four of its heaps.
+/// With less there is little to give back, and the search for it costs frames:
+/// Mandy (OreoFR) measured an RTX 4060 4.5 % slower without such a guard, and
+/// an RTX 4070 Laptop at 4K at 18.3 and 18.6 frames a second with it for 13.1
+/// and 13.5 without compaction.
+const SMALL_FREE_FLOOR: u64 = 128 << 20;
 /// Bounded GPU copy budget per submission so relocation never causes frame hitches.
 const MAX_COPY_BYTES: u64 = 16 << 20;
 const MAX_COPY_TEXTURES: usize = 16;
@@ -63,10 +84,16 @@ const MAX_PINNED_TICKS: u8 = 10;
 /// any mark left by a normal allocation that used the block as a last resort.
 const MAX_DRAINED_TICKS: u8 = 10;
 
-/// Keep live compaction opt-in until it has soaked on Windows NVIDIA, Windows
-/// AMD and Linux/Proton without correctness, pacing or memory regressions.
-static ENABLED: LazyLock<bool> =
-    LazyLock::new(|| larp_core::switch::on("LARP_LIVE_TEXHEAP_COMPACTION"));
+/// `LARP_LIVE_TEXHEAP_COMPACTION`: on or off for every card; unset: [`on_for`].
+static ASKED: LazyLock<Option<bool>> =
+    LazyLock::new(|| larp_core::switch::asked("LARP_LIVE_TEXHEAP_COMPACTION"));
+
+/// Whether the heaps are compacted on a card with a budget of `budget` bytes:
+/// as `asked`, else on an NVIDIA card under [`SMALL_CARD`] on Windows
+/// (`nvidia`), the cards it was measured on.
+fn on_for(asked: Option<bool>, nvidia: bool, budget: u64) -> bool {
+    asked.unwrap_or(nvidia && budget != 0 && budget < SMALL_CARD)
+}
 
 #[derive(Default)]
 struct RelocateState {
@@ -111,6 +138,9 @@ struct RelocJob {
 fn should_compact(card: Figures, streamed_free: u64) -> bool {
     if card.budget == 0 {
         return false;
+    }
+    if card.budget < SMALL_CARD {
+        return card.over_target() && streamed_free >= SMALL_FREE_FLOOR;
     }
     card.used > card.budget || (card.used > card.target() && streamed_free >= TARGET_FREE_FLOOR)
 }
@@ -287,28 +317,37 @@ fn select_block(
 
 fn take_batch(acc: &mut HeapAccounting) -> Vec<RelocJob> {
     let mut jobs: Vec<RelocJob> = acc.live.drain().map(|(_, j)| j).collect();
-    // Relocate smaller textures first to pack tightly into fragmented holes.
-    jobs.sort_unstable_by_key(|j| (j.bytes, j.handles.first().copied().unwrap_or(0)));
+    // The first block with room may have the only stretch wide enough
+    // for a large texture. Leave the smaller ones to fill the gaps.
+    jobs.sort_unstable_by_key(|j| {
+        (std::cmp::Reverse(j.bytes), j.handles.first().copied().unwrap_or(0))
+    });
     let mut batch = Vec::new();
-    let mut bytes = 0u64;
+    let mut left = MAX_COPY_BYTES;
     for job in jobs {
-        // A single oversized texture cannot be split across submissions. Do
-        // not let it silently exceed the per-step copy budget.
-        if job.bytes > MAX_COPY_BYTES {
-            // An oversized texture cannot be split; skip it without blocking
-            // other jobs if the collection order changes in the future.
-            continue;
-        }
-        if !batch.is_empty()
-            && (batch.len() >= MAX_COPY_TEXTURES
-                || bytes.saturating_add(job.bytes) > MAX_COPY_BYTES)
-        {
+        if batch.len() == MAX_COPY_TEXTURES {
             break;
         }
-        bytes = bytes.saturating_add(job.bytes);
+        // A later, smaller texture may still fit in this step.
+        let Some(rest) = left.checked_sub(job.bytes) else { continue };
+        left = rest;
         batch.push(job);
     }
     batch
+}
+
+/// Nothing has been submitted yet. A failed placement can give back all
+/// earlier destinations without copying pixels or displacing cached textures.
+fn place_batch<T>(
+    batch: Vec<RelocJob>,
+    mut place: impl FnMut(&RelocJob) -> Option<T>,
+) -> Option<Vec<(RelocJob, T)>> {
+    let mut ready = Vec::with_capacity(batch.len());
+    for job in batch {
+        let destination = place(&job)?;
+        ready.push((job, destination));
+    }
+    Some(ready)
 }
 
 enum Phase1 {
@@ -330,9 +369,11 @@ fn is_distinct_destination(source_heap: u64, dest_heap: u64) -> bool {
 /// Runs one bounded live-compaction step before `mips::take()` in `Host::mips_send`.
 /// Must be called outside `MIPS`, `OPS`, and `REGISTRY` locks.
 pub(crate) fn step(device: &ID3D12Device) {
-    if !*ENABLED {
+    if *ASKED == Some(false) {
         return;
     }
+    #[cfg(test)]
+    let began = std::time::Instant::now();
     let now = crate::host::now_ms();
     let (active, failed) = {
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -344,15 +385,16 @@ pub(crate) fn step(device: &ID3D12Device) {
             return;
         };
         if st.active.is_none() {
+            if !on_for(*ASKED, crate::host::is_nvidia_on_windows(), snap.local.budget) {
+                st.next_ms = now.saturating_add(NO_FIT_BACKOFF_MS);
+                return;
+            }
             // Fast path under normal memory: avoid taking D3D12MA pool locks.
             if snap.local.budget == 0 || snap.local.used <= snap.local.target() {
                 st.next_ms = now.saturating_add(RELOCATE_MS);
                 return;
             }
-            let streamed_free = texheap::sweep_bytes()
-                .map(|[all, taken]| all.saturating_sub(taken))
-                .unwrap_or(0);
-            if !should_compact(snap.local, streamed_free) {
+            if !should_compact(snap.local, texheap::streamed_free()) {
                 st.next_ms = now.saturating_add(RELOCATE_MS);
                 return;
             }
@@ -449,8 +491,7 @@ pub(crate) fn step(device: &ID3D12Device) {
             texheap::undrain(block.pool, block.heap);
             return (Phase1::None, Some(accounting));
         };
-        // Keep cached textures until the first live texture has a valid
-        // destination. A failed fit must not evict cache without progress.
+        // Keep the cache until the batch fits and a live move commits.
         let kept_since = std::mem::take(&mut acc.kept_since);
         tracing::info!(
             pool = block.pool,
@@ -537,28 +578,15 @@ pub(crate) fn step(device: &ID3D12Device) {
     };
 
     // Phase 2 (no locks held, D3D12): allocate destinations in non-draining blocks.
-    let mut ready_jobs: Vec<(RelocJob, Arc<Hosted>)> = Vec::with_capacity(batch.len());
-    let mut fit_failed = false;
-    for job in batch {
-        let Some((tex, bytes)) = texheap::relocate_texture(device, &job.desc) else {
-            fit_failed = true;
-            break;
-        };
-        let Some(placement) = Placement::of(&tex) else {
-            drop(tex);
-            fit_failed = true;
-            break;
-        };
+    let ready = place_batch(batch, |job| {
+        let (tex, bytes) = texheap::relocate_texture(device, &job.desc)?;
+        let placement = Placement::of(&tex)?;
         if !is_distinct_destination(heap, placement.heap()) {
-            drop(tex);
-            fit_failed = true;
-            break;
+            return None;
         }
-        let new_hosted = job.old.for_relocate(tex, bytes, placement);
-        ready_jobs.push((job, new_hosted));
-    }
-
-    if ready_jobs.is_empty() {
+        Some((tex, bytes, placement))
+    });
+    let Some(placed) = ready else {
         texheap::undrain(pool, heap);
         let retry_now = crate::host::now_ms();
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -569,7 +597,17 @@ pub(crate) fn step(device: &ID3D12Device) {
             .insert((pool, heap), retry_now.saturating_add(NO_FIT_RETRY_MS));
         st.next_ms = retry_now.saturating_add(NO_FIT_BACKOFF_MS);
         return;
-    }
+    };
+
+    // Hosted retires its texture with the GPU. Only give it destinations
+    // after the batch fits so a failed attempt releases its holes at once.
+    let ready_jobs: Vec<_> = placed
+        .into_iter()
+        .map(|(job, (tex, bytes, placement))| {
+            let new = job.old.for_relocate(tex, bytes, placement);
+            (job, new)
+        })
+        .collect();
 
     // Phase 3 (under MIPS -> OPS -> REGISTRY, pure CPU): atomically revalidate
     // every user of each texture before mutating any handle or Store::by_name.
@@ -659,7 +697,7 @@ pub(crate) fn step(device: &ID3D12Device) {
     });
     drop(unused_new);
 
-    let abort_drain = fit_failed || relocated_count == 0;
+    let abort_drain = relocated_count == 0;
     if abort_drain {
         texheap::undrain(pool, heap);
     }
@@ -674,18 +712,15 @@ pub(crate) fn step(device: &ID3D12Device) {
         st.pinned_ticks = 0;
         if abort_drain {
             reset_drained(&mut st);
-            if fit_failed {
-                st.failed
-                    .insert((pool, heap), retry_now.saturating_add(NO_FIT_RETRY_MS));
-            }
             st.next_ms = retry_now.saturating_add(NO_FIT_BACKOFF_MS);
         }
     }
     if relocated_count > 0 {
+        #[cfg(test)]
+        tests::BATCH.set(Some((relocated_count, relocated_bytes, began.elapsed())));
         tracing::debug!(
             relocated_count,
             relocated_kib = relocated_bytes >> 10,
-            fit_failed,
             "texheap: relocated live streaming textures out of sparse heap"
         );
     }
@@ -712,6 +747,374 @@ mod tests {
 
         let zero_budget = Figures { budget: 0, system: 0, used: 8 << 30 };
         assert!(!should_compact(zero_budget, 1024 * MIB));
+    }
+
+    #[test]
+    fn a_small_card_is_compacted_only_with_free_space_worth_it() {
+        // The budget Windows gives an 8 GB card, and its target 224 MB under it.
+        let budget = 7188 * MIB;
+        let at = |used: u64, free: u64| should_compact(Figures { budget, system: budget, used: used * MIB }, free * MIB);
+        assert!(!at(6900, 900), "under the target");
+        assert!(at(7000, 128) && !at(7000, 127), "over the target");
+        assert!(at(7800, 128) && !at(7800, 127) && !at(7800, 0), "over the budget too");
+    }
+
+    #[test]
+    fn small_nvidia_cards_on_windows_are_compacted_unless_told() {
+        for budget in [3400 * MIB, 5226 * MIB, 7188 * MIB] {
+            assert!(on_for(None, true, budget));
+            assert!(!on_for(None, false, budget), "other makers, and Wine");
+            assert!(!on_for(Some(false), true, budget));
+        }
+        for budget in [0, SMALL_CARD, 11 << 30, 23 << 30] {
+            assert!(!on_for(None, true, budget));
+            assert!(on_for(Some(true), false, budget));
+        }
+    }
+
+    /// Textures in heaps of 32 MB, as a list of sizes each (in MB): each goes
+    /// into the first heap with room.
+    #[derive(Default)]
+    struct Heaps(Vec<Vec<u64>>);
+
+    impl Heaps {
+        const HEAP: u64 = 32;
+
+        fn taken(heap: &[u64]) -> u64 {
+            heap.iter().sum()
+        }
+
+        fn place(&mut self, bytes: u64, but: Option<usize>, grow: bool) -> bool {
+            let fits = |(i, h): (usize, &Vec<u64>)| Some(i) != but && !h.is_empty() && Self::taken(h) + bytes <= Self::HEAP;
+            match self.0.iter().enumerate().position(fits) {
+                Some(i) => self.0[i].push(bytes),
+                None if grow => self.0.push(vec![bytes]),
+                None => return false,
+            }
+            true
+        }
+
+        /// The bytes held by heaps, and those of them free.
+        fn held(&self) -> (u64, u64) {
+            let live = self.0.iter().filter(|h| !h.is_empty());
+            let held = live.clone().count() as u64 * Self::HEAP;
+            (held, held - live.map(|h| Self::taken(h)).sum::<u64>())
+        }
+
+        /// One step as [`step`] makes it: a batch out of the heap that
+        /// [`select_block`] names.
+        fn compact(&mut self) -> u64 {
+            let blocks: Vec<LiveBlock> = (0..self.0.len())
+                .filter(|&i| !self.0[i].is_empty())
+                .map(|i| LiveBlock { pool: 0, heap: i as u64 + 1, taken: Self::taken(&self.0[i]) * MIB, retiring: 0 })
+                .filter(|b| b.taken * 1000 <= Self::HEAP * MIB * MAX_OCCUPANCY_MILLI)
+                .collect();
+            let accounting: HashMap<u64, HeapAccounting> =
+                blocks.iter().map(|b| (b.heap, HeapAccounting { live_bytes: b.taken, ..Default::default() })).collect();
+            let Some(block) = select_block(&blocks, &accounting, &HashMap::new(), 0) else { return 0 };
+            let from = block.heap as usize - 1;
+            let mut moved = 0;
+            while let Some(&bytes) = self.0[from].last() {
+                if (moved + bytes) * MIB > MAX_COPY_BYTES || !self.place(bytes, Some(from), false) {
+                    break;
+                }
+                self.0[from].pop();
+                moved += bytes;
+            }
+            moved
+        }
+    }
+
+    /// The card has room again just after a heap was begun: what is left of it is moved all the
+    /// same, no more than a heap may hold when it is begun, and then its mark goes.
+    #[test]
+    fn a_heap_begun_is_finished_within_its_bound() {
+        let budget = 7188 * MIB;
+        let relieved = Figures { budget, system: budget, used: 5000 * MIB };
+        assert!(!should_compact(relieved, 900 * MIB), "no heap is begun any more");
+        let most = Heaps::HEAP * MIB * MAX_OCCUPANCY_MILLI / 1000;
+        for (bytes, steps_at_most) in [(64 << 10, 13), (4 * MIB, 1)] {
+            let mut left = vec![bytes; (most / bytes) as usize];
+            let (mut steps, mut moved) = (0, 0);
+            while !left.is_empty() {
+                let live = left
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &bytes)| {
+                        let old = Hosted::test_placed_mip(1, bytes, 0);
+                        let desc = *old.desc();
+                        (i, RelocJob { old, desc, bytes, handles: vec![i as u64 + 1], store_name: None })
+                    })
+                    .collect();
+                let batch = take_batch(&mut HeapAccounting { live, ..Default::default() });
+                let step: u64 = batch.iter().map(|j| j.bytes).sum();
+                assert!(!batch.is_empty() && batch.len() <= MAX_COPY_TEXTURES && step <= MAX_COPY_BYTES);
+                left.truncate(left.len() - batch.len());
+                (steps, moved) = (steps + 1, moved + step);
+            }
+            assert!(moved <= most && steps <= steps_at_most, "{steps} steps, {moved} bytes");
+        }
+        let mut st = RelocateState { active: Some((0, 1)), ..Default::default() };
+        let looks = (1..=MAX_DRAINED_TICKS).find(|_| drained_tick(&mut st, 0, 1));
+        assert_eq!((looks, st.active), (Some(MAX_DRAINED_TICKS), None), "the mark goes, and no heap is under way");
+    }
+
+    /// The player leaves a place with many textures: seven of ten go, spread
+    /// over all heaps. What stays holds most heaps, until they are compacted.
+    /// (A heap that is emptied is free at once here, and nothing else is loaded
+    /// meanwhile: on a card the heap goes when the lists that read it have run,
+    /// and the next one is looked for [`NO_FIT_BACKOFF_MS`] later. The seconds
+    /// here are those of the copies alone; [`compaction_on_a_card_on_and_off`]
+    /// measures the whole: about 2.2 s a heap.)
+    #[test]
+    fn compaction_gives_most_of_the_stranded_memory_back_within_seconds() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut heaps = Heaps::default();
+        for _ in 0..500 {
+            heaps.place([1, 2, 3, 6][random(4) as usize], None, true);
+        }
+        for heap in &mut heaps.0 {
+            heap.retain(|_| random(10) >= 7);
+        }
+        let (held, free) = heaps.held();
+        let mut steps = 0u64;
+        let mut moved = 0;
+        while heaps.held().1 * MIB >= SMALL_FREE_FLOOR {
+            let bytes = heaps.compact();
+            if bytes == 0 {
+                break;
+            }
+            assert!(bytes * MIB <= MAX_COPY_BYTES);
+            moved += bytes;
+            steps += 1;
+        }
+        let (left, still_free) = heaps.held();
+        println!(
+            "held {held} MB with {free} MB free; after {steps} steps ({} ms) and {moved} MB copied: held {left} MB with \
+             {still_free} MB free",
+            steps * RELOCATE_MS
+        );
+        assert_eq!(held - free, left - still_free, "every texture is still there");
+        assert!(free * 10 >= held * 5, "more than half of what is held is free");
+        assert!(still_free * MIB < SMALL_FREE_FLOOR + 64 * MIB, "{still_free} MB");
+        assert!(steps * RELOCATE_MS <= 15_000);
+    }
+
+    thread_local! {
+        // The submission itself calls step before it takes the copies.
+        pub(super) static BATCH: std::cell::Cell<Option<(usize, u64, std::time::Duration)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    fn measured_frame<T>(frame: impl FnOnce() -> T) -> (T, Option<(usize, u64, std::time::Duration)>) {
+        BATCH.set(None);
+        let sent = frame();
+        (sent, BATCH.take())
+    }
+
+    #[test]
+    fn a_move_during_submission_belongs_to_that_frame_alone() {
+        let batch = (2, 3 * MIB, std::time::Duration::from_micros(17));
+        BATCH.set(Some((1, MIB, std::time::Duration::ZERO)));
+        assert_eq!(measured_frame(|| BATCH.set(Some(batch))).1, Some(batch));
+        assert_eq!(measured_frame(|| ()).1, None);
+    }
+
+    /// On a card, with a budget of 400 MB set under what is in use: 200
+    /// textures are loaded, seven of ten are released, and frames are sent
+    /// with the switch left alone and with it at `0`, each in a process of its
+    /// own. Prints what the heaps hold before and after, the copies, and the
+    /// time of a step and of the submission that carries it; and every texture
+    /// left has its bytes afterwards.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter from NVIDIA on Windows; prints figures"]
+    fn compaction_on_a_card_on_and_off() {
+        const CHILD: &str = "LARP_TEST_COMPACT_CHILD";
+        const NAME: &str = "mips::relocate::tests::compaction_on_a_card_on_and_off";
+        if let Some(on) = std::env::var_os(CHILD) {
+            compact_on_a_card(on == "1");
+            return;
+        }
+        for on in ["0", "1"] {
+            let mut again = std::process::Command::new(std::env::current_exe().expect("this test binary"));
+            again.args(["--exact", NAME, "--ignored", "--test-threads=1", "--nocapture"]).env(CHILD, on);
+            if on == "1" {
+                again.env_remove("LARP_LIVE_TEXHEAP_COMPACTION");
+            } else {
+                again.env("LARP_LIVE_TEXHEAP_COMPACTION", "0");
+            }
+            let out = again.output().expect("the test binary started again");
+            let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            println!("{said}");
+            assert!(out.status.success() && said.contains("1 passed;"));
+        }
+    }
+
+    fn compact_on_a_card(on: bool) {
+        use super::super::{Destination, Range, destination, hand_out, issued, landed, place, plan, read_into, release, tight};
+        use std::time::{Duration, Instant};
+
+        let Some(host) = crate::host::host().filter(|_| crate::host::is_nvidia_on_windows()) else {
+            println!("skipped: no NVIDIA card on Windows here");
+            return;
+        };
+        // The heaps of a small card on a larger one too.
+        crate::cardmem::ask(Some(8 << 30));
+        // A submission with nothing of the title in it, waited for.
+        let frame = || {
+            let list = host.new_list().expect("a list");
+            list.close();
+            let began = Instant::now();
+            host.execute(&[&list]);
+            began.elapsed()
+        };
+        // Level `level` of texture `i` is this byte all over.
+        let byte = |i: usize, level: u32| (i * 5 + level as usize * 3 + 1) as u8;
+        const LOOKED_AT: u32 = 3;
+        let shapes = [(98, 2048, 2048, 12), (98, 1024, 2048, 12), (98, 1024, 1024, 11), (71, 1024, 1024, 11)].map(|(format, w, h, mips)| {
+            let key = [3, 0, 0, 0, w, 0, h, 1 | (mips << 16), format, 1, 0, 0, 0, 0];
+            (key, crate::texevents::handle_shape(&key, 0).expect("a plain texture"))
+        });
+        let mut textures = Vec::new();
+        for i in 0..200usize {
+            let (key, shape) = &shapes[i % shapes.len()];
+            let layout = shape.layout();
+            let handle = hand_out(&Range {
+                kind: super::super::Kind::InPlace,
+                texinfo: 0x7000 + i,
+                class: 0,
+                desc: *key,
+                first: 0,
+                size: layout.size,
+                cpu_read: false,
+                shifted: false,
+                content: None,
+            });
+            let len = place(layout, 0, 0).1;
+            let at = read_into(handle, 0, len);
+            let into = destination(at as usize, len as usize);
+            assert!(matches!(into, Destination::Buffer(_)));
+            // SAFETY: the buffer of `len` bytes that `into` holds; nothing else writes it before it has landed.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(at, len as usize) };
+            for level in 0..LOOKED_AT {
+                let (from, to) = place(layout, level, 0);
+                bytes[from as usize..to as usize].fill(byte(i, level));
+            }
+            issued(handle);
+            landed(into, true);
+            textures.push((i, handle));
+            if i % 8 == 7 {
+                frame();
+            }
+        }
+        frame();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        textures.retain(|&(_, handle)| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let stays = seed % 10 >= 7;
+            if !stays {
+                release(handle);
+            }
+            stays
+        });
+        for _ in 0..8 {
+            frame();
+        }
+        let shown = || {
+            with_mips(|m| {
+                textures.iter().map(|&(_, h)| super::super::mip_record(m, h).ok().and_then(|r| r.shown.clone()).expect("shown")).collect::<Vec<_>>()
+            })
+        };
+        let figures = || {
+            let [held, taken] = texheap::held_bytes().expect("the heaps");
+            let used = host.video_memory().expect("the card's memory")[1];
+            (held >> 20, held.saturating_sub(taken) >> 20, used >> 20)
+        };
+        let before = figures();
+        // From here on the card is over its target.
+        crate::cardmem::ask(Some(400 << 20));
+        std::thread::sleep(Duration::from_millis(100));
+
+        let began = Instant::now();
+        let (mut steps, mut idle) = (Vec::new(), Vec::new());
+        let (mut copies, mut copied) = (0usize, 0u64);
+        let mut last = Instant::now();
+        while last.elapsed() < Duration::from_secs(6) && began.elapsed() < Duration::from_secs(60) {
+            let old = shown();
+            let (sent, batch) = measured_frame(frame);
+            let moved: Vec<u64> = shown()
+                .iter()
+                .zip(&old)
+                .filter(|(new, old)| !Arc::ptr_eq(&new.2, &old.2))
+                .map(|(_, old)| old.2.placement().expect("placed").bytes())
+                .collect();
+            drop(old);
+            if let Some((count, bytes, step)) = batch {
+                assert_eq!((count, bytes), (moved.len(), moved.iter().sum::<u64>()));
+                assert!(count <= MAX_COPY_TEXTURES && bytes <= MAX_COPY_BYTES);
+                copies += count;
+                copied += bytes;
+                steps.push((step, sent));
+                last = Instant::now();
+            } else {
+                assert!(moved.is_empty(), "a move in a submission counted as idle");
+                idle.push(sent);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let took = last - began;
+        let after = figures();
+        let said = |mut all: Vec<Duration>| {
+            all.sort_unstable();
+            let ms = |d: Option<&Duration>| d.map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+            format!("median {:.2} ms, most {:.2} ms", ms(all.get(all.len() / 2)), ms(all.last()))
+        };
+        println!(
+            "compaction {}: {} textures left of 200; heaps {} MB with {} MB free, card {} MB in use -> {} MB with {} MB \
+             free, {} MB in use",
+            if on { "on" } else { "off" },
+            textures.len(),
+            before.0, before.1, before.2, after.0, after.1, after.2,
+        );
+        println!(
+            "  {} steps in {:.1} s, {copies} copies, {} MB; a step on the processor: {}; the submission with its copies: \
+             {}; one without: {}; {} build",
+            steps.len(),
+            took.as_secs_f64(),
+            copied >> 20,
+            said(steps.iter().map(|s| s.0).collect()),
+            said(steps.iter().map(|s| s.1).collect()),
+            said(idle),
+            if cfg!(debug_assertions) { "debug" } else { "release" },
+        );
+
+        // SAFETY: a plain query.
+        unsafe { host.device.GetDeviceRemovedReason() }.expect("the device stays");
+        for (&(i, _), (_, shape, hosted)) in textures.iter().zip(&shown()) {
+            for level in 0..LOOKED_AT {
+                let plan = plan(shape, hosted, level).expect("a level it holds");
+                let bytes = host
+                    // SAFETY: `read_now` has waited for this plan's copies.
+                    .read_now(hosted.made().expect("made"), &plan.parts, plan.total, |b| unsafe {
+                        tight(b.as_ptr().cast(), &plan.parts, plan.rows, plan.row_bytes)
+                    })
+                    .expect("read back");
+                assert!(bytes.iter().all(|&b| b == byte(i, level)), "texture {i}, level {level}");
+            }
+        }
+        if on {
+            assert!(copies > 0 && after.0 < before.0, "heaps went");
+        } else {
+            assert_eq!((copies, after.0), (0, before.0), "nothing is moved, and no heap goes");
+        }
     }
 
     #[test]
@@ -761,6 +1164,7 @@ mod tests {
                     shown_name: None,
                     shown_whole: true,
                     shown_hashes: None,
+                    shown_ram: None,
                     target: 0,
                     changes: Default::default(),
                     next_change: 0,
@@ -866,6 +1270,49 @@ mod tests {
             state.failed.is_empty(),
             "a completed compaction allows retries"
         );
+    }
+
+    fn batch_of(sizes_mib: &[u64]) -> Vec<RelocJob> {
+        let mut acc = HeapAccounting::default();
+        for (i, &size) in sizes_mib.iter().enumerate() {
+            acc.live.insert(i, RelocJob {
+                old: Hosted::never_made(),
+                desc: D3D12_RESOURCE_DESC::default(),
+                bytes: size * MIB,
+                handles: vec![i as u64],
+                store_name: None,
+            });
+        }
+        take_batch(&mut acc)
+    }
+
+    #[test]
+    fn take_batch_leaves_the_only_wide_gap_for_the_large_texture() {
+        // The first block has 8 MiB free in one run. The next has more
+        // free overall, but only in runs of 4 MiB.
+        let mut holes = [8 * MIB, 4 * MIB, 4 * MIB, 4 * MIB];
+        let ready = place_batch(batch_of(&[4, 8]), |job| {
+            let hole = holes.iter_mut().find(|h| **h >= job.bytes)?;
+            *hole -= job.bytes;
+            Some(())
+        });
+        assert_eq!(ready.expect("both fit").len(), 2);
+        assert_eq!(holes, [0, 0, 4 * MIB, 4 * MIB]);
+    }
+
+    #[test]
+    fn take_batch_uses_the_rest_of_the_step_and_returns_failed_placements() {
+        let batch = batch_of(&[6, 4, 12]);
+        assert_eq!(batch.iter().map(|job| job.bytes).collect::<Vec<_>>(), [12 * MIB, 4 * MIB]);
+        let first = Arc::new(());
+        let mut tried = 0;
+        let ready = place_batch(batch, |job| {
+            tried += 1;
+            (job.bytes == 12 * MIB).then(|| first.clone())
+        });
+        assert_eq!(tried, 2);
+        assert!(ready.is_none(), "a partial batch must never reach the copy queue");
+        assert_eq!(Arc::strong_count(&first), 1);
     }
 
     #[test]
@@ -985,8 +1432,8 @@ mod tests {
                             since: 0,
                             bytes: TEX_BYTES,
                             seen: 0,
-                            protected_until: None,
                             hashes: None,
+                            ram: None,
                         },
                     );
                     Some(name)
@@ -1012,6 +1459,7 @@ mod tests {
                         shown_name,
                         shown_whole: true,
                         shown_hashes: None,
+                        shown_ram: None,
                         target: 0,
                         changes: VecDeque::new(),
                         next_change: 0,
@@ -1047,8 +1495,8 @@ mod tests {
                     since,
                     bytes: TEX_BYTES,
                     seen: 0,
-                    protected_until: None,
                     hashes: None,
+                    ram: None,
                 },
             );
         }

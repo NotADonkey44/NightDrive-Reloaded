@@ -1,47 +1,47 @@
-//! Upload memory made ahead of its need on a low-priority background worker.
+//! Upload memory made ahead of its need on a background worker.
 //!
 //! Adapted from `ka1qux/clancy-larp` (`51d5e554`), licensed under GPL-3.0-or-later.
 //!
 //! Upload memory is otherwise allocated inline by the thread that runs out:
 //! placed-buffer upload heaps (`crate::heaps`, 128 MiB) and pinned upload
-//! arenas for pieces and texture events (32 MiB). Pinned-ring arena misses use
-//! single-maker coalescing when opted in (`LARP_UPLOAD_SINGLEFLIGHT=1`, default off).
+//! arenas for pieces and texture events (32 MiB). The graphics kernel makes one
+//! heap of a process at a time and the time grows with the size, so a large one
+//! made in play costs the thread that needs it, and every other thread that
+//! makes something meanwhile, up to several frames.
 //!
-//! With `LARP_UPLOAD_AHEAD` on (explicit opt-in; off by default):
+//! With `LARP_UPLOAD_AHEAD` on (`LARP_FAST_DEFAULTS` gives it to a run that
+//! has no value of the player's; without either it is off):
 //!
-//! - **Ahead.** When an upload pool is past 75% used with no spare, a single
-//!   background worker at `THREAD_PRIORITY_BELOW_NORMAL` pre-creates the next
-//!   heap/arena and installs it as a spare. Ahead spares are strictly bounded
-//!   at [`MOST_HELD`] (256 MiB) total across all kinds, gated on Windows commit
-//!   headroom (`>=` [`COMMIT_HEADROOM_FLOOR`]), and evicted after
-//!   [`UNUSED_RECLAIM_MS`] (60 s) unused with a 60 s cooldown.
+//! - **Ahead.** When an upload pool is short of room with no spare, a single
+//!   background worker makes the next heap/arena and installs it as a spare.
+//!   Unused spares are strictly bounded at [`MOST_HELD`] (256 MiB) total across
+//!   all kinds, and made only with enough Windows commit headroom
+//!   (`>=` [`COMMIT_HEADROOM_FLOOR`]). An unused arena goes after
+//!   [`UNUSED_RECLAIM_MS`] (60 s) with a 60 s cooldown, an unused heap only
+//!   where memory is short ([`crate::heaps::reclaim_unused_ahead`]).
+//! - **The worker's priority** is normal, never lower: a thread of the title
+//!   that runs out waits for a heap already being made, and below the title's
+//!   threads the worker would not get a processor just when all are busy.
+//! - **A start stock** of upload heaps where the PC has the memory
+//!   (`crate::heaps`), made by the same worker while the title still loads.
+//! - **Small when the title waits.** Where the pool runs out all the same, the
+//!   thread that needs memory makes a small heap, not a large one.
 //! - **Single-maker coalescing.** One maker runs per kind at a time ([`Gate`]):
 //!   a thread that runs out while another makes one waits up to [`WAIT_MOST`]
-//!   (250 ms), asking for a temporary boost to `THREAD_PRIORITY_NORMAL`, and
-//!   retries before falling back to inline creation. A denied priority change
-//!   leaves the same bounded wait and ticket wakeup in place. Ahead mode also
-//!   enables coalescing for upload pools whose default singleflight switch is
-//!   disabled.
+//!   (250 ms) and retries before falling back to inline creation. Ahead mode
+//!   also enables coalescing for upload pools whose own singleflight switch
+//!   (`LARP_UPLOAD_SINGLEFLIGHT`) is off.
 //!
-//! Off (the default, or `LARP_UPLOAD_AHEAD=0`), there is no speculative
-//! background creation; pinned rings coalesce arena misses when either
-//! `LARP_UPLOAD_SINGLEFLIGHT=1` or `LARP_UPLOAD_AHEAD=1`, then fall back inline.
+//! Once a minute a line says what was made ahead, what the title waited for and
+//! how long ([`minute`]).
+//!
+//! Off, there is no worker and no stock; pinned rings coalesce arena misses with
+//! `LARP_UPLOAD_SINGLEFLIGHT=1`, then fall back inline.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::System::Threading::{
-    GetCurrentThread, GetCurrentThreadId, OpenThread, SetThreadPriority,
-    THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL, THREAD_SET_INFORMATION,
-    THREAD_SET_LIMITED_INFORMATION,
-};
-
-// The worker requests BELOW_NORMAL while idle and at most NORMAL on hurry.
-const _: () = assert!(THREAD_PRIORITY_BELOW_NORMAL.0 < THREAD_PRIORITY_NORMAL.0);
-const _: () = assert!(THREAD_PRIORITY_NORMAL.0 == 0);
 
 /// Maximum bytes of ahead-created unused spares across all kinds (256 MiB).
 pub(crate) const MOST_HELD: u64 = 256 << 20;
@@ -62,7 +62,8 @@ fn on_value(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 /// Whether upload memory is made ahead and coalesced per kind:
-/// `LARP_UPLOAD_AHEAD`, off by default unless set to an on word.
+/// `LARP_UPLOAD_AHEAD`, off unless set to an on word, which `LARP_FAST_DEFAULTS`
+/// does for a run whose player gave it no value.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -323,11 +324,9 @@ pub(crate) fn made(what: What, ahead: bool) {
     COUNT[what as usize * 2 + usize::from(!ahead)].fetch_add(1, Ordering::Relaxed);
 }
 
-static PRIORITY_FAILURES: AtomicU64 = AtomicU64::new(0);
-
-/// Returns `([heaps_ahead, heaps_inline, arenas_ahead, arenas_inline, waits, timeouts, priority_failures], held_bytes)`
+/// Returns `([heaps_ahead, heaps_inline, arenas_ahead, arenas_inline, waits, timeouts], held_bytes)`
 /// for `crate::made`'s periodic log line.
-pub(crate) fn counts() -> ([u64; 7], u64) {
+pub(crate) fn counts() -> ([u64; 6], u64) {
     (
         [
             COUNT[0].load(Ordering::Relaxed),
@@ -336,15 +335,69 @@ pub(crate) fn counts() -> ([u64; 7], u64) {
             COUNT[3].load(Ordering::Relaxed),
             GATE.waits(),
             GATE.timeouts(),
-            PRIORITY_FAILURES.load(Ordering::Relaxed),
         ],
         BUDGET.held(),
     )
 }
 
+/// The longest creation of an upload heap since the last [`minute`] line, in
+/// microseconds: `[ahead, where the title waited]`.
+static LONGEST_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Records one upload heap, made `ahead` or where a thread of the title ran out,
+/// and how long it took.
+pub(crate) fn heap_made(ahead: bool, took: Duration) {
+    made(What::Heap, ahead);
+    LONGEST_US[usize::from(!ahead)].fetch_max(took.as_micros() as u64, Ordering::Relaxed);
+}
+
+/// What happened to upload memory in a while: `[made, longest in microseconds]`
+/// of the heaps made ahead, of those the title waited for, and of the waits for
+/// upload memory another thread was making.
+type Lately = [[u64; 2]; 3];
+
+/// Says once a minute what [`Lately`] holds, where it holds anything. Called
+/// once a second by `host::sweep`.
+pub(crate) fn minute(now_ms: u64) {
+    const EVERY_MS: u64 = 60_000;
+    /// When the last line was due, and the counts then.
+    static LAST: Mutex<(u64, [u64; 3])> = Mutex::new((0, [0; 3]));
+    if !on() {
+        return;
+    }
+    let counted = [COUNT[0].load(Ordering::Relaxed), COUNT[1].load(Ordering::Relaxed), GATE.waits()];
+    let Ok(mut last) = LAST.try_lock() else { return };
+    if now_ms.saturating_sub(last.0) < EVERY_MS {
+        return;
+    }
+    let before = std::mem::replace(&mut *last, (now_ms, counted)).1;
+    drop(last);
+    let longest = [&LONGEST_US[0], &LONGEST_US[1], &GATE.longest_us].map(|us| us.swap(0, Ordering::Relaxed));
+    let lately = std::array::from_fn(|n| [counted[n].saturating_sub(before[n]), longest[n]]);
+    if let Some(line) = minute_line(lately, BUDGET.held()) {
+        tracing::info!("{line}");
+    }
+}
+
+fn minute_line(lately: Lately, held: u64) -> Option<String> {
+    if lately.iter().all(|&[n, _]| n == 0) {
+        return None;
+    }
+    let ms = |us: u64| us as f64 / 1000.0;
+    let [[ahead, ahead_us], [there, there_us], [waits, waited_us]] = lately;
+    Some(format!(
+        "upload memory: in the last minute {ahead} heaps made ahead (the longest {:.1} ms), {there} made while the title \
+         waited (the longest {:.1} ms), {waits} waits for one under way (the longest {:.1} ms); {} MiB held ahead",
+        ms(ahead_us),
+        ms(there_us),
+        ms(waited_us),
+        held >> 20
+    ))
+}
+
 /// Single-maker coalescing gate per upload memory kind.
 ///
-/// Never held across D3D12 allocations or OS priority calls.
+/// Never held across D3D12 allocations.
 pub(crate) struct Gate {
     state: Mutex<GateState>,
     moved: Condvar,
@@ -352,12 +405,13 @@ pub(crate) struct Gate {
     waiting_cv: Condvar,
     waits: AtomicU64,
     timeouts: AtomicU64,
+    /// The longest wait since [`minute`] last took it, in microseconds.
+    longest_us: AtomicU64,
 }
 
 struct GateState {
-    /// Active `(kind, worker_task_gen)` entries. `Some(gen)` identifies our
-    /// background worker's active task generation; `None` is an inline maker.
-    making: Vec<(&'static str, Option<u64>)>,
+    /// The kinds being made now.
+    making: Vec<&'static str>,
     /// Threads currently waiting for an active maker.
     waiting: usize,
 }
@@ -374,7 +428,7 @@ pub(crate) struct Ticket<'a> {
 impl Drop for Ticket<'_> {
     fn drop(&mut self) {
         let mut g = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
-        g.making.retain(|&(k, _)| k != self.kind);
+        g.making.retain(|&k| k != self.kind);
         drop(g);
         self.gate.moved.notify_all();
     }
@@ -401,6 +455,7 @@ impl Gate {
             waiting_cv: Condvar::new(),
             waits: AtomicU64::new(0),
             timeouts: AtomicU64::new(0),
+            longest_us: AtomicU64::new(0),
         }
     }
 
@@ -434,55 +489,35 @@ impl Gate {
         true
     }
 
-    /// Acquires a non-blocking maker ticket for `kind` on behalf of our
-    /// background worker's `worker_gen`, or `None` if another thread is already
-    /// making `kind`.
-    pub(crate) fn try_ticket_with_gen(
-        &self,
-        kind: &'static str,
-        worker_gen: Option<u64>,
-    ) -> Option<Ticket<'_>> {
+    /// Acquires a non-blocking maker ticket for `kind`, or `None` if another
+    /// thread is already making `kind`.
+    pub(crate) fn try_ticket(&self, kind: &'static str) -> Option<Ticket<'_>> {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if g.making.iter().any(|&(k, _)| k == kind) {
+        if g.making.contains(&kind) {
             return None;
         }
-        g.making.push((kind, worker_gen));
+        g.making.push(kind);
         Some(Ticket { gate: self, kind })
     }
 
     /// Coalesces a thread that hit exhaustion for `kind`:
     /// - If no maker is active, grants `Turn::Make(Some(ticket))`.
-    /// - If another thread is making `kind`, waits up to `most` (invoking
-    ///   `on_hurry(worker_gen)` off-lock when the active maker is our background
-    ///   worker) and returns `Turn::Again` when the maker finishes or
-    ///   `Turn::Make(None)` on timeout.
-    pub(crate) fn turn_with(
-        &self,
-        kind: &'static str,
-        most: Duration,
-        on_hurry: impl FnOnce(u64),
-    ) -> Turn<'_> {
+    /// - If another thread is making `kind`, waits up to `most` and returns
+    ///   `Turn::Again` when the maker finishes or `Turn::Make(None)` on timeout.
+    pub(crate) fn turn_with(&self, kind: &'static str, most: Duration) -> Turn<'_> {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(&(_, worker_gen)) = g.making.iter().find(|&&(k, _)| k == kind) else {
-            g.making.push((kind, None));
+        if !g.making.contains(&kind) {
+            g.making.push(kind);
             return Turn::Make(Some(Ticket { gate: self, kind }));
-        };
-        if let Some(task_gen) = worker_gen {
-            // Release gate mutex before calling Win32 SetThreadPriority.
-            drop(g);
-            on_hurry(task_gen);
-            g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !g.making.iter().any(|&(k, _)| k == kind) {
-                return Turn::Again;
-            }
         }
         self.waits.fetch_add(1, Ordering::Relaxed);
-        let until = Instant::now() + most;
+        let began = Instant::now();
+        let until = began + most;
         g.waiting += 1;
         #[cfg(test)]
         self.waiting_cv.notify_all();
         let turn = loop {
-            if !g.making.iter().any(|&(k, _)| k == kind) {
+            if !g.making.contains(&kind) {
                 break Turn::Again;
             }
             let Some(left) = until
@@ -499,6 +534,7 @@ impl Gate {
                 .0;
         };
         g.waiting -= 1;
+        self.longest_us.fetch_max(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         turn
     }
 }
@@ -509,7 +545,7 @@ static GATE: Gate = Gate::new();
 /// `LARP_UPLOAD_AHEAD` is on; otherwise falls back to inline creation.
 pub(crate) fn turn(kind: &'static str) -> Turn<'static> {
     if on() && !is_shutdown() {
-        GATE.turn_with(kind, WAIT_MOST, hurry)
+        GATE.turn_with(kind, WAIT_MOST)
     } else {
         Turn::Make(None)
     }
@@ -522,10 +558,9 @@ fn turn_pinned_with<'a>(
     ahead_on: bool,
     shutdown: bool,
     most: Duration,
-    on_hurry: impl FnOnce(u64),
 ) -> Turn<'a> {
     if (singleflight || ahead_on) && !shutdown {
-        gate.turn_with(kind, most, on_hurry)
+        gate.turn_with(kind, most)
     } else {
         Turn::Make(None)
     }
@@ -542,160 +577,22 @@ pub(crate) fn turn_pinned(kind: &'static str) -> Turn<'static> {
         on(),
         is_shutdown(),
         WAIT_MOST,
-        hurry,
     )
 }
 
 /// Non-blocking maker ticket at the layer's gate for our background worker.
 pub(crate) fn try_ticket(kind: &'static str) -> Option<Ticket<'static>> {
-    GATE.try_ticket_with_gen(kind, current_worker_task_gen())
+    GATE.try_ticket(kind)
 }
 
 thread_local! {
-    static WORKER_TASK_GEN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static ON_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Active generation of the currently executing [`AheadWorker`] task on this
-/// thread, or `None` outside an ahead worker job.
-pub(crate) fn current_worker_task_gen() -> Option<u64> {
-    WORKER_TASK_GEN.with(std::cell::Cell::get)
-}
-
-/// Owned Win32 thread handle closed automatically on [`Drop`].
-struct OwnedThreadHandle(HANDLE);
-
-// SAFETY: Win32 thread handles can be passed to `SetThreadPriority` and
-// `CloseHandle` from any thread while synchronized by the enclosing `Mutex`.
-unsafe impl Send for OwnedThreadHandle {}
-
-impl Drop for OwnedThreadHandle {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: `self.0` was opened by `OpenThread` and is owned uniquely here.
-            let _ = unsafe { CloseHandle(self.0) };
-        }
-    }
-}
-
-fn priority_failure(error: &windows::core::Error) {
-    static SAID: std::sync::Once = std::sync::Once::new();
-    PRIORITY_FAILURES.fetch_add(1, Ordering::Relaxed);
-    SAID.call_once(|| {
-        tracing::warn!(%error, "upload memory: worker priority change unavailable, continuing with bounded waits (said once)");
-    });
-}
-
-fn open_current_thread_for_priority() -> Option<OwnedThreadHandle> {
-    // Wine's set_thread_info checks THREAD_SET_INFORMATION for base priority.
-    // Keep the narrower access on native Windows.
-    let access = if crate::host::on_wine() {
-        THREAD_SET_INFORMATION
-    } else {
-        THREAD_SET_LIMITED_INFORMATION
-    };
-    // SAFETY: `GetCurrentThreadId` returns this thread's valid Win32 TID;
-    // `OpenThread` returns a new handle owned by `OwnedThreadHandle`.
-    unsafe { OpenThread(access, false, GetCurrentThreadId()) }
-        .inspect_err(priority_failure)
-        .ok()
-        .map(OwnedThreadHandle)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Boost {
-    Ready,
-    /// A boost succeeded or lowering failed. Request BELOW_NORMAL at job end.
-    RestoreNeeded,
-    /// Keep coalescing, but do not retry once per waiter on the same job.
-    Denied,
-}
-
-fn set_current_below_normal() -> Boost {
-    // SAFETY: pseudo-handle for the calling thread; lowers priority to BELOW_NORMAL.
-    match unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) } {
-        Ok(()) => Boost::Ready,
-        Err(error) => {
-            priority_failure(&error);
-            Boost::RestoreNeeded
-        }
-    }
-}
-
-fn set_handle_normal(handle: &OwnedThreadHandle) -> Boost {
-    // SAFETY: `handle.0` is a live worker handle held
-    // under the worker's `priority` mutex until worker exit. Priority is capped
-    // strictly at `THREAD_PRIORITY_NORMAL` (never ABOVE_NORMAL or HIGHEST).
-    match unsafe { SetThreadPriority(handle.0, THREAD_PRIORITY_NORMAL) } {
-        Ok(()) => Boost::RestoreNeeded,
-        Err(error) => {
-            priority_failure(&error);
-            Boost::Denied
-        }
-    }
-}
-
-struct WorkerPriorityState {
-    handle: Option<OwnedThreadHandle>,
-    /// Active task generation currently executing on the worker, or `None` while idle.
-    active_gen: Option<u64>,
-    /// Monotonically increasing task generation counter.
-    next_gen: u64,
-    boost: Boost,
-}
-
-struct WorkerPriority {
-    state: Mutex<WorkerPriorityState>,
-    #[cfg(test)]
-    idle_cv: Condvar,
-}
-
-impl WorkerPriority {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(WorkerPriorityState {
-                handle: None,
-                active_gen: None,
-                next_gen: 0,
-                boost: Boost::Ready,
-            }),
-            #[cfg(test)]
-            idle_cv: Condvar::new(),
-        }
-    }
-}
-
-struct FinishJobGuard {
-    priority: Arc<WorkerPriority>,
-}
-
-impl Drop for FinishJobGuard {
-    fn drop(&mut self) {
-        WORKER_TASK_GEN.with(|cell| cell.set(None));
-        let mut p = self.priority.state.lock().unwrap_or_else(|e| e.into_inner());
-        p.active_gen = None;
-        // Restore under the generation lock so a late waiter cannot boost
-        // the next job. A rejected request needs no compensating OS call.
-        p.boost = match p.boost {
-            Boost::RestoreNeeded => set_current_below_normal(),
-            Boost::Ready | Boost::Denied => Boost::Ready,
-        };
-        #[cfg(test)]
-        self.priority.idle_cv.notify_all();
-    }
-}
-
-struct ClearHandleOnExit(Arc<WorkerPriority>);
-
-impl Drop for ClearHandleOnExit {
-    fn drop(&mut self) {
-        let handle = {
-            let mut p = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-            p.active_gen = None;
-            p.boost = Boost::Ready;
-            p.handle.take()
-        };
-        drop(handle);
-    }
+/// Whether the calling thread is an [`AheadWorker`]'s, whom no thread of the
+/// title waits for in general.
+pub(crate) fn on_worker() -> bool {
+    ON_WORKER.with(std::cell::Cell::get)
 }
 
 type BoxJob = Box<dyn FnOnce() + Send>;
@@ -788,43 +685,22 @@ impl WorkerQueue {
     }
 }
 
-/// Dedicated single-thread background worker with bounded deduplicated queue,
-/// generation-synchronized bounded priority boost (`BELOW_NORMAL` -> `NORMAL`),
+/// Dedicated single-thread background worker with bounded deduplicated queue
 /// and clean join on shutdown.
 pub(crate) struct AheadWorker {
     queue: Arc<WorkerQueue>,
-    priority: Arc<WorkerPriority>,
     handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl AheadWorker {
-    /// Spawns one named background worker and requests `THREAD_PRIORITY_BELOW_NORMAL`.
+    /// Spawns one named background worker, at the normal priority a thread
+    /// starts with (module comment).
     pub(crate) fn start(name: &str) -> Option<Self> {
         let queue = Arc::new(WorkerQueue::new(WORKER_QUEUE_CAP));
-        let priority = Arc::new(WorkerPriority::new());
         let q = Arc::clone(&queue);
-        let prio = Arc::clone(&priority);
         let join = match std::thread::Builder::new().name(name.to_owned()).spawn(move || {
-            let _clear_on_exit = ClearHandleOnExit(Arc::clone(&prio));
-            let boost = set_current_below_normal();
-            let handle = open_current_thread_for_priority();
-            {
-                let mut p = prio.state.lock().unwrap_or_else(|e| e.into_inner());
-                p.handle = handle;
-                p.boost = boost;
-            }
+            ON_WORKER.with(|cell| cell.set(true));
             while let Some(job) = q.pop() {
-                let task_gen = {
-                    let mut p = prio.state.lock().unwrap_or_else(|e| e.into_inner());
-                    p.next_gen = p.next_gen.wrapping_add(1).max(1);
-                    let task_gen = p.next_gen;
-                    p.active_gen = Some(task_gen);
-                    task_gen
-                };
-                WORKER_TASK_GEN.with(|cell| cell.set(Some(task_gen)));
-                let _finish_job = FinishJobGuard {
-                    priority: Arc::clone(&prio),
-                };
                 job();
             }
         }) {
@@ -836,7 +712,6 @@ impl AheadWorker {
         };
         Some(Self {
             queue,
-            priority,
             handle: Mutex::new(Some(join)),
         })
     }
@@ -846,49 +721,10 @@ impl AheadWorker {
         self.queue.push_dedup(key, Box::new(job))
     }
 
-    /// Accepts a hurry only for the active generation. Returns whether the
-    /// generation matched even if the OS refused the optional boost to NORMAL.
-    ///
-    /// Synchronized under `self.priority.state` against `FinishJobGuard::drop`
-    /// so a late waiter can never leave an idle or subsequent job stuck at `NORMAL`.
-    pub(crate) fn hurry_for(&self, task_gen: u64) -> bool {
-        let mut p = self.priority.state.lock().unwrap_or_else(|e| e.into_inner());
-        if p.active_gen != Some(task_gen) {
-            return false;
-        }
-        if p.boost == Boost::Ready {
-            p.boost = p.handle.as_ref().map_or(Boost::Denied, set_handle_normal);
-        }
-        true
-    }
-
     /// Whether the worker thread has not yet been joined.
     #[cfg(test)]
     pub(crate) fn is_running(&self) -> bool {
         self.handle.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-    }
-
-    /// Waits up to `timeout` until no job is active on the worker (after
-    /// `FinishJobGuard::drop` has cleared `active_gen` and attempted any restore).
-    #[cfg(test)]
-    pub(crate) fn wait_until_idle(&self, timeout: Duration) -> bool {
-        let until = Instant::now() + timeout;
-        let mut p = self.priority.state.lock().unwrap_or_else(|e| e.into_inner());
-        while p.active_gen.is_some() {
-            let Some(left) = until
-                .checked_duration_since(Instant::now())
-                .filter(|d| !d.is_zero())
-            else {
-                return false;
-            };
-            p = self
-                .priority
-                .idle_cv
-                .wait_timeout(p, left)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
-        true
     }
 
     /// Closes the queue, discards unstarted pending jobs, wakes the worker,
@@ -1009,22 +845,6 @@ impl WorkerRuntime {
         }
     }
 
-    fn hurry_for(&self, task_gen: u64) {
-        if self.is_shutdown() {
-            return;
-        }
-        let w = {
-            let g = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-            match &*g {
-                WorkerSlot::Running(w) => Some(Arc::clone(w)),
-                _ => None,
-            }
-        };
-        if let Some(w) = w {
-            let _ = w.hurry_for(task_gen);
-        }
-    }
-
     fn ask_keyed(&self, name: &str, key: usize, job: impl FnOnce() + Send + 'static) -> bool {
         if self.is_shutdown() {
             return false;
@@ -1077,10 +897,6 @@ pub(crate) fn claim_host_owner() -> Option<WorkerOwner> {
 /// Whether real host teardown has shut down background ahead-of-time creation.
 pub(crate) fn is_shutdown() -> bool {
     RUNTIME.is_shutdown()
-}
-
-fn hurry(task_gen: u64) {
-    RUNTIME.hurry_for(task_gen);
 }
 
 /// Asks the background worker to run `job` unless it is already queued, the
@@ -1368,7 +1184,7 @@ mod tests {
                         if *room.lock().unwrap() {
                             return;
                         }
-                        match gate.turn_with("upload heap", Duration::from_secs(10), |_| {}) {
+                        match gate.turn_with("upload heap", Duration::from_secs(10)) {
                             Turn::Make(ticket) => {
                                 assert!(ticket.is_some());
                                 // Deterministically wait for every sibling to park on `gate`.
@@ -1414,7 +1230,6 @@ mod tests {
             false,
             false,
             Duration::from_secs(10),
-            |_| {},
         ) else {
             panic!("explicitly enabled pinned singleflight must acquire a maker ticket");
         };
@@ -1429,7 +1244,6 @@ mod tests {
                     false,
                     false,
                     Duration::from_secs(10),
-                    |_| {},
                 ),
                 Turn::Again
             )
@@ -1451,7 +1265,6 @@ mod tests {
                     false,
                     false,
                     Duration::from_secs(1),
-                    |_| {},
                 ),
                 Turn::Make(None)
             ),
@@ -1466,7 +1279,6 @@ mod tests {
                     true,
                     false,
                     Duration::from_secs(1),
-                    |_| {},
                 ),
                 Turn::Make(Some(_))
             ),
@@ -1481,7 +1293,6 @@ mod tests {
                     true,
                     true,
                     Duration::from_secs(1),
-                    |_| {},
                 ),
                 Turn::Make(None)
             ),
@@ -1493,7 +1304,7 @@ mod tests {
     fn gate_wakes_a_parked_sibling_when_the_ticket_holder_panics() {
         let gate = Arc::new(Gate::new());
         let Turn::Make(Some(ticket)) =
-            gate.turn_with("panicking maker", Duration::from_secs(30), |_| {})
+            gate.turn_with("panicking maker", Duration::from_secs(30))
         else {
             panic!("first caller must own the maker ticket");
         };
@@ -1501,7 +1312,7 @@ mod tests {
         let waiter_gate = Arc::clone(&gate);
         let waiter = std::thread::spawn(move || {
             matches!(
-                waiter_gate.turn_with("panicking maker", Duration::from_secs(30), |_| {}),
+                waiter_gate.turn_with("panicking maker", Duration::from_secs(30)),
                 Turn::Again
             )
         });
@@ -1529,229 +1340,65 @@ mod tests {
     }
 
     #[test]
-    fn gate_hurries_only_our_worker_and_falls_back_after_timeout() {
+    fn a_wait_for_a_maker_ends_with_it_or_at_its_bound() {
         assert_eq!(WAIT_MOST, Duration::from_millis(250));
         let gate = Arc::new(Gate::new());
 
-        // Worker holds ticket (`worker_gen = Some(42)`): waiter passes `42` to `on_hurry` and gets `Again`.
-        let worker_ticket = gate
-            .try_ticket_with_gen("upload", Some(42))
-            .expect("worker ticket");
-        assert!(gate.try_ticket_with_gen("upload", Some(43)).is_none());
-        let hurried_gen = Arc::new(AtomicU64::new(0));
+        let ticket = gate.try_ticket("upload").expect("nobody makes any");
+        assert!(gate.try_ticket("upload").is_none(), "one maker of a kind");
+        assert!(gate.try_ticket("another kind").is_some());
         let g2 = Arc::clone(&gate);
-        let h2 = Arc::clone(&hurried_gen);
-        let waiter = std::thread::spawn(move || {
-            matches!(
-                g2.turn_with("upload", Duration::from_secs(10), |task_gen| {
-                    h2.store(task_gen, Ordering::Release);
-                }),
-                Turn::Again
-            )
-        });
-        assert!(
-            gate.wait_until_waiting(1, Duration::from_secs(5)),
-            "waiter must park on gate before ticket release"
-        );
-        drop(worker_ticket);
-        assert!(waiter.join().unwrap());
-        assert_eq!(
-            hurried_gen.load(Ordering::Acquire),
-            42,
-            "waiting on worker must invoke hurry with the active task generation"
-        );
+        let waiter = std::thread::spawn(move || matches!(g2.turn_with("upload", Duration::from_secs(10)), Turn::Again));
+        assert!(gate.wait_until_waiting(1, Duration::from_secs(5)), "the waiter parks at the gate");
+        drop(ticket);
+        assert!(waiter.join().unwrap(), "the end of the making wakes it");
+        assert_eq!((gate.waits(), gate.timeouts()), (1, 0));
 
-        // Inline maker holds ticket (`worker_gen = None`): timeout returns `Turn::Make(None)` without hurry.
-        let Turn::Make(Some(inline_ticket)) =
-            gate.turn_with("upload", Duration::from_millis(10), |_| {})
-        else {
-            panic!("expected inline ticket");
+        let Turn::Make(Some(ticket)) = gate.turn_with("upload", Duration::from_millis(10)) else {
+            panic!("nobody makes any: this thread does");
         };
-        let hurried_inline = AtomicBool::new(false);
-        let timed_out = gate.turn_with("upload", Duration::from_millis(10), |_| {
-            hurried_inline.store(true, Ordering::Relaxed);
-        });
-        assert!(matches!(timed_out, Turn::Make(None)));
-        assert!(!hurried_inline.load(Ordering::Relaxed));
-        assert_eq!(
-            gate.timeouts(),
-            1,
-            "the bounded inline wait is reported as a timeout"
-        );
-        drop(inline_ticket);
+        assert!(matches!(gate.turn_with("upload", Duration::from_millis(10)), Turn::Make(None)));
+        assert_eq!((gate.waits(), gate.timeouts()), (2, 1));
+        assert!(gate.longest_us.load(Ordering::Relaxed) >= 10_000, "the wait is said as long as it was");
+        drop(ticket);
     }
 
+    /// Below the title's threads the worker would get no processor just when all are busy, with
+    /// a thread of the title waiting for what it makes.
     #[test]
-    fn denied_boost_still_wakes_waiters_when_the_worker_finishes() {
+    fn the_worker_has_the_normal_priority_and_joins_cleanly() {
         use std::sync::mpsc;
-        use windows::Win32::System::Threading::THREAD_QUERY_INFORMATION;
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_NORMAL};
 
-        let worker = AheadWorker::start("larp-upload-ahead-denied").expect("worker starts");
-        let gate = Arc::new(Gate::new());
-        let maker = Arc::clone(&gate);
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        assert!(worker.ask_keyed(1, move || {
-            let generation = current_worker_task_gen().expect("active job");
-            let _ticket = maker.try_ticket_with_gen("upload", Some(generation)).expect("maker");
-            // SAFETY: this live thread owns the new handle. Query-only access
-            // forces a real SetThreadPriority failure even on native Windows.
-            let read_only = unsafe { OpenThread(THREAD_QUERY_INFORMATION, false, GetCurrentThreadId()) }
-                .map(OwnedThreadHandle)
-                .expect("query handle");
-            let _ = entered_tx.send((generation, read_only));
-            let _ = release_rx.recv_timeout(Duration::from_secs(10));
-        }));
-        let (generation, read_only) = entered_rx.recv_timeout(Duration::from_secs(5)).expect("maker started");
-        let original = worker.priority.state.lock().unwrap().handle.replace(read_only).expect("worker handle");
-        std::thread::scope(|s| {
-            let waiter = s.spawn(|| {
-                matches!(
-                    gate.turn_with("upload", Duration::from_secs(10), |task_gen| {
-                        assert_eq!(task_gen, generation);
-                        assert!(worker.hurry_for(task_gen));
-                    }),
-                    Turn::Again
-                )
-            });
-            assert!(gate.wait_until_waiting(1, Duration::from_secs(5)), "waiter parked after hurry");
-            let boost = worker.priority.state.lock().unwrap().boost;
-            worker.priority.state.lock().unwrap().handle = Some(original);
-            assert!(worker.hurry_for(generation), "second waiter still coalesces");
-            let repeated = worker.priority.state.lock().unwrap().boost;
-            release_tx.send(()).expect("release maker");
-            assert!(waiter.join().unwrap(), "ticket release must wake the waiter for a recheck");
-            assert_eq!(boost, Boost::Denied, "a refused request needs no restore");
-            assert_eq!(repeated, Boost::Denied, "do not retry for each waiter");
-        });
-        assert!(worker.wait_until_idle(Duration::from_secs(5)));
-        assert_eq!(worker.priority.state.lock().unwrap().boost, Boost::Ready);
-        assert!(!worker.hurry_for(generation), "finished generation must reject late hurry");
-    }
-
-    // Keep the native assertion strict. On Wine, independently probe the
-    // transition on a disposable thread with its own pseudo-handle, so a bug
-    // in the worker's handle rights cannot make the test excuse a missed boost.
-    fn expected_hurry() -> (Boost, i32) {
-        if !crate::host::on_wine() {
-            return (Boost::RestoreNeeded, THREAD_PRIORITY_NORMAL.0);
-        }
-        std::thread::spawn(|| {
-            use windows::Win32::System::Threading::GetThreadPriority;
-            // SAFETY: this pseudo-handle is used only by the calling thread.
-            unsafe {
-                let thread = GetCurrentThread();
-                SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL).expect("probe lowers priority");
-                assert_eq!(GetThreadPriority(thread), THREAD_PRIORITY_BELOW_NORMAL.0);
-                match SetThreadPriority(thread, THREAD_PRIORITY_NORMAL) {
-                    Ok(()) => {
-                        assert_eq!(GetThreadPriority(thread), THREAD_PRIORITY_NORMAL.0);
-                        (Boost::RestoreNeeded, THREAD_PRIORITY_NORMAL.0)
-                    }
-                    Err(_) => {
-                        assert_eq!(GetThreadPriority(thread), THREAD_PRIORITY_BELOW_NORMAL.0);
-                        (Boost::Denied, THREAD_PRIORITY_BELOW_NORMAL.0)
-                    }
-                }
-            }
-        })
-        .join()
-        .expect("priority probe completed")
-    }
-
-    #[test]
-    fn worker_runs_below_normal_boosts_strictly_to_normal_and_joins_cleanly() {
-        use std::sync::mpsc;
-        use windows::Win32::System::Threading::GetThreadPriority;
-
-        let (expected_boost, expected_priority) = expected_hurry();
         let worker = AheadWorker::start("larp-upload-ahead-test").expect("worker starts");
         assert!(worker.is_running());
+        assert!(!on_worker(), "this thread is the test's");
 
         // Declared after `worker` so unwind drops every sender before `AheadWorker::drop`
         // waits on `join()`, letting blocked worker closures exit immediately on disconnect.
         let (entered_tx, entered_rx) = mpsc::channel();
-        let (check_boost_tx, check_boost_rx) = mpsc::channel();
-        let (boosted_tx, boosted_rx) = mpsc::channel();
-        let (restored_tx, restored_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
         let pending_ran = Arc::new(AtomicUsize::new(0));
-
         assert!(worker.ask_keyed(1, move || {
-            let gen1 = current_worker_task_gen().expect("worker task must have active generation");
-            // SAFETY: querying current thread priority.
-            let p0 = unsafe { GetThreadPriority(GetCurrentThread()) };
-            let _ = entered_tx.send((gen1, p0));
-            if check_boost_rx.recv_timeout(Duration::from_secs(5)).is_err() {
-                return;
-            }
-            // SAFETY: querying current thread priority after hurry_for().
-            let p1 = unsafe { GetThreadPriority(GetCurrentThread()) };
-            let _ = boosted_tx.send(p1);
+            // SAFETY: the calling thread's own pseudo-handle.
+            let priority = unsafe { GetThreadPriority(GetCurrentThread()) };
+            let _ = entered_tx.send((priority, on_worker()));
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
         }));
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok((THREAD_PRIORITY_NORMAL.0, true)));
 
-        // Wait until job 1 has started and recorded BELOW_NORMAL.
-        let (gen1, p0) = entered_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("job 1 must start");
-        assert_eq!(
-            p0, THREAD_PRIORITY_BELOW_NORMAL.0,
-            "worker must start at THREAD_PRIORITY_BELOW_NORMAL"
-        );
-
-        // Queue a second job while job 1 is running to verify priority restoration afterward,
-        // and verify deduplication of key 2.
+        // While job 1 runs, job 2 waits, once however often it is asked for, and does not run
+        // after a shutdown.
+        let ran = Arc::clone(&pending_ran);
         assert!(worker.ask_keyed(2, move || {
-            // SAFETY: querying current thread priority on subsequent job.
-            let p2 = unsafe { GetThreadPriority(GetCurrentThread()) };
-            let _ = restored_tx.send(p2);
+            ran.fetch_add(1, Ordering::Relaxed);
         }));
-        assert!(
-            !worker.ask_keyed(2, || {}),
-            "duplicate queued key must be coalesced"
-        );
-
-        // A timely hurry is accepted even if the host denies the OS boost.
-        assert!(worker.hurry_for(gen1), "hurry for active generation must apply");
-        assert_eq!(worker.priority.state.lock().unwrap().boost, expected_boost);
-        let _ = check_boost_tx.send(());
-
-        let p_boost = boosted_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("job 1 boosted priority must arrive");
-        let p_restored = restored_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("job 2 restored priority must arrive");
-        assert_eq!(
-            p_boost, expected_priority,
-            "hurried worker must match the independent priority probe"
-        );
-        assert_eq!(
-            p_restored,
-            THREAD_PRIORITY_BELOW_NORMAL.0,
-            "worker must drop back to THREAD_PRIORITY_BELOW_NORMAL after job"
-        );
-
-        // Block job 3, enqueue pending job 4, then shut down: job 4 must not run and thread must join.
-        let (j3_entered_tx, j3_entered_rx) = mpsc::channel();
-        let (j3_release_tx, j3_release_rx) = mpsc::channel();
-        assert!(worker.ask_keyed(3, move || {
-            let _ = j3_entered_tx.send(());
-            let _ = j3_release_rx.recv_timeout(Duration::from_secs(5));
-        }));
-        j3_entered_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("job 3 must enter");
-
-        let p4 = Arc::clone(&pending_ran);
-        assert!(worker.ask_keyed(4, move || {
-            p4.fetch_add(1, Ordering::Relaxed);
-        }));
-
+        assert!(!worker.ask_keyed(2, || {}), "duplicate queued key must be coalesced");
         let worker_ref = &worker;
         std::thread::scope(|s| {
             s.spawn(move || {
-                // `j3_release_tx` moves here so any panic still drops the sender and unblocks job 3.
-                let _release_on_exit = j3_release_tx;
+                // `release_tx` moves here so any panic still drops the sender and unblocks job 1.
+                let _release_on_exit = release_tx;
                 assert!(
                     worker_ref.queue.wait_until_closed(Duration::from_secs(5)),
                     "shutdown must close queue before releasing active job"
@@ -1760,142 +1407,21 @@ mod tests {
             });
             worker.shutdown();
         });
-
-        assert!(
-            !worker.is_running(),
-            "worker thread must be joined after shutdown"
-        );
-        assert!(
-            worker.priority.state.lock().unwrap().handle.is_none(),
-            "Win32 thread handle must be closed on worker exit"
-        );
-        assert_eq!(
-            pending_ran.load(Ordering::Relaxed),
-            0,
-            "pending unstarted jobs must be discarded on shutdown"
-        );
-        assert!(
-            !worker.ask_keyed(5, || {}),
-            "ask after shutdown must be refused"
-        );
+        assert!(!worker.is_running(), "worker thread must be joined after shutdown");
+        assert_eq!(pending_ran.load(Ordering::Relaxed), 0, "pending unstarted jobs must be discarded on shutdown");
+        assert!(!worker.ask_keyed(3, || {}), "ask after shutdown must be refused");
         // Shutdown must be idempotent.
         worker.shutdown();
     }
 
     #[test]
-    fn late_hurry_never_leaves_worker_stuck_at_normal() {
-        use std::sync::mpsc;
-        use windows::Win32::System::Threading::GetThreadPriority;
-
-        let (expected_boost, expected_priority) = expected_hurry();
-        let worker = AheadWorker::start("larp-upload-ahead-late-hurry").expect("worker starts");
-
-        // 1. Run job 1 to completion and capture its task generation.
-        let (gen1_tx, gen1_rx) = mpsc::channel();
-        assert!(worker.ask_keyed(1, move || {
-            let task_gen = current_worker_task_gen().expect("job 1 generation");
-            let _ = gen1_tx.send(task_gen);
-        }));
-        let gen1 = gen1_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("job 1 must complete");
-        assert!(
-            worker.wait_until_idle(Duration::from_secs(5)),
-            "worker must become idle after job 1 finishes"
-        );
-
-        // 2. Late waiter arrives AFTER job 1 finished while worker is idle:
-        //    must be ignored and must NOT boost the worker to NORMAL.
-        assert!(
-            !worker.hurry_for(gen1),
-            "late hurry for finished generation while idle must be rejected"
-        );
-
-        // 3. Start job 2 and verify it begins at BELOW_NORMAL (not stuck at NORMAL),
-        //    then verify a late hurry for gen1 during job 2 STILL does not boost job 2,
-        //    while a timely hurry for gen2 requests a boost for job 2 alone.
-        //    Senders are declared after `worker` so an assertion panic drops them first
-        //    and unblocks job 2 via `Disconnected` before `AheadWorker::drop` joins.
-        let (after_stale_tx, after_stale_rx) = mpsc::channel();
-        let (after_fresh_tx, after_fresh_rx) = mpsc::channel();
-        let (j2_info_tx, j2_info_rx) = mpsc::channel();
-        let (j2_after_stale_tx, j2_after_stale_rx) = mpsc::channel();
-        let (j2_after_fresh_tx, j2_after_fresh_rx) = mpsc::channel();
-
-        assert!(worker.ask_keyed(2, move || {
-            let gen2 = current_worker_task_gen().expect("job 2 generation");
-            // SAFETY: querying current thread priority.
-            let p_start = unsafe { GetThreadPriority(GetCurrentThread()) };
-            let _ = j2_info_tx.send((gen2, p_start));
-
-            if after_stale_rx.recv_timeout(Duration::from_secs(5)).is_err() {
-                return;
-            }
-            // SAFETY: querying current thread priority after stale hurry_for(gen1).
-            let p_stale = unsafe { GetThreadPriority(GetCurrentThread()) };
-            let _ = j2_after_stale_tx.send(p_stale);
-
-            if after_fresh_rx.recv_timeout(Duration::from_secs(5)).is_err() {
-                return;
-            }
-            // SAFETY: querying current thread priority after fresh hurry_for(gen2).
-            let p_fresh = unsafe { GetThreadPriority(GetCurrentThread()) };
-            let _ = j2_after_fresh_tx.send(p_fresh);
-        }));
-
-        let (gen2, p_start) = j2_info_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("job 2 must start");
-        assert_ne!(gen1, gen2);
-        assert_eq!(
-            p_start, THREAD_PRIORITY_BELOW_NORMAL.0,
-            "late hurry while idle must not leave worker at THREAD_PRIORITY_NORMAL"
-        );
-
-        assert!(
-            !worker.hurry_for(gen1),
-            "late hurry for gen1 during job 2 must be rejected"
-        );
-        assert_eq!(worker.priority.state.lock().unwrap().boost, Boost::Ready);
-        let _ = after_stale_tx.send(());
-        let p_stale = j2_after_stale_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("job 2 priority after stale hurry");
-        assert_eq!(
-            p_stale, THREAD_PRIORITY_BELOW_NORMAL.0,
-            "late hurry for gen1 must not boost job 2"
-        );
-
-        assert!(
-            worker.hurry_for(gen2),
-            "timely hurry for active gen2 must be accepted"
-        );
-        assert_eq!(worker.priority.state.lock().unwrap().boost, expected_boost);
-        let _ = after_fresh_tx.send(());
-        let p_fresh = j2_after_fresh_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("job 2 priority after fresh hurry");
-        assert_eq!(
-            p_fresh, expected_priority,
-            "fresh hurry must match the independent priority probe"
-        );
-
-        // 4. Subsequent job 3 must observe BELOW_NORMAL again.
-        let (j3_tx, j3_rx) = mpsc::channel();
-        assert!(worker.ask_keyed(3, move || {
-            // SAFETY: querying current thread priority.
-            let p3 = unsafe { GetThreadPriority(GetCurrentThread()) };
-            let _ = j3_tx.send(p3);
-        }));
-        let p3 = j3_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("job 3 must complete");
-        assert_eq!(
-            p3, THREAD_PRIORITY_BELOW_NORMAL.0,
-            "worker must restore THREAD_PRIORITY_BELOW_NORMAL after job 2 finishes"
-        );
-
-        worker.shutdown();
+    fn the_minutes_line_is_said_only_where_something_happened() {
+        assert_eq!(minute_line([[0; 2]; 3], 64 << 20), None);
+        let line = minute_line([[2, 9_340], [1, 4_100], [0, 0]], 64 << 20).expect("three heaps");
+        for part in ["2 heaps made ahead (the longest 9.3 ms)", "1 made while the title waited (the longest 4.1 ms)", "0 waits", "64 MiB held"] {
+            assert!(line.contains(part), "{part:?} in {line}");
+        }
+        assert!(minute_line([[0, 0], [0, 0], [1, 500]], 0).is_some(), "a wait alone is said");
     }
 
     #[test]

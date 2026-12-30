@@ -8,8 +8,9 @@
 //!
 //! A successful default initialization clears any previous warning streak and
 //! logs the first success; repeated successes are coalesced into a count
-//! summary at most every 30 seconds, without probing the endpoint. There is
-//! no per-frame work and no change to the title's COM or stream behavior.
+//! summary at most every 30 seconds. There is no per-frame work. For a 5.1
+//! output the title may be told something else than it asked with
+//! ([`crate::surround`]).
 //!
 //! Failure path (`ret == 0`):
 //! 1. Probes the failed `IMMDevice` and reports changes or periodic counts,
@@ -161,6 +162,7 @@ pub unsafe fn install(
     FORCE_STEREO_ADDR.store(base + spec.force_stereo_rva, Ordering::Release);
     // SAFETY: caller guarantees `base` matches `spec` and no title code runs yet.
     unsafe {
+        crate::surround::install(base, &spec.add_object);
         larp_loader::detour(
             base + spec.init.rva,
             spec.init.entry,
@@ -294,16 +296,22 @@ unsafe extern "system" fn hook_spatial_init(
     // for `SpatialInitFn`.
     let orig: SpatialInitFn = unsafe { std::mem::transmute(orig_addr) };
 
-    // Fast path (99% of users): run the title's initializer untouched.
-    // SAFETY: forwarding the title's exact arguments to the original function.
-    let ret = unsafe { orig(this, device, headphones, device_changed, config) };
+    // A panic must not unwind across the FFI boundary.
+    // SAFETY: the title's `IMMDevice*`, live for this call, or null.
+    let told = std::panic::catch_unwind(|| unsafe { crate::surround::told_for(device, headphones) })
+        .unwrap_or(crate::surround::Told::as_asked(headphones));
+    // Fast path (99% of users): run the title's initializer as it asked.
+    let (ret, told) = crate::surround::open_as_told(told, headphones, |headphones| {
+        // SAFETY: the title's arguments, but for the flag it may be told otherwise.
+        unsafe { orig(this, device, headphones, device_changed, config) }
+    });
     #[cfg(windows)]
     let ret = win_probe::DEFAULT_WARNINGS.finish_init(ret);
     if spatial_init_succeeded(ret) {
         let force_stereo_ptr = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *const u8;
         // SAFETY: the title's own flag byte in its mapped image, or null.
         let force_stereo = (!force_stereo_ptr.is_null()).then(|| unsafe { force_stereo_ptr.read_volatile() });
-        log_spatial_init_success(ret, headphones, device_changed, force_stereo);
+        log_spatial_init_success(ret, told.headphones, device_changed, force_stereo);
         return ret;
     }
 
@@ -385,6 +393,7 @@ mod win_probe {
         MMDeviceEnumerator, eRender,
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
     use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
     use windows::Win32::System::Variant::{VT_LPWSTR, VT_UI4};
     use windows::core::{GUID, Interface};
@@ -393,6 +402,7 @@ mod win_probe {
         CandidateInfo, FORCE_STEREO_ADDR, SpatialInitFn, SpatialStep,
         headphones_flag_for_form_factor, rank_fallback_candidates, retry_with_force_stereo,
     };
+    use crate::surround::Output;
 
     /// `PKEY_Device_FriendlyName`.
     const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
@@ -412,6 +422,8 @@ mod win_probe {
         sample_rate: u32,
         bits_per_sample: u16,
         format_tag: u16,
+        /// Its speakers (`WAVEFORMATEXTENSIBLE::dwChannelMask`), for an extensible format.
+        channel_mask: Option<u32>,
     }
 
     #[derive(Clone, PartialEq, Eq)]
@@ -495,6 +507,70 @@ mod win_probe {
         );
     }
 
+    /// An endpoint's `EndpointFormFactor`.
+    ///
+    /// # Safety
+    /// `store` must be a valid COM interface.
+    unsafe fn form_factor_of(store: &IPropertyStore) -> Option<u32> {
+        // SAFETY: a read of the store; the PROPVARIANT is initialized, read by
+        // the type it says it has, and cleared.
+        unsafe {
+            let mut val = store.GetValue(&PKEY_AUDIO_ENDPOINT_FORM_FACTOR).ok()?;
+            let inner = &val.Anonymous.Anonymous;
+            let form_factor = (inner.vt == VT_UI4).then(|| inner.Anonymous.ulVal);
+            let _ = PropVariantClear(&mut val);
+            form_factor
+        }
+    }
+
+    /// The format Windows mixes in for an endpoint.
+    ///
+    /// # Safety
+    /// `device` must be a valid COM `IMMDevice` interface pointer.
+    unsafe fn mix_format_of(device: &IMMDevice) -> Option<MixFormatInfo> {
+        const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+        /// Bytes of a `WAVEFORMATEXTENSIBLE` behind its `WAVEFORMATEX`, and
+        /// the place of `dwChannelMask` in it.
+        const EXTENSIBLE_EXTRA: u16 = 22;
+        const CHANNEL_MASK_AT: usize = 20;
+        // SAFETY: `GetMixFormat` allocates with CoTaskMemAlloc; freed after
+        // reading. An extensible format has `cbSize` more bytes.
+        unsafe {
+            let client = device.Activate::<IAudioClient>(CLSCTX_ALL, None).ok()?;
+            let fmt = client.GetMixFormat().ok()?;
+            if fmt.is_null() {
+                return None;
+            }
+            let extensible = (*fmt).wFormatTag == WAVE_FORMAT_EXTENSIBLE && (*fmt).cbSize >= EXTENSIBLE_EXTRA;
+            let info = MixFormatInfo {
+                channels: (*fmt).nChannels,
+                sample_rate: (*fmt).nSamplesPerSec,
+                bits_per_sample: (*fmt).wBitsPerSample,
+                format_tag: (*fmt).wFormatTag,
+                channel_mask: extensible
+                    .then(|| fmt.cast::<u8>().add(CHANNEL_MASK_AT).cast::<u32>().read_unaligned()),
+            };
+            CoTaskMemFree(Some(fmt as *const c_void));
+            Some(info)
+        }
+    }
+
+    /// What Windows says of the output `device`, without activating its
+    /// spatial client.
+    ///
+    /// # Safety
+    /// `device` must be a valid COM `IMMDevice` interface pointer.
+    pub(crate) unsafe fn output_of(device: &IMMDevice) -> Output {
+        // SAFETY: a valid interface, only read.
+        let (store, mix) = unsafe { (device.OpenPropertyStore(STGM_READ), mix_format_of(device)) };
+        Output {
+            // SAFETY: a valid interface.
+            form_factor: store.ok().and_then(|store| unsafe { form_factor_of(&store) }),
+            channels: mix.map(|mix| mix.channels),
+            speakers: mix.and_then(|mix| mix.channel_mask),
+        }
+    }
+
     /// Probes an `IMMDevice` for diagnostics and spatial capability.
     ///
     /// # Safety
@@ -523,38 +599,12 @@ mod win_probe {
                     let _ = PropVariantClear(&mut val);
                 }
             }
-            if let Ok(mut val) = unsafe { store.GetValue(&PKEY_AUDIO_ENDPOINT_FORM_FACTOR) } {
-                // SAFETY: `val` is an initialized PROPVARIANT returned by `GetValue`.
-                unsafe {
-                    let inner = &val.Anonymous.Anonymous;
-                    if inner.vt == VT_UI4 {
-                        form_factor = Some(inner.Anonymous.ulVal);
-                    }
-                    let _ = PropVariantClear(&mut val);
-                }
-            }
+            // SAFETY: a valid interface.
+            form_factor = unsafe { form_factor_of(&store) };
         }
 
-        // SAFETY: `GetMixFormat` allocates with CoTaskMemAlloc; freed immediately.
-        let mix_format = unsafe {
-            device
-                .Activate::<IAudioClient>(CLSCTX_ALL, None)
-                .ok()
-                .and_then(|client| client.GetMixFormat().ok())
-                .and_then(|fmt| {
-                    if fmt.is_null() {
-                        return None;
-                    }
-                    let info = MixFormatInfo {
-                        channels: (*fmt).nChannels,
-                        sample_rate: (*fmt).nSamplesPerSec,
-                        bits_per_sample: (*fmt).wBitsPerSample,
-                        format_tag: (*fmt).wFormatTag,
-                    };
-                    CoTaskMemFree(Some(fmt as *const c_void));
-                    Some(info)
-                })
-        };
+        // SAFETY: the caller's valid interface.
+        let mix_format = unsafe { mix_format_of(device) };
 
         // SAFETY: probing ISpatialAudioClient on the endpoint.
         let spatial = unsafe {
@@ -760,6 +810,7 @@ mod win_probe {
                 sample_rate: 48000,
                 bits_per_sample: 32,
                 format_tag: 3,
+                channel_mask: None,
             });
             assert_eq!(warnings.count(&probe, later), Some(1));
             assert_eq!(warnings.finish_init(0x100), 0x100);
@@ -779,6 +830,7 @@ mod win_probe {
 
 #[cfg(windows)]
 use win_probe::recover_spatial_init;
+pub(crate) use win_probe::output_of;
 
 #[cfg(test)]
 mod tests {

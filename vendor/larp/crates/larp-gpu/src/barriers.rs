@@ -32,7 +32,7 @@
 //! no legacy `ResourceBarrier` (the specification allows the two on one
 //! texture only through the common state): a legacy transition of the
 //! title's is recorded as the texture barrier it stands for
-//! ([`title_transition`]), its other legacy barriers of a texture name no
+//! ([`title_transitions`]), its other legacy barriers of a texture name no
 //! resource (`crate::list` `host_barrier`). The layer's own textures (a
 //! depth texture's twins, an object at a loaded handle,
 //! `crate::resource::HostTexture::rest`) keep legacy states, and an entry
@@ -105,7 +105,7 @@ pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
 const SYNC_BUILD_RTAS: u32 = 0x80_0000;
 const SYNC_COPY_RTAS: u32 = 0x100_0000;
-const SYNC_SPLIT: u32 = windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_SPLIT.0 as u32;
+pub(crate) const SYNC_SPLIT: u32 = windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_SPLIT.0 as u32;
 
 /// Consumer sync stages for graphics draws (used by [`flush_lazy_for`]).
 pub(crate) const CONSUMER_GRAPHICS_SYNC: u32 = SYNC_DRAW
@@ -194,7 +194,7 @@ pub(crate) const LAYOUT_COMMON: u32 = 0;
 pub(crate) const LAYOUT_GENERIC_READ: u32 = 1;
 pub(crate) const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
-const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
+pub(crate) const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
 pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
@@ -203,7 +203,7 @@ const LAYOUT_RESOLVE_SOURCE: u32 = 9;
 const LAYOUT_RESOLVE_DEST: u32 = 10;
 const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
 pub(crate) const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
-const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
+pub(crate) const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
 const LAYOUT_DIRECT_COPY_SOURCE: u32 = 22;
 const LAYOUT_DIRECT_COPY_DEST: u32 = 23;
 const LAYOUT_DISPLAYED: u32 = 31;
@@ -286,6 +286,22 @@ struct TextureRecord {
     _pad: u32,
 }
 
+impl TextureRecord {
+    // A copy into the twin follows the end. A copy back precedes the
+    // beginning. The depth texture cannot be used between those halves.
+    fn twin_transfer(&self) -> Option<bool> {
+        let [from, to] = self.layout;
+        let outside = |layout| !matches!(layout, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED);
+        if to == LAYOUT_UNORDERED_ACCESS && outside(from) && self.sync[1] != SYNC_SPLIT {
+            Some(true)
+        } else if from == LAYOUT_UNORDERED_ACCESS && outside(to) && self.sync[0] != SYNC_SPLIT {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
 /// A texture barrier's first mip level when it names every subresource.
 const ALL_SUBRESOURCES: u32 = u32::MAX;
 const _: () = assert!(size_of::<Group>() == 16);
@@ -309,6 +325,12 @@ pub(crate) struct Texture {
     resource: *mut core::ffi::c_void,
     pub(crate) sub: [u32; 6],
     pub(crate) flags: u32,
+}
+
+/// Layouts from which a depth rebuild can enter depth write and return.
+pub(crate) fn depth_layout(layout: u32) -> bool {
+    matches!(layout, LAYOUT_COMMON | LAYOUT_DEPTH_STENCIL_WRITE | LAYOUT_DEPTH_STENCIL_READ |
+        LAYOUT_SHADER_RESOURCE | LAYOUT_COPY_SOURCE | LAYOUT_DIRECT_COPY_SOURCE | LAYOUT_RESOLVE_SOURCE) || generic_read(layout)
 }
 
 /// Both layouts allow shader reads, but only the direct one allows depth reads.
@@ -380,11 +402,16 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
 }
 
 fn side_with_copy(layout: u32, access: u32, sync: u32, depth_unordered: bool, widen: bool) -> (u32, u32, u32) {
-    // (ALL names every stage: no other bit goes with it. NONE goes with no
-    // access.)
-    let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
+    // SPLIT marks the other half of the transition. It must stand alone
+    // even when the layout also allows a copy.
+    let with_copy = |sync: u32| {
+        if sync & SYNC_ALL != 0 || matches!(sync, SYNC_NONE | SYNC_SPLIT) { sync } else { sync | SYNC_COPY }
+    };
     let (layout, access, sync) = match layout {
-        LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
+        LAYOUT_DISPLAYED => {
+            let scope = if sync == SYNC_SPLIT { SYNC_SPLIT } else { SYNC_ALL };
+            (LAYOUT_COMMON, ACCESS_COMMON, scope)
+        }
         LAYOUT_UNORDERED_ACCESS if depth_unordered => {
             if access == ACCESS_NO_ACCESS {
                 (LAYOUT_COMMON, access, sync)
@@ -923,16 +950,21 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
 /// depth plane's twin into the plane (`crate::host::HostList::twin_out`),
 /// where an entry takes the whole texture out of UNORDERED_ACCESS.
 pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture; 2] {
+    depth_written_in(texture, LAYOUT_COMMON, WHOLE)
+}
+
+/// [`depth_written`] for the subresources of a depth view known to be in `layout`.
+pub(crate) fn depth_written_in(texture: &crate::resource::HostTexture, layout: u32, sub: [u32; 6]) -> [Texture; 2] {
     use windows::core::Interface;
     let resource = texture.texture.as_raw();
-    let (common, write) = (LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE);
+    let (common, write) = (layout, LAYOUT_DEPTH_STENCIL_WRITE);
     [
         Texture {
             sync: [SYNC_ALL, SYNC_DEPTH_STENCIL],
             access: [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE],
             layout: [common, write],
             resource,
-            sub: WHOLE,
+            sub,
             flags: 0,
         },
         Texture {
@@ -940,7 +972,7 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
             access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON],
             layout: [write, common],
             resource,
-            sub: WHOLE,
+            sub,
             flags: 0,
         },
     ]
@@ -1300,6 +1332,9 @@ pub(crate) struct Read {
     // Resolve only after releasing the diagnostic maps' locks.
     candidates: Vec<(usize, BufferRecord)>,
     targets: crate::host::FastMap<usize, usize>,
+    /// The copy the entries of its texture name, whatever copy the texture
+    /// has by now ([`pinned_transition`]).
+    pinned: Option<crate::resource::Pinned>,
     buffers: Vec<windows::Win32::Graphics::Direct3D12::D3D12_BUFFER_BARRIER>,
     /// Entries kept, as global barriers, in the title's order.
     pub(crate) kept: Vec<Global>,
@@ -1608,15 +1643,13 @@ impl Read {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
         let depth_unordered = !resource.is_null() && crate::resource::depth_and_unordered(resource);
-        let [from, to] = r.layout;
-        let need_twin = depth_unordered
-            && ((to == LAYOUT_UNORDERED_ACCESS
-                && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED))
-                || (from == LAYOUT_UNORDERED_ACCESS
-                    && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)));
+        let transfer = if depth_unordered { r.twin_transfer() } else { None };
+        let pinned = self.pinned.as_ref().filter(|p| p.resource() == resource).map(|p| p.made().clone());
         let Some((copy, twin)) = (!resource.is_null())
             .then(|| {
-                if need_twin {
+                if pinned.is_some() {
+                    pinned
+                } else if transfer.is_some() {
                     crate::resource::host_side_with_twin(resource)
                 } else {
                     crate::resource::host_side(resource)
@@ -1650,14 +1683,8 @@ impl Read {
             // recorded later and run ahead of this one can make and write it.
             self.take(Global { sync: r.sync, access: r.access });
         }
-        if let Some(twin) = twin {
-            // The twin has its own transitions around the generated copy. A
-            // global barrier cannot express a depth-to-colour layout change.
-            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((true, at, twin, r.sub));
-            } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((false, at, twin, r.sub));
-            }
+        if let (Some(entering), Some(twin)) = (transfer, twin) {
+            self.twins.push((entering, at, twin, r.sub));
         }
         let widen_none = !self.lazy || self.twins.iter().any(|t| t.0);
         let (after, terminal) = finish_side_with(translate(1), widen_none);
@@ -4773,11 +4800,17 @@ fn textures_in(count: u32, groups: *const u8) -> Vec<TextureRecord> {
 /// say of each texture (`HostList::stated_batch`). Whether an entry orders
 /// execute-indirect after it.
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
+    title_groups_of(list, count, groups, None)
+}
+
+/// [`title_groups`], with the entries of `pinned`'s texture on its copy.
+fn title_groups_of(list: &HostList, count: u32, groups: *const u8, pinned: Option<&crate::resource::Pinned>) -> bool {
     flush_non_lazy(list);
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {
+        read.pinned = pinned.cloned();
         read.direct = list.is_direct;
         read.compiler = list.pending_barriers.compiler;
         read.lazy = list.pending_barriers.is_lazy();
@@ -4918,6 +4951,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.textures.clear();
         read.clear_copies();
         read.twins.clear();
+        read.pinned = None;
         read.orders_indirect
     })
 }
@@ -4928,6 +4962,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
 /// subresource mismatch, or invalid discard-without-UNDEFINED composition.
 fn compose_texture(prev: &Texture, next: &Texture) -> Option<Texture> {
     if prev.resource != next.resource || prev.sub != next.sub {
+        return None;
+    }
+    // Its other half can be on another list. Changing either layout here
+    // would leave that half without a matching transition.
+    if prev.sync.contains(&SYNC_SPLIT) || next.sync.contains(&SYNC_SPLIT) {
         return None;
     }
     if prev.layout[1] != next.layout[0] || prev.layout[1] == LAYOUT_UNDEFINED {
@@ -4956,10 +4995,17 @@ fn compose_texture(prev: &Texture, next: &Texture) -> Option<Texture> {
     })
 }
 
+// An empty batch takes a whole call as it stands, including repeated
+// resources. Changing an earlier entry can break the next one's layout.
+// Let compose_texture check the last entry even if its range differs.
+fn last_texture(existing: &[Texture], next: &Texture) -> Option<usize> {
+    existing.iter().rposition(|prev| prev.resource == next.resource)
+}
+
 fn can_merge_textures(existing: &[Texture], incoming: &[Texture]) -> bool {
     let mut added = 0usize;
     for (idx, next) in incoming.iter().enumerate() {
-        let mut prior = existing.iter().find(|prev| prev.resource == next.resource).copied();
+        let mut prior = last_texture(existing, next).map(|at| existing[at]);
         let mut matched = prior.is_some();
         for earlier in &incoming[..idx] {
             if earlier.resource == next.resource {
@@ -4986,8 +5032,8 @@ fn can_merge_textures(existing: &[Texture], incoming: &[Texture]) -> bool {
 
 fn merge_textures(existing: &mut Vec<Texture>, incoming: &mut Vec<Texture>) {
     for next in incoming.drain(..) {
-        if let Some(prev) = existing.iter_mut().find(|prev| prev.resource == next.resource) {
-            *prev = compose_texture(prev, &next).expect("checked composable before merge");
+        if let Some(at) = last_texture(existing, &next) {
+            existing[at] = compose_texture(&existing[at], &next).expect("checked composable before merge");
         } else {
             existing.push(next);
         }
@@ -5378,7 +5424,11 @@ impl BatchScratch {
 fn chain_end(textures: &[Texture], i: usize) -> Option<usize> {
     let t = textures[i];
     let of = |e: &Texture| e.resource == t.resource;
-    if textures.iter().any(|e| of(e) && e.sub != t.sub && ranges_overlap(t.sub, e.sub)) {
+    // A clear would rewrite the layout of just one half. A zero copy
+    // could run between halves. Keep the original transitions in either case.
+    if textures.iter().any(|e| {
+        of(e) && if e.sub == t.sub { e.sync.contains(&SYNC_SPLIT) } else { ranges_overlap(t.sub, e.sub) }
+    }) {
         return None;
     }
     let last = textures.iter().rposition(|e| of(e) && e.sub == t.sub)?;
@@ -5897,18 +5947,30 @@ fn clear_ranges(mips: u32, slices: u32, sub: [u32; 6]) -> (std::ops::Range<u32>,
     }
 }
 
-/// A legacy transition of the title's (`ResourceBarrier`) of title texture
-/// `resource` from state `before` to `after`, of one subresource or all
-/// (`u32::MAX`): the texture barrier between the layouts the specification
+/// A transition of all of `texture`'s pinned copy from legacy state `before`
+/// to `after`: the texture barrier between the layouts the specification
 /// gives the two states, with every access either holds, recorded as a
-/// title entry is ([`title_groups`]). A title texture is driven by
-/// enhanced barriers alone.
+/// title entry is ([`title_groups`]), its twin's copies with it. A title
+/// texture is driven by enhanced barriers alone.
+///
+/// The texture is not looked up again: the transition there, the use and the
+/// transition back name one copy.
 ///
 /// This one is the layer's, around work of its own or of a runtime it hands
 /// the list to (an upscaler's passes, which take the texture in the state
 /// after): it is in the list when the call returns, with whatever the
 /// title's barriers had queued (`LARP_LAZY_BARRIERS`). The title's own
 /// transitions go through [`title_transitions`] and may wait in the queue.
+pub(crate) fn pinned_transition(list: &HostList, texture: &crate::resource::Pinned, before: u32, after: u32) {
+    let resource = texture.resource() as usize;
+    let record = transition_record(&Transition { resource, subresource: u32::MAX, before, after });
+    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
+    title_groups_of(list, 1, std::ptr::from_ref(&group).cast(), Some(texture));
+    flush_lazy(list);
+}
+
+/// [`pinned_transition`] of one subresource or all (`u32::MAX`) of the copy
+/// title texture `resource` has now.
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
     title_transitions(
         list,
@@ -5931,6 +5993,19 @@ pub(crate) struct Transition {
     pub(crate) after: u32,
 }
 
+/// The title entry a legacy transition stands for.
+fn transition_record(t: &Transition) -> TextureRecord {
+    TextureRecord {
+        sync: [SYNC_ALL, SYNC_ALL],
+        access: [ACCESS_COMMON, ACCESS_COMMON],
+        layout: [state_layout(t.before), state_layout(t.after)],
+        resource: t.resource,
+        sub: [t.subresource, 0, 0, 0, 0, 0],
+        flags: 0,
+        _pad: 0,
+    }
+}
+
 /// Records title texture transitions in input order, batching only
 /// transitions that can safely share an enhanced-barrier call. Each run
 /// contains at most one transition per resource and respects the API record
@@ -5946,15 +6021,7 @@ pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
     SCRATCH.with_borrow_mut(|(records, seen)| {
         for run in transition_runs(transitions, seen) {
             records.clear();
-            records.extend(run.iter().map(|t| TextureRecord {
-                sync: [SYNC_ALL, SYNC_ALL],
-                access: [ACCESS_COMMON, ACCESS_COMMON],
-                layout: [state_layout(t.before), state_layout(t.after)],
-                resource: t.resource,
-                sub: [t.subresource, 0, 0, 0, 0, 0],
-                flags: 0,
-                _pad: 0,
-            }));
+            records.extend(run.iter().map(transition_record));
             let group = Group {
                 kind: GROUP_TEXTURE,
                 count: records.len() as u32,
@@ -9698,6 +9765,87 @@ mod tests {
     }
 
     #[test]
+    fn lazy_composition_keeps_the_layout_named_by_a_split_on_another_list() {
+        let mut first = tex(0x1000, 0, LAYOUT_COMMON, LAYOUT_COPY_SOURCE, 0);
+        first.sync = [SYNC_ALL, SYNC_COPY];
+        first.access = [ACCESS_COMMON, ACCESS_COPY_SOURCE];
+        let mut next = tex(0x1000, 0, LAYOUT_COPY_SOURCE, LAYOUT_GENERIC_READ, 0);
+        next.sync = [SYNC_COPY, SYNC_ALL];
+        next.access = [ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE];
+        assert!(can_merge_textures(&[first], &[next]));
+        next.sync[1] = SYNC_SPLIT;
+        assert!(!can_merge_textures(&[first], &[next]));
+        first.sync[0] = SYNC_SPLIT;
+        next.sync = [SYNC_NONE, SYNC_ALL];
+        next.access[0] = ACCESS_NO_ACCESS;
+        assert!(!can_merge_textures(&[first], &[next]));
+    }
+
+    #[test]
+    fn depth_twin_copies_stay_outside_a_split_transition() {
+        let depth = LAYOUT_DEPTH_STENCIL_WRITE;
+        let uav = LAYOUT_UNORDERED_ACCESS;
+        for (layout, entering) in [([depth, uav], true), ([uav, depth], false)] {
+            let mut r = texture_record(1, layout);
+            assert_eq!(r.twin_transfer(), Some(entering));
+            r.sync = [SYNC_ALL, SYNC_SPLIT];
+            assert_eq!(r.twin_transfer(), (!entering).then_some(false));
+            r.sync = [SYNC_SPLIT, SYNC_ALL];
+            assert_eq!(r.twin_transfer(), entering.then_some(true));
+        }
+        assert_eq!(texture_record(1, [LAYOUT_UNDEFINED, uav]).twin_transfer(), None);
+    }
+
+    #[test]
+    fn a_discard_chain_ending_in_a_split_cannot_inject_a_clear_or_copy() {
+        let mut textures = [
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_GENERIC_READ, 1),
+            tex(0x1000, 0, LAYOUT_GENERIC_READ, LAYOUT_COPY_SOURCE, 0),
+            tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_GENERIC_READ, 1),
+        ];
+        textures[1].sync = [SYNC_ALL, SYNC_SPLIT];
+        let (first, then, cleared) = batch(&textures, &[0, 2]);
+        assert_eq!(cleared, [2]);
+        assert_eq!(first[1].sync, [SYNC_ALL, SYNC_SPLIT]);
+        assert_eq!(then.len(), 1);
+        let (mut there, mut back) = (Vec::new(), Vec::new());
+        copied_batch(&textures, &[0, 2], &mut there, &mut back);
+        assert_eq!((there.len(), back.len()), (1, 1));
+        assert_eq!(there[0].resource, textures[2].resource);
+    }
+
+    #[test]
+    fn a_split_to_or_from_displayed_keeps_both_halves() {
+        let display = |sync| side(LAYOUT_DISPLAYED, ACCESS_COMMON, sync, false);
+        let read = |sync| side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, sync, false);
+        assert_eq!(display(SYNC_COPY), (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL));
+        let begin = [read(SYNC_ALL).2, display(SYNC_SPLIT).2];
+        let end = [read(SYNC_SPLIT).2, display(SYNC_ALL).2];
+        assert_eq!(begin, [SYNC_ALL, SYNC_SPLIT]);
+        assert_eq!(end, [SYNC_SPLIT, SYNC_ALL]);
+        assert_eq!(side(LAYOUT_DISPLAYED, ACCESS_NO_ACCESS, SYNC_SPLIT, false).2, SYNC_SPLIT);
+    }
+
+    #[test]
+    fn a_split_texture_scope_stays_alone_when_copies_are_allowed() {
+        let read = ACCESS_SHADER_RESOURCE;
+        let widened = read | ACCESS_COPY_SOURCE;
+        for layout in [LAYOUT_SHADER_RESOURCE, LAYOUT_GENERIC_READ, LAYOUT_DIRECT_GENERIC_READ] {
+            let host = if layout == LAYOUT_DIRECT_GENERIC_READ { layout } else { LAYOUT_GENERIC_READ };
+            // End half (before) and begin half (after). The same access
+            // widening applies on both, but only real stages gain COPY.
+            assert_eq!(side(layout, read, SYNC_SPLIT, false), (host, widened, SYNC_SPLIT));
+            assert_eq!(after_side(layout, read, SYNC_SPLIT, false), ((host, widened, SYNC_SPLIT), false));
+            assert_eq!(side(layout, read, SYNC_COMPUTE_SHADING, false).2, SYNC_COMPUTE_SHADING | SYNC_COPY);
+            assert_eq!(side_with_copy(layout, read, SYNC_SPLIT, false, false), (host, read, SYNC_SPLIT));
+        }
+        let depth = |sync| side(LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, sync, true);
+        assert_eq!(depth(SYNC_SPLIT), (LAYOUT_COMMON, ACCESS_COMMON, SYNC_SPLIT));
+        assert_eq!(depth(SYNC_COMPUTE_SHADING).2, SYNC_COMPUTE_SHADING | SYNC_COPY);
+        assert_eq!(depth(SYNC_ALL), (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL));
+    }
+
+    #[test]
     fn barrier_compiler_preserves_explicit_copy_and_default_widening() {
         let read = |widen| side_with_copy(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, widen);
         assert_eq!(
@@ -10845,7 +10993,7 @@ mod tests {
         }
     }
 
-    /// The upscalers move an input with [`title_transition`] and record
+    /// The upscalers move an input with [`pinned_transition`] and record
     /// their passes right behind it; the transition back follows. Neither
     /// may wait in the queue: the passes would run on the texture in the
     /// state before, and the two would be joined into no transition at all.
@@ -11051,6 +11199,52 @@ mod tests {
         assert_eq!(lazy.load_received(), [DIRTY_COPY; CONSUMER_COUNT]);
         lazy.clear();
         assert_eq!(lazy.load_received(), [0; CONSUMER_COUNT]);
+    }
+
+    #[test]
+    fn lazy_barriers_only_compose_with_the_last_use_of_a_texture() {
+        use crate::host::pix_test_support::mock_host_list;
+        use crate::resource::copyback_tests::host_texture;
+
+        let texture = host_texture();
+        let first = Texture {
+            sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS],
+            resource: texture.texture.as_raw(),
+            sub: WHOLE,
+            flags: 0,
+        };
+        let write = Texture {
+            sync: [SYNC_COMPUTE_SHADING; 2],
+            access: [ACCESS_UNORDERED_ACCESS; 2],
+            layout: [LAYOUT_UNORDERED_ACCESS; 2],
+            ..first
+        };
+        let read = Texture {
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ],
+            ..write
+        };
+
+        // A later barrier on one mip prevents a merge into the earlier whole texture.
+        let mip = Texture { sub: [0; 6], ..write };
+        assert!(!can_merge_textures(&[first, mip], &[read]));
+        assert!(can_merge_textures(&[first, write], &[read]));
+
+        let (mut list, log) = mock_host_list();
+        list.pending_barriers = Pending::with_lazy(true);
+        let lazy = list.pending_barriers.lazy.as_ref().unwrap();
+        let mut pair = Read { lazy: true, textures: vec![first, write], ..Read::default() };
+        let mut next = Read { lazy: true, textures: vec![read], ..Read::default() };
+        enqueue_lazy(&list, lazy, &mut pair);
+        enqueue_lazy(&list, lazy, &mut next);
+        assert!(log.ops.lock().unwrap().is_empty(), "the adjacent scopes can compose");
+        let batch = lazy.queue.lock().unwrap();
+        assert_eq!(batch.textures.len(), 2);
+        assert_eq!(batch.textures[0].layout, [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS]);
+        assert_eq!(batch.textures[1].layout, [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ]);
+        assert_eq!(batch.textures[1].access, [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]);
     }
 
     #[test]

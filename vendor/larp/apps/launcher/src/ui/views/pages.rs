@@ -5,7 +5,7 @@ use crate::core::mods::Place;
 use crate::core::releases::Kind as AssetKind;
 use crate::core::settings_schema::Setting;
 use crate::core::{achievements as progress, catalog, install, timefmt};
-use crate::ui::app::{Action, App, Confirm, ModsTab, NoticeKind, Pick};
+use crate::ui::app::{Action, App, Confirm, ModsTab, Pick};
 use crate::ui::theme::{self, Palette};
 use crate::ui::widgets::{self as w, Art};
 use eframe::egui::{
@@ -199,12 +199,7 @@ fn installed_mods(ui: &mut Ui, app: &mut App, p: &Palette) {
         w::muted(ui, p, "Drop .dll or .asi files on this page to add them.");
     }
     if let Some((i, on)) = toggle {
-        if app.running.is_some() {
-            app.notify(NoticeKind::Error, "Close the game before changing mods.");
-        } else if let Err(e) = crate::core::mods::set_enabled(&app.mods[i], on) {
-            app.notify(NoticeKind::Error, e);
-        }
-        app.reload_files();
+        app.switch_mod(i, on);
     }
     if let Some(dir) = open {
         app.open_folder(&dir);

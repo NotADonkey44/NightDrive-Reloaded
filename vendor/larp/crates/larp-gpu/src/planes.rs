@@ -42,14 +42,93 @@ cbuffer Params : register(b0) {
     float bar_u_scale;
     float bar_v_scale;
 };
+// What goes on from the interface's edges into the strips beside it.
+static const uint NOTHING = 0u; // only opaque black rows or columns
+static const uint GROUND = 1u;  // the one colour most of the edge has
+static const uint SOFT = 2u;    // the edge itself, which changes softly
 struct Corner {
     float4 at : SV_Position;
     float2 uv : TEXCOORD0;
+    nointerpolation uint beside : BESIDE;
+    nointerpolation float4 first : FIRST;
+    nointerpolation float4 second : SECOND;
 };
+// Points looked at along an edge, and how many of them make a ground.
+static const int ALONG = 32;
+static const int MOST = 22;
+static const float GROUND_TOLERANCE = 0.03;
+bool alike(float4 a, float4 b, float apart) {
+    return all(abs(a - b) <= apart);
+}
+// The point `along` (0 to 1) of the plane's left (`end` 0) or right (1)
+// edge, or with `across` false of its top or bottom one.
+float4 edge(bool across, float end, float along) {
+    return plane.SampleLevel(stretch, across ? float2(end, along) : float2(along, end), 0);
+}
+uint look(float4 seen[ALONG], out float4 ground) {
+    int covered = 0;
+    bool soft = true;
+    float4 last = seen[0];
+    int i;
+    [loop] for (i = 0; i < ALONG; ++i) {
+        float4 now = seen[i];
+        covered += now.a >= 0.004 ? 1 : 0;
+        soft = soft && alike(now, last, 0.05);
+        last = now;
+    }
+    // Sparse translucent marks can pass the softness test against clear pixels.
+    ground = 0.0;
+    if (covered < MOST) {
+        return NOTHING;
+    }
+    if (soft) {
+        return SOFT;
+    }
+    // At most ten outliers. Eleven candidates must include a ground sample.
+    int most = 0;
+    [loop] for (i = 0; i < ALONG; i += 3) {
+        int same = 0;
+        [loop] for (int k = 0; k < ALONG; ++k) {
+            same += alike(seen[k], seen[i], GROUND_TOLERANCE) ? 1 : 0;
+        }
+        if (same > most) {
+            most = same;
+            ground = seen[i];
+        }
+    }
+    return most >= MOST && ground.a >= 0.004 ? GROUND : NOTHING;
+}
 Corner corner(uint i : SV_VertexID) {
     Corner c;
     c.uv = float2(float(i & 1), float(i >> 1)) * 2.0;
     c.at = float4(c.uv.x * 2.0 - 1.0, 1.0 - c.uv.y * 2.0, 0.0, 1.0);
+    c.beside = NOTHING;
+    c.first = 0.0;
+    c.second = 0.0;
+    // flags & 4: once for the draw, not for each pixel of the strips.
+    [branch] if ((flags & 4u) != 0u && (bar_u_scale != 0.0 || bar_v_scale != 0.0)) {
+        bool across = bar_u_scale != 0.0;
+        float4 a[ALONG], b[ALONG];
+        [loop] for (int j = 0; j < ALONG; ++j) {
+            float along = (j + 0.5) / ALONG;
+            a[j] = edge(across, 0.0, along);
+            b[j] = edge(across, 1.0, along);
+        }
+        uint first = look(a, c.first);
+        uint second = look(b, c.second);
+        if (first != NOTHING && second != NOTHING) {
+            // Solid panels also count as soft. Compare the colours that
+            // would go on, leaving out any marks above a menu's ground.
+            [loop] for (int j = 0; j < ALONG; ++j) {
+                float4 left = first == SOFT ? a[j] : c.first;
+                float4 right = second == SOFT ? b[j] : c.second;
+                if (!alike(left, right, GROUND_TOLERANCE)) {
+                    return c;
+                }
+            }
+            c.beside = first | (second << 2);
+        }
+    }
     return c;
 }
 float3 pq_to_linear(float3 pq) {
@@ -70,6 +149,20 @@ float bar_edge_alpha(float2 first_uv, float2 second_uv) {
     float m = max(max(e0.r, max(e0.g, e0.b)), max(e1.r, max(e1.g, e1.b)));
     return (a >= 0.90 && m <= 0.03) ? a : -1.0;
 }
+// The strip's colour past the edge `end` at `along`, with what `corner` found.
+// Between two of the points looked at, never the edge's own pixel: a line
+// thinner than their distance would run across the strip.
+float4 strip(Corner c, bool across, float end, float along) {
+    uint found = end == 0.0 ? c.beside & 3u : c.beside >> 2;
+    float at = saturate(along) * ALONG - 0.5;
+    float low = clamp(floor(at), 0.0, ALONG - 2.0);
+    float4 soft = lerp(
+        edge(across, end, (low + 0.5) / ALONG),
+        edge(across, end, (low + 1.5) / ALONG),
+        saturate(at - low)
+    );
+    return found == SOFT ? soft : end == 0.0 ? c.first : c.second;
+}
 float4 texel(Corner c) : SV_Target {
     // bar_u_scale != 0: a 16:9 interface plane over a wider native output
     // (21:9, 32:9), drawn over the whole width with its 16:9 area in the
@@ -83,6 +176,8 @@ float4 texel(Corner c) : SV_Target {
     // the output edges. In both directions an edge that is black on one side
     // only is discarded, so a dark HUD element at one edge cannot paint a
     // streak across the strip.
+    // c.beside: a ground behind a whole menu or start screen goes on too,
+    // which otherwise ends in a hard line at the 16:9 area's edge.
     float2 uv = c.uv;
     if (bar_u_scale != 0.0) {
         uv.x = (uv.x - 0.5) * bar_u_scale + 0.5;
@@ -93,17 +188,23 @@ float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, saturate(uv));
     if (uv.x < 0.0 || uv.x > 1.0) {
         float a = bar_edge_alpha(float2(0.0, saturate(uv.y)), float2(1.0, saturate(uv.y)));
-        if (a < 0.0) {
+        if (a >= 0.0) {
+            col = float4(0.0, 0.0, 0.0, a);
+        } else if (c.beside != NOTHING) {
+            col = strip(c, true, uv.x < 0.0 ? 0.0 : 1.0, uv.y);
+        } else {
             discard;
         }
-        col = float4(0.0, 0.0, 0.0, a);
     }
     if (uv.y < 0.0 || uv.y > 1.0) {
         float a = bar_edge_alpha(float2(saturate(uv.x), 0.0), float2(saturate(uv.x), 1.0));
-        if (a < 0.0) {
+        if (a >= 0.0) {
+            col = float4(0.0, 0.0, 0.0, a);
+        } else if (c.beside != NOTHING) {
+            col = strip(c, false, uv.y < 0.0 ? 0.0 : 1.0, uv.x);
+        } else {
             discard;
         }
-        col = float4(0.0, 0.0, 0.0, a);
     }
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
@@ -160,6 +261,16 @@ pub fn exposure_status() -> String {
         let mul = format!("{:.2}", ev.exp2());
         larp_core::i18n::format("status.exposure_active", &[&sign_ev, &mul])
     }
+}
+
+/// The bit of `flags` in `cbuffer Params` with which the ground at the
+/// interface's edges goes on into the strips beside it.
+const GOES_ON: u32 = 4;
+
+/// Whether it does (`LARP_WIDE_SIDES`, on unless it says no).
+fn sides_go_on() -> bool {
+    static SIDES: OnceLock<bool> = OnceLock::new();
+    *SIDES.get_or_init(|| larp_core::switch::asked("LARP_WIDE_SIDES") != Some(false))
 }
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
@@ -257,7 +368,7 @@ impl Pass {
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
                     DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
                 },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
@@ -268,7 +379,7 @@ impl Pass {
                         Num32BitValues: ROOT_CONSTANTS as u32,
                     },
                 },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
         ];
         let sampler = D3D12_STATIC_SAMPLER_DESC {
@@ -280,7 +391,7 @@ impl Pass {
             MaxLOD: f32::MAX,
             ShaderRegister: 0,
             RegisterSpace: 0,
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             ..Default::default()
         };
         let desc = D3D12_ROOT_SIGNATURE_DESC {
@@ -553,7 +664,7 @@ pub(crate) fn record(
         let hdr = crate::hdr::hdr_active();
         let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
         let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
+        let mut flags: u32 = if hdr && blend {
             2
         } else if hdr {
             1
@@ -579,6 +690,9 @@ pub(crate) fn record(
         ) {
             let source = plane.GetDesc();
             scales = interface_scales(size, [source.Width, u64::from(source.Height)]);
+            if sides_go_on() {
+                flags |= GOES_ON;
+            }
         }
         let constants: [u32; ROOT_CONSTANTS] = [
             exposure_mul.to_bits(),
@@ -922,6 +1036,7 @@ mod tests {
         src_pixels: &[[u8; 4]],
         rt_size: [u32; 2],
         bg: [u8; 4],
+        flags: u32,
     ) -> Vec<[u8; 4]> {
         use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
         use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
@@ -1084,7 +1199,7 @@ mod tests {
             list.ResourceBarrier(&[crate::host::transition(
                 &src_tex,
                 D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
             )]);
 
             let bg_f32 = [
@@ -1101,7 +1216,7 @@ mod tests {
             let constants: [u32; ROOT_CONSTANTS] = [
                 1.0f32.to_bits(),
                 200.0f32.to_bits(),
-                0u32,
+                flags,
                 scales[0].to_bits(),
                 scales[1].to_bits(),
             ];
@@ -1211,7 +1326,7 @@ mod tests {
             set_16_10(&mut src_16_10, 48..56, y, [255, 0, 0, 255]);
         }
 
-        let out_16_10 = render_interface_plane(&device, [64, 36], &src_16_10, [64, 40], bg);
+        let out_16_10 = render_interface_plane(&device, [64, 36], &src_16_10, [64, 40], bg, GOES_ON);
         let px_16_10 = |x: usize, y: usize| out_16_10[y * 64 + x];
 
         // Band 0 uses min_a = 235/255 on both top (y=0) and bottom (y=39) strips.
@@ -1250,7 +1365,7 @@ mod tests {
             src_32_9[y * 32 + 31] = [0, 0, 0, 255];
         }
 
-        let out_32_9 = render_interface_plane(&device, [32, 18], &src_32_9, [64, 18], bg);
+        let out_32_9 = render_interface_plane(&device, [32, 18], &src_32_9, [64, 18], bg, GOES_ON);
         let px_32_9 = |x: usize, y: usize| out_32_9[y * 64 + x];
 
         for x in [4usize, 59] {
@@ -1259,6 +1374,134 @@ mod tests {
             assert!(p[2] >= 14, "expected min_a blend at ({x}, 3), got {p:?}");
             assert_eq!(px_32_9(x, 9), bg, "32:9 band 1 ({x}, 9)");
             assert_eq!(px_32_9(x, 15), bg, "32:9 band 2 ({x}, 15)");
+        }
+    }
+
+    /// An interface of 128 by 72, in a picture of 32:9 (twice as wide) and in
+    /// one of 16:10, with what `at` says of each of its pixels.
+    fn beside(device: &ID3D12Device, flags: u32, at: impl Fn(usize, usize) -> [u8; 4]) -> [Vec<[u8; 4]>; 2] {
+        const BG: [u8; 4] = [40, 120, 200, 255];
+        let wide: Vec<_> = (0..128 * 72).map(|i| at(i % 128, i / 128)).collect();
+        // The same turned on its side, so that left and right are top and bottom.
+        let tall: Vec<_> = (0..128 * 72).map(|i| at((i / 128) * 128 / 72, (i % 128) * 72 / 128)).collect();
+        [
+            render_interface_plane(device, [128, 72], &wide, [256, 72], BG, flags),
+            render_interface_plane(device, [128, 72], &tall, [128, 80], BG, flags),
+        ]
+    }
+
+    /// A menu's dim ground reaches the ends of the picture, with one shade
+    /// over all of it, and what stands on it does not come along.
+    #[test]
+    fn a_menus_ground_goes_on_into_the_strips() {
+        let Some(device) = bare_d3d12_device() else {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        };
+        let bg = [40u8, 120, 200, 255];
+        // Black at 60 percent, and a white line of a list that touches both edges.
+        let menu = |_: usize, y: usize| if (30..36).contains(&y) { [255u8; 4] } else { [0, 0, 0, 153] };
+        let dimmed = [16u8, 48, 80, 255];
+        let near = |a: [u8; 4], b: [u8; 4]| a.into_iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1);
+        let [wide, tall] = beside(&device, GOES_ON, menu);
+        for y in 0..72 {
+            for x in (0..64).chain(192..256) {
+                assert!(near(wide[y * 256 + x], dimmed), "32:9 ({x}, {y}): {:?}", wide[y * 256 + x]);
+            }
+        }
+        assert!(near(wide[10 * 256 + 128], dimmed) && wide[33 * 256 + 128] == [255; 4], "the middle is as it was");
+        for x in 0..128 {
+            for y in (0..4).chain(76..80) {
+                assert!(near(tall[y * 128 + x], dimmed), "16:10 ({x}, {y}): {:?}", tall[y * 128 + x]);
+            }
+        }
+        // In the tall input, each group of four edge samples spans nine
+        // source rows. Only the second sample lands on the white line.
+        let [_, striped] = beside(&device, GOES_ON, |_, y| {
+            if matches!(y % 9, 2 | 3) { [255; 4] } else { [0, 0, 0, 153] }
+        });
+        assert!(striped[..128].iter().all(|&pixel| near(pixel, dimmed)));
+        // Without the switch the strips are the picture, as before.
+        let [wide, tall] = beside(&device, 0, menu);
+        assert_eq!([wide[10 * 256 + 5], wide[10 * 256 + 250], tall[60], tall[79 * 128 + 60]], [bg; 4]);
+    }
+
+    #[test]
+    fn only_matching_panels_extend_into_the_strips() {
+        let Some(device) = bare_d3d12_device() else {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        };
+        let bg = [40u8, 120, 200, 255];
+        let red = [240, 0, 0, 255];
+        let blue = [0, 0, 240, 255];
+        // Seven steps in UNORM fit the ground tolerance, eight do not.
+        for (right, matches) in [(blue, false), (red, true), ([233, 0, 0, 255], true), ([232, 0, 0, 255], false)] {
+            let [wide, tall] = beside(&device, GOES_ON, |x, _| match x {
+                0..=31 => red,
+                96.. => right,
+                _ => [0; 4],
+            });
+            let expected = if matches { [red, right] } else { [bg; 2] };
+            for row in wide.chunks_exact(256) {
+                assert_eq!([row[0], row[255]], expected, "32:9, right panel {right:?}");
+            }
+            for x in 0..128 {
+                assert_eq!([tall[x], tall[79 * 128 + x]], expected, "16:10, bottom panel {right:?}");
+            }
+        }
+    }
+
+    /// A ground that gets lighter down the screen goes on row by row, and
+    /// without a line that is thinner than the points looked at.
+    #[test]
+    fn a_soft_edge_goes_on_as_it_is() {
+        let Some(device) = bare_d3d12_device() else {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        };
+        let shade = |y: usize| (20 + y * 2) as u8;
+        let [wide, _] = beside(&device, GOES_ON, |_, y| [shade(y), shade(y), shade(y), 255]);
+        for y in 2..70 {
+            for x in [0, 30, 63, 192, 230, 255] {
+                let is = wide[y * 256 + x];
+                assert!(is[0].abs_diff(shade(y)) <= 3 && is[3] == 255, "({x}, {y}): {is:?}, not {}", shade(y));
+            }
+        }
+    }
+
+    /// Nothing in play reaches the strips: an empty interface, a panel at one
+    /// side, small things at both, and a picture with a busy edge.
+    #[test]
+    fn what_is_no_ground_stays_out_of_the_strips() {
+        let Some(device) = bare_d3d12_device() else {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        };
+        let bg = [40u8, 120, 200, 255];
+        let clear = [0u8; 4];
+        let cases: [(&str, &dyn Fn(usize, usize) -> [u8; 4]); 5] = [
+            ("nothing", &|_, _| clear),
+            ("a panel at one side", &|x, _| if x < 40 { [90, 20, 20, 255] } else { clear }),
+            ("faint marks", &|_, y| if (8..24).contains(&y) { [12; 4] } else { clear }),
+            ("small things at both sides", &|_, y| if (8..24).contains(&y) { [200, 200, 200, 255] } else { clear }),
+            ("a picture", &|x, y| {
+                let grain = ((x * 37 + (y / 3) * 101) % 200) as u8 + 30;
+                [grain, 255 - grain, grain / 2, 255]
+            }),
+        ];
+        for (name, at) in cases {
+            let [wide, tall] = beside(&device, GOES_ON, at);
+            for y in 0..72 {
+                for x in (0..64).chain(192..256) {
+                    assert_eq!(wide[y * 256 + x], bg, "{name}, 32:9 ({x}, {y})");
+                }
+            }
+            for x in 0..128 {
+                for y in (0..4).chain(76..80) {
+                    assert_eq!(tall[y * 128 + x], bg, "{name}, 16:10 ({x}, {y})");
+                }
+            }
         }
     }
 }

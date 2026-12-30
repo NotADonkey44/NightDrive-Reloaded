@@ -135,7 +135,7 @@ The screenshots below show the earlier layout; the current Graphics, Audio, Perf
 - [Community compatibility and rights notice](COMMUNITY-POLICY.md)
 - [Launcher guide](tools/launcher/README.md)
 - [Build and package Night Drive](docs/release-packaging.md)
-- [larp runtime settings](https://git.larpcity.xyz/larpcity/larp/src/commit/3d15001203879cc6f1ae937abed35acd9471e407/docs/environment-variables.md)
+- [larp runtime settings](https://git.larpcity.xyz/larpcity/larp/src/commit/989b834956470a50ac24864e9414e63c8f294b34/docs/environment-variables.md)
 - [Asset policy](docs/asset-policy.md)
 
 ## Credits
@@ -165,7 +165,7 @@ Night Drive carries the following `larp` patches separately from its upstream pi
 | Pull request | Author | What it does |
 |---|---|---|
 | [#1209](https://github.com/larpcity/larp/pull/1209) | [vanya890](https://github.com/vanya890) | Avoids duplicate View keys in the descriptor index |
-| [#1555](https://github.com/larpcity/larp/pull/1555) | [eyyun](https://github.com/eyyun) | TLS cache for large-buffer shadows, a lock-free by_object counting filter and an O(1) full-buffer skip |
+| [#1555](https://github.com/larpcity/larp/pull/1555) | [eyyun](https://github.com/eyyun) | Caches large-buffer lookups and avoids unnecessary object-index locks; larp now supplies the fragmented-buffer search optimization |
 | [#2165](https://github.com/larpcity/larp/pull/2165) | [vanya890](https://github.com/vanya890) | Removes a per-draw heap allocation on the rectangle path |
 | [#2774](https://github.com/larpcity/larp/pull/2774) | [Luislariosss](https://github.com/Luislariosss) | Makes upload heaps ahead of the scene, so a 128 MiB CreateHeap never lands mid-frame |
 | [#3043](https://github.com/larpcity/larp/pull/3043) | [lixonik](https://github.com/lixonik) | Removes about 6,000 COM AddRef/Release pairs and four GetGPUVirtualAddress calls per frame |
@@ -190,7 +190,7 @@ If you authored one of these and would rather not be named, open an issue and it
 
 ### Additional runtime contributions
 
-The experimental asynchronous texture residency option ([LarpCity #6357](https://git.larpcity.xyz/larpcity/larp/issues/6357)) is adapted from [MorizBrasco’s AMER](https://github.com/MorizBrasco/amer/blob/ba2798174330159677355362f2ca96ac16aa736a/crates/larp-gpu/src/async_residency.rs) and [iPixzl’s original change](https://github.com/iPixzl/larp/commit/a0267cf). The memory-pressure pipeline admission change ([#6356](https://git.larpcity.xyz/larpcity/larp/issues/6356)) and bounded preference for re-requested textures ([#6358](https://git.larpcity.xyz/larpcity/larp/issues/6358)) are adapted from AMER’s work. See the [upstream ledger](vendor/larp-upstream.md) for the source references and integration details.
+Night Drive’s earlier asynchronous texture residency port ([LarpCity #6357](https://git.larpcity.xyz/larpcity/larp/issues/6357)) was adapted from [MorizBrasco’s AMER](https://github.com/MorizBrasco/amer/blob/ba2798174330159677355362f2ca96ac16aa736a/crates/larp-gpu/src/async_residency.rs) and [iPixzl’s original change](https://github.com/iPixzl/larp/commit/a0267cf). Larp now supplies asynchronous texture residency and protection for re-requested textures ([#6358](https://git.larpcity.xyz/larpcity/larp/issues/6358)); Night Drive preserves the corresponding profile choices. The memory-pressure pipeline admission change ([#6356](https://git.larpcity.xyz/larpcity/larp/issues/6356)) remains adapted from AMER’s work. See the [upstream ledger](vendor/larp-upstream.md) for source references and integration details.
 
 ### Earlier Night Drive builds
 

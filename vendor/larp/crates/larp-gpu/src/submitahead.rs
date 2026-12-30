@@ -20,6 +20,9 @@
 //!   set without the worker's wake-up. It keeps its place in the order
 //!   ([`call_or_queue`]).
 //!
+//! The worker raises towards the observed priority of each submitting thread,
+//! sampled once on its first submission; the raise travels with that FIFO item.
+//!
 //! Drain points ([`drain`]) where the title thread waits until every call
 //! queued so far has executed: `PresentX`, final queue `Release`, queue
 //! `Suspend`, blocking `SetEventOnCompletion` with no event handle, and a
@@ -34,6 +37,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_HIGHEST,
+};
 
 /// Maximum queued calls before the title thread waits for room (counted).
 const MOST_QUEUED: usize = 64;
@@ -60,9 +66,25 @@ pub(crate) fn on() -> bool {
 /// A call queued for `larp-submit-ahead`.
 enum Work {
     /// A detached title submission.
-    Lists(crate::queue::Ahead),
+    Lists(Submission<crate::queue::Ahead>),
     /// A queue `Signal` or `Wait`.
     Call(Box<dyn FnOnce() + Send>),
+}
+
+/// A detached submission and its submitting thread's first priority observation.
+/// The priority change runs immediately before its own work, not as a separate FIFO item.
+struct Submission<T> {
+    ahead: T,
+    priority: Option<i32>,
+}
+
+impl<T> Submission<T> {
+    fn run(self, raise: impl FnOnce(i32), submit: impl FnOnce(T)) {
+        if let Some(priority) = self.priority {
+            raise(priority);
+        }
+        submit(self.ahead);
+    }
 }
 
 /// The calls admitted and not begun, in the title's order.
@@ -470,10 +492,10 @@ fn push_prepared(prepare: impl FnOnce() -> Work) {
 /// Detaches a title submission under the same admission lock as queue calls.
 pub(crate) fn push_lists(take: impl FnOnce() -> crate::queue::Ahead, began: Instant) {
     push_prepared(|| {
-        let ahead = take();
+        let submission = prepare_submission(take);
         add(CALLS, 1);
-        add(LISTS, ahead.lists() as u64);
-        Work::Lists(ahead)
+        add(LISTS, submission.ahead.lists() as u64);
+        Work::Lists(submission)
     });
     add(TAKE_US, began.elapsed().as_micros() as u64);
 }
@@ -495,6 +517,60 @@ pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
 #[cfg(test)]
 pub(crate) fn push_to_worker(call: impl FnOnce() + Send + 'static) {
     push_prepared(|| Work::Call(Box::new(call)));
+}
+
+/// Samples a title thread's first submission priority once. The worker
+/// raises towards the observed priority (at most `HIGHEST`) before taking that
+/// work. Without the switch the submission would be prepared at that priority.
+/// The title's job threads run at `HIGHEST`, and on a processor with few cores
+/// a worker below them would wait until they sleep, with the title's present
+/// waiting for it. It is never lowered again, since the threads that submit
+/// share the one line.
+fn first_submission_priority() -> Option<i32> {
+    thread_local! {
+        static SAID: Cell<bool> = const { Cell::new(false) };
+    }
+    if SAID.replace(true) || !started() {
+        return None;
+    }
+    // SAFETY: the pseudo-handle of this thread.
+    Some(unsafe { GetThreadPriority(GetCurrentThread()) })
+}
+
+/// Called under admission for each detached submission. A failed worker start
+/// leaves the priority absent, so inline execution never raises its caller.
+fn prepare_submission<T>(take: impl FnOnce() -> T) -> Submission<T> {
+    let priority = first_submission_priority();
+    Submission { ahead: take(), priority }
+}
+
+/// On the worker: takes the priority of a title thread at `title` if that is
+/// above its own ([`raised`]).
+fn raise_worker(title: i32) {
+    // SAFETY: the pseudo-handle of this thread, and a priority of [`raised`].
+    unsafe {
+        let worker = GetCurrentThread();
+        let now = GetThreadPriority(worker);
+        let Some(wanted) = raised(now, title) else {
+            return;
+        };
+        match SetThreadPriority(worker, THREAD_PRIORITY(wanted)) {
+            Ok(()) => tracing::info!(
+                "submit ahead (LARP_SUBMIT_AHEAD): larp-submit-ahead runs at priority {wanted}, as the title's thread \
+                 that submits (before: {now})"
+            ),
+            Err(e) => tracing::warn!(error = %e, "submit ahead (LARP_SUBMIT_AHEAD): larp-submit-ahead stays at priority {now}"),
+        }
+    }
+}
+
+/// The priority the worker takes when it runs at `now` and a title thread at
+/// `title` submits: the title's if it is higher, and `HIGHEST` at most.
+fn raised(now: i32, title: i32) -> Option<i32> {
+    /// `THREAD_PRIORITY_ERROR_RETURN`: the priority could not be read.
+    const UNREADABLE: i32 = i32::MAX;
+    let wanted = title.min(THREAD_PRIORITY_HIGHEST.0);
+    (title != UNREADABLE && wanted > now).then_some(wanted)
 }
 
 /// Runs a call of the line on a title thread.
@@ -530,7 +606,7 @@ fn wait_all_with(why: Drain, target_captured: impl FnOnce()) {
 
 fn run(work: Work) {
     match work {
-        Work::Lists(ahead) => ahead.run(),
+        Work::Lists(submission) => submission.run(raise_worker, crate::queue::Ahead::run),
         Work::Call(call) => call(),
     }
 }
@@ -539,7 +615,6 @@ fn run(work: Work) {
 fn worker() {
     RUNS_CALLS.set(true);
     crate::host::frame_thread();
-    // Keep the default NORMAL priority until exact-head hardware A/B justifies a boost.
     loop {
         let (work, at) = take_next(&TitleLine);
         let delay = at.elapsed().as_micros() as u64;
@@ -811,6 +886,105 @@ mod tests {
         });
         wait_all(Drain::Other);
         assert_eq!(*seen.lock().unwrap(), ["here", "worker"]);
+    }
+
+    /// Priority travels in the submission's own item, ahead of the detached work.
+    #[test]
+    fn priority_is_applied_only_before_the_submission_that_carries_it() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        super::Submission { ahead: "lists", priority: Some(2) }.run(
+            |priority| {
+                assert_eq!(priority, 2);
+                seen.borrow_mut().push("priority");
+            },
+            |work| seen.borrow_mut().push(work),
+        );
+        super::Submission { ahead: "next", priority: None }.run(
+            |_| panic!("no priority observation"),
+            |work| seen.borrow_mut().push(work),
+        );
+        assert_eq!(*seen.borrow(), ["priority", "lists", "next"]);
+    }
+
+    /// The shared worker may already be raised by other tests. Observe its
+    /// baseline, then exercise the actual submission preparation and run seam.
+    #[test]
+    fn the_worker_runs_at_the_priority_of_the_threads_that_submit() {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY,
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+        let _serial = super::test_guard();
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::push_to_worker(move || {
+            // SAFETY: this worker's own pseudo-handle.
+            let _ = tx.send(unsafe { GetThreadPriority(GetCurrentThread()) });
+        });
+        let before = rx.recv_timeout(WAIT).expect("worker baseline");
+        assert_ne!(before, i32::MAX);
+        fn submitted_at(title: THREAD_PRIORITY) -> i32 {
+            std::thread::spawn(move || {
+                // SAFETY: this test thread's own pseudo-handle.
+                unsafe { SetThreadPriority(GetCurrentThread(), title) }.expect("the title thread's priority");
+                let (tx, rx) = std::sync::mpsc::channel();
+                super::push_prepared(|| {
+                    let submission = super::prepare_submission(|| ());
+                    assert_eq!(submission.priority, Some(title.0));
+                    super::Work::Call(Box::new(move || submission.run(super::raise_worker, |_| {
+                        // SAFETY: the worker's own pseudo-handle.
+                        let _ = tx.send(unsafe { GetThreadPriority(GetCurrentThread()) });
+                    })))
+                });
+                let observed = rx.recv_timeout(WAIT).expect("the worker's priority");
+                assert!(super::prepare_submission(|| ()).priority.is_none(), "sample only once per thread");
+                observed
+            })
+            .join()
+            .expect("the title thread")
+        }
+        let expected = super::raised(before, THREAD_PRIORITY_ABOVE_NORMAL.0).unwrap_or(before);
+        assert_eq!(submitted_at(THREAD_PRIORITY_ABOVE_NORMAL), expected);
+        assert_eq!(submitted_at(THREAD_PRIORITY_BELOW_NORMAL), expected);
+    }
+
+    /// An isolated thread exercises the actual priority setter regardless of
+    /// the persistent shared worker's state.
+    #[test]
+    fn a_fresh_thread_can_be_raised_and_is_not_lowered() {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: this test thread's own pseudo-handle.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) }.expect("initial priority");
+            super::raise_worker(THREAD_PRIORITY_ABOVE_NORMAL.0);
+            // SAFETY: this test thread's own pseudo-handle.
+            let raised = unsafe { GetThreadPriority(GetCurrentThread()) };
+            super::raise_worker(THREAD_PRIORITY_BELOW_NORMAL.0);
+            // SAFETY: this test thread's own pseudo-handle.
+            let after = unsafe { GetThreadPriority(GetCurrentThread()) };
+            let _ = tx.send((raised, after));
+        });
+        let priority = THREAD_PRIORITY_ABOVE_NORMAL.0;
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("isolated worker"), (priority, priority));
+        thread.join().expect("isolated worker");
+    }
+
+    /// Win32's numbers: -1 below normal, 0 normal, 1 above, 2 highest, 15 time
+    /// critical, `i32::MAX` not readable.
+    #[test]
+    fn the_worker_is_raised_to_highest_at_most_and_never_lowered() {
+        assert_eq!(super::raised(0, 2), Some(2));
+        assert_eq!(super::raised(0, 1), Some(1));
+        assert_eq!(super::raised(0, 15), Some(2));
+        assert_eq!(super::raised(0, 0), None);
+        assert_eq!(super::raised(2, 1), None);
+        assert_eq!(super::raised(0, -1), None);
+        assert_eq!(super::raised(0, i32::MAX), None);
+        assert_eq!(super::raised(i32::MAX, 2), None);
     }
 
     /// Fill the bounded FIFO while its worker is blocked, then admit one more call.

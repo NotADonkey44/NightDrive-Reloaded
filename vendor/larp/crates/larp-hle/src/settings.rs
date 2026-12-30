@@ -23,6 +23,7 @@
 mod extra;
 mod bindings;
 mod keys;
+mod draft;
 mod file;
 mod guide;
 mod look;
@@ -40,8 +41,10 @@ use std::time::{Duration, Instant};
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, SHADOW_TEXTURE_KEYS, Setting, Target, When, retired_key, size, size_of};
 
+pub(crate) use menu::fit_control_text;
+pub(crate) use share::shorten_tail;
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
+    APPLY, BACK, CONFIRM, DISCARD, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
     input_with_state, is_open,
 };
 #[cfg(test)]
@@ -75,14 +78,64 @@ fn protect_jitter() -> bool {
     jitter_required(external_requested(), allow_off.then_some("1"))
 }
 
-fn queue_taa_for_switch(opts: &mut [Opt]) -> bool {
-    if let Some(o) = opts.iter_mut().find(|o| o.def.key == "taa")
-        && o.queued.is_none() && o.written() == Some(0.0)
-    {
-        o.queued = Some(o.running);
-        return true;
+/// The size of the title's lens flare picture: the output halved this many
+/// times on each side.
+const FLARE_KEY: &str = "lens_flares_screen_res_div_exponent";
+/// The finest lens flare picture the console has, in lines: its 2160 made at
+/// two thirds (`larp_game::hooks` `own_resolve_size`), halved twice.
+const CONSOLE_FLARE_LINES: f64 = 360.0;
+
+/// Until the next hand-over or apply, the manager may hold either value.
+#[derive(Clone, Copy)]
+struct EarlyFlare {
+    observed: f64,
+    offered: f64,
+}
+
+/// The title's `halvings` of the lens flare picture where an upscaler of ours
+/// gives the title's effects a picture of `lines` lines: as many more as
+/// bring it nearest to the console's. The effect works in pixels, so a finer
+/// picture makes other flares, not sharper ones. `None` when the title's
+/// own are right.
+fn flare_halvings(halvings: f64, lines: u32) -> Option<f64> {
+    // The field in the block is a signed integer. Never walk up from a
+    // negative sentinel or replace an unknown choice.
+    if !(0.0..=4.0).contains(&halvings) {
+        return None;
     }
-    false
+    let mut to = halvings;
+    while to < 4.0 && f64::from(lines) / to.exp2() > CONSOLE_FLARE_LINES * std::f64::consts::SQRT_2 {
+        to += 1.0;
+    }
+    (to != halvings).then_some(to)
+}
+
+/// The lines of the output in a settings block.
+///
+/// # Safety
+/// As [`read`].
+unsafe fn output_lines(block: *const u8) -> Option<u32> {
+    let size = SETTINGS.iter().find(|s| matches!(s.target, Target::OutputSize { .. }))?;
+    // SAFETY: the caller's block.
+    unsafe { get(block, size.target) }.map(|v| size_of(v).1)
+}
+
+/// Hands the options again to the title whose value there depends on what
+/// upscales. Whether any was.
+fn queue_for_switch(opts: &mut [Opt]) -> bool {
+    let mut any = false;
+    for o in opts.iter_mut().filter(|o| o.queued.is_none()) {
+        let depends = match o.def.key {
+            "taa" => o.written() == Some(0.0),
+            FLARE_KEY => o.written().is_none(),
+            _ => false,
+        };
+        if depends {
+            o.queued = Some(o.running);
+            any = true;
+        }
+    }
+    any
 }
 
 /// Why global illumination goes down from ultra at the next start only.
@@ -161,6 +214,14 @@ impl Fixed {
 const LOSES_THE_DEVICE: &str = "changing it while playing can lose the graphics device on AMD cards";
 
 impl Opt {
+    /// A refused set leaves the observed value in place. Only a third
+    /// value establishes a new baseline between early hand-overs.
+    fn observe_flare(&mut self, value: f64, last: Option<EarlyFlare>) {
+        if last.is_none_or(|f| value != f.observed && value != f.offered) {
+            self.title = Some(value);
+        }
+    }
+
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
         self.env
@@ -172,7 +233,8 @@ impl Opt {
     /// What fixes the option for this run, if anything does.
     fn fixed(&self) -> Option<Fixed> {
         if let Some((text, value, var)) = &self.env {
-            return Some(Fixed { text: text.clone(), value: *value, var: Some(*var) });
+            let name = product_name(&self.number(*value));
+            return Some(Fixed { text: name.map_or_else(|| text.clone(), str::to_owned), value: *value, var: Some(*var) });
         }
         self.held.map(|i| Fixed { text: self.display_text(Some(i)), value: self.def.choices[i].value, var: None })
     }
@@ -187,6 +249,15 @@ impl Opt {
             return Some(title.filter(|&v| v > 0.0).unwrap_or(1.0));
         }
         value
+    }
+
+    /// [`Self::block_value`], or what the layer gives an option the player
+    /// has left alone, for an output of `lines` lines.
+    fn given(&self, protect: bool, title: Option<f64>, lines: Option<u32>) -> Option<f64> {
+        self.block_value(protect, title).or_else(|| {
+            let lines = lines.filter(|_| self.def.key == FLARE_KEY && external_requested())?;
+            flare_halvings(title?, lines)
+        })
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -217,7 +288,7 @@ impl Opt {
                 When::Start("no hook of the condition of the settings manager's update")
             }
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
-                When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
+                When::Start("no upscaler available or no hook of the title's frame reset")
             }
             When::Reset
                 if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && larp_gpu::dlss::waits_for_start() =>
@@ -407,7 +478,7 @@ pub(crate) fn with_menu_state(dir: &Path, check: impl FnOnce(&dyn Fn() -> MenuSe
         let guard = state();
         let s = guard.as_ref().expect("the state");
         let (tab, row, size, asking) = look::tests::seen(s);
-        MenuSeen { open: s.menu.is_open(), tab, row, size, asking, size_row: look::tests::size_row(s) }
+        MenuSeen { open: s.menu.is_open(), tab, row, size, asking, waiting: draft::count(s), size_row: look::tests::size_row(s) }
     });
     set_menu_open(false);
     *state() = before;
@@ -422,6 +493,8 @@ pub(crate) struct MenuSeen {
     pub(crate) row: usize,
     pub(crate) size: u16,
     pub(crate) asking: bool,
+    /// How many changes wait to be applied.
+    pub(crate) waiting: usize,
     /// The tab and the row of the menu's size.
     pub(crate) size_row: (usize, usize),
 }
@@ -501,6 +574,11 @@ fn env_with_source<'a>(
     lookup: &dyn Fn(&str) -> Option<String>,
     rejected: &mut Vec<String>,
 ) -> Option<(String, f64, &'a str)> {
+    if s.target == Target::FrameGenerator && var == "LARP_FRAME_GENERATOR"
+        && let Some(choice) = env_with_source(s, "LARP_FG_GENERATOR", lookup, rejected)
+    {
+        return Some(choice);
+    }
     let text = if matches!(s.target, Target::OutputSize { .. }) {
         // The first variable that is set and whose trimmed text is a value
         // this option takes; empty/blank values are treated as unset, and
@@ -551,7 +629,8 @@ fn env_with_source<'a>(
             "1" => Some(1.0),
             "2" => Some(2.0),
             "3" => Some(3.0),
-            "4" if s.target == Target::FrameGenerator => Some(4.0),
+            "4" => Some(4.0),
+            "5" if s.target == Target::FrameGenerator => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -576,7 +655,7 @@ fn env_with_source<'a>(
         },
         Target::Reflex if text.trim() == "1" => Some(1.0),
         // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Stabilise | Target::Fov(_) | Target::DrawScale => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::BackgroundFps | Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Stabilise | Target::Fov(_) | Target::DrawScale | Target::ColorFilter => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three, 5 four, 6 five.
         Target::FrameGeneration => match text.trim() {
@@ -673,13 +752,13 @@ fn env_values(s: &Setting) -> String {
     match s.target {
         Target::UpscalerScale => format!("{}, or a number from 0.33 to 1", names()),
         Target::Field { .. } => "a whole number from 1 to 1000".to_owned(),
-        Target::Upscaler => format!("{}, or 0 to 3", names()),
-        Target::FrameGenerator => format!("{}, or 1 to 4", names()),
+        Target::Upscaler => format!("{}, or 0 to 4", names()),
+        Target::FrameGenerator => format!("{}, or 1 to 5", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::ShadowSharpness => "off, or a percentage from 0 to 100".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
         Target::Reflex => format!("{}, or 1 for on", names()),
-        Target::HudPlacement | Target::HudScale | Target::Stabilise | Target::Fov(_) | Target::DrawScale => names(),
+        Target::BackgroundFps | Target::HudPlacement | Target::HudScale | Target::Stabilise | Target::Fov(_) | Target::DrawScale | Target::ColorFilter => names(),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
@@ -719,6 +798,17 @@ fn first_person_allowed(value: Option<f64>) -> bool {
     value.unwrap_or(1.0) >= 0.5
 }
 
+fn background_fps(value: Option<f64>) -> u32 {
+    value.unwrap_or_default() as u32
+}
+
+/// Whether the game goes on being played while another window is in front, so that the
+/// background limit waits: from a pad in a hand, or by the benchmark route, which nobody
+/// plays and whose result the limit would be.
+pub(crate) fn played_away() -> bool {
+    crate::benchroute::under_way() || crate::modules::gameinput::host_pad_plays()
+}
+
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (None means its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
@@ -743,6 +833,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HdrOutput => larp_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
         Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::HdrPeakNits => larp_gpu::hdr::ask_max_nits(value.map(|v| v as f32)),
+        Target::BackgroundFps => {
+            larp_gpu::frame::set_background_fps(background_fps(value), played_away);
+        }
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
@@ -755,6 +848,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::ScreenGradient => crate::screenfx::set(crate::screenfx::Effect::ScreenGradient, value == Some(0.0)),
         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
+        Target::ColorFilter => crate::color_filter::set(value),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
         Target::WeatherRainSky => crate::weather::set_rain_sky(value.map(|v| v >= 0.5)),
@@ -771,9 +865,24 @@ fn ours(target: Target, value: Option<f64>) {
     }
 }
 
+/// How a product writes its own name, for a choice that is one: the same in every language.
+fn product_name(text: &str) -> Option<&'static str> {
+    Some(match text {
+        "dlss" => "DLSS",
+        "fsr" => "FSR",
+        "xess" => "XeSS",
+        "mvfg" => "MVFG",
+        "dittosr" | "ditto" => "DittoSR",
+        _ => return None,
+    })
+}
+
 fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
+    }
+    if let Some(name) = product_name(text) {
+        return name.to_owned();
     }
     let key = match text {
         "off" => Some("menu.choice.off"),
@@ -812,10 +921,11 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::ShadowSharpness => crate::sunreach::status(),
+        Target::ColorFilter => crate::color_filter::status(),
         Target::Stabilise => larp_gpu::stabilise::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
-        Target::HudPlacement | Target::HudScale => String::new(),
+        Target::BackgroundFps | Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
@@ -842,6 +952,14 @@ pub use extra::{
     HeapRead, HeapTarget, NV_PROFILE_EXISTING_PROFILE_EXIT, env_chooses, nv_heap_command, start_value,
     set_by_menu, shader_heap_is,
 };
+
+/// Records the launch limit read from options.ini so F10 shows what won
+/// over its own setting, even when no start script passed the option.
+pub fn set_options_card_budget(mb: u64) {
+    let _ = OPTIONS_CARD_BUDGET.set(mb);
+}
+
+static OPTIONS_CARD_BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
 /// The variables Safe Mode set for this run ([`set_by_safe_mode`]).
 static SAFE_MODE: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
@@ -1240,7 +1358,7 @@ fn legacy_first_person_value(file: &file::File) -> Option<String> {
         .map(|e| e.value.to_owned())
 }
 
-pub(super) fn legacy_screen_gradient_pick(file: &file::File, opts: &[Opt]) -> Option<Pick> {
+fn legacy_screen_gradient_pick(file: &file::File, opts: &[Opt]) -> Option<Pick> {
     if file
         .entries()
         .filter(|e| e.key == "screen_gradient")
@@ -1412,6 +1530,12 @@ pub fn load(path: PathBuf) {
         small_card::hold(&mut opts);
     }
     for o in &opts {
+        // A one-run XeSS override falls back to the saved generator.
+        if o.def.target == Target::FrameGenerator && o.env.is_some() && o.written() == Some(5.0)
+            && let Some(i) = o.wanted
+        {
+            ours(o.def.target, Some(o.def.choices[i].value));
+        }
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
         }
@@ -1829,6 +1953,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::ShadowSharpness
             | Target::Stabilise
             | Target::RayReconstruction
+            | Target::BackgroundFps
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1844,6 +1969,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::ScreenGradient
             | Target::FilmGrain
             | Target::LensFlares
+            | Target::ColorFilter
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
@@ -1887,6 +2013,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::ShadowSharpness
             | Target::Stabilise
             | Target::RayReconstruction
+            | Target::BackgroundFps
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1902,6 +2029,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::ScreenGradient
             | Target::FilmGrain
             | Target::LensFlares
+            | Target::ColorFilter
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
@@ -1966,18 +2094,29 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        if first {
-            own.push((o.def.key, o.number(was)));
+        // An early hand-over can put our flare size into the first apply.
+        let flare = o.def.key == FLARE_KEY;
+        if first && flare {
+            o.observe_flare(was, s.menu.early_flare.take());
         }
-        match o.block_value(protect, o.title.or(Some(was))) {
+        let original = if flare { o.title.unwrap_or(was) } else { was };
+        if first {
+            own.push((o.def.key, o.number(original)));
+        }
+        // SAFETY: the output size comes earlier in the caller's block.
+        let lines = if flare { unsafe { output_lines(block) } } else { None };
+        match o.given(protect, o.title.or(Some(was)), lines) {
             None => {
-                if first || o.title.is_none() || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key)) {
+                if first && flare && original != was {
+                    // SAFETY: the caller's writable block still holds our early adjustment.
+                    unsafe { put(block, o.def.target, original) };
+                } else if first || o.title.is_none() || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key)) {
                     o.title = Some(was);
                 }
             }
             Some(v) => {
                 if first {
-                    o.title = Some(was);
+                    o.title = Some(original);
                 }
                 // SAFETY: as above, and writable (the caller).
                 unsafe { put(block, o.def.target, v) };
@@ -1986,7 +2125,7 @@ pub unsafe fn applying(block: *mut u8) {
                         "{} {} (the title's {})",
                         o.def.key,
                         o.number(v),
-                        o.number(was)
+                        o.number(original)
                     ));
                 }
                 if o.def.env == Some("LARP_FRAME_RATE") && o.env.is_some() && was != v {
@@ -2131,7 +2270,19 @@ unsafe fn hand_over(manager: usize) {
     // further apply for this hand-over.
     if !s.applied {
         for o in &mut s.opts {
-            if is_draw_scale_controlled(o.def.key) && o.title.is_none() {
+            if o.def.key == FLARE_KEY {
+                // Even a hand-over of another row can reveal a new title value.
+                // SAFETY: the unmodified copy of the manager's current block.
+                if let Some(value) = unsafe { get(block, o.def.target) } {
+                    o.observe_flare(value, s.menu.early_flare);
+                    // Neither pending flag is set. This copy tells us which value
+                    // survived. A later set of another row carries only that one.
+                    s.menu.early_flare = (o.title != Some(value)).then_some(EarlyFlare {
+                        observed: value,
+                        offered: value,
+                    });
+                }
+            } else if is_draw_scale_controlled(o.def.key) && o.title.is_none() {
                 // SAFETY: block is the writable copy of the manager's current block.
                 o.title = unsafe { get(block, o.def.target) };
             }
@@ -2154,6 +2305,9 @@ unsafe fn hand_over(manager: usize) {
         // step down from ultra stays in the file for the next start.
         // SAFETY: our copy, BLOCK_SIZE bytes.
         let now = unsafe { get(block, o.def.target) };
+        if o.def.key == FLARE_KEY && o.title.is_none() {
+            o.title = now;
+        }
         if o.gi_goes_down(now, pick) {
             if o.running.is_none() {
                 o.title = now;
@@ -2180,10 +2334,14 @@ unsafe fn hand_over(manager: usize) {
                 pick.map_or("default", |i| o.def.choices[i].text)
             ));
         } else if o.def.target.in_block()
-            && let Some(v) = o.block_value(protect, o.title).or(o.title)
+            // SAFETY: our copy, BLOCK_SIZE bytes.
+            && let Some(v) = o.given(protect, o.title, unsafe { output_lines(block) }).or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
+            if !s.applied && o.def.key == FLARE_KEY {
+                s.menu.early_flare = now.map(|observed| EarlyFlare { observed, offered: v });
+            }
             given.push(format!("{}={}", o.def.key, o.number(v)));
             if is_draw_scale_controlled(o.def.key) && pick.is_none() {
                 recalc_draw_scale = true;
@@ -2252,7 +2410,7 @@ mod tests {
     use super::{
         LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, env,
         LodPut, env_values, env_with, file, get, hand_over, legacy_ui_size, lod_govern, lod_hold, lod_say, menu, parse, put,
-        apply_draw_scale, jitter_required, lod_want_value, queue_taa_for_switch, render_scale,
+        apply_draw_scale, jitter_required, lod_want_value, flare_halvings, queue_for_switch, render_scale,
         scaled_draw_value, state, test_globals,
     };
 
@@ -3196,48 +3354,122 @@ mod tests {
         }];
         assert_eq!(opts[0].block_value(true, opts[0].title), Some(2.0));
         assert_eq!(opts[0].block_value(false, opts[0].title), Some(0.0));
-        assert!(queue_taa_for_switch(&mut opts));
+        assert!(queue_for_switch(&mut opts));
         assert_eq!(opts[0].queued, Some(Some(off)));
         opts[0].queued = Some(None);
-        assert!(!queue_taa_for_switch(&mut opts));
+        assert!(!queue_for_switch(&mut opts));
         assert_eq!(opts[0].queued, Some(None));
+    }
+
+    #[test]
+    fn the_flare_picture_stays_nearest_to_the_consoles() {
+        // 2160 / 4 = 540 lines, half as many again as the console's 360; 270 is nearer.
+        assert_eq!(flare_halvings(2.0, 2160), Some(3.0));
+        // 1800 / 4 = 450 is nearer to 360 than 225 is.
+        for lines in [720, 1080, 1440, 1600, 1800] {
+            assert_eq!(flare_halvings(2.0, lines), None, "{lines}");
+        }
+        // The title has no size below a sixteenth, and a coarser one of its own stays.
+        assert_eq!(flare_halvings(2.0, 1 << 20), Some(4.0));
+        assert_eq!(flare_halvings(4.0, 2160), None);
+        assert_eq!(flare_halvings(-1.0, 2160), None);
+        assert_eq!(flare_halvings(f64::NAN, 2160), None);
+    }
+
+    #[test]
+    fn a_flare_size_the_player_chose_is_given_as_it_is() {
+        super::UPSCALERS_READY.set(true);
+        let zero = setting_by_key(super::FLARE_KEY).choices.iter().position(|c| c.value == 0.0);
+        assert_eq!(field_opt(super::FLARE_KEY, zero, Some(2.0)).given(true, Some(2.0), Some(2160)), Some(0.0));
+        // No other option takes the rule.
+        assert_eq!(field_opt("grass_lod", None, Some(1.0)).given(true, Some(1.0), Some(2160)), None);
     }
 
     /// The upscaler is asked for when it is changed in the menu, so the
     /// hand-over after that already keeps the jitter, with `taa = 0` in the file.
     #[test]
     fn an_upscaler_switched_on_in_the_menu_keeps_the_jitter_at_the_next_hand_over() {
-        use larp_game::hooks::{Function, SettingsManager};
+        first_flare_apply("3840x2160", BeforeApply::Apply(None), 3.0, 2.0);
+        // A fresh value of the title stays, also one the adjustment does not go with.
+        for fresh in [4.0, -1.0, 5.0] {
+            first_flare_apply("3840x2160", BeforeApply::Apply(Some(fresh)), fresh, fresh);
+        }
+        first_flare_apply("1920x1080", BeforeApply::Apply(None), 2.0, 2.0);
+        first_flare_apply("1920x1080", BeforeApply::Apply(Some(4.0)), 4.0, 4.0);
+    }
+
+    #[test]
+    fn a_refused_return_before_first_apply_keeps_the_original_flare_size() {
+        first_flare_apply("3840x2160", BeforeApply::RefuseReturn, 2.0, 2.0);
+    }
+
+    #[test]
+    fn a_fresh_flare_size_before_an_early_return_stays() {
+        for fresh in [4.0, -1.0, 5.0] {
+            first_flare_apply("3840x2160", BeforeApply::Return(fresh), fresh, fresh);
+        }
+    }
+
+    #[test]
+    fn applying_a_staged_return_tracks_the_flare_even_when_the_manager_refuses() {
+        for refuse in [false, true] {
+            for fresh in [None, Some(4.0), Some(-1.0), Some(5.0)] {
+                let expected = fresh.unwrap_or(2.0);
+                first_flare_apply("3840x2160", BeforeApply::Staged { fresh, refuse }, expected, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn first_flare_apply_uses_the_effective_output_and_provider() {
+        first_flare_apply("3840x2160", BeforeApply::Env1080, 2.0, 2.0);
+        first_flare_apply("3840x2160", BeforeApply::Unavailable, 2.0, 2.0);
+        first_flare_apply("3840x2160", BeforeApply::Apply(Some(1.0)), 3.0, 1.0);
+    }
+
+    #[test]
+    fn discarding_a_staged_return_leaves_the_early_flare_offer_until_apply() {
+        first_flare_apply("1920x1080", BeforeApply::DiscardReturn, 2.0, 2.0);
+        first_flare_apply("3840x2160", BeforeApply::DiscardReturn, 3.0, 2.0);
+    }
+
+    #[test]
+    fn another_handover_can_retire_a_stale_flare_offer() {
+        first_flare_apply("1920x1080", BeforeApply::OtherRow, 3.0, 3.0);
+    }
+
+    #[test]
+    fn a_confirmed_return_releases_the_previous_flare_value() {
+        first_flare_apply("1920x1080", BeforeApply::ConfirmedReturn, 3.0, 3.0);
+    }
+
+    enum BeforeApply {
+        Staged { fresh: Option<f64>, refuse: bool },
+        Env1080,
+        Unavailable,
+        ConfirmedReturn,
+        DiscardReturn,
+        OtherRow,
+        Apply(Option<f64>),
+        Return(f64),
+        RefuseReturn,
+    }
+
+    fn first_flare_apply(size: &str, before: BeforeApply, applied: f64, original: f64) {
         use larp_game::settings::When;
         let _globals = test_globals();
         let _saved = LodGlobals::save();
-        struct Asked;
+        struct Asked(bool);
         impl Drop for Asked {
             fn drop(&mut self) {
+                super::UPSCALERS_READY.set(self.0);
                 larp_gpu::dlss::ask_upscaler(None);
             }
         }
-        let _asked = Asked;
-        super::UPSCALERS_READY.set(true);
+        let _asked = Asked(super::UPSCALERS_READY.replace(true));
         larp_gpu::dlss::ask_upscaler(Some(larp_gpu::dlss::OWN));
 
-        const NONE: Function = Function { rva: 0, entry: &[], rip_relative: &[] };
-        let m: &'static SettingsManager = Box::leak(Box::new(SettingsManager {
-            apply: NONE,
-            update: NONE,
-            needs_update: NONE,
-            current_at: 16,
-            pending_flag_at: 8,
-            restart_flag_at: 9,
-            set_slot: 0,
-        }));
-        type Set = extern "system" fn(usize, usize) -> u8;
-        let vtable: &'static [usize; 1] = Box::leak(Box::new([fake_set as Set as usize]));
-        let at = Box::leak(vec![0u128; 1 + BLOCK_SIZE.div_ceil(16)].into_boxed_slice())
-            .as_mut_ptr() as usize;
-        // SAFETY: the first word of our manager, aligned (u128s).
-        unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
-
+        let (m, at) = fake_manager();
         let taa = setting_by_key("taa");
         let choice = |def: &Setting, text: &str| def.choices.iter().position(|c| c.text == text).unwrap();
         // The title's frame reset is not hooked here: at once instead.
@@ -3247,7 +3479,17 @@ mod tests {
         let (own, fsr) = (choice(upscaler, "off"), choice(upscaler, "fsr"));
         let mut switch = field_opt("upscaler", Some(own), None);
         switch.def = upscaler;
-        install(vec![field_opt("taa", Some(choice(taa, "0")), Some(2.0)), switch], Some(m));
+        let flare = field_opt(super::FLARE_KEY, None, None);
+        let mut resolution = field_opt("resolution", Some(choice(setting_by_key("resolution"), size)), None);
+        if matches!(before, BeforeApply::Env1080) {
+            resolution.env = Some(("1920x1080".into(), larp_game::settings::size(1920, 1080), "LARP_RESOLUTION"));
+        }
+        install(vec![field_opt("taa", Some(choice(taa, "0")), Some(2.0)), switch, resolution, flare], Some(m));
+        // SAFETY: the fake manager's current block, laid out as `m` says; no other thread has it.
+        unsafe {
+            put((at + 16) as *mut u8, setting_by_key("resolution").target, larp_game::settings::size(3840, 2160));
+            put((at + 16) as *mut u8, setting_by_key(super::FLARE_KEY).target, 2.0);
+        }
         QUEUED.store(false, Ordering::Release);
 
         let dir = std::env::temp_dir().join(format!("larp-live-upscaler-{}", std::process::id()));
@@ -3256,20 +3498,140 @@ mod tests {
         let change = |to: usize| menu::change(state().as_mut().unwrap(), 1, Some(to));
         // SAFETY: the fake manager's current block, laid out as `m` says.
         let block = || unsafe { get((at + 16) as *const u8, taa.target) };
+        // SAFETY: as above.
+        let flares = || unsafe { get((at + 16) as *const u8, setting_by_key(super::FLARE_KEY).target) };
         // SAFETY: as above; the manager is not busy.
         let frame = || unsafe { hand_over(at) };
 
         assert_eq!(block(), Some(0.0));
         assert!(!super::protect_jitter());
-        change(fsr);
+        if matches!(before, BeforeApply::DiscardReturn | BeforeApply::Staged { .. }) {
+            let mut guard = state();
+            let s = guard.as_mut().unwrap();
+            super::draft::edit(s, |s| menu::change(s, 1, Some(fsr)));
+            assert_eq!(super::draft::apply(s).unwrap(), 1);
+        } else {
+            change(fsr);
+        }
         assert!(super::protect_jitter(), "asked for by the change, not by the hand-over");
         assert_eq!(block(), Some(0.0));
         frame();
         assert_eq!(block(), Some(2.0), "the title's own value");
+        assert_eq!(flares(), Some(3.0), "the effects have the whole 4K picture now");
+        if let BeforeApply::Apply(Some(v)) | BeforeApply::Return(v)
+            | BeforeApply::Staged { fresh: Some(v), .. } = before
+        {
+            // SAFETY: the same exclusive fake manager block as above.
+            unsafe { put((at + 16) as *mut u8, setting_by_key(super::FLARE_KEY).target, v) };
+        }
+        let sets = SETS.load(Ordering::Relaxed);
+        if matches!(before, BeforeApply::Staged { .. } | BeforeApply::DiscardReturn) {
+            let mut guard = state();
+            let s = guard.as_mut().unwrap();
+            // The real reset row waits for Apply, unlike the immediate test switch.
+            s.opts[1].def = setting_by_key("upscaler");
+            super::draft::edit(s, |s| menu::change(s, 1, Some(own)));
+            assert_eq!((s.opts[1].wanted, s.opts[1].running), (Some(own), Some(fsr)));
+            assert!(s.opts[3].queued.is_none());
+        }
+        if matches!(before, BeforeApply::Staged { .. }) {
+            let mut guard = state();
+            let s = guard.as_mut().unwrap();
+            // Only the commit uses the immediate test row in place of a live reset.
+            s.opts[1].def = upscaler;
+            assert_eq!(super::draft::apply(s).unwrap(), 1);
+            assert_eq!(s.opts[3].queued, Some(None));
+            let saved = file::File::parse(&std::fs::read_to_string(&s.path).unwrap());
+            assert!(saved.entries().any(|e| e.key == "upscaler" && e.value == "off"));
+        }
+        match before {
+            BeforeApply::Apply(_) | BeforeApply::Env1080 => {}
+            BeforeApply::Unavailable => super::UPSCALERS_READY.set(false),
+            BeforeApply::DiscardReturn => {
+                frame();
+                {
+                    let mut guard = state();
+                    let s = guard.as_mut().unwrap();
+                    assert_eq!(super::draft::discard(s), 1);
+                    assert_eq!(s.opts[1].wanted, Some(fsr));
+                    s.opts[1].def = upscaler;
+                }
+                frame();
+                assert_eq!(SETS.load(Ordering::Relaxed), sets);
+                assert!(super::protect_jitter());
+                assert_eq!(flares(), Some(3.0));
+                let last = state().as_ref().unwrap().menu.early_flare.unwrap();
+                assert_eq!((last.observed, last.offered), (2.0, 3.0));
+            }
+            BeforeApply::OtherRow | BeforeApply::ConfirmedReturn => {
+                let target = setting_by_key(super::FLARE_KEY).target;
+                let confirmed = matches!(before, BeforeApply::ConfirmedReturn);
+                if confirmed {
+                    change(own);
+                    frame();
+                    assert_eq!(flares(), Some(2.0));
+                } else {
+                    // SAFETY: the exclusive fake manager block above.
+                    unsafe { put((at + 16) as *mut u8, target, 4.0) };
+                }
+                menu::change(state().as_mut().unwrap(), 0, Some(choice(taa, "1")));
+                frame();
+                assert_eq!(block(), Some(1.0));
+                let baseline = if confirmed { 2.0 } else { 4.0 };
+                assert_eq!(state().as_ref().unwrap().opts[3].title, Some(baseline));
+                // The title can now choose 3 itself, even though we once offered it.
+                // SAFETY: the same exclusive block.
+                unsafe { put((at + 16) as *mut u8, target, 3.0) };
+                menu::change(state().as_mut().unwrap(), 0, Some(choice(taa, "0")));
+            }
+            BeforeApply::Return(fresh) => {
+                change(own);
+                frame();
+                assert_eq!(flares(), Some(fresh), "fresh value before the return");
+            }
+            BeforeApply::Staged { refuse: false, .. } => {
+                frame();
+                assert_eq!(block(), Some(0.0));
+                assert_eq!(flares(), Some(original));
+            }
+            BeforeApply::RefuseReturn | BeforeApply::Staged { refuse: true, .. } => {
+                extern "system" fn refuse(_: usize, _: usize) -> u8 { 0 }
+                type Set = extern "system" fn(usize, usize) -> u8;
+                let table = [refuse as Set as usize];
+                if matches!(before, BeforeApply::RefuseReturn) {
+                    change(own);
+                }
+                let observed = match before {
+                    BeforeApply::Staged { fresh: Some(v), .. } => v,
+                    _ => 3.0,
+                };
+                // SAFETY: exclusive fake manager. The table lives until we restore its original slot.
+                let saved = unsafe { (at as *mut usize).replace(table.as_ptr() as usize) };
+                frame();
+                // SAFETY: the original table from fake_manager lives for the whole test.
+                unsafe { (at as *mut usize).write(saved) };
+                let last = state().as_ref().unwrap().menu.early_flare.unwrap();
+                assert_eq!((last.observed, last.offered), (observed, original));
+                assert_eq!(block(), Some(2.0), "the manager refused the return");
+                assert_eq!(flares(), Some(observed));
+            }
+        }
+        // SAFETY: the same exclusive fake manager block as above.
+        unsafe { applying((at + 16) as *mut u8) };
+        assert_eq!(flares(), Some(applied), "first apply at {size}");
+        assert_eq!(state().as_ref().unwrap().opts[3].title, Some(original));
+        assert!(state().as_ref().unwrap().menu.early_flare.is_none());
+        if matches!(before, BeforeApply::Return(_) | BeforeApply::RefuseReturn
+            | BeforeApply::ConfirmedReturn | BeforeApply::Staged { .. })
+        {
+            change(fsr);
+            frame();
+        }
         // Back to the title's own upscaler, the file's value counts again.
         change(own);
         frame();
         assert_eq!(block(), Some(0.0));
+        assert_eq!(flares(), Some(original), "the title's own again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3317,8 +3679,21 @@ mod tests {
     }
 
     #[test]
+    fn background_fps_is_live_and_separate_from_the_title_cap() {
+        let def = SETTINGS.iter().find(|s| s.key == "background_fps").unwrap();
+        assert_eq!(def.target.layer_default(), Some("off"));
+        assert_eq!(super::background_fps(None), 0);
+        assert_eq!(super::background_fps(Some(10.0)), 10);
+        assert!(!def.target.in_block());
+        assert!(matches!(def.when, When::Now));
+        assert_eq!(own_env(def, "off").map(|(_, fps)| fps), Some(0.0));
+        assert_eq!(own_env(def, "10").map(|(_, fps)| fps), Some(10.0));
+        assert_eq!(own_env(def, "1000"), None);
+    }
+
+    #[test]
     fn the_effect_rows_and_motion_blur_have_no_variable() {
-        for key in ["vignette", "screen_gradient", "film_grain", "lens_flares", "motion_blur"] {
+        for key in ["vignette", "screen_gradient", "film_grain", "lens_flares", "color_filter", "motion_blur"] {
             let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
             assert_eq!(def.env, None, "{key}");
             assert!(env(def, &mut Vec::new()).is_none(), "{key}");
@@ -3463,7 +3838,7 @@ mod tests {
     fn the_effect_and_hdr_rows_are_at_default_in_a_new_settings_file() {
         // Nothing is asked of the title or the layer until a player says so.
         let file = file::File::parse(&file::default_text());
-        for key in ["vignette", "screen_gradient", "film_grain", "lens_flares", "motion_blur", "hdr", "hdr_paper_white", "hdr_peak_nits"] {
+        for key in ["vignette", "screen_gradient", "film_grain", "lens_flares", "color_filter", "motion_blur", "hdr", "hdr_paper_white", "hdr_peak_nits"] {
             let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
             let entry = file.entries().find(|e| e.key == key).unwrap_or_else(|| panic!("{key} is not in the file"));
             assert_eq!(parse(def, entry.value), Some(None), "{key} = {}", entry.value);
@@ -3564,7 +3939,7 @@ mod tests {
         );
         assert_eq!(
             env_values(by_key("upscaler")),
-            "off, dlss, fsr, dittosr, or 0 to 3"
+            "off, dlss, fsr, dittosr, xess, or 0 to 4"
         );
         assert_eq!(own_env(by_key("upscaler_mode"), "perf"), None);
         assert_eq!(own_env(by_key("upscaler"), "dlss3"), None);
@@ -3573,6 +3948,10 @@ mod tests {
             own_env(by_key("upscaler"), "3"),
             Some(("3".to_owned(), 3.0))
         );
+        // XeSS by its name, in any case, and by its number; no number past it.
+        assert_eq!(own_env(by_key("upscaler"), "4"), Some(("4".to_owned(), 4.0)));
+        assert_eq!(own_env(by_key("upscaler"), "XeSS"), Some(("XeSS".to_owned(), 4.0)));
+        assert_eq!(own_env(by_key("upscaler"), "5"), None);
         assert_eq!(
             own_env(by_key("frame_generator"), "4"),
             Some(("4".to_owned(), 4.0))
@@ -3656,6 +4035,43 @@ mod tests {
         assert_eq!(hud.display_text(None), "默认 (居中)");
         assert_eq!(hud.display_text(Some(0)), "居中");
         assert_eq!(hud.display_text(Some(1)), "屏幕边缘");
+    }
+
+    #[test]
+    fn xefg_environment_and_saved_choice_agree() {
+        let s = SETTINGS.iter().find(|s| s.key == "frame_generator").unwrap();
+        assert_eq!(parse(s, "xess"), Some(Some(4)));
+        let lookup = |name: &str| (name == "LARP_FG_GENERATOR").then(|| "XeSS".to_owned());
+        let selected = super::env_with_source(s, "LARP_FRAME_GENERATOR", &lookup, &mut Vec::new());
+        assert_eq!(selected, Some(("XeSS".to_owned(), 5.0, "LARP_FG_GENERATOR")));
+    }
+
+    #[test]
+    fn upscalers_have_their_own_names_in_the_menu_and_keep_their_values() {
+        let shown = |key: &str| {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            let opt = |env| Opt { def, wanted: None, running: None, queued: None, title: None, held: None, env };
+            // The title's own upscaler (0) has a word, not a name.
+            let named = def.choices.iter().enumerate().filter(|(_, c)| c.value != 0.0);
+            named
+                .map(|(i, c)| {
+                    let name = opt(None).display_text(Some(i));
+                    // Fixed by a variable it reads the same.
+                    let fixed = opt(Some((c.text.to_owned(), c.value, "LARP_TEST"))).fixed().unwrap();
+                    assert_eq!((&fixed.text, fixed.value), (&name, c.value), "{key}");
+                    (c.text, name)
+                })
+                .collect::<Vec<_>>()
+        };
+        let pairs = |all: &[(&'static str, &str)]| all.iter().map(|&(v, n)| (v, n.to_owned())).collect::<Vec<_>>();
+        assert_eq!(
+            shown("upscaler"),
+            pairs(&[("dlss", "DLSS"), ("fsr", "FSR"), ("dittosr", "DittoSR"), ("xess", "XeSS")])
+        );
+        assert_eq!(
+            shown("frame_generator"),
+            pairs(&[("dlss", "DLSS"), ("fsr", "FSR"), ("mvfg", "MVFG"), ("ditto", "DittoSR"), ("xess", "XeSS")])
+        );
     }
 
     /// The output size read from the three variables in their precedence

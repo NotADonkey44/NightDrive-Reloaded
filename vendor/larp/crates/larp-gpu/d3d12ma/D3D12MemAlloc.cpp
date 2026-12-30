@@ -6070,10 +6070,15 @@ HRESULT CurrentBudgetData::UpdateBudget(IDXGIAdapter3* adapter3, bool useMutex)
 }
 #endif // #if D3D12MA_DXGI_1_4
 
+// larp: mirror the same local totals as GetBudget, including allocations
+// gone before the next poll. The callback only records scalar values.
+extern "C" void larp_streamed_charge(UINT64 bytes, int block, int added) noexcept;
+
 void CurrentBudgetData::AddAllocation(UINT group, UINT64 allocationBytes)
 {
     ++m_AllocationCount[group];
     m_AllocationBytes[group] += allocationBytes;
+    if (group == DXGI_MEMORY_SEGMENT_GROUP_LOCAL_COPY) larp_streamed_charge(allocationBytes, 0, 1);
     ++m_OperationsSinceBudgetFetch;
 }
 
@@ -6082,6 +6087,7 @@ void CurrentBudgetData::RemoveAllocation(UINT group, UINT64 allocationBytes)
     D3D12MA_ASSERT(m_AllocationBytes[group] >= allocationBytes);
     D3D12MA_ASSERT(m_AllocationCount[group] > 0);
     m_AllocationBytes[group] -= allocationBytes;
+    if (group == DXGI_MEMORY_SEGMENT_GROUP_LOCAL_COPY) larp_streamed_charge(allocationBytes, 0, 0);
     --m_AllocationCount[group];
     ++m_OperationsSinceBudgetFetch;
 }
@@ -6090,6 +6096,7 @@ void CurrentBudgetData::AddBlock(UINT group, UINT64 blockBytes)
 {
     ++m_BlockCount[group];
     m_BlockBytes[group] += blockBytes;
+    if (group == DXGI_MEMORY_SEGMENT_GROUP_LOCAL_COPY) larp_streamed_charge(blockBytes, 1, 1);
     ++m_OperationsSinceBudgetFetch;
 }
 
@@ -6098,6 +6105,7 @@ void CurrentBudgetData::RemoveBlock(UINT group, UINT64 blockBytes)
     D3D12MA_ASSERT(m_BlockBytes[group] >= blockBytes);
     D3D12MA_ASSERT(m_BlockCount[group] > 0);
     m_BlockBytes[group] -= blockBytes;
+    if (group == DXGI_MEMORY_SEGMENT_GROUP_LOCAL_COPY) larp_streamed_charge(blockBytes, 1, 0);
     --m_BlockCount[group];
     ++m_OperationsSinceBudgetFetch;
 }

@@ -770,6 +770,45 @@ pub(crate) fn upload_snapshot(rb: &Readback, out: &mut [u8]) {
     });
 }
 
+/// The most bytes [`upload_snapshot_through`] keeps between uploads. A larger
+/// object's are made for its upload and let go after it. The kept bytes grow
+/// to what an upload asks and no further ([`through_kept`]), so this bounds
+/// what is held and not only what is used.
+const UPLOAD_KEEP: usize = 1 << 20;
+
+/// [`upload_snapshot`] into `into`, the object's cut of upload memory. That
+/// is write-combined, so the snapshot is read and hashed beside it and then
+/// copied in. The bytes beside are `kept` from one upload to the next (the
+/// caller's, under the lock of its uploads): an object the title writes in
+/// most frames had them made and zeroed for each upload. What `kept` holds
+/// from an earlier upload never goes up: every read of the snapshot writes
+/// all of the bytes it is given.
+pub(crate) fn upload_snapshot_through(rb: &Readback, kept: &mut Vec<u8>, into: &mut [u8]) {
+    through_kept(kept, into, |beside| upload_snapshot(rb, beside));
+}
+
+/// Fills `into` with what `snapshot` writes into as many bytes beside it,
+/// all of them: `kept`'s first ones, or bytes of their own above
+/// [`UPLOAD_KEEP`].
+fn through_kept(kept: &mut Vec<u8>, into: &mut [u8], snapshot: impl FnOnce(&mut [u8])) {
+    let len = into.len();
+    if len > UPLOAD_KEEP {
+        let mut beside = vec![0u8; len];
+        snapshot(&mut beside);
+        into.copy_from_slice(&beside);
+        return;
+    }
+    if kept.len() < len {
+        // To this length exactly: grown by the vector's own rule, room for up
+        // to twice the limit could stay.
+        kept.reserve_exact(len - kept.len());
+        kept.resize(len, 0);
+    }
+    let beside = &mut kept[..len];
+    snapshot(beside);
+    into.copy_from_slice(beside);
+}
+
 // ----- The title's locks -----
 
 /// `tex_lock` returned true on the readback object `rb`; `read`: mode 1

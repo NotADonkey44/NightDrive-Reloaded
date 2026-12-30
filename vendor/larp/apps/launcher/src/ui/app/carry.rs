@@ -108,7 +108,7 @@ impl App {
 
     /// Why the cache cannot be changed now, if it cannot.
     fn cache_in_use(&self, programs: &[PathBuf]) -> Option<&'static str> {
-        if self.running.is_some() || carry::game_runs(programs) {
+        if self.running.is_some() || carry::game_runs(programs, &self.processes) {
             Some(GAME_RUNS)
         } else if self.task.is_some() {
             Some("Wait for the current job to finish.")
@@ -151,6 +151,7 @@ impl App {
 
     pub(super) fn carry_cache(&mut self, plan: Plan) {
         let programs = plan.programs(&self.larp_root());
+        let processes = self.processes.clone();
         if let Some(why) = self.cache_in_use(&programs) {
             self.notify(NoticeKind::Error, why);
             return;
@@ -170,7 +171,7 @@ impl App {
                 total.store(t, Ordering::Relaxed);
                 wake();
             };
-            let clear = || match carry::game_runs(&programs) {
+            let clear = || match carry::game_runs(&programs, &processes) {
                 true => Err(GAME_RUNS.to_owned()),
                 false => Ok(()),
             };

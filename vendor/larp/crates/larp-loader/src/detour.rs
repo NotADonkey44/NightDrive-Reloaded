@@ -26,7 +26,7 @@
 //! another branch of the function jumps to.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect};
@@ -79,6 +79,8 @@ pub enum DetourError {
 /// that hold no relative branch; `hook` has the function's signature and
 /// lives as long as the process; no thread is executing those bytes (the
 /// write over them is not atomic: detours go in before the title runs).
+/// One instruction of five bytes inside one aligned word of eight is the
+/// exception: it is replaced in one store, and threads may run it meanwhile.
 pub unsafe fn detour(
     target: usize,
     displaced: &[u8],
@@ -206,11 +208,11 @@ unsafe fn detour_in(
         pages[index].1 = used + SLOT;
         original.store(copy, Ordering::Release);
 
-        let entry = std::slice::from_raw_parts_mut(target as *mut u8, len);
         // The jump, and traps over what is left of the last instruction.
+        let mut entry = [0xCC; MAX_DISPLACED];
         entry[0] = 0xE9;
         entry[1..5].copy_from_slice(&jump.to_le_bytes());
-        entry[5..].fill(0xCC);
+        write_code(target, &entry[..len]);
         VirtualProtect(target as *const _, len, target_old, &mut target_old);
         FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
     }
@@ -221,6 +223,30 @@ unsafe fn detour_in(
         "detour: placed"
     );
     Ok(())
+}
+
+/// Writes `new` over the code at `at`. Where it lies inside one aligned word
+/// of eight bytes it is one store: a thread that fetches the code meanwhile
+/// gets the old bytes or the new ones, never some of each.
+///
+/// # Safety
+/// The pages of `at` and the bytes after it are writable, and `new` may stand
+/// there.
+unsafe fn write_code(at: usize, new: &[u8]) {
+    let word = at & !7;
+    let from = at - word;
+    if from + new.len() > 8 {
+        // SAFETY: as this function's contract.
+        unsafe { std::ptr::copy_nonoverlapping(new.as_ptr(), at as *mut u8, new.len()) };
+        return;
+    }
+    // SAFETY: an aligned word lies in one page, the one of `at`.
+    let word = unsafe { AtomicU64::from_ptr(word as *mut u64) };
+    let mut bytes = word.load(Ordering::Relaxed).to_le_bytes();
+    bytes[from..from + new.len()].copy_from_slice(new);
+    // Release: pairs with the fetch of the jump by a thread that then reads
+    // the relay and `original`, both written before.
+    word.store(u64::from_le_bytes(bytes), Ordering::Release);
 }
 
 /// The 32-bit displacement that takes a five-byte jump or call at `target`
@@ -542,6 +568,68 @@ mod tests {
                 detour(target, &now, relative, second as *const () as usize, &SECOND).unwrap();
                 assert_eq!(std::mem::transmute::<usize, Answer>(target)(), 71, "{theirs} {ours}");
             }
+        }
+    }
+
+    #[test]
+    fn a_whole_instruction_is_replaced_while_threads_run_it() {
+        use std::sync::atomic::{AtomicBool, AtomicU32};
+        static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn hook() -> i32 {
+            // SAFETY: the copy: `mov eax, 7`, then the function's `ret`.
+            10 * unsafe { std::mem::transmute::<usize, Answer>(ORIGINAL.load(Ordering::Acquire))() }
+        }
+        // `mov eax, 7` in the bytes 3 to 7 of a word, as a system call's number is loaded.
+        const CODE: [u8; 9] = [0x4C, 0x8B, 0xD1, 0xB8, 7, 0, 0, 0, 0xC3];
+        let page = functions();
+        // SAFETY: the test's own page; nothing runs in it yet.
+        unsafe { patch(page, &[PUSHES, REST[..8].try_into().unwrap()].concat()[..9], &CODE) }.unwrap();
+        let (stop, wrong, running) = (AtomicBool::new(false), AtomicU32::new(0), AtomicU32::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    // SAFETY: the test's own function, before and after the detour.
+                    let run = unsafe { std::mem::transmute::<usize, Answer>(page) };
+                    while !stop.load(Ordering::Relaxed) {
+                        // SAFETY: as above.
+                        let answer = unsafe { run() };
+                        if answer != 7 && answer != 70 {
+                            wrong.fetch_add(1, Ordering::Relaxed);
+                        }
+                        running.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+            while running.load(Ordering::Relaxed) < 1000 {
+                std::thread::yield_now();
+            }
+            // SAFETY: one instruction of five bytes inside one aligned word.
+            let placed = unsafe { detour(page + 3, &CODE[3..8], &[], hook as *const () as usize, &ORIGINAL) };
+            let seen = running.load(Ordering::Relaxed);
+            while running.load(Ordering::Relaxed) < seen.saturating_add(1000) {
+                std::thread::yield_now();
+            }
+            stop.store(true, Ordering::Relaxed);
+            placed.unwrap();
+        });
+        assert_eq!(wrong.load(Ordering::Relaxed), 0);
+        // SAFETY: as above.
+        assert_eq!(unsafe { std::mem::transmute::<usize, Answer>(page)() }, 70);
+    }
+
+    #[test]
+    fn code_over_a_word_boundary_and_inside_one_is_written_whole() {
+        let mut page = [0u64; 4];
+        let base = page.as_mut_ptr() as usize;
+        for (at, len) in [(0, 8), (3, 5), (2, 4), (5, 8), (7, 2), (4, 19)] {
+            page.fill(0);
+            let new: Vec<u8> = (1..=len as u8).collect();
+            // SAFETY: inside the test's own array.
+            unsafe { write_code(base + at, &new) };
+            let mut wanted = [0u8; 32];
+            wanted[at..at + len].copy_from_slice(&new);
+            let now: Vec<u8> = page.iter().flat_map(|word| word.to_ne_bytes()).collect();
+            assert_eq!(now, wanted, "{len} bytes at {at}");
         }
     }
 

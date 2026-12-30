@@ -45,6 +45,9 @@
 // against num_records; here a raw view's size bounds the bytes); v_rcp_f32 and v_cvt_i32_f32 are the
 // host's 1 / x and float-to-int, which may differ from the console's in the last bit and out of range.
 //
+// Differs from the console: a normal of no length is 0, not a NaN; a texel that names an instance but
+// no object is no hit, object -1 is not read.
+//
 // Names are from what the console code does with each value; what the title calls them is not known.
 
 #include "view_heap_layout.hlsli"
@@ -167,7 +170,12 @@ float3 octahedral(precise float x, precise float y)
     precise float y2 = ((0.0f <= y) ? -t : t) + y;
     precise float x2 = ((0.0f <= x) ? -t : t) + x;
     precise float l = mad(z, z, mad(x2, x2, mul_legacy(y2, y2)));
+#ifdef LARP_FINITE_DECALS
+    precise float r = (l > 0.0f && isfinite(l)) ? rsqrt(l) : 0.0f;
+    if (!isfinite(r)) r = 0.0f;
+#else
     precise float r = rsqrt(l);
+#endif
     return float3(mul_legacy(x2, r), mul_legacy(y2, r), mul_legacy(r, z));
 }
 
@@ -195,7 +203,12 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
     // 0xec: the visibility texel: x the triangle (19 bits), y the instance (high 16) and object + 1
     // (low 16), z and w two barycentrics (24 bits each).
     uint4 vis = asuint(tex(tile_texture).Load(int3(px, py, 0)));
+#ifdef LARP_FINITE_DECALS
+    bool has_obj = (vis.y & 0xffffu) != 0u;
+    if (vis.y == 0u || !has_obj) return false;
+#else
     if (vis.y == 0u) return false;
+#endif
 
     // 0x110-0x1b8.
     uint obj = (vis.y & 0xffffu) - 1u;
@@ -265,7 +278,12 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
             int bx = int(asfloat(decals.Load(at(g.decals, r))));
             uint half_word = decals.Load(at(g.decals, r + part));
             precise float scale = asfloat(decals.Load(at(g.decals, r + 12u)));
+#ifdef LARP_FINITE_DECALS
+            precise float rad = mad(f16tof32(half_word), scale, 0.0f);
+            precise float inv = (rad == 0.0f) ? asfloat(0x7f800000u) : (1.0f / rad);   // v_fma_mix_f32, v_rcp_f32
+#else
             precise float inv = 1.0f / mad(f16tof32(half_word), scale, 0.0f);   // v_fma_mix_f32, v_rcp_f32
+#endif
             uint box = asuint(boxes.Load(int3(bx, view, 0)).x);
             precise float dy = mul_legacy(mad(float((box >> 11u) & 0x3ffu) + 0.5f, -cell.y, rel.y), inv);
             precise float dx = mul_legacy(mad(float(box >> 21u) + 0.5f, -cell.x, rel.x), inv);

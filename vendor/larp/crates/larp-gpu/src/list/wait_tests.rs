@@ -40,10 +40,10 @@ impl WaitTestGuard {
     }
 }
 
-struct GuestObject(This);
+pub(crate) struct GuestObject(pub(crate) This);
 
 impl GuestObject {
-    fn slot(&self, index: usize) -> *const () {
+    pub(crate) fn slot(&self, index: usize) -> *const () {
         // SAFETY: this wrapper owns a live COM object; its vtable pointer is
         // valid, and each caller supplies a slot in the interface table under test.
         unsafe { *(*self.0).table().add(index) }
@@ -63,7 +63,7 @@ impl Drop for GuestObject {
     }
 }
 
-fn queue(kind: u32) -> GuestObject {
+pub(crate) fn queue(kind: u32) -> GuestObject {
     let desc = D3D12_COMMAND_QUEUE_DESC {
         Type: if kind == COMPUTE_KIND {
             D3D12_COMMAND_LIST_TYPE_COMPUTE
@@ -137,7 +137,7 @@ fn present_x(queue: &GuestObject) {
     assert_eq!(present(queue.0, 0, null(), null()), S_OK);
 }
 
-fn list(kind: u32, newer: bool) -> GuestObject {
+pub(crate) fn list(kind: u32, newer: bool) -> GuestObject {
     let mut allocator = null();
     assert_eq!(
         create_allocator(null(), kind, &ALLOCATOR_IIDS[0], &mut allocator),
@@ -177,7 +177,7 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
 
 /// [`submit`], and the submission is sent when it returns, also where
 /// `larp-submit-ahead` sends it.
-fn submit_now(queue: &GuestObject, list: &GuestObject) {
+pub(crate) fn submit_now(queue: &GuestObject, list: &GuestObject) {
     submit(queue, list);
     crate::submitahead::drain(crate::submitahead::Drain::Other);
 }
@@ -231,7 +231,7 @@ fn submit_wait32(
     submit_now(queue, &list);
 }
 
-fn pump() {
+pub(crate) fn pump() {
     release_held(Releaser::Queue);
 }
 

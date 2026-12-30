@@ -286,9 +286,19 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
 }
 
 fn footprint_set(d: &D3D12_RESOURCE_DESC, first: u32, base: u32, capture_mip_rows: bool) -> Option<Footprints> {
+    let host = crate::host::host()?;
+    footprint_set_on_device(&host.device, d, first, base, capture_mip_rows)
+}
+
+fn footprint_set_on_device(
+    device: &ID3D12Device,
+    d: &D3D12_RESOURCE_DESC,
+    first: u32,
+    base: u32,
+    capture_mip_rows: bool,
+) -> Option<Footprints> {
     #[cfg(not(all(windows, feature = "diagnostics")))]
     let _ = capture_mip_rows;
-    let host = crate::host::host()?;
     let mips = u32::from(d.MipLevels).max(1);
     let three_d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
     let slices = if three_d { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
@@ -324,7 +334,7 @@ fn footprint_set(d: &D3D12_RESOURCE_DESC, first: u32, base: u32, capture_mip_row
         // SAFETY: footprints and rows have count slots, and if requested
         // row_sizes points to the newly reserved count slots in mip_rows.
         unsafe {
-            host.device.GetCopyableFootprints(
+            device.GetCopyableFootprints(
                 d,
                 start,
                 count,
@@ -451,6 +461,11 @@ fn hash_runs(bytes: &[u8], runs: &[(u64, u64)]) -> blake3::Hash {
     h.finalize()
 }
 
+// The device query is shared by full chains and shortened mip handles.
+fn bc_top_rule(unaligned: bool) -> &'static str {
+    if unaligned { "can start at an unaligned level" } else { "need a block-aligned top level" }
+}
+
 /// Whether the host takes block-compressed textures whose top level is no
 /// multiple of the block.
 fn unaligned_blocks() -> bool {
@@ -465,11 +480,39 @@ fn unaligned_blocks() -> bool {
         let on = asked.is_ok() && o.UnalignedBlockTexturesSupported.as_bool();
         tracing::debug!(
             unaligned_blocks = on,
-            "texture events: block-compressed host textures that start at a level smaller than the block{}",
-            if on { " are made with that level on top" } else { " keep the title's top level" }
+            "texture events: block-compressed host textures {}",
+            bc_top_rule(on)
         );
         on
     })
+}
+
+/// Largest retained base whose logical top is block aligned; any finer
+/// guard levels stay unfilled and hidden by Shape::held.
+fn aligned_bc_tail_base(width: u32, height: u32, held: u32) -> u32 {
+    (1..held.min(32)).rev().find(|&level| {
+        let w = (width >> level).max(1);
+        let h = (height >> level).max(1);
+        w % 4 == 0 && h % 4 == 0
+    }).unwrap_or(0)
+}
+
+fn aligned_bc_tail_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_MIP_ALIGNED_BC_TAIL") == Some(true))
+}
+
+fn ordinary_bc_handle(key: &[u32; 14], layout: &larp_formats::texture::Layout) -> bool {
+    use larp_formats::texture::{Dimension, format};
+    if layout.desc.dimension != Dimension::Tex2d || layout.desc.samples != 1
+        || layout.slices != 1 || layout.thick || layout.desc.block != 4 {
+        return false;
+    }
+    let Some(d) = crate::resource::placed_host_desc(key) else { return false };
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 1
+        && d.SampleDesc.Count == 1 && d.Flags == D3D12_RESOURCE_FLAG_NONE
+        && d.Width == u64::from(layout.desc.width) && d.Height == layout.desc.height
+        && format(d.Format.0 as u32).is_some_and(|f| f.block == 4 && f.bytes == layout.desc.element_bytes && !f.stencil)
 }
 
 /// Shapes by description key, first level shown and whether the texture is
@@ -492,6 +535,13 @@ fn shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Arc<Shape>> {
 /// (`handle`) holds them always, of every slice: its levels come from the
 /// handle's reads and card copies, not from title memory.
 fn make_shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Shape> {
+    make_shape_with(key, first, handle, unaligned_blocks, aligned_bc_tail_on)
+}
+
+fn make_shape_with(
+    key: &[u32; 14], first: u32, handle: bool,
+    unaligned_supported: impl FnOnce() -> bool, tail_on: impl FnOnce() -> bool,
+) -> Option<Shape> {
     let layout = crate::resource::placed_layout(key)?;
     let mips = layout.desc.mips;
     if layout.desc.swizzle.xor() || mips == 0 {
@@ -502,7 +552,11 @@ fn make_shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Shape> {
     let block = layout.desc.block.max(1);
     let top = |n: u32| (n >> held).max(1);
     let unaligned = block > 1 && (top(layout.desc.width) % block != 0 || top(layout.desc.height) % block != 0);
-    let base = if held > 0 && unaligned && !unaligned_blocks() { 0 } else { held };
+    let base = if held > 0 && unaligned && !unaligned_supported() {
+        if handle && tail_on() && ordinary_bc_handle(key, &layout) {
+            aligned_bc_tail_base(layout.desc.width, layout.desc.height, held)
+        } else { 0 }
+    } else { held };
     let size = layout.bytes_from(held);
     let (size, runs) = (size as usize, vec![(0, size)]);
     let len = crate::resource::placed_bytes_from(key, first).unwrap_or(size as u64);
@@ -1502,6 +1556,9 @@ static SERIAL: AtomicU64 = AtomicU64::new(1);
 /// A texture the title placed, by its start address.
 struct Entry {
     key: [u32; 14],
+    /// Earliest start that covered this start, or this start itself.
+    /// After a release this may be low. It never keeps a texture alive.
+    overlap_from: u64,
     /// The first level its last event showed.
     first: u32,
     /// Its last event's number ([`SERIAL`]) and kind ([`NEW`] and the others).
@@ -1550,6 +1607,11 @@ struct Registry {
     /// Where the check goes on.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     cursor: u64,
+}
+
+fn track_overlaps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_TEXTURE_OVERLAPS") != Some(false))
 }
 
 impl Registry {
@@ -1614,8 +1676,42 @@ impl Registry {
 
     /// The starts of the entries whose range meets `[start, end)`.
     fn meeting(&self, start: u64, end: u64) -> Vec<u64> {
-        let before = self.entries.range(..start).next_back().filter(|(a, e)| e.shape.meets(**a, start, end)).map(|(a, _)| *a);
-        before.into_iter().chain(self.entries.range(start..end).map(|(a, _)| *a)).collect()
+        // Every earlier range reaching the write also covers the last
+        // start before it, even when that last texture ends too soon.
+        let last = self.entries.range(..start).next_back();
+        let earlier = last
+            .into_iter()
+            .filter(|(a, e)| e.overlap_from < **a)
+            .flat_map(|(&a, e)| self.entries.range(e.overlap_from..a));
+        earlier
+            .chain(last)
+            .filter(|(a, e)| e.shape.meets(**a, start, end))
+            .map(|(&a, _)| a)
+            .chain(self.entries.range(start..end).map(|(&a, _)| a))
+            .collect()
+    }
+
+    /// Other entries this event's range meets, with their events.
+    fn overlaps(&self, address: u64, len: u64) -> Vec<(u64, u64)> {
+        self.meeting(address, address.saturating_add(len.max(1)))
+            .into_iter()
+            .filter(|&a| a != address)
+            .filter_map(|a| self.entries.get(&a).map(|e| (a, e.serial)))
+            .collect()
+    }
+
+    /// Placements run one at a time. Reuse the overlaps found for the
+    /// event, whichever of the two textures was placed first.
+    fn note_overlaps(&mut self, address: u64, others: &[(u64, u64)]) -> u64 {
+        let mut from = address;
+        for &(a, _) in others {
+            if a < address {
+                from = from.min(a);
+            } else if let Some(e) = self.entries.get_mut(&a) {
+                e.overlap_from = e.overlap_from.min(address);
+            }
+        }
+        from
     }
 }
 
@@ -2463,6 +2559,9 @@ fn arena_ahead() {
         };
         reservation
     };
+    if !crate::heaps::may_make_upload_ahead() {
+        return;
+    }
     let Some(arena) =
         crate::staging::make_ahead_pinned_arena(ARENA, "texture events' upload memory")
     else {
@@ -2844,13 +2943,7 @@ pub(crate) fn placed(view: &View) {
             Some(_) => (OTHER, None),
             None => (NEW, None),
         };
-        // Other entries this event's range meets, with their events.
-        let others: Vec<(u64, u64)> = r
-            .meeting(address, address + shape.len.max(1))
-            .into_iter()
-            .filter(|&a| a != address)
-            .filter_map(|a| r.entries.get(&a).map(|e| (a, e.serial)))
-            .collect();
+        let others = r.overlaps(address, shape.len);
         if !others.is_empty() {
             add(OVERLAPS, 1);
         }
@@ -2858,6 +2951,7 @@ pub(crate) fn placed(view: &View) {
     });
     add(EVENTS + kind, 1);
     let refilled = refill.is_some();
+    let track = !others.is_empty() && track_overlaps();
     let hosted = match refill {
         Some(h) => h,
         // (Described here; made by the first that needs it, [`Hosted`].)
@@ -2885,10 +2979,12 @@ pub(crate) fn placed(view: &View) {
     with_registry(|r| {
         if !refilled {
             hosted.enter();
+            let overlap_from = if track { r.note_overlaps(address, &others) } else { address };
             let replaced = r.entries.insert(
                 address,
                 Entry {
                     key,
+                    overlap_from,
                     first,
                     serial,
                     kind,
@@ -2933,8 +3029,6 @@ pub(crate) fn placed(view: &View) {
         // Under the registry's lock: the queue's order is the registry's.
         send_late(Late::new(hosted, shape, address), frame, pool);
     });
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = others;
     #[cfg(feature = "diagnostics")]
     add(EVENT_US, began.elapsed().as_micros() as u64);
 }
@@ -4299,6 +4393,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
         hosted.enter();
         let entry = Entry {
             key,
+            overlap_from: handle,
             first,
             serial,
             kind: LEVELS,
@@ -5237,6 +5332,107 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
     };
     let t = crate::resource::AtAddress::unpinned(resource, false, desc, Some(host));
     feed(address, vec![t], Fill::Unmap, &LOCK_COUNTS, 0);
+}
+
+/// Pre-allocated zero upload covering every subresource of a title texture
+/// placed in a recycled `NOT_ZEROED` D3D12MA piece (`texheap::title_piece`).
+/// Queued via [`Self::queue`] before the host copy is published, so early SRV
+/// reads, `CopyResource` calls, or partial (`from > 0`) uploads never observe
+/// stale texels from a prior texture; a subsequent full fill on the same
+/// submission supersedes it via `discard_superseded`.
+pub(crate) struct PreparedZero {
+    buffer: ID3D12Resource,
+    copies: Vec<ObjectCopy>,
+    arena: Option<usize>,
+    pin: Option<crate::staging::Pin>,
+}
+
+impl PreparedZero {
+    /// Queues the zero upload ahead of any title fill or command list that can
+    /// read `host`. Does not mark `host` as title-fed.
+    pub(crate) fn queue(self, host: &Arc<crate::resource::HostTexture>) {
+        with_queue(|q| self.enqueue(host, q, &HAS_OBJECTS));
+    }
+
+    fn enqueue(self, host: &Arc<crate::resource::HostTexture>, q: &mut Queue, flag: &impl WaitingFlag) {
+        q.objects.push(
+            ObjectUpload {
+                host: host.clone(),
+                buffer: self.buffer,
+                copies: self.copies,
+                arena: self.arena,
+                pin: self.pin,
+            },
+            flag,
+        );
+    }
+}
+
+/// Computes the full-subresource copy plan for zero-initializing `desc` on
+/// `device`. Returns `None` for MSAA, multi-plane, or non-copyable formats so
+/// the caller falls back to driver-zeroed committed creation.
+pub(crate) fn zero_plan_on_device(
+    device: &ID3D12Device,
+    desc: &D3D12_RESOURCE_DESC,
+) -> Option<(u64, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32)>)> {
+    if desc.SampleDesc.Count != 1 || crate::barriers::typeless(desc.Format.0 as u32) {
+        return None;
+    }
+    let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 0 };
+    // SAFETY: plain query into a stack struct of its exact size on a live device.
+    let ok = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_INFO,
+            (&raw mut info).cast(),
+            size_of_val(&info) as u32,
+        )
+    };
+    if ok.is_err() || info.PlaneCount != 1 {
+        return None;
+    }
+    let f = footprint_set_on_device(device, desc, 0, 0, false)?;
+    if f.total == 0 || f.parts.is_empty() {
+        return None;
+    }
+    let copies = f
+        .parts
+        .into_iter()
+        .zip(f.subresources)
+        .map(|(p, sub)| (sub, p.footprint, p.rows))
+        .collect();
+    Some((f.total, copies))
+}
+
+/// Prepares a zeroed upload cut covering every subresource of `desc`.
+/// Returning `None` tells the caller to drop the placed piece and fall back to
+/// committed creation so no unzeroed piece is ever published.
+pub(crate) fn prepare_zero(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<PreparedZero> {
+    let (total, plan) = zero_plan_on_device(device, desc)?;
+    let len = usize::try_from(total).ok()?;
+    let cut = upload_then(total, true, |_| true, |_, cut| cut)?;
+    // SAFETY: `cut.data` points to `len` writable bytes in a mapped upload
+    // buffer kept alive by `cut.buffer` / `cut.pin` for the write.
+    unsafe { std::ptr::write_bytes(cut.data, 0, len) };
+    let copies = zero_copies(plan, cut.offset)?;
+    Some(PreparedZero { buffer: cut.buffer, copies, arena: cut.arena, pin: cut.pin })
+}
+
+fn zero_copies(
+    plan: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32)>,
+    offset: u64,
+) -> Option<Vec<ObjectCopy>> {
+    plan.into_iter()
+        .map(|(subresource, mut footprint, _rows)| {
+            footprint.Offset = footprint.Offset.checked_add(offset)?;
+            Some(ObjectCopy {
+                subresource,
+                footprint,
+                full: true,
+                #[cfg(feature = "diagnostics")]
+                rows: _rows,
+            })
+        })
+        .collect()
 }
 
 /// The host copy `host` of texture `resource`, whose contents come from the
@@ -7303,12 +7499,16 @@ pub(crate) fn test_register_entry(address: u64, len: u64) -> TestEntryGuard {
     });
     let hosted = Arc::new(Hosted::described(Default::default(), [0; 14], NEW));
     let serial = SERIAL.fetch_add(1, Relaxed);
+    let track = track_overlaps();
     with_registry(|r| {
         hosted.enter();
+        let others = r.overlaps(address, len);
+        let overlap_from = if track { r.note_overlaps(address, &others) } else { address };
         r.entries.insert(
             address,
             Entry {
                 key: [0; 14],
+                overlap_from,
                 first: 0,
                 serial,
                 kind: NEW,
@@ -7354,6 +7554,129 @@ mod tests {
         BOUND, Bytes, Entry, Flagged, HAS_OBJECTS, Hosted, Late, NEW, Pending, QUEUE, Queue, ReadUpload, Ready, Taken,
         WaitingFlag, drop_for_release, settle_miss, shape, take_objects, take_written, with_registry,
     };
+
+    #[test]
+    fn aligned_bc_tail_keeps_only_the_needed_guard_mips() {
+        let base = super::aligned_bc_tail_base;
+        assert_eq!(base(4096, 4096, 11), 10);
+        assert_eq!(base(4096, 4096, 12), 10);
+        assert_eq!(base(4096, 256, 7), 6);
+        assert_eq!(base(1024, 192, 6), 4);
+        assert_eq!(base(20, 12, 2), 0);
+        assert_eq!(base(4, 4, 1), 0);
+        assert_eq!(base(4096, 4096, 0), 0);
+        let key = [3, 0, 0, 0, 4096, 0, 4096, 0xd0001, 71, 1, 0, 0, 0, 0];
+        let tail = crate::resource::placed_desc_from(&key, 10, 13);
+        assert_eq!((tail[4], tail[6], tail[7]), (4, 4, 0x30001));
+        let mut words = [0u32; 10];
+        words[1] = 4;
+        words[4] = 0;
+        words[5] = u32::MAX;
+        assert!(super::from_level(&mut words, 10, 11, 3));
+        assert_eq!((words[4], words[5]), (1, u32::MAX));
+        words[4] = 12;
+        words[5] = 1;
+        assert!(super::from_level(&mut words, 10, 11, 3));
+        assert_eq!((words[4], words[5]), (2, 1));
+    }
+
+    #[test]
+    fn aligned_bc_tail_rebases_the_visible_range_and_fractional_clamp() {
+        // The title can see levels 11 and 12. Level 10 only backs the tail.
+        for (first, count, visible, remaining) in [(9, 3, 1, 1), (11, 2, 1, 2), (12, u32::MAX, 2, u32::MAX)] {
+            let mut words = [0u32; 10];
+            words[1] = 4;
+            words[4] = first;
+            words[5] = count;
+            words[7] = 11.5f32.to_bits();
+            assert!(super::from_level(&mut words, 10, 11, 3));
+            assert_eq!((words[4], words[5]), (visible, remaining));
+            assert_eq!(f32::from_bits(words[7]), 1.5);
+        }
+    }
+
+    #[test]
+    fn aligned_bc_tail_report_describes_the_device_rule_for_both_backings() {
+        let key = [3, 0, 0, 0, 4096, 0, 4096, 0xd0001, 71, 1, 0, 0, 0, 0];
+        for (support, enabled, base) in [(false, false, 0), (false, true, 10), (true, true, 11)] {
+            let shape = super::make_shape_with(&key, 11, true, || support, || enabled).expect("BC1 handle");
+            assert_eq!(shape.base, base);
+            let rule = super::bc_top_rule(support);
+            if base != 0 {
+                assert!(!rule.contains("title's top level"), "mip {base} contradicts {rule}");
+            }
+            assert!(rule.contains(if support { "unaligned" } else { "block-aligned" }), "{rule}");
+        }
+    }
+
+    #[test]
+    fn aligned_bc_tail_shape_preserves_uploaded_levels_and_fallbacks() {
+        let key = [3, 0, 0, 0, 4096, 0, 4096, 0xd0001, 71, 1, 0, 0, 0, 0];
+        let make = |handle, support, on| {
+            super::make_shape_with(&key, 11, handle, || support, || on)
+                .expect("plain BC1 shape")
+        };
+        let old = make(true, false, false);
+        let tail = make(true, false, true);
+        let capable = make(true, true, true);
+        assert_eq!((old.base, old.held, old.levels), (0, 11, 13));
+        assert_eq!((tail.base, tail.held, tail.levels), (10, 11, 3));
+        assert_eq!((capable.base, capable.held, capable.levels), (11, 11, 2));
+        assert_eq!((old.size, &old.runs, old.len), (tail.size, &tail.runs, tail.len));
+        assert_eq!((tail.desc[4], tail.desc[6], tail.desc[7]), (4, 4, 0x30001));
+        let ordinary_address = make(false, false, true);
+        assert_eq!(ordinary_address.base, 0);
+        let mut array = key;
+        array[7] = 0xd0002;
+        let array = super::make_shape_with(&array, 11, true, || false, || true).expect("BC1 array");
+        assert_eq!(array.base, 0);
+        let aligned = super::make_shape_with(&key, 10, true, || panic!("aligned top"), || panic!("not needed"))
+            .expect("ordinary aligned tail");
+        assert_eq!((aligned.base, aligned.held), (10, 10));
+    }
+
+    #[test]
+    fn a_tail_fill_keeps_the_zero_upload_for_untouched_mips() {
+        use crate::resource::copyback_tests::{host_texture, resource_interface};
+        use windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT;
+
+        let part = |mip, offset| (mip, D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: offset, ..Default::default() }, 1);
+        assert!(super::zero_copies(vec![part(0, 512)], u64::MAX - 511).is_none());
+
+        let host = host_texture();
+        let mut q = Queue::default();
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let zero = super::PreparedZero {
+            copies: super::zero_copies(vec![part(0, 0), part(1, 512), part(2, 1024)], 2048).unwrap(),
+            buffer: resource_interface(),
+            arena: None,
+            pin: None,
+        };
+        zero.enqueue(&host, &mut q, &flag);
+        assert!(flag.waiting());
+        let fill = super::ObjectUpload {
+            host: host.clone(),
+            copies: vec![super::ObjectCopy {
+                subresource: 2,
+                footprint: Default::default(),
+                full: true,
+                #[cfg(feature = "diagnostics")]
+                rows: 1,
+            }],
+            buffer: resource_interface(),
+            arena: None,
+            pin: None,
+        };
+        q.objects.push(fill, &flag);
+        let mut uploads = super::drain_objects(&mut q, &flag, 5);
+        super::discard_superseded(uploads.iter_mut().map(|u| (&u.host, &mut u.copies)));
+        assert!(!flag.waiting());
+        assert_eq!(uploads.len(), 2);
+        let remaining: Vec<_> = uploads[0].copies.iter().map(|c| (c.subresource, c.footprint.Offset)).collect();
+        assert_eq!(remaining, [(0, 2048), (1, 2560)]);
+        assert_eq!(uploads[1].copies.len(), 1);
+        assert_eq!(uploads[1].copies[0].subresource, 2);
+    }
 
     #[test]
     fn superseded_upload_still_submits_its_arena_and_releases_its_pin() {
@@ -7623,6 +7946,52 @@ mod tests {
     }
 
     #[test]
+    fn writes_reach_textures_behind_a_shorter_placement() {
+        let name = "writes_reach_textures_behind_a_shorter_placement";
+        crate::host::alone_in_process::alone(module_path!(), name, &[("LARP_TEXTURE_OVERLAPS", "1")], || {
+            const A: u64 = 0x7e57_1200_0000;
+            const B: u64 = A + 4096;
+            const C: u64 = B + 4096;
+            for outer_first in [true, false] {
+                let (outer, inner) = if outer_first {
+                    (super::test_register_entry(A, 16384), super::test_register_entry(B, 4096))
+                } else {
+                    let inner = super::test_register_entry(B, 4096);
+                    (super::test_register_entry(A, 16384), inner)
+                };
+                // The inner ends exactly where this write starts.
+                super::ours(C as usize, 1);
+                assert_eq!(super::test_drain_pending(A), 1);
+                assert_eq!(super::test_pending_count(B), 0);
+                // A third start beyond the short texture must find the outer too.
+                let _third = super::test_register_entry(C, 4096);
+                super::ours((C + 1) as usize, 1);
+                assert_eq!(super::test_drain_pending(A), 1);
+                assert_eq!(super::test_drain_pending(C), 1);
+                drop(outer);
+                let _short = super::test_register_entry(A, 4096);
+                super::ours((B + 1) as usize, 1);
+                assert_eq!(super::test_pending_count(A), 0);
+                assert_eq!(super::test_pending_count(B), 1);
+                drop(inner);
+            }
+        });
+    }
+
+    #[test]
+    fn texture_overlaps_off_keeps_the_single_predecessor() {
+        let name = "texture_overlaps_off_keeps_the_single_predecessor";
+        crate::host::alone_in_process::alone(module_path!(), name, &[("LARP_TEXTURE_OVERLAPS", "0")], || {
+            const A: u64 = 0x7e57_1200_0000;
+            let _outer = super::test_register_entry(A, 16384);
+            let _inner = super::test_register_entry(A + 4096, 4096);
+            super::ours((A + 4097) as usize, 1);
+            assert_eq!(super::test_pending_count(A), 0);
+            assert_eq!(super::test_pending_count(A + 4096), 1);
+        });
+    }
+
+    #[test]
     fn writes_share_only_unstarted_reads_in_the_same_event() {
         const A: u64 = 0x7e57_1100_0000;
         let _entry = super::test_register_entry(A, 4096);
@@ -7814,6 +8183,7 @@ mod tests {
             late.hosted.enter();
             let entry = Entry {
                 key: late.shape.desc,
+                overlap_from: address,
                 first: 0,
                 serial: 1,
                 kind: NEW,
@@ -9082,7 +9452,7 @@ mod upload_ahead_tests {
                         || 1_000,
                         |_| true,
                         |_, cut| cut,
-                        || gate.turn_with("test-arena-gate", Duration::from_secs(10), |_| {}),
+                        || gate.turn_with("test-arena-gate", Duration::from_secs(10)),
                         |_want| {
                             assert!(
                                 gate.wait_until_waiting(THREADS - 1, Duration::from_secs(5)),
@@ -9184,7 +9554,7 @@ mod upload_ahead_tests {
                     let mut q = queue.lock().unwrap();
                     assert!(q.ahead.install(spare, 1_000, (), false).is_ok());
                 }
-                gate.turn_with("test-arena-recheck", Duration::from_secs(5), |_| {})
+                gate.turn_with("test-arena-recheck", Duration::from_secs(5))
             },
             |_want| {
                 allocations.fetch_add(1, Ordering::Relaxed);
@@ -9201,7 +9571,7 @@ mod upload_ahead_tests {
         );
         // Ticket must have been released so a subsequent caller can acquire immediately.
         assert!(matches!(
-            gate.turn_with("test-arena-recheck", Duration::from_millis(10), |_| {}),
+            gate.turn_with("test-arena-recheck", Duration::from_millis(10)),
             crate::ahead::Turn::Make(Some(_))
         ));
 
@@ -9240,11 +9610,7 @@ mod upload_ahead_tests {
                 |_| true,
                 |_, cut| cut,
                 || {
-                    let turn = maker_gate.turn_with(
-                        "test-maker-failure",
-                        Duration::from_secs(30),
-                        |_| {},
-                    );
+                    let turn = maker_gate.turn_with("test-maker-failure", Duration::from_secs(30));
                     if matches!(&turn, crate::ahead::Turn::Make(Some(_))) {
                         ticket_tx.send(()).unwrap();
                     }
@@ -9283,11 +9649,7 @@ mod upload_ahead_tests {
                         |_, cut| cut,
                         || {
                             sibling_turn_calls.fetch_add(1, Ordering::Relaxed);
-                            gate.turn_with(
-                                "test-maker-failure",
-                                Duration::from_secs(30),
-                                |_| {},
-                            )
+                            gate.turn_with("test-maker-failure", Duration::from_secs(30))
                         },
                         |_want| {
                             inline_makes.fetch_add(1, Ordering::Relaxed);

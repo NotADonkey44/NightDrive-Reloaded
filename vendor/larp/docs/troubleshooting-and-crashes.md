@@ -14,6 +14,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 | **`-1073740791`** | `0xC0000409` | Fast-fail / abort (several possible causes; see section 2C) | Read the last relevant diagnostic in `play.log` or `crashes.log`; the exit code alone does not identify the cause. |
 | **`-1073741515`** | `0xC0000135` | Windows could not find a DLL that `larp.exe` needs to start | Install the [Microsoft Visual C++ 2015-2022 Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe), then start Larp again. Restart Windows only if the installer asks. Don't download single DLL files from other sites. If it still happens, start `series-s.cmd` or `series-x.cmd` from a complete FULL package instead of a third-party launcher, and say in your report whether that works. |
 | **`78`** | `0x4E` | larp's own stop: the GPU lacks a capability larp needs (`host device: unsupported GPU` in `play.log`). Either it does not support mesh shaders (SM 6.6), or it has no DirectX ray tracing. A GPU without `SV_Barycentrics` is not stopped: larp emulates them (`LARP_EMULATE_BARYCENTRICS`), and the line names them only when that is turned off | Not supported (see the GTX 10-Series entry in section 4). If the log line names mesh shaders, nothing bypasses it: there is no fallback. If it names `SV_Barycentrics`, remove `LARP_EMULATE_BARYCENTRICS=0`. Only for the ray tracing stop does `LARP_ALLOW_NO_RT=1` run anyway; expect a crash in 3D scenes. Under Wine/Proton these answers come from vkd3d-proton: keep it and the Vulkan driver current, and check `VKD3D_CONFIG` for `nodxr`. `host device: no usable D3D12 device` means no adapter could be used at all (the reason is in brackets, e.g. no enhanced barriers): update the GPU driver, run on the discrete GPU, and keep the `Larp\bin\D3D12\D3D12Core.dll` the package ships. `host device: the D3D12 device was made, but ... failed` names a setup step (a queue, fence or event) and its HRESULT: that is no missing feature; update the driver, and report it with `play.log` if it repeats. When `LARP_LOG` filters error-level events, the fatal refusal is printed directly to stderr rather than being dropped. |
+| **`1313817424`** | `0x4E4F4350` | larp's own stop, before Rust's `main` and the C and C++ initializers run: this build uses instructions the processor doesn't have. A message names them | Use the ordinary Windows build of LarpCity, which runs on every x86-64 processor. (`linux/build.sh` builds for x86-64-v3 unless `RUSTFLAGS` says otherwise.) |
 | **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Larp\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
 | **`-805306369`** | `0xCFFFFFFF` | Windows ended `larp.exe` after it stopped responding ("larp.exe is not responding" closed, by you or by Windows): a **hang**, not a crash, so there is no crash address | Before closing the window, wait about 30 s: if the title's own watchdog ends it first, the exit is `0x80000003` at `+0x2215c35`/`+0x23cf683` (section 3), and `play.log` then shows what every thread was stuck on (up to v1.4.0 only with `set LARP_STACKS_AT_KILL=1`). Report with `larp zip-logs`, the last lines of `play.log`, what you were doing, and whether sound kept playing. |
 
@@ -31,10 +32,17 @@ Use Safe Mode for a title that crashes or hangs at startup, in the menu, or soon
 | `LARP_MFG_UNLOCKER=0`, `LARP_MFG_UNLOCKER_DLL=` | The MFG Unlocker loader is not asked for and no external DLL is named. These MFG overrides alone do not disable an adjacent `winmm.dll` proxy; use `LARP_NO_MODS=1` for Clean Launch, which makes LARP request the System32 `winmm.dll` instead. A third-party proxy already loaded when Clean Launch checks cannot be unloaded, even if the option was set before startup; move that file aside and restart if it is the suspect. |
 | `LARP_FRAME_GENERATION=off` | No generated frames, so the frame-generation path is not used. |
 | `LARP_LOD_GOVERNOR=0` | Keep the chosen object-detail distance fixed; disable automatic memory-pressure and frame-rate adjustment, including when Safe Mode is chosen after a crash. A normal start keeps the chosen governor policy. |
+| `LARP_LEVEL_HOLD_MS=0` | Let the title release texture levels without delay. |
+| `LARP_NEAREST_DETAIL=0` | The nearest textures keep the detail the title chooses, whatever the texture detail is. |
+| `LARP_SAVE_LOAN=0` | Disable extra streaming loans while waiting for a save buffer. |
+| `LARP_UPLOAD_STOCK=0` | No stock of upload memory is made at the start; upload heaps are made as they are needed. |
 | `LARP_STAGING_CARD_CAP=0` | Restore uncapped card-mapped staging and normal idle retirement for crash recovery. |
+| `LARP_TEXTURES_IN_RAM=0` | No streamed texture's bytes stay in the PC's memory once it left the card: one that comes back is read from the drive again. |
+| `LARP_SCRATCH_CARD_ROOM=0` | List scratch is made in the card's memory whatever the card holds. |
 | `LARP_DISPLAY_MODE=windowed` | A normal window instead of borderless or fullscreen. |
 | `LARP_PIPELINE_CACHE_DIR=<cache>\safe-pipelines` | A separate pipeline cache. A stale or corrupt normal `cache\pipelines` is not read, and the normal one is not changed. |
 | `LARP_DRIVER_CACHE_FILL=0` | No speculative background pipeline creation to refill the driver cache, including recovery with the normal pipeline cache. |
+| `LARP_DRIVER_PRIORITY=0` | On AMD cards, the driver's own card memory keeps its priorities: no detour of the system call for card memory. |
 
 When the command line does not give them, Safe Mode also uses a **2000 MB** stream budget, a **4096 MB** card budget and **Series S**. Budgets and a console passed on the command line are kept. A start made safe only by the crash marker (below) keeps the budgets and console a normal start would have, and the normal pipeline cache (with `LARP_WARM_MANIFEST=0`, so the normal warm manifest is left untouched), unless Safe Mode is also asked for or `--safe-strict` is used: a stream budget this low stops the title in its streaming deadlock check, which would leave the marker again and make every start a Safe Mode crash.
 
@@ -42,7 +50,7 @@ When the command line does not give them, Safe Mode also uses a **2000 MB** stre
 
 | Override | Effect |
 |---|---|
-| `LARP_UPSCALER=off` | The title's own upscaler path; no DLSS/FSR/DittoSR. |
+| `LARP_UPSCALER=off` | The title's own upscaler path; no DLSS/FSR/DittoSR/XeSS. |
 | `LARP_SHADER_REPLACE=0` | Every shader as translated; no replacement shaders. |
 
 `LARP_AGILITY=0` is **not** part of strict: the Agility SDK runtime is chosen before the command line is read. Set `LARP_AGILITY=0` in the environment yourself if you need to bisect a device removal on Windows' own D3D12 runtime.
@@ -101,8 +109,11 @@ Every override, its reason, and the budgets and console in effect are printed at
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
   - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
   - Delete `Larp\cache` after updating drivers or `larp.exe`.
-  - In `options.ini`, leave `stream_budget` unset on 8 GB cards (in `options.ini` and, if you use F10's new look (Menu style = new), Memory → Memory for textures = Auto; automatic there — see the [setup guide](setup-and-quickstart.md)'s table) to prevent VRAM eviction hangs during world entry; on 10 GB cards leave it unset first and check the `streamed memory:` line in `play.log` (pin to `2500` only if VRAM fills); on 12 GB cards use the 12 GB row in the [setup guide](setup-and-quickstart.md) (`3000` when using Series X). A manual value replaces the automatic one: it can lower the title's budget but never raise it (below the automatic value it pins lower; above it, it gives back the withheld memory). That automatic value is the sane default on 8 GB, not yet measured there — if you see trouble with it unset, report it rather than assuming your config is wrong.
+  - Resizable BAR (AMD calls it Smart Access Memory) works on Windows 10 and on Windows 11 before 24H2 too: switch on **Developer Mode** (Windows 10: Settings, Update & Security, For developers; Windows 11: Settings, System, For developers) and start the game again. The line `card memory the CPU maps` in `play.log` says whether it is used and, if not, why. `LARP_UPLOAD_HEAPS_BEFORE_24H2=0` leaves it off.
+  - In `options.ini`, leave `stream_budget` unset on 8 GB cards (in `options.ini` and, if you use F10's new look (Menu style = new), Memory → Texture and model streaming = Auto; automatic there — see the [setup guide](setup-and-quickstart.md)'s table) to prevent VRAM eviction hangs during world entry; on 10 GB cards leave it unset first and check the `streamed memory:` line in `play.log` (pin to `2500` only if VRAM fills); on 12 GB cards use the 12 GB row in the [setup guide](setup-and-quickstart.md) (`3000` when using Series X). A manual value replaces the automatic one: it can lower the title's budget but never raise it (below the automatic value it pins lower; above it, it gives back the withheld memory). That automatic value is the sane default on 8 GB, not yet measured there — if you see trouble with it unset, report it rather than assuming your config is wrong.
+  - **RX 7000 cards, the mission at the stadium (`0x887A0006`):** players of other builds found the card stopping at one program there, the one of the stadium's seats, poles, bins and other small things close by. If your card is lost in this mission, play it with `LARP_LEAVE_OUT=b5640b1075483a54` and take the variable out again afterwards: those things are missing while it is set.
   - **Removed a few seconds after entering the world, every run (`0x887A0006`):** set `LARP_NO_LIVE_QUADS=all` (off by default) to translate the pixel shaders that triggered this in another form (#353). The log says so at start: `shader translation: killed pixels leave at the kill, not with their quad`; without the variable that line is not there. The first start after updating translates the shaders and recompiles most pipelines once.
+  - **RX 7000 card under Windows, hung (`0x887A0006`) at the ropes of a dock or while diving, every time in the same place:** set `LARP_KILLS_BY_DEPTH=1` (off by default). The two pixel programs drawn there then reject the pixels they leave out by depth and no longer discard them. The log says so at start: `shader translation: in mesh pipelines whose depth test allows it, these pixel programs reject their killed pixels by depth`.
 - **Which D3D12 runtime runs:** larp.exe asks Windows for the Agility SDK runtime in `bin\D3D12\` (1.620). If that `D3D12Core.dll` is missing, or is another version, larp uses Windows' own runtime or the file's version, and says so in the log (`D3D12 runtime: asking Windows for SDK version ...`). To bisect a device removal, `set LARP_AGILITY=0` runs on Windows' own D3D12 runtime instead (it also turns byte-offset buffer views off).
 
 ### B. `exit -1073741819` (`0xC0000005`) on AMD RX 9060 XT / RX 9070 / RX 9070 XT
@@ -112,7 +123,7 @@ These steps apply when the unhandled exception in `crashes.log` names `amdxc64.d
   1. When a buffer's `getDimensions` size query shared a uniform heap handle with the buffer's loads.
   2. When compiling pixel shader `cad3ecfdcdcf2a7d` (breakable-glass alpha prepass).
 - **Fix:**
-  1. On the [Releases page](https://github.com/larpcitybackup/larp/releases), choose the newest **AMD Radeon [Test]** pre-release. Extract its Windows AMD **UPDATE** zip over your existing Larp installation, or choose **FULL** for a fresh install. See [release channels](releases.md#channels).
+  1. Choose the newest Windows AMD build on the [Releases page](https://github.com/larpcitybackup/larp/releases). From v1.4.2, press **Switch to** in **Versions** or [unpack the Windows AMD FULL zip over the old folder](releases.md#updating-without-recompiling-shaders). Both keep your own files.
   2. **Delete the entire `Larp\cache` folder** (mandatory — otherwise previously cached DXIL before the translator fix will still be fed to `amdxc64.dll`!).
   3. Launch `series-s.cmd`.
   4. If a specific new shader hash still faults on an experimental AMD driver, you can skip it via `$env:LARP_LEAVE_OUT = '<16-char-hex-hash>'`.
@@ -140,7 +151,7 @@ These steps apply when the unhandled exception in `crashes.log` names `amdxc64.d
 - **Cause:** The runtime could not resolve a readable replacement-shader folder beside the executable or in its Cargo build tree. An explicit `LARP_SHADER_REPLACE` value takes precedence; a custom `CARGO_TARGET_DIR` usually needs that override.
 - **Fix:** Restore `Larp\bin\shader-replace\` inside the packaged executable's `bin\` directory, or set `LARP_SHADER_REPLACE` to a readable replacement folder. Run `larp.exe doctor` to see the resolved folder or, when none is found, the searched paths. For source builds, keep `target\shader-replace\` in place; with a custom `CARGO_TARGET_DIR`, point `LARP_SHADER_REPLACE` at that folder.
 
-- **`Error: no replacement shaders: this folder holds none of them`:** the folder is there and empty, most often because it was deleted for an update after the update was unpacked. Unpack the UPDATE zip of the version and platform you have over your `Larp` folder again. Without these shaders the game would run at a fraction of its frame rate and without ray traced shadows and reflections; `LARP_SHADER_REPLACE=0` starts it that way on purpose.
+- **`Error: no replacement shaders: this folder holds none of them`:** the folder is empty. Use **Repair** in **Versions** or restore `bin/shader-replace` from the FULL zip for your installed version and platform. `LARP_SHADER_REPLACE=0` runs without these shaders at a fraction of the frame rate and without ray traced shadows and reflections.
 
 ### E. Command Prompt Opens and Closes Immediately
 - **Cause:** Either `configure.cmd` was never run (`no game-dir.txt`), `game-dir.txt` points to the wrong folder (no `game_scarlett_master.exe`), `options.ini` has an invalid value (`frame_rate` only accepts `30`, `40`, or `60`), or you double-clicked `larp.exe` directly.
@@ -166,8 +177,9 @@ These steps apply when the unhandled exception in `crashes.log` names `amdxc64.d
 ### H. Title-image read of an address below `0x10000` at `+0x3de....` (a script of the game)
 - **What it looks like:** `crashes.log` has an unhandled exception `0xc0000005` at `larp-image-b99f876b74d4a77f.dll+0x3de....` with `read 0x2c`, `read 0x8` or another small number, and `+0x3de2054` as the next frame. It comes while a save, a mission or a chapter loads, or shortly after.
 - **Cause:** a script of the game reads through the address of something that is not there yet, or no longer: a character, a vehicle, an entry of a list.
-- **Fix:** builds that know `LARP_EMPTY_READS` give the script a 0 for it, as if that memory were empty, and the game goes on. `play.log` then has a line that starts with `empty reads:`. The script does go on without what it asked for: if a mission step does not come after that line, load the last save.
-- **If it still ends there:** `LARP_EMPTY_READS=0` is set, or the script did something else than read a value (it wrote, copied a whole block, or called through the address). Those are left alone, as an answer could damage the game's state. Attach the output of `bin\larp.exe zip-logs` to a report, with the mission and what you did before. A crash report that follows an answered read says so in its first lines.
+- **Fix:** builds that know `LARP_EMPTY_READS` give the script a 0 for it, as if that memory were empty, and the game goes on. The next report in `play.log` includes a line that starts with `empty reads:`. The script does go on without what it asked for: if a mission step does not come after that line, load the last save.
+- **A call instead of a read (`read 0x0` at `+0x3de5cea`):** the script called a method of an object that is gone. With `LARP_SCRIPT_CALL_GUARD=1`, which is off by default, such a call is answered with 0 where the record of the method it names says exactly one value and the script's next steps test it, and the next report in `play.log` names the first 64 distinct methods under `script calls:`. A crash before that report can leave the last line out. A call of another method, or one whose answer the script does not test next, still ends the run.
+- **If it still ends there:** `LARP_EMPTY_READS=0` is set, `LARP_SCRIPT_CALL_GUARD=1` is not, or the script did something else than read a value or test a call's answer (it wrote, copied a whole block, or called for something it does not test). Those are left alone, as an answer could damage the game's state. Attach the output of `bin\larp.exe zip-logs` to a report, with the mission and what you did before. A crash report that follows an answered read says so in its first lines.
 
 ## 3. Diagnosing `exit -2147483645` (`0x80000003`) by Exact Crash Offset
 
@@ -175,7 +187,7 @@ Whenever the game exits with **`-2147483645`**, open **`Larp\data\7952987A\crash
 ```text
 larp: unhandled exception 0x80000003 at larp-image-b99f876b74d4a77f.dll+0x3e42541
 ```
-Match the **`+0x...`** offset after `dll` to the table below:
+Match the **`+0x...`** offset after `dll` to the table below. A line that starts with `larp: later exception` is not the crash: it came while the game was already ending, and the `unhandled exception` above it is the one to look up. If there is none, the line `first crash:` under the later one names it.
 
 ### `+0x3e42541` — Crashes a Few Seconds After the Title Screen
 - **Registers:** `rcx = 0x1f31873945e`, `rsi = 0xf98c39ca2f0cd62a`, `rdi = 0x29db39a8e9fc1f17`
@@ -185,6 +197,10 @@ Match the **`+0x...`** offset after `dll` to the table below:
 ### `+0x3e425da` — Crashes After a Long Session or as a Mission Changes the Area
 - **Exact Cause:** The title keeps what its streaming knows of each texture in a pool of 40,000 records and stops itself when the pool is empty. larp has it made for 60,000 (`LARP_TEXTURE_ROOM`, on by default; `play.log`: `texture records: the title's pool holds 60000 instead of 40000`).
 - **Fix:** Start again from the last save. If the line above is missing from `play.log`, remove `LARP_TEXTURE_ROOM=0` from your settings; if it is there and the crash came all the same, report it with `larp zip-logs`.
+
+### `+0x515566b` — Ends Near One Place With Very Many Objects
+- The title can run out of places in its pool of 1,500 nearby objects. Restart from the last save and report the location with `larp zip-logs`.
+- The experimental `LARP_OBJECT_ROOM=1` requests at least 3,000 places. The startup line records the request before allocation. Larger counts can still crash. Restart with `LARP_OBJECT_ROOM=0` or Safe Mode to restore the original limit.
 
 ### `+0x247af2d` — Crashes Immediately at Startup (`System Init, Frame 0`) After Changing Resolution
 - **Exact Cause:** On older builds, changing `resolution` away from the console preset's native output size (`3840x2160` on `series-x.cmd`, `1920x1080` on `series-s.cmd`) asserted the UI render-target pool check at `+0x247af2d`. Current builds automatically patch the retail UI pool (`+0x247AD4A` / `+0x247AD45`) for supported presets (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`, plus the ultrawide and the 16:10 sizes) and for `3840x2160` when it is chosen on `series-x.cmd`, so this error now only triggers on older versions or unsupported custom dimensions.
@@ -216,6 +232,11 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 If you hit this breakpoint with another signature, attach the archive from `bin\larp.exe zip-logs` and give the build and profile. It includes the registers and caller in `crashes.log` and the messages leading up to the crash in `play.log`.
 
+### `+0x22106e0` — The Game's Own Crash Reporter, or Memory It Did Not Get
+- **What it is:** the title stopped itself, most likely because it did not get memory it asked for (`rdx` is then the size in bytes). Frame `#1` is `+0x2219650`. It was seen a second or two after another crash, while the title's own crash reporter packs its report.
+- **With an earlier crash in the same start** (the same `process` number in `crashes.log`): look up that one. Newer builds mark this one as `later exception` and end with the first crash's exit code; v1.4.0 and older name this address in the launcher and end with `-2147483645`.
+- **Without one:** the address does not name the cause. Run `larp zip-logs` right after the crash, before the next start writes a new `play.log`, and send the zip with what was on the screen.
+
 ### `+0x2237178` or `+0x2237320` — Crashes Within 1 Second (`System Init, Frame 0`)
 - **Exact Cause:** Package mount failure — `appdata0.rpf` is missing, corrupted, renamed (e.g. `appdata0 (1).rpf`), or `game_scarlett_master.exe` is in a parent folder above the `.rpf` files. The game can also end here when `MicrosoftGame.config` is not beside `game_scarlett_master.exe`: it then has no title ID and no storage, and `play.log` names the file near its start (`game folder: ... MicrosoftGame.config is missing`).
 - **Fix:** Run [`bin\larp.exe check-files`](environment-variables.md) or **Check game files** in the launcher's Settings: it names missing and damaged `.rpf` files and a missing `MicrosoftGame.config`. Keep `game_scarlett_master.exe` and `MicrosoftGame.config` in the exact same directory as `appdata0.rpf` and the other `.rpf` archives, and re-run `configure.cmd`.
@@ -233,10 +254,19 @@ If you hit this breakpoint with another signature, attach the archive from `bin\
 - **Exact Cause:** A worker of the title came to a job whose object was destroyed while the job was queued, and called a method through memory that was used for something else by then. larp leaves such jobs out (`LARP_STALE_JOB_GUARD`, on by default; `play.log`: `stale jobs: 1 so far left out`); one whose object goes in the last moment can still end the run.
 - **Fix:** Start again from the last save. If `LARP_STALE_JOB_GUARD=0` is in your settings, remove it; if it is not, report the crash with `larp zip-logs`.
 
+### `+0x54a19` — The Game's Pool of Jobs Ran Empty
+- **Exact Cause:** The game hands work to its threads as jobs from a pool of a fixed count. When the pool is empty, the threads that would give jobs back can all wait for a job themselves; after 10,000 looks the game breaks. With `LARP_SPARE_JOBS=1` larp has jobs of its own stand in, as many as the title's rings have room for beside the pool (off by default; `play.log`: `spare jobs: the title's pool of jobs is empty; 1 of ours stood in so far`).
+- **Fix:** Start again from the last save. If it comes again, you can try `LARP_SPARE_JOBS=1`; report the crash with `larp zip-logs` either way.
+
 ### `+0x8f67e7` — Crashes After Minutes of Play Under Linux/Proton (Frame Batch Pool Empty)
 - **Registers:** `eax = 0x1fffe` (the low half of `rax`), `rsi = 0xffffffff00000000`, the batch's kind in `r8`
 - **Exact Cause:** Each parallel batch of the game's job system takes one of a small fixed pool of contexts (three on the Series S profile) and gives it back when its jobs are done. A batch that finds none free breaks the game at once instead of waiting. On the console that never happens; under Proton the pool is full most seconds of play, and a batch started during a hitch can find it empty even though a context comes back a few milliseconds later. Not a memory or VRAM problem.
 - **Fix:** Fixed in larp (issue #2989): the game's breakpoint is caught, the batch waits for a context to come back (up to 5 seconds) and then takes it. It is installed wherever the title's code matches the table byte for byte, not only under Wine: the handler acts on that one breakpoint with the pool reading empty, and every other exception goes on to the search untouched, so a debugger's own breakpoint elsewhere still reaches it. The crash itself has only been reported under Proton so far, with fsync and ntsync both off, and nothing was reproduced on native Windows, so no Wine-only mechanism is claimed as the cause. A background thread summarizes the catches in `play.log`: `frame batch pool: N empty takes recovered since the last report, longest recovered wait observed since start M ms (#2989)` (the count is per report, the longest wait is the largest since the game started). If it still crashes here, either no context came back within 5 seconds, or the break came by another path to the same `int3` (another register pattern, for example `rsi` zero), which larp leaves alone. A timeout is summarized as `frame batch pool: N empty takes timed out after 5000 ms`, but the game can end before the reporter writes that line, so its absence does not tell the two cases apart. If the reporter could not start, `play.log` says `reporting thread not started`. Please add your `zip-logs` to issue #2989.
+
+### `+0x31f50` or `+0x3202c` — Crashes in the First Seconds of a Start (Frame Heap Asked Before Its Set-Up)
+- **Registers:** `r14 = 0`, the heap's number (0 to 5) in `r12`
+- **Exact Cause:** The game has six frame heaps, which one of its threads sets up at start. Another thread that takes memory from one of them before that finds no room, and the game breaks at once: its way on from there is for a debugger only. Which thread comes first is a matter of timing, so it shows on some PCs at some starts and not on a console.
+- **Fix:** Fixed in larp (`LARP_FRAME_HEAP_WAIT`, on by default): the take waits for the set-up, up to 10 seconds, and then goes on through the game's own code, which gives it its memory. If the game ends before the next report, the last line can be missing from `play.log`. For a successful wait the line reads `frame heaps: a take from heap N came before the title's heaps were set up; it waited M ms for them and goes on`. If it still crashes here, the set-up did not come in that time (`play.log`: `frame heaps: ... the set-up did not come`), the heap was set up and full, which larp leaves to the game, or `LARP_FRAME_HEAP_WAIT=0` is set. Start again; if it comes back, report it with `larp zip-logs`.
 
 ### `+0x2279daa` — Crashes Minutes Into Play at a Scripted Streaming Wait (Prologue, Prison → Heist, Bank Heist)
 - **Seen on:** 6 GB and 8 GB cards, with the streaming budget lowered well below the title's (one report also ran `series-x.cmd` on an 8 GB card).
@@ -247,11 +277,11 @@ If you hit this breakpoint with another signature, attach the archive from `bin\
   3. If it still happens and the card has room (the `card memory` line in `play.log` shows its use below its budget), raise `stream_budget` a few hundred MB above the automatic value at a time.
   4. On 16 GB RAM PCs, give Windows a page file of 16 GB or more on an SSD (one report was nearly out of commit at the crash).
 
-### `+0x2215c35` or `+0x23cf683` — Freeze for 30 Seconds Followed by Crash
+### `+0x2215c35`, `+0x23cf683` or `+0x29e0880` — Freeze for 30 Seconds Followed by Crash
 The title's watchdog ends the run after about 30 seconds without progress. The crash address identifies where the watchdog fired. To find the blocked operation, check the thread stacks and the preceding lines in `play.log`.
 
 - For an earlier snapshot, set `LARP_STALL_S=5` before launch. Look for `no frame begun` in the log. On `main` since #5891 the watcher requests stacks after 5 seconds without a new frame. In v1.3.1 it waits for the second report at 15 seconds. The watcher dumps stacks only once per run, so an earlier stall may already have used the snapshot.
-- To capture stacks when the watchdog fires, set `LARP_STACKS_AT_KILL=1`. Record the full stack, including whether `+0x23cf683` appears above `+0x2215c35`. Check the render thread's waits as well as the main thread's.
+- To capture stacks when the watchdog fires, set `LARP_STACKS_AT_KILL=1`. Record the full stack, including whether `+0x23cf683` or `+0x29e0880` appears above `+0x2215c35`. Check the render thread's waits as well as the main thread's.
 - If the log shows pipeline compilation, relaunching can reuse completed blobs in `Larp\cache`. Setting `LARP_TITLE_WATCHDOG=0` lets a long stall continue, but a permanent hang will then need to be ended manually.
 - Builds after v1.4.0 write those stacks by themselves, without the variable: look for `threads as the title ends itself` in `play.log`, and send the zip of `bin\larp.exe zip-logs` from right after the end, before the next start writes a new `play.log`.
 
@@ -364,7 +394,7 @@ launch         --console series-s --execute; LARP_CONTROLS=mnk LARP_DATA_DIR=<pa
 
 No computer name, account name or serial number is written.
 
-At a crash, `larp.exe` starts a second `larp.exe` for a moment to write the memory dump (`LARP_CRASH_DUMP` in [environment-variables.md](environment-variables.md)); `crashes.log` then ends with `larp: memory dump written: …` or `larp: no memory dump: <why>`. Neither line is there when the dump took longer than its limit and the second `larp.exe` had to end the game. A `crash-….dmp.part` file is a dump that was cut off, not one to open, unless the `no memory dump` line says it was kept because it could not be checked.
+At a crash, `larp.exe` starts a second `larp.exe` for a moment to write the memory dump (`LARP_CRASH_DUMP` in [environment-variables.md](environment-variables.md)); `crashes.log` then ends with `larp: memory dump written: …` or `larp: no memory dump: <why>`. The dump is the crash's own; where its thread did not come to it within 10 s and a later exception's thread wrote one, the next line says so. Neither line is there when the dump took longer than its limit and the second `larp.exe` had to end the game. A `crash-….dmp.part` file is a dump that was cut off, not one to open, unless the `no memory dump` line says it was kept because it could not be checked.
 
 `zip-logs` leaves out the memory dumps (`crash-*.dmp`, next to `crashes.log` in `Larp\data\<title>\`). A dump can hold account names, paths and tokens from the game's memory, so **don't attach one to a public issue**. If a maintainer asks for it, share it privately.
 

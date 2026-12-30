@@ -17,7 +17,7 @@
 //! never notes a mesh bind and nothing here is recorded.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_POINTLIST, ID3DBlob};
@@ -39,6 +39,13 @@ pub(crate) fn line(frames: f64) {
     let alone = ALONE.swap(0, Ordering::Relaxed);
     if alone > 0 {
         tracing::info!("mesh draws between two barriers per frame (LARP_MESH_FENCE): {:.1}", alone as f64 / frames);
+    }
+    let waited = WAITED.swap(0, Ordering::Relaxed);
+    if waited > 0 {
+        tracing::info!(
+            "mesh draws that waited for the ones before them per frame (LARP_MESH_FENCE=0 turns that off): {:.1}",
+            waited as f64 / frames
+        );
     }
     let mode = mode();
     let Some([mesh, rests, draws]) = drain_counts(mode, &COUNTS) else {
@@ -208,20 +215,57 @@ enum Fence {
     /// An on word: a barrier behind every mesh draw, with the rest pipeline ([`fenced`]).
     Every,
     /// The direct mesh draws of these programs (any stage's hash), each between two barriers
-    /// of its own ([`alone`]), with the rest pipeline or without.
+    /// of its own ([`turn`]), with the rest pipeline or without.
     Of(Vec<String>),
+    /// Unset on an RX 7000 card under Windows: draws of [`KNOWN`] wait for the ones before them.
+    Known,
+}
+
+/// The mesh programs whose overlapping draws hang RX 7000 cards under Windows, or are taken to.
+///
+/// The first draws the plants a car throws up in the crop fields: RX 7900 XT cards were lost there
+/// (larp-amd #1208, #1321 and #1333). The second draws the cables' shadows from lamps, beside
+/// the cables themselves (`crate::pipeline::host`'s `CABLE_MESHES`). A wait between the draws
+/// stopped the hang at the cables (BoogieWoogie23, larp-amd #1447); Sauce took it to the plants,
+/// RYUKI to the cables' shadows. All GPL-3.0-or-later; the count is Hustler AMD's idea.
+const KNOWN: [&str; 2] = ["b09233175cb86373", "32c5e0e62380b489"];
+
+/// So many draws of [`KNOWN`] on a list wait, each of them; after them one in so many does. A wait
+/// behind every draw of the cables cost Hustler AMD 7 % of the frames on an RX 7900 XT, one
+/// behind every eighth less than 1 %.
+const EACH: u32 = 8;
+
+/// Whether draw `n` of [`KNOWN`] on its list, from 0, waits for the ones before it. The first does:
+/// what the list before left running is not known here.
+fn due(n: u32) -> bool {
+    n < EACH || n.is_multiple_of(EACH)
+}
+
+/// What the barriers around a mesh draw are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Turn {
+    Free,
+    /// One before it: it waits for the draws before it.
+    Waits,
+    /// One before it and one behind it.
+    Alone,
 }
 
 impl Fence {
-    /// Of the variable's value, and those of its entries that are no program hash.
-    fn read(value: Option<&str>) -> (Self, Vec<String>) {
+    /// Of the variable's value on a card that is an RX 7000 one under Windows or not, and those
+    /// of its entries that are no program hash.
+    fn read(value: Option<&str>, rdna3: bool) -> (Self, Vec<String>) {
         let said = value.map(larp_core::switch::unquoted).unwrap_or_default();
+        let unset = if rdna3 { Fence::Known } else { Fence::Off };
+        if said.trim().is_empty() {
+            return (unset, Vec::new());
+        }
         match larp_core::switch::on_off(said) {
             Some(true) => (Fence::Every, Vec::new()),
             Some(false) => (Fence::Off, Vec::new()),
             None => {
                 let (programs, unread) = crate::pipeline::parse_program_hashes(Some(said));
-                (if programs.is_empty() { Fence::Off } else { Fence::Of(programs) }, unread)
+                (if programs.is_empty() { unset } else { Fence::Of(programs) }, unread)
             }
         }
     }
@@ -230,38 +274,70 @@ impl Fence {
         let Fence::Of(named) = self else { return false };
         programs.any(|program| named.iter().any(|n| n.eq_ignore_ascii_case(program)))
     }
+
+    /// Of a direct mesh draw with `programs`, its mesh program first; `drawn` counts those of
+    /// [`KNOWN`] on its list.
+    fn turn<'a>(&self, mut programs: impl Iterator<Item = &'a str>, drawn: &AtomicU32) -> Turn {
+        match self {
+            Fence::Off | Fence::Every => Turn::Free,
+            Fence::Of(_) => if self.names(programs) { Turn::Alone } else { Turn::Free },
+            Fence::Known => {
+                let known = programs.next().is_some_and(|mesh| KNOWN.iter().any(|n| n.eq_ignore_ascii_case(mesh)));
+                if known && due(drawn.fetch_add(1, Ordering::Relaxed)) { Turn::Waits } else { Turn::Free }
+            }
+        }
+    }
 }
 
 fn fence_asked() -> &'static Fence {
     static ASKED: OnceLock<Fence> = OnceLock::new();
     ASKED.get_or_init(|| {
-        let (fence, unread) = Fence::read(std::env::var("LARP_MESH_FENCE").ok().as_deref());
+        let (fence, unread) =
+            Fence::read(std::env::var("LARP_MESH_FENCE").ok().as_deref(), crate::host::is_windows_rdna3());
         if !unread.is_empty() {
             tracing::warn!(?unread, "LARP_MESH_FENCE: neither a switch word nor a 16-digit program hash, left out");
         }
         if let Fence::Of(programs) = &fence {
             tracing::warn!(?programs, "LARP_MESH_FENCE: each mesh draw of these programs runs between two barriers");
         }
+        if fence == Fence::Known {
+            tracing::info!(
+                programs = ?KNOWN,
+                "mesh draws of these programs wait for the ones before them on this card (LARP_MESH_FENCE=0 turns that off)"
+            );
+        }
         fence
     })
 }
 
-/// Mesh draws run alone since the last frame line ([`line`]).
+/// Mesh draws run alone since the last frame line, and those that waited ([`line`]).
 static ALONE: AtomicU64 = AtomicU64::new(0);
+static WAITED: AtomicU64 = AtomicU64::new(0);
 
-/// Whether a direct mesh draw with this pipeline runs alone (`LARP_MESH_FENCE=<hashes>`): the
-/// caller records [`barrier`] before the draw's marker, which has to stay next to the draw,
-/// and again behind the draw. `pipeline` is asked only where programs are named.
-pub(crate) fn alone<'a>(pipeline: impl FnOnce() -> Option<&'a crate::pipeline::host::HostPipeline>) -> bool {
+/// The barriers around a direct mesh draw with this pipeline: the caller records [`barrier`]
+/// before the draw's marker, which has to stay next to the draw, and for [`Turn::Alone`]
+/// again behind the draw. `pipeline` is asked only where a program can matter; `drawn` is
+/// the list's count ([`Fence::turn`]).
+pub(crate) fn turn<'a>(
+    drawn: &AtomicU32,
+    pipeline: impl FnOnce() -> Option<&'a crate::pipeline::host::HostPipeline>,
+) -> Turn {
     let fence = fence_asked();
-    if !matches!(fence, Fence::Of(_)) {
-        return false;
+    if !matches!(fence, Fence::Of(_) | Fence::Known) {
+        return Turn::Free;
     }
-    let alone = pipeline().is_some_and(|p| fence.names(p.stages.iter().map(|s| s.shader.hash.as_str())));
-    if alone {
-        ALONE.fetch_add(1, Ordering::Relaxed);
+    let turn = pipeline().map_or(Turn::Free, |p| fence.turn(p.stages.iter().map(|s| s.shader.hash.as_str()), drawn));
+    match turn {
+        Turn::Free => {}
+        Turn::Waits => _ = WAITED.fetch_add(1, Ordering::Relaxed),
+        Turn::Alone => _ = ALONE.fetch_add(1, Ordering::Relaxed),
     }
-    alone
+    turn
+}
+
+/// [`turn`] of an indirect mesh draw, which named programs leave as it is: whether it waits.
+pub(crate) fn waits(drawn: &AtomicU32, pipeline: &crate::pipeline::host::HostPipeline) -> bool {
+    *fence_asked() == Fence::Known && turn(drawn, || Some(pipeline)) == Turn::Waits
 }
 
 /// `LARP_MESH_FENCE=1`: emit an empty UAV barrier after every rest transition
@@ -306,7 +382,7 @@ pub(crate) fn barrier(list: &ID3D12GraphicsCommandList) {
 
 #[cfg(test)]
 mod fence_tests {
-    use super::Fence;
+    use super::*;
 
     const GLASS: &str = "00000000000f3a11";
     const OTHER: &str = "00000000000f3a12";
@@ -324,11 +400,51 @@ mod fence_tests {
             (Some("00000000000F3A11"), of(&[GLASS])),
             (Some("0x00000000000f3a11, 00000000000f3a12"), of(&[GLASS, OTHER])),
         ] {
-            assert_eq!(Fence::read(value), (fence, Vec::new()), "{value:?}");
+            assert_eq!(Fence::read(value, false), (fence, Vec::new()), "{value:?}");
         }
         // What is no hash is said and never widens a list to every draw.
-        assert_eq!(Fence::read(Some("glass")), (Fence::Off, vec!["glass".to_owned()]));
-        assert_eq!(Fence::read(Some("1,00000000000f3a11")), (of(&[GLASS]), vec!["1".to_owned()]));
+        assert_eq!(Fence::read(Some("glass"), false), (Fence::Off, vec!["glass".to_owned()]));
+        assert_eq!(Fence::read(Some("1,00000000000f3a11"), false), (of(&[GLASS]), vec!["1".to_owned()]));
+    }
+
+    #[test]
+    fn an_rx_7000_has_the_known_programs_unless_the_switch_says_otherwise() {
+        for unset in [None, Some(""), Some(" ")] {
+            assert_eq!(Fence::read(unset, true), (Fence::Known, Vec::new()), "{unset:?}");
+            assert_eq!(Fence::read(unset, false), (Fence::Off, Vec::new()), "{unset:?}");
+        }
+        assert_eq!(Fence::read(Some("glass"), true), (Fence::Known, vec!["glass".to_owned()]));
+        assert_eq!(Fence::read(Some("0"), true).0, Fence::Off);
+        assert_eq!(Fence::read(Some("1"), true).0, Fence::Every);
+        assert_eq!(Fence::read(Some(GLASS), true).0, Fence::Of(vec![GLASS.to_owned()]));
+    }
+
+    #[test]
+    fn the_first_eight_known_draws_of_a_list_wait_and_then_one_in_eight() {
+        let drawn = AtomicU32::new(0);
+        let waits = |mesh: &str| Fence::Known.turn([mesh, OTHER].into_iter(), &drawn) == Turn::Waits;
+        // Others in between neither wait nor count.
+        let of: Vec<bool> = (0..32)
+            .map(|n| {
+                assert!(!waits(OTHER));
+                waits(KNOWN[n % 2])
+            })
+            .collect();
+        for (n, waited) in of.iter().enumerate() {
+            assert_eq!(*waited, n < 8 || n % 8 == 0, "draw {n}");
+        }
+        // Only the mesh program names them.
+        assert_eq!(Fence::Known.turn([OTHER, KNOWN[0]].into_iter(), &AtomicU32::new(0)), Turn::Free);
+        for fence in [Fence::Off, Fence::Every] {
+            assert_eq!(fence.turn([KNOWN[0]].into_iter(), &AtomicU32::new(0)), Turn::Free);
+        }
+    }
+
+    #[test]
+    fn a_named_program_runs_alone_at_every_draw() {
+        let (fence, drawn) = (Fence::Of(vec![GLASS.to_owned()]), AtomicU32::new(0));
+        assert!((0..20).all(|_| fence.turn([OTHER, GLASS].into_iter(), &drawn) == Turn::Alone));
+        assert_eq!(fence.turn([KNOWN[0]].into_iter(), &drawn), Turn::Free, "the list takes the place of the known ones");
     }
 
     #[test]

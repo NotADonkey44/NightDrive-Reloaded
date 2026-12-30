@@ -41,6 +41,8 @@ fn good() -> Reading {
     Reading {
         ram_speed: Some(RamSpeed::At(6000)),
         driver_date: Some(NOW - 30 * DAY),
+        card_window: Some(16 * GIB),
+        developer_mode: Some(false),
         power_saver: Some(false),
         drives: [Role::Game, Role::Larp, Role::Cache, Role::Saves]
             .map(|role| (role, ssd.clone()))
@@ -120,8 +122,8 @@ fn a_good_pc_has_nothing_to_look_at() {
     assert_eq!(
         ids,
         [
-            "memory-left", "ram", "card", "ram-speed", "driver", "shader-heap", "shader-cache",
-            "drive-D", "windows", "power"
+            "memory-left", "ram", "card", "ram-speed", "driver", "resizable-bar", "shader-heap",
+            "shader-cache", "drive-D", "windows", "power"
         ]
     );
     assert_eq!(summary(&found), "Nothing was found that gets in the game's way.");
@@ -156,6 +158,7 @@ fn a_bad_pc_gets_an_advice_for_everything_worst_first() {
         reading: Reading {
             ram_speed: Some(RamSpeed::Below { configured: 2133, rated: 3200 }),
             driver_date: Some(NOW - 900 * DAY),
+            card_window: Some(GIB / 4),
             power_saver: Some(true),
             drives: vec![
                 (Role::Game, drive(b'E', Some(40), Some(DriveKind::HardDisk))),
@@ -172,7 +175,7 @@ fn a_bad_pc_gets_an_advice_for_everything_worst_first() {
         ..Pc::good()
     };
     let found = pc.checks();
-    assert_eq!(found.len(), 12, "{found:?}");
+    assert_eq!(found.len(), 13, "{found:?}");
     for c in &found {
         assert!(matches!(c.state, State::Danger | State::Look), "{c:?}");
         assert!(!c.advice.is_empty(), "{c:?}");
@@ -180,7 +183,7 @@ fn a_bad_pc_gets_an_advice_for_everything_worst_first() {
     let dangerous: Vec<&str> =
         found.iter().take_while(|c| c.state == State::Danger).map(|c| c.id.as_str()).collect();
     assert_eq!(dangerous, ["memory-left", "drive-C"]);
-    assert_eq!(summary(&found), "2 things can end the game, and 10 more are worth a look.");
+    assert_eq!(summary(&found), "2 things can end the game, and 11 more are worth a look.");
     // PLAY asks about exactly these.
     let asked: Vec<String> = dangers(&pc.reading).into_iter().map(|c| c.id).collect();
     assert_eq!(asked, ["memory-left", "drive-C"]);
@@ -289,6 +292,42 @@ fn the_age_of_the_driver_counts_only_when_it_can_be_right() {
     assert_eq!(of(Some(NOW + 365 * DAY)).state, State::Unknown);
     assert_eq!(of(Some(0)).state, State::Unknown);
     assert_eq!(of(None).value, "Version 610.47. How old it is, is not known.");
+}
+
+/// Resizable BAR, and on a Windows before 11 24H2 Developer Mode with it.
+#[test]
+fn an_older_windows_needs_developer_mode_for_resizable_bar() {
+    let of = |os: &str, window, developer_mode| {
+        let mut pc = Pc::good();
+        pc.gpu = GpuInfo::from_adapters(vec![adapter("AMD Radeon RX 6650 XT", Vendor::Amd, 8, "")]);
+        pc.sys.os = os.into();
+        (pc.reading.card_window, pc.reading.developer_mode) = (window, developer_mode);
+        pc.one("resizable-bar")
+    };
+    const TEN: &str = "Windows 10 Pro 22H2 (build 19045)";
+    const BEFORE: &str = "Windows 11 Pro 23H2 (build 26099)";
+    const NEW: &str = "Windows 11 Pro 24H2 (build 26100)";
+    let (large, plain) = (Some(8 * GIB), Some(GIB / 4));
+    for os in [TEN, BEFORE] {
+        let off = of(os, large, Some(false));
+        assert_eq!((off.state, off.help), (State::Look, Some(Help::Windows(WindowsPage::Developers))), "{os}");
+        assert!(off.advice.contains("Developer Mode"), "{}", off.advice);
+        assert_eq!(of(os, large, Some(true)).state, State::Fine);
+        assert_eq!(of(os, large, None).state, State::Unknown);
+    }
+    for mode in [None, Some(false), Some(true)] {
+        assert_eq!(of(NEW, large, mode).state, State::Fine);
+        // Resizable BAR comes first, whatever Windows it is.
+        let bar = of(TEN, plain, mode);
+        assert_eq!((bar.state, bar.value.as_str()), (State::Look, "Resizable BAR is off"));
+        assert_eq!(of(NEW, plain, mode).state, State::Look);
+    }
+    assert_eq!(of("Windows", large, Some(false)).state, State::Unknown);
+    assert_eq!(of(TEN, None, Some(false)).state, State::Unknown);
+    // Graphics in the processor use the PC's memory: no such row.
+    let mut pc = Pc::good();
+    pc.gpu = GpuInfo::from_adapters(vec![adapter("Intel(R) UHD Graphics 770", Vendor::Intel, 0, "")]);
+    assert!(!pc.checks().iter().any(|c| c.id == "resizable-bar"));
 }
 
 #[test]

@@ -10,7 +10,7 @@ REPO_ROOT="$(larp_repo_root)"
 larp_load_config "$REPO_ROOT"
 
 # launch.ini holds the LARP_* tuning switches, each explained in the file. A
-# copy next to linux.env (the user's) wins over the one shipped in linux/;
+# copy next to linux.env (the user's) wins over the one in linux/;
 # linux.env and the environment win over both. `LARP_LINUX_CONFIG=/dev/null`
 # says "read no configuration at all", the same opt-out `larp_load_config` takes
 # for linux.env, so neither file is looked for: not the packaged one, and not
@@ -46,8 +46,8 @@ Options:
   --print-env              Print resolved environment and command, then exit
   -h, --help               Show this help message
 
-Settings: edit linux/launch.ini (or ~/.config/larp/launch.ini, which survives
-package updates) for the LARP_* switches. Every switch is explained there.
+Settings: edit linux/launch.ini or ~/.config/larp/launch.ini for the LARP_*
+switches. If neither exists, copy linux/launch.example.ini to linux/launch.ini.
 EOF
 }
 

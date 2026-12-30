@@ -229,6 +229,11 @@ impl ZipBuilder {
                 self.add_dir(&name, &entry.path())?;
             } else if kind.is_file() {
                 self.add_file(&name, &entry.path())?;
+            } else {
+                // A restore replaces the whole folder. Its safety copy must account for every entry.
+                return Err(io::Error::other(format!(
+                    "{name} is a link or a special file. Put the real files in that folder before making a backup."
+                )));
             }
             any = true;
         }

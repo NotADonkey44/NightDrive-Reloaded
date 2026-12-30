@@ -78,6 +78,27 @@ pub(super) fn substituted_hashed(hash: u64, native: &crate::NativeProgram, p: &P
     plan::substituted(hash, native, p)
 }
 
+/// Whether a ray is traced only when it is sound: a finite origin and direction, a direction that
+/// is not zero, and ends that are numbers. Any other ray meets nothing, as it would in an empty
+/// scene. Radeon cards were seen lost on such rays of the title on a build of the RADV driver.
+/// Otherwise only a ray with something that is no number, or with its
+/// ends the wrong way round, is left out. On by default, on every card; `LARP_SOUND_RAYS=0` turns
+/// it off.
+pub(super) fn sound_rays() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SOUND_RAYS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_SOUND_RAYS") != Some(false))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: override [`sound_rays`].
+    pub(super) static TEST_SOUND_RAYS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether the sites with a candidate body count their lanes, candidates, commits and hits
 /// and keep samples of the hits ([`SLOT_RT_COUNTS`]; diagnostics builds).
 pub fn counted() -> bool {

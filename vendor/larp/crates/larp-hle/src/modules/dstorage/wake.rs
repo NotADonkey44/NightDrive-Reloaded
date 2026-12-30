@@ -34,7 +34,21 @@ impl Scheduler {
     /// [`Lanes::starved`] under the lock they were submitted with.
     pub(super) fn wake_for(&self, added: usize, starved: bool) {
         let workers = self.workers_started.load(Ordering::Relaxed);
-        wake(added, workers, starved, || self.work.notify_one(), || self.work.notify_all());
+        wake(
+            added,
+            workers,
+            starved,
+            || {
+                #[cfg(test)]
+                tests::note_submit_wake(false);
+                self.work.notify_one();
+            },
+            || {
+                #[cfg(test)]
+                tests::note_submit_wake(true);
+                self.work.notify_all();
+            },
+        );
     }
 }
 
@@ -59,6 +73,21 @@ mod tests {
 
     const PATIENCE: Duration = Duration::from_secs(60);
 
+    // Count notification calls in the actual submit path, not Condvar returns:
+    // Windows may wake sleepers spuriously or let another worker steal a wake.
+    // Only the test's submitting thread records calls, never other tests.
+    thread_local! {
+        static SUBMIT_WAKES: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn note_submit_wake(all: bool) {
+        SUBMIT_WAKES.with(|calls| {
+            if let Some((one, every)) = calls.get() {
+                calls.set(Some((one + usize::from(!all), every + usize::from(all))));
+            }
+        });
+    }
+
     #[test]
     fn a_submit_wakes_one_worker_for_each_read() {
         let woken = |added, workers, starved| {
@@ -80,8 +109,10 @@ mod tests {
     #[derive(Default)]
     struct Seen {
         asleep: usize,
-        /// Times one of them came back from its sleep.
+        /// Returns from Condvar::wait, including spurious ones (diagnostic only).
         woken: usize,
+        /// Broadcasts required by a finished read giving staging room back.
+        staging_wakes: usize,
         started: usize,
         done: usize,
     }
@@ -140,6 +171,7 @@ mod tests {
                 lanes = self.scheduler.lock();
                 lanes.finish(&job, Ok(()));
                 if std::mem::take(&mut lanes.starved) {
+                    self.see(|seen| seen.staging_wakes += 1);
                     self.scheduler.work.notify_all();
                 }
             }
@@ -171,17 +203,27 @@ mod tests {
     fn the_other_workers_sleep_on() {
         const WORKERS: usize = 8;
         let pool = Pool::start(WORKERS, 1);
+        SUBMIT_WAKES.with(|calls| assert!(calls.replace(Some((0, 0))).is_none()));
         for round in 1..=20 {
-            // One that is only just falling asleep comes back from it with any
-            // wake-up, so they get a moment.
-            std::thread::sleep(Duration::from_millis(5));
             pool.submit(1, 1);
-            pool.wait("a read is done and all sleep", |seen| seen.done == round && seen.asleep == WORKERS);
+            pool.wait("a read is done and all sleep", |seen| {
+                seen.done == round && seen.asleep == WORKERS
+            });
+            // Without a staging shortage a single read must notify exactly one
+            // worker. The real workers still have to complete every round.
+            SUBMIT_WAKES.with(|calls| assert_eq!(calls.get(), Some((round, 0))));
         }
-        // On a busy PC the moment may not do, so not exactly 20. All of them
-        // each time would be 160.
-        let woken = pool.seen.lock().unwrap().woken;
-        assert!(woken < 20 * WORKERS / 2, "{woken} wake-ups for 20 reads");
+        assert_eq!(
+            SUBMIT_WAKES.with(|calls| calls.replace(None)),
+            Some((20, 0))
+        );
+        let seen = pool.seen.lock().unwrap();
+        assert_eq!(seen.staging_wakes, 0, "no read was staging-starved here");
+        // Condvar returns are not an API guarantee, so only report them.
+        println!(
+            "{} wait returns for 20 single-worker notifications",
+            seen.woken
+        );
     }
 
     #[test]

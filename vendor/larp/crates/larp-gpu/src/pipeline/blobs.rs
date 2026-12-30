@@ -1928,14 +1928,21 @@ fn writers() -> Option<&'static WriterQueue> {
     let started = *STARTED.get_or_init(|| {
         let mut started = 0;
         for index in 0..WRITERS {
-            let spawned = std::thread::Builder::new().name(format!("larp-pipeline-blobs-{index}")).spawn(|| {
+            let spawned = std::thread::Builder::new().name(format!("larp-pipeline-blobs-{index}")).spawn(move || {
                 // Below the title's threads and ours that it waits for.
                 // SAFETY: a plain call on our own thread.
                 unsafe {
                     use windows::Win32::System::Threading::*;
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
-                run_writer(&QUEUE, run_job);
+                // Its only priority call: from here on it gets its turn on a
+                // full processor while it has a job (`crate::starved`).
+                static WRITING: [AtomicBool; WRITERS] = [const { AtomicBool::new(false) }; WRITERS];
+                crate::starved::ours("larp-pipeline-blobs", crate::starved::BELOW_NORMAL, &WRITING[index]);
+                run_writer(&QUEUE, |job| {
+                    let _job = crate::starved::job(&WRITING[index]);
+                    run_job(job);
+                });
             });
             match spawned {
                 Ok(_) => started += 1,

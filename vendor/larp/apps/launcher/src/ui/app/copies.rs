@@ -82,6 +82,7 @@ impl App {
             profile,
             backups: self.dirs.save_backups(),
             larp_exe: self.larp_root().join("bin").join("larp.exe"),
+            processes: self.processes.clone(),
             when,
             now: timefmt::now_unix(),
         };

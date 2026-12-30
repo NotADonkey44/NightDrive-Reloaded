@@ -214,7 +214,7 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// Whether the ray is valid (every input ordered, `max(tmin, 0.0) <= tmax`), along with
+    /// Whether the ray is valid ([`emit_ray_valid`]: sound, `max(tmin, 0.0) <= tmax`), along with
     /// non-negative `tmin` so `0.0 <= TMin <= TMax` holds unconditionally (in `self.cur`).
     fn ray_valid(&mut self, tmin: V, clamp_tmin: bool, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
         emit_ray_valid(&mut self.s, self.cur, tmin, clamp_tmin, tmax, origin, direction)
@@ -587,7 +587,7 @@ thread_local! {
 /// Emits `dx.op.rayQuery_TraceRayInline` (op 179) in `block` with `(rq, handle, flags, mask,
 /// origin, clamped_tmin, direction, tmax)`.
 #[allow(clippy::too_many_arguments)]
-fn emit_trace_ray_inline(
+pub(in crate::emit) fn emit_trace_ray_inline(
     s: &mut crate::emit::shader::Shader,
     block: usize,
     rq: V,
@@ -611,10 +611,13 @@ fn emit_trace_ray_inline(
     s.op(block, "rayQuery_TraceRayInline", Attr::NoUnwind, s.t.void, 179, &args);
 }
 
-/// Checks that the ray is ordered and its non-negative lower bound fits inside TMax.
+/// Checks that the ray can be given to the card: its origin and direction are finite, it goes
+/// somewhere, its ends are numbers and its non-negative lower bound fits inside TMax (which may
+/// be infinite). Any other ray meets nothing ([`sites::sound_rays`]).
 /// Compares the endpoint bits so the guard agrees with the range passed to TraceRayInline
-/// even when floating-point comparisons flush subnormals.
-fn emit_ray_valid(
+/// even when floating-point comparisons flush subnormals, and tells the rest by the bits too: a
+/// compiler may take a float to be a number.
+pub(in crate::emit) fn emit_ray_valid(
     s: &mut crate::emit::shader::Shader,
     c: usize,
     tmin: V,
@@ -623,7 +626,9 @@ fn emit_ray_valid(
     origin: [V; 3],
     direction: [V; 3],
 ) -> (V, V) {
+    let sound = sites::sound_rays();
     let inf = s.m.i32(f32::INFINITY.to_bits());
+    let magnitude = s.m.i32(0x7FFF_FFFF);
     let max_bits = s.m.cast(c, Cast::Bitcast, tmax, s.t.i32);
     let neg_zero = s.m.i32((-0.0_f32).to_bits());
     let max_is_neg_zero = s.m.cmp(c, pred::EQ, max_bits, neg_zero);
@@ -644,9 +649,41 @@ fn emit_ray_valid(
         // A signed comparison rejects negative TMax, except that -0 is the same endpoint as +0.
         let max_key = s.m.select(c, max_is_neg_zero, zero, max_bits);
         let in_order = s.m.cmp(c, pred::SLE, bits, max_key);
-        let ordered = s.m.cmp(c, pred::ORD, tmin, tmax);
+        let ordered = if sound {
+            // (unsigned, this refuses a negative TMax as well as one that is no number)
+            let max_is_number = s.m.cmp(c, pred::IULE, max_key, inf);
+            if clamp_tmin {
+                let min = s.m.bin(c, Bin::And, min_bits, magnitude);
+                let min_is_number = s.m.cmp(c, pred::IULE, min, inf);
+                s.m.bin(c, Bin::And, max_is_number, min_is_number)
+            } else {
+                max_is_number
+            }
+        } else {
+            s.m.cmp(c, pred::ORD, tmin, tmax)
+        };
         (s.m.bin(c, Bin::And, ordered, in_order), clamped)
     };
+    if sound {
+        // The bits without the sign order magnitudes, infinity and what is no number above all.
+        let mut largest = |of: [V; 3]| {
+            let [a, b, z] = of.map(|v| {
+                let bits = s.m.cast(c, Cast::Bitcast, v, s.t.i32);
+                s.m.bin(c, Bin::And, bits, magnitude)
+            });
+            let i32t = s.t.i32;
+            let ab = s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[a, b]); // UMax
+            s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[ab, z])
+        };
+        let (from, to) = (largest(origin), largest(direction));
+        let most = s.op(c, "binary.i32", Attr::ReadNone, s.t.i32, 39, &[from, to]);
+        let finite = s.m.cmp(c, pred::IULT, most, inf);
+        // A direction of denormals alone is none: a card may take them for zero.
+        let normal = s.m.i32(f32::MIN_POSITIVE.to_bits());
+        let moves = s.m.cmp(c, pred::IULE, normal, to);
+        let both = s.m.bin(c, Bin::And, finite, moves);
+        return (s.m.bin(c, Bin::And, valid, both), clamped_tmin);
+    }
     for &v in origin.iter().chain(&direction) {
         let ordered = s.m.cmp(c, pred::ORD, v, v);
         valid = s.m.bin(c, Bin::And, valid, ordered);
@@ -948,7 +985,9 @@ mod tests {
             }
         }
 
-        let (shader, _) = build_ray_valid_shader(clamp_tmin);
+        let (shader, _) = crate::scope::with_cell(&sites::TEST_SOUND_RAYS, Some(true), || {
+            build_ray_valid_shader(clamp_tmin)
+        });
         let ray_case = |tmin: f32, tmax: f32, origin: [f32; 3], dir: [f32; 3]| -> [u32; 8] {
             [
                 tmin.to_bits(),
@@ -1127,6 +1166,42 @@ mod tests {
                 ExpectTmin::Any,
             ),
             (
+                "infinite_origin_rejected",
+                ray_case(0.5, 1.0, [0.0, f32::INFINITY, 0.0], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "negative_infinite_direction_rejected",
+                ray_case(0.5, 1.0, [0.0; 3], [f32::NEG_INFINITY, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "zero_direction_rejected",
+                ray_case(0.5, 1.0, [0.0; 3], [0.0, -0.0, 0.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "denormal_direction_rejected",
+                ray_case(0.5, 1.0, [0.0; 3], [f32::from_bits(1), 0.0, f32::from_bits(0x807F_FFFF)]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "smallest_normal_direction_valid",
+                ray_case(0.5, 1.0, [0.0; 3], [0.0, -f32::MIN_POSITIVE, 0.0]),
+                Some(1),
+                ExpectTmin::Exact(0.5f32.to_bits()),
+            ),
+            (
+                "largest_numbers_valid",
+                ray_case(0.5, f32::INFINITY, [f32::MAX, f32::MIN, 0.0], [f32::MIN, 0.0, f32::MAX]),
+                Some(1),
+                ExpectTmin::Exact(0.5f32.to_bits()),
+            ),
+            (
                 "nan_direction_z_rejected",
                 ray_case(0.5, 1.0, [0.0; 3], [0.0, 0.0, f32::NAN]),
                 Some(0),
@@ -1203,7 +1278,8 @@ mod tests {
             for ((name, input, want_valid, want_tmin), [got_valid, got_tmin]) in cases.iter().zip(got) {
                 if !clamp_tmin {
                     let tmax = f64::from(f32::from_bits(input[1]));
-                    let ordered = input[2..].iter().all(|&bits| !f32::from_bits(bits).is_nan());
+                    let six: [f32; 6] = std::array::from_fn(|k| f32::from_bits(input[2 + k]));
+                    let ordered = six.iter().all(|v| v.is_finite()) && six[3..].iter().any(|v| v.is_normal());
                     assert_eq!([got_valid, got_tmin], [u32::from(ordered && tmax >= 0.0), 0], "{label}/{name}");
                     continue;
                 }

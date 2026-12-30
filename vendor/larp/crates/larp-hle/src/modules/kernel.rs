@@ -436,16 +436,17 @@ pub extern "system" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
 }
 
 extern "system" fn report_unhandled(info: *const c_void) -> i32 {
-    host::report_unhandled(info);
-    match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
-        0 => 0, // EXCEPTION_CONTINUE_SEARCH
-        filter => {
-            type Filter = extern "system" fn(*const c_void) -> i32;
-            // SAFETY: the title registered this filter.
-            let filter: Filter = unsafe { std::mem::transmute(filter) };
-            filter(info)
+    host::report_unhandled(info, || {
+        match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
+            0 => 0, // EXCEPTION_CONTINUE_SEARCH
+            filter => {
+                type Filter = extern "system" fn(*const c_void) -> i32;
+                // SAFETY: the title registered this filter.
+                let filter: Filter = unsafe { std::mem::transmute(filter) };
+                filter(info)
+            }
         }
-    }
+    })
 }
 
 /// See [`exit`]; only the current process is logged.
@@ -723,19 +724,11 @@ fn title_priority_cap(
     cap
 }
 
-/// The PC's logical processors over all processor groups, whatever this
-/// process may use of them; 0 when Windows cannot say.
-fn pc_processors() -> u32 {
-    use windows_sys::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount};
-    // SAFETY: the call takes a plain number and touches no memory of ours.
-    unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }
-}
-
 fn title_priority_max() -> Option<i32> {
     static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
         title_priority_cap(std::env::var_os("LARP_TITLE_PRIORITY_MAX").as_deref(), || {
-            (pc_processors(), larp_core::wine::on_wine())
+            (larp_core::processors::logical(), larp_core::wine::on_wine())
         })
     })
 }
@@ -768,6 +761,13 @@ fn clamped_title_priority(asked: i32, max: Option<i32>) -> i32 {
         Some(cap) => asked.min(cap),
         None => asked,
     }
+}
+
+/// The priority for a thread of the title's whose own is `own`, while it must
+/// not wait behind the busy ones: normal at least, as `LARP_TITLE_PRIORITY_MIN=0`
+/// would have it, and no more than `LARP_TITLE_PRIORITY_MAX` allows.
+pub(crate) fn priority_while_late(own: i32) -> i32 {
+    clamped_title_priority(raised_title_priority(own, Some(0)), title_priority_max())
 }
 
 fn boost_disable_arg(asked_disable: i32, keep_boost: bool) -> i32 {
@@ -804,7 +804,11 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
             "SetThreadPriority: {priority} -> {given} (LARP_TITLE_PRIORITY_MAX, LARP_TITLE_PRIORITY_MIN)"
         );
     }
-    host::set_thread_priority(thread, given)
+    let set = || host::set_thread_priority(thread, given);
+    if matches!(given, THREAD_MODE_BACKGROUND_BEGIN | THREAD_MODE_BACKGROUND_END) {
+        return set();
+    }
+    crate::worldloader::title_priority(thread, set)
 }
 
 /// When `LARP_TITLE_PRIORITY_MAX` opts into a priority cap (`-1..=2`), keeps
@@ -1096,9 +1100,9 @@ mod host {
         };
     }
 
-    pub(super) fn report_unhandled(info: *const c_void) {
+    pub(super) fn report_unhandled(info: *const c_void, filter: impl FnOnce() -> i32) -> i32 {
         // SAFETY: the system's exception pointers, passed to the filter.
-        unsafe { larp_loader::report_unhandled(info.cast()) };
+        unsafe { larp_loader::report_unhandled(info.cast(), filter) }
     }
 
     pub(super) fn unhandled_reported() -> bool {

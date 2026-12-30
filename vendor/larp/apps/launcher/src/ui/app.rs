@@ -133,6 +133,7 @@ pub struct Task {
 }
 
 pub mod large_pages;
+pub mod old_switches;
 pub mod own_folder;
 mod own_settings;
 pub mod pc_checks;
@@ -155,6 +156,7 @@ pub enum Confirm {
     RestoreSaves(PathBuf),
     CarryCache(crate::core::carry::Plan),
     ClearLeftovers(crate::core::disk::Leftovers),
+    EmptyDriverStores(Vec<crate::core::driverstore::Store>),
     BringInSaves(saves::Found),
     Rollback,
     ResetSettings,
@@ -207,6 +209,8 @@ pub struct App {
     pub sys: sysinfo::SystemInfo,
     /// The Larp folder this launcher sits in.
     pub own_folder: own_folder::OwnFolder,
+    /// What Home says about switches that are older than the version in use.
+    pub old_switches: Option<old_switches::OldSwitches>,
     pub page: Page,
     /// The place in `setup_steps`.
     pub onboarding_step: usize,
@@ -324,6 +328,8 @@ pub struct App {
     pub found_games: Vec<game::GameInfo>,
     /// Where "Find it for me" looks; `None` means the usual places on this PC.
     pub search_roots: Option<Vec<PathBuf>>,
+    /// Where Linux lists the running processes.
+    pub processes: PathBuf,
     /// The folder path last checked for a manifest, and the answer.
     path_check: (String, bool),
     /// Look for a new version once the window is there. Only for a real player.
@@ -385,6 +391,12 @@ impl App {
         // A cache: when it cannot be read the list is fetched again.
         let releases = crate::core::config::read_json::<ReleaseCache>(&dirs.release_cache())
             .filter(|c| !c.releases.is_empty());
+        // A made-up player has made-up processes too: a game that runs on this PC is not theirs.
+        let processes = if user.is_real() {
+            PathBuf::from("/proc")
+        } else {
+            dirs.made_up_home().join("proc")
+        };
         let mut app = App {
             path_input: cfg.game_dir.clone(),
             game: None,
@@ -396,6 +408,7 @@ impl App {
             net,
             gpu,
             sys: sysinfo::read(),
+            old_switches: None,
             own_folder: own_folder::OwnFolder {
                 root: own_root,
                 offer: None,
@@ -473,6 +486,7 @@ impl App {
             section_seen: None,
             found_games: Vec::new(),
             search_roots: None,
+            processes,
             path_check: (String::new(), false),
             look_at_start: false,
             own_update_address,
@@ -487,9 +501,16 @@ impl App {
         if !app.cfg.game_dir.is_empty() {
             app.game = game::read(Path::new(&app.cfg.game_dir)).ok();
         }
-        // An install cut short (a crash, a power cut) is taken back before the folder is read.
+        // An install cut short (a crash, a power cut) is taken back before the folder is
+        // read, but not under a game that may run from it.
         let root = app.larp_root();
-        if install::interrupted(&root) {
+        let interrupted = install::interrupted(&root);
+        if interrupted && app.game_among_processes() {
+            app.notify(
+                NoticeKind::Info,
+                "An install or a Go back was cut short last time. LARP's files are not touched while the game is open. Close the game and reopen the launcher to finish recovery.",
+            );
+        } else if interrupted {
             match install::recover(&root) {
                 Ok(_) => {
                     let now = install::read_record(&root)
@@ -668,6 +689,7 @@ impl App {
         self.load_achievements(&at.data);
         self.reload_backups();
         self.edits.clear();
+        self.look_at_old_switches();
         self.look_for_old_cache_again();
         self.disk.forget();
         self.write_first_answers();
@@ -836,14 +858,23 @@ impl App {
         }
         let installed = self.larp_installed();
         self.page = if installed { Page::Home } else { Page::Versions };
+        // Nothing is written under a game that was started during the setup.
+        let waits = installed && self.game_runs();
         // Replace both pending answers before a reload can apply an earlier setup.
-        self.cfg.first_recommended = if installed {
+        self.cfg.first_recommended = if installed && !waits {
             None
         } else {
             agreed.as_ref().map(|review| Agreed::to(review, self.monitor))
         };
         self.save_cfg();
-        if installed {
+        if waits {
+            if self.cfg.first_full_screen.is_some() || self.cfg.first_recommended.is_some() {
+                self.notify(
+                    NoticeKind::Info,
+                    "The game is open. Your answers from the setup are kept, and the launcher sets them once the game is closed.",
+                );
+            }
+        } else if installed {
             // The window first: once there are settings, its answer does not count any more.
             self.write_first_answers();
             if let Some(review) = &agreed {
@@ -942,8 +973,8 @@ impl App {
 
     /// Files dropped on the Mods page.
     pub fn add_mods(&mut self, files: &[PathBuf]) {
-        if self.running.is_some() {
-            self.notify(NoticeKind::Error, "Close the game before changing mods.");
+        if self.running.is_some() || self.game_among_processes() {
+            self.notify(NoticeKind::Error, Self::CLOSE_FOR_MODS);
             return;
         }
         if !self.larp_installed() {
@@ -965,6 +996,16 @@ impl App {
                 NoticeKind::Success,
                 format!("Added {} to {}.", added.join(", "), target.label()),
             );
+        }
+        self.reload_files();
+    }
+
+    /// Switches the mod `at` its place in the list on or off.
+    pub fn switch_mod(&mut self, at: usize, on: bool) {
+        if self.running.is_some() || self.game_among_processes() {
+            self.notify(NoticeKind::Error, Self::CLOSE_FOR_MODS);
+        } else if let Err(e) = mods::set_enabled(&self.mods[at], on) {
+            self.notify(NoticeKind::Error, e);
         }
         self.reload_files();
     }
@@ -1059,7 +1100,13 @@ impl App {
     fn find_set_elsewhere(&self) -> Vec<(&'static str, &'static str)> {
         let script = match self.os {
             Os::Windows => std::fs::read(self.larp_root().join("user.ps1"))
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .map(|b| match b.strip_prefix(&[0xff, 0xfe]) {
+                    Some(rest) => {
+                        let units: Vec<_> = rest.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
+                        String::from_utf16_lossy(&units)
+                    }
+                    None => String::from_utf8_lossy(&b).into_owned(),
+                })
                 .unwrap_or_default(),
             Os::Linux => String::new(),
         };
@@ -1117,7 +1164,11 @@ impl App {
     /// makes nothing of the switch.
     pub fn small_card_on(&self) -> bool {
         let setting = Self::small_card();
-        self.in_game_file(setting).is_some() && self.setting_value(setting).as_deref() == Some("1")
+        let Some(entry) = self.in_game_file(setting) else { return false };
+        match self.variable(setting).and_then(|v| entry.listed(&v)) {
+            Some(value) => value == "1",
+            None => self.game_settings.as_ref().and_then(|g| g.value(entry)).as_deref() == Some("1"),
+        }
     }
     /// The console the game is started as. The profile is Series S; the player's own
     /// choice is kept for when it is off.
@@ -1151,6 +1202,54 @@ impl App {
             );
         }
     }
+    /// What Home says beside the console while the small graphics card profile makes it
+    /// another one than the player chose.
+    pub fn console_held(&self) -> Option<String> {
+        if self.cfg.profile != ConsoleProfile::SeriesX || !self.small_card_on() {
+            return None;
+        }
+        // As `setting_value` reads it: a variable goes before F10's file.
+        let entry = self.in_game_file(Self::small_card())?;
+        let place = if self.variable(Self::small_card()).and_then(|v| entry.listed(&v)).is_some() {
+            self.variables_file()
+        } else {
+            gamesettings::Store::Settings.file_name()
+        };
+        let mut why = format!(
+            "Series X is chosen, but the small graphics card profile is on in {place}, so the game starts as Series S."
+        );
+        if let Some(gb) = self.gpu.too_large_for_small_card_profile() {
+            why += &format!(" The profile is not meant for this graphics card, which has {gb} GB of memory.");
+        }
+        Some(why)
+    }
+    /// Why [`Self::switch_small_card_off`] would not be enough: something the launcher
+    /// only reads sets the profile too.
+    pub fn small_card_overruled(&self) -> Option<String> {
+        self.setting_overruled(Self::small_card())
+    }
+    pub fn switch_small_card_off(&mut self) {
+        // Home may have stayed open while another editor changed the files.
+        self.reread_variables();
+        self.reload_game_settings();
+        self.set_elsewhere = self.find_set_elsewhere();
+        if !self.small_card_on() {
+            return;
+        }
+        if let Some(why) = self.small_card_overruled() {
+            self.notify(NoticeKind::Error, why);
+            return;
+        }
+        if self.set_setting(Self::small_card(), Some("0")) && !self.small_card_on() {
+            self.notify(
+                NoticeKind::Success,
+                format!(
+                    "The small graphics card profile is off. The next start is {}, with your own settings.",
+                    self.console_profile().label()
+                ),
+            );
+        }
+    }
     pub fn decline_small_card(&mut self) {
         self.cfg.small_card_declined = true;
         self.save_cfg();
@@ -1174,10 +1273,30 @@ impl App {
             })
             .collect()
     }
-    /// The game holds F10's files in memory while it runs and writes them whole.
+    /// Whether the game is open, as far as a look every frame can tell: on Linux only the
+    /// one started here.
     fn game_open(&self) -> bool {
         self.running.is_some() || gamesettings::in_use(&self.larp_root().join("bin/larp.exe"))
     }
+    /// Whether Linux lists a game that runs, also one the launcher did not start, which
+    /// `game_open` cannot tell there. It reads every process: for a press, not every frame.
+    fn game_among_processes(&self) -> bool {
+        game_among(&self.processes)
+    }
+    /// For a press: whether a game runs, started here or not. It holds F10's files in
+    /// memory while it does, and writes them whole.
+    fn game_runs(&self) -> bool {
+        self.game_open() || self.game_among_processes()
+    }
+    /// For the moment before files are replaced: the game may have been started since the press.
+    fn no_game_among_processes(&self, why: &str) -> Result<(), String> {
+        if self.game_among_processes() { Err(why.to_owned()) } else { Ok(()) }
+    }
+    const CLOSE_TO_INSTALL: &'static str = "Close the game and wait for other jobs before installing.";
+    const CLOSE_TO_SETTLE: &'static str = "An earlier install or Go back was cut short, and LARP's files are not touched while the game is open. Close the game and press PLAY again.";
+    const CLOSE_FOR_MODS: &'static str = "Close the game before changing mods.";
+    const CLOSE_TO_RESTORE: &'static str = "Close the game before restoring saves.";
+    const CLOSE_TO_BRING_IN: &'static str = "Close the game before bringing in saves.";
     const GAME_OPEN: &'static str = "The game is open. Change this in its F10 menu, or close the game first: while it runs it would write over what the launcher sets.";
 
     /// Read the variables that an F10 edit may remove, not a cached copy.
@@ -1249,7 +1368,7 @@ impl App {
     }
     /// Moves every choice that `fixed_by_variables` names into F10's file.
     pub fn free_for_f10(&mut self) {
-        if self.game_open() {
+        if self.game_runs() {
             self.notify(NoticeKind::Error, Self::GAME_OPEN);
             return;
         }
@@ -1315,7 +1434,7 @@ impl App {
     /// Writes one LARP setting (`None`: remove the line, LARP's default applies). Returns whether it was saved.
     pub fn set_setting(&mut self, setting: &'static Setting, value: Option<&str>) -> bool {
         if let Some(entry) = self.in_game_file(setting) {
-            if self.game_open() {
+            if self.game_runs() {
                 self.notify(NoticeKind::Error, Self::GAME_OPEN);
                 return false;
             }
@@ -1346,8 +1465,18 @@ impl App {
             );
             return false;
         };
-        if target == Target::Env {
-            self.reread_variables();
+        // F10 keeps the text of this file too, and writes it whole.
+        if target == Target::Controls && self.game_among_processes() {
+            self.notify(
+                NoticeKind::Error,
+                "The game is open. Please close the game before changing controls so it cannot overwrite your changes.",
+            );
+            return false;
+        }
+        match target {
+            Target::Env => self.reread_variables(),
+            Target::Controls => self.reread_controls(),
+            Target::Options | Target::LinuxEnv => {}
         }
         if let Some(why) = self.write_blocked(target) {
             self.notify(NoticeKind::Error, why);
@@ -1379,11 +1508,13 @@ impl App {
         }
     }
     pub fn reset_settings(&mut self) {
-        if self.game_settings.is_some() && self.game_open() {
+        // The controls are F10's without a known game folder too.
+        if self.game_among_processes() || (self.game_settings.is_some() && self.game_open()) {
             self.notify(NoticeKind::Error, Self::GAME_OPEN);
             return;
         }
         self.reread_variables();
+        self.reread_controls();
         let mut n = 0;
         // F10's files first. A setting with a line among the variables as well is
         // counted there.
@@ -1513,9 +1644,14 @@ impl App {
             let game = self.game.clone().ok_or("No game folder.")?;
             let root = self.larp_root();
             // A folder holding files of two versions is never started.
+            if install::interrupted(&root) {
+                self.no_game_among_processes(Self::CLOSE_TO_SETTLE)?;
+            }
             install::recover(&root)?;
             larp::write_game_dir(&root, &game.dir)
                 .map_err(|e| format!("Could not write game-dir.txt: {e}"))?;
+            // The game reads them at its start, and the console is among them.
+            self.write_first_answers();
             let mut plan = larp::launch_plan(
                 &root,
                 self.os,
@@ -1601,7 +1737,7 @@ impl App {
         // STOP leaves the sign of a crash behind, and the next start would ask about it.
         let forgotten =
             ended.stopped && safemode::forget_stopped_run(&self.places().cache, run.began);
-        let log = stats::summarize_log_file(&self.places().play_log).unwrap_or_default();
+        let log = stats::summarize_log_file(&self.places().play_log, run.began).unwrap_or_default();
         // A run the player stopped did not fail, whatever code being stopped left.
         let code = if ended.stopped { 0 } else { ended.code };
         let session = Session {
@@ -1725,16 +1861,16 @@ impl App {
 
     /// Downloads (resuming), verifies and installs `release`. `full` forces the whole package.
     pub fn install(&mut self, release: Release, flavor: Flavor, full: bool) {
-        if self.running.is_some() || self.task.is_some() {
-            self.notify(
-                NoticeKind::Error,
-                "Close the game and wait for other jobs before installing.",
-            );
+        if self.running.is_some()
+            || self.task.is_some()
+            || game_blocks_install(&self.larp_root(), self.os, &self.processes)
+        {
+            self.notify(NoticeKind::Error, Self::CLOSE_TO_INSTALL);
             return;
         }
         let root = self.larp_root();
-        let same_flavor = install::read_record(&root).is_some_and(|r| r.flavor == Some(flavor));
-        let kind = if !full && same_flavor && release.asset(flavor, Kind::Update).is_some() {
+        let previous = install::read_record(&root).filter(|r| !full && r.flavor == Some(flavor));
+        let kind = if previous.is_some() && release.asset(flavor, Kind::Update).is_some() {
             Kind::Update
         } else {
             Kind::Full
@@ -1761,6 +1897,7 @@ impl App {
         );
         let downloads = self.dirs.downloads();
         let game_dir = self.game.as_ref().map(|g| g.dir.clone());
+        let processes = self.processes.clone();
         self.task = Some(task);
         std::thread::spawn(move || {
             let progress = |d: u64, t: u64| {
@@ -1770,9 +1907,14 @@ impl App {
             };
             let result = (|| {
                 let sha256 = releases::expected_sha256(&release, &asset, &net)?;
-                let zip = downloads.join(&asset.name);
-                download::download(
-                    &net, &asset.url, &zip, &sha256, asset.size, &progress, &cancel,
+                let zip = download::package(
+                    &net,
+                    &asset,
+                    &downloads,
+                    previous.as_ref(),
+                    &sha256,
+                    &progress,
+                    &cancel,
                 )?;
                 let record = install::InstallRecord {
                     tag: release.tag.clone(),
@@ -1781,7 +1923,13 @@ impl App {
                     flavor: Some(flavor),
                     installed_unix: timefmt::now_unix(),
                 };
-                let report = install::install_zip(&zip, &root, os, record, &progress, &cancel)?;
+                // The download can take long: the game may have been started since the press.
+                let free = || match game_blocks_install(&root, os, &processes) {
+                    true => Err(Self::CLOSE_TO_INSTALL.to_owned()),
+                    false => Ok(()),
+                };
+                let report =
+                    install::install_zip(&zip, &root, os, record, &progress, &cancel, &free)?;
                 if let Some(dir) = &game_dir {
                     let _ = larp::write_game_dir(&root, dir);
                 }
@@ -1805,7 +1953,7 @@ impl App {
     }
 
     pub fn rollback(&mut self) {
-        if self.running.is_some() {
+        if self.running.is_some() || self.game_among_processes() {
             self.notify(NoticeKind::Error, "Close the game first.");
             return;
         }
@@ -1854,8 +2002,8 @@ impl App {
     }
 
     pub fn restore_saves(&mut self, archive: &Path) {
-        if self.running.is_some() {
-            self.notify(NoticeKind::Error, "Close the game before restoring saves.");
+        if self.running.is_some() || self.game_among_processes() {
+            self.notify(NoticeKind::Error, Self::CLOSE_TO_RESTORE);
             return;
         }
         if self.sync_holds_saves() {
@@ -1870,6 +2018,7 @@ impl App {
             &self.data_dir(),
             &self.dirs.save_backups(),
             timefmt::now_unix(),
+            &|| self.no_game_among_processes(Self::CLOSE_TO_RESTORE),
         );
         self.report(result, |safety| match safety {
             Some(p) => format!(
@@ -1898,11 +2047,8 @@ impl App {
     }
 
     pub fn bring_in_saves(&mut self, found: &saves::Found) {
-        if self.game_open() {
-            self.notify(
-                NoticeKind::Error,
-                "Close the game before bringing in saves.",
-            );
+        if self.game_runs() {
+            self.notify(NoticeKind::Error, Self::CLOSE_TO_BRING_IN);
             return;
         }
         let Some(profile) = self.profile() else {
@@ -1917,6 +2063,7 @@ impl App {
             &profile,
             &self.dirs.save_backups(),
             timefmt::now_unix(),
+            &|| self.no_game_among_processes(Self::CLOSE_TO_BRING_IN),
         );
         self.report(result, |safety| {
             let kept = match safety {
@@ -2078,7 +2225,7 @@ impl App {
                 Msg::Installed(result) => {
                     self.task = None;
                     match result {
-                        Err(e) if e == download::CANCELLED => self.notify(NoticeKind::Info, "Cancelled. The part already downloaded is kept and the next try continues from it."),
+                        Err(e) if e == download::CANCELLED => self.notify(NoticeKind::Info, "Cancelled. Start again to retry. A regular download resumes where it stopped."),
                         other => {
                             if self.report(other, |m| m.clone()).is_some() {
                                 self.cfg.larp_root = self.larp_root().to_string_lossy().into_owned();
@@ -2374,6 +2521,8 @@ impl App {
     }
 
     pub fn run_action(&mut self, action: Action) {
+        // Setup answers may have waited for a game that is closed by now.
+        self.write_first_answers();
         match action {
             Action::Go(page) => {
                 self.page = page;
@@ -2459,12 +2608,24 @@ impl App {
             Confirm::RestoreSaves(path) => self.restore_saves(&path),
             Confirm::CarryCache(plan) => self.carry_cache(plan),
             Confirm::ClearLeftovers(found) => self.clear_leftovers(found),
+            Confirm::EmptyDriverStores(found) => self.empty_driver_stores(found),
             Confirm::BringInSaves(found) => self.bring_in_saves(&found),
             Confirm::Rollback => self.rollback(),
             Confirm::ResetSettings => self.reset_settings(),
             Confirm::PutSettingsBack => self.put_settings_back(),
         }
     }
+}
+
+/// `App::game_among_processes`, for a background job.
+fn game_among(processes: &Path) -> bool {
+    cfg!(target_os = "linux") && crate::core::savesync::runs_in(processes)
+}
+
+// Recheck both facts each time. Another launcher may have installed here
+// since the download started. Windows needs no extra filesystem probes.
+fn game_blocks_install(root: &Path, os: Os, processes: &Path) -> bool {
+    game_among(processes) && install::has_installation(root, os)
 }
 
 impl Drop for App {

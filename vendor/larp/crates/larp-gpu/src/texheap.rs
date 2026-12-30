@@ -43,9 +43,11 @@
 //!
 //! The layer lets a texture go only once the submissions that name
 //! it have finished, so a piece is not taken again while the card may use
-//! it. A piece holds what the texture before it held: the levels a
-//! placement shows are uploaded before they are read
-//! (`crate::texevents`).
+//! it. A piece holds what the texture before it held: streamed placements
+//! upload every shown level before they are read, and title objects placed via
+//! [`title_piece`] queue a full-subresource zero upload before publication
+//! (`crate::texevents::prepare_zero`), falling back to committed creation if
+//! that cannot be prepared.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -59,7 +61,17 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
+    #[cfg(test)]
     fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create_ranked(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        priority: i32,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
+    #[cfg(test)]
+    fn larp_d3d12ma_pool_priority(heaps: *mut c_void, pool: u32) -> i32;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -312,6 +324,9 @@ pub(crate) struct Sparse {
 
 type PoolState = [[u64; 5]; 3];
 
+/// Ordinary and small streamed textures. Pool 1 holds targets and depth buffers.
+const STREAMED_POOLS: [usize; 2] = [0, 2];
+
 fn pool_state(allocator: &Allocator) -> PoolState {
     let mut state = PoolState::default();
     // SAFETY: the allocator is live and state has five u64s for each of its three pools.
@@ -323,14 +338,26 @@ fn pool_state(allocator: &Allocator) -> PoolState {
 /// have no reusable space. Each pool reports pending and occupied together,
 /// so a piece cannot be both pending and free, even during retirement.
 pub(crate) fn sweep_bytes() -> Option<[u64; 2]> {
-    let allocator = ALLOCATOR.get()?;
+    Some(sweep_totals(pool_state(ALLOCATOR.get()?), block()))
+}
+
+fn sweep_totals(pools: impl IntoIterator<Item = [u64; 5]>, size: u64) -> [u64; 2] {
     let mut totals = [0; 2];
-    let size = block();
-    for [_, pending, _, count, taken] in pool_state(allocator) {
+    for [_, pending, _, count, taken] in pools {
         totals[0] += count.saturating_mul(size);
         totals[1] += sweep_taken(taken, pending);
     }
-    Some(totals)
+    totals
+}
+
+/// Space available after pending returns in the pools that relocation can empty.
+pub(crate) fn streamed_free() -> u64 {
+    ALLOCATOR.get().map_or(0, |allocator| streamed_free_in(pool_state(allocator), block()))
+}
+
+fn streamed_free_in(state: PoolState, size: u64) -> u64 {
+    let [held, taken] = sweep_totals(STREAMED_POOLS.map(|i| state[i]), size);
+    held.saturating_sub(taken)
 }
 
 /// The bytes of every heap on the card, those of one texture included, and of
@@ -367,7 +394,7 @@ impl Sparse {
         let state = pool_state(allocator);
         let mut draining = 0;
         let mut changed = false;
-        for i in [0, 2] {
+        for i in STREAMED_POOLS {
             let [revision, _, marked, capacity, _] = state[i];
             draining += marked;
             changed |= self.pools[i].refresh(revision, most, |blocks| {
@@ -428,7 +455,7 @@ pub(crate) fn sparse_live(most: u64) -> Option<(Vec<LiveBlock>, u64)> {
     let state = pool_state(allocator);
     let mut draining = 0u64;
     let mut out = Vec::new();
-    for i in [0, 2] {
+    for i in STREAMED_POOLS {
         let [revision, _, marked, capacity, _] = state[i];
         draining += marked;
         let Ok(cap) = usize::try_from(capacity) else { continue };
@@ -678,7 +705,7 @@ pub(crate) fn apply_residency_batch(ops: Vec<ResidencyOp>) {
         let priority = if op.want_cold {
             crate::residency::Priority::Low
         } else {
-            crate::residency::Priority::Normal
+            crate::residency::warm_heap()
         };
         crate::residency::set_heap(device, &op.heap, priority);
     }
@@ -837,10 +864,11 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
                 .unwrap_or_else(|| block_for(crate::cardmem::known_card_memory(host)));
             CHOSEN.store(block, std::sync::atomic::Ordering::Relaxed);
             let mut allocator = std::ptr::null_mut();
-            larp_d3d12ma_create(
+            larp_d3d12ma_create_ranked(
                 host.device.as_raw(),
                 adapter.as_raw(),
                 block,
+                crate::residency::of_streamed_heaps(host),
                 &mut allocator,
             )
             .ok()?;
@@ -962,22 +990,27 @@ pub(crate) fn texture(
     Some(unsafe { ID3D12Resource::from_raw(texture) })
 }
 
-/// Whether the title's texture objects that would be committed are placed
-/// in the pools' heaps instead ([`title_piece`]): `LARP_TITLE_TEXTURES_IN_HEAPS`
-/// (opt-in, [`larp_core::switch::on`]), and only under Wine, where
-/// vkd3d-proton frees a committed texture's chunk with its last texture
-/// (#1181). On native Windows the switch is ignored: committed, as before.
-pub(crate) fn title_textures_in_heaps() -> bool {
+// A full zero upload can coexist with the first fill until the next submission.
+// Keep that extra memory cost opt-in even when the device exposes the interface.
+fn title_textures_in_heaps_for(asked: Option<bool>, on_wine: bool, vkd3d_proton: bool) -> bool {
+    asked == Some(true) && on_wine && vkd3d_proton
+}
+
+/// Whether eligible title textures may share the streamed heaps on vkd3d-proton.
+/// Residency and placement must use the same answer for the lifetime of the pools.
+pub(crate) fn title_textures_in_heaps(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = larp_core::switch::on("LARP_TITLE_TEXTURES_IN_HEAPS");
-        let on = asked && crate::host::on_wine();
-        if asked {
+        let asked = larp_core::switch::asked("LARP_TITLE_TEXTURES_IN_HEAPS");
+        let wine = crate::host::on_wine();
+        let vkd3d_proton = asked == Some(true) && wine && crate::vkqueue::is_vkd3d_proton(device);
+        let on = title_textures_in_heaps_for(asked, wine, vkd3d_proton);
+        if asked == Some(true) {
             tracing::info!(
                 on,
-                wine = crate::host::on_wine(),
-                "title textures: texture objects (not targets) placed in the layer's heaps that stay, not \
-                 committed (LARP_TITLE_TEXTURES_IN_HEAPS; under Wine only)"
+                wine,
+                vkd3d_proton,
+                "title textures: shared heaps for sampled textures requested (LARP_TITLE_TEXTURES_IN_HEAPS)"
             );
         }
         on
@@ -1042,7 +1075,7 @@ pub(crate) fn title_piece(
     desc: &mut windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1,
     casts: &[u32],
 ) -> Option<Piece> {
-    if !title_textures_in_heaps() || is_target(desc.Flags) {
+    if !title_textures_in_heaps(&host.device) || excludes_title_piece(desc) {
         return None;
     }
     let allocator = allocator(host)?;
@@ -1179,11 +1212,23 @@ fn granted_small(info: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_ALL
 
 /// Render and depth targets stay committed because their first use requires
 /// a discard or clear and the committed path provides their residency priority.
-fn is_target(flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS) -> bool {
+/// Unordered-access, multisampled, and typeless textures also skip this path:
+/// D3D12MA heaps are created `NOT_ZEROED` without alias-pool zeroing, and MSAA
+/// or typeless textures cannot be initialized via a typed `CopyTextureRegion`
+/// footprint from an upload buffer.
+fn excludes_title_piece(desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1) -> bool {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     };
-    (flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)).0 != 0
+    desc.SampleDesc.Count > 1
+        || crate::barriers::typeless(desc.Format.0 as u32)
+        || (desc.Flags
+            & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+                | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+            .0
+            != 0
 }
 
 /// Whether a texture of `size` on `alignment` (as the device answered) can
@@ -1212,7 +1257,7 @@ fn piece_for(
     }
     // Keep this check at the placement boundary as well as before the
     // caller's allocation-info query.
-    if is_target(desc.Flags) {
+    if excludes_title_piece(desc) {
         return None;
     }
     // The same slice/volume test and pool selection as for streamed textures.
@@ -1686,6 +1731,80 @@ mod spare_tests {
         drop(again);
     }
 
+    /// The pools of streamed textures are made with the priority given, the targets' pool is not,
+    /// and a texture is placed as ever.
+    #[test]
+    fn only_the_streamed_textures_pools_take_the_priority() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: local device and allocator outputs outlive the placement below.
+        unsafe {
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                eprintln!("no D3D12 device, skipping the pools' priority");
+                return;
+            }
+            let device = device.expect("created device");
+            let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid(device.GetAdapterLuid()))
+                .expect("device adapter");
+            for asked in [0, 0x5000_8000] {
+                let mut raw = std::ptr::null_mut();
+                larp_d3d12ma_create_ranked(device.as_raw(), adapter.as_raw(), TEST_BLOCK, asked, &mut raw)
+                    .ok()
+                    .expect("allocator");
+                assert_eq!([0, 1, 2].map(|pool| larp_d3d12ma_pool_priority(raw, pool)), [asked, 0, asked]);
+                drop(place_texture(raw, &device, &texture_of_four_megabytes(D3D12_RESOURCE_FLAG_NONE)));
+            }
+        }
+    }
+
+    /// Mixed heaps keep their priority. Only the sampled texture may enter them.
+    #[test]
+    fn mixed_heaps_keep_normal_priority_and_exclude_written_title_textures() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC1, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: local device and allocator outputs outlive the piece below.
+        unsafe {
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                eprintln!("no D3D12 device, skipping mixed texture heaps");
+                return;
+            }
+            let device = device.expect("created device");
+            let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid(device.GetAdapterLuid()))
+                .expect("device adapter");
+            let plain = texture_of_four_megabytes(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            let mut desc = D3D12_RESOURCE_DESC1 {
+                Dimension: plain.Dimension,
+                Width: plain.Width,
+                Height: plain.Height,
+                DepthOrArraySize: plain.DepthOrArraySize,
+                MipLevels: plain.MipLevels,
+                Format: plain.Format,
+                SampleDesc: plain.SampleDesc,
+                Layout: plain.Layout,
+                Flags: plain.Flags,
+                ..Default::default()
+            };
+            let info = device.GetResourceAllocationInfo(0, &[plain]);
+            for asked in [None, Some(true)] {
+                let first = crate::residency::streamed_first_for(true, asked, 12 << 30, true, true);
+                let mut raw = std::ptr::null_mut();
+                let priority = crate::residency::of_heaps_made(first);
+                larp_d3d12ma_create_ranked(device.as_raw(), adapter.as_raw(), TEST_BLOCK, priority, &mut raw)
+                    .ok()
+                    .expect("allocator");
+                let allocator = Allocator(raw);
+                let piece = piece_for(&allocator, &device, &mut desc, info.SizeInBytes, info.Alignment, true, true);
+                assert!(piece.is_none(), "a UAV must stay out of the shared heaps");
+                let mut sampled = D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAG_NONE, ..desc };
+                let info = device.GetResourceAllocationInfo(0, &[plain_desc(&sampled)]);
+                let piece = piece_for(&allocator, &device, &mut sampled, info.SizeInBytes, info.Alignment, true, true);
+                assert!(piece.is_some(), "a sampled texture can use the shared heaps");
+                assert_eq!([0, 1, 2].map(|pool| larp_d3d12ma_pool_priority(raw, pool)), [0; 3], "{asked:?}");
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires a hardware D3D12 adapter"]
     fn sparse_drain_tracks_actual_returns_and_reuses_marked_heaps_last() {
@@ -2005,6 +2124,22 @@ mod tests {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[test]
+    fn target_pool_space_cannot_meet_the_streamed_free_floor() {
+        const MIB: u64 = 1 << 20;
+        let mut pools = [
+            [0, 0, 0, 1, 16 * MIB],
+            [0, 0, 0, 4, 32 * MIB],
+            [0, 0, 0, 1, 16 * MIB],
+        ];
+        let size = 32 * MIB;
+        let [held, taken] = sweep_totals(pools, size);
+        assert_eq!(held - taken, 128 * MIB);
+        assert_eq!(streamed_free_in(pools, size), 32 * MIB);
+        pools[2][3] += 3;
+        assert_eq!(streamed_free_in(pools, size), 128 * MIB);
+    }
+
     fn small_cases() -> impl Iterator<Item = (D3D12_RESOURCE_DESC, bool)> {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::*;
@@ -2057,6 +2192,25 @@ mod tests {
             cases.push((D3D12_RESOURCE_DESC { Width: width + 4, ..bc }, false));
         }
         cases.into_iter()
+    }
+
+    #[test]
+    fn title_heaps_require_explicit_opt_in_on_vkd3d_proton() {
+        use std::ffi::OsStr;
+        for wine in [false, true] {
+            for interop in [false, true] {
+                let enabled = |raw: Option<&str>| {
+                    let asked = larp_core::switch::asked_in("LARP_TITLE_TEXTURES_IN_HEAPS", raw.map(OsStr::new));
+                    title_textures_in_heaps_for(asked, wine, interop)
+                };
+                for raw in [None, Some(""), Some("bogus"), Some(" 0 "), Some("off"), Some("false"), Some("no")] {
+                    assert!(!enabled(raw), "{raw:?}, wine={wine}, interop={interop}");
+                }
+                for raw in ["1", " ON ", "true", "yes"] {
+                    assert_eq!(enabled(Some(raw)), wine && interop, "{raw}, wine={wine}, interop={interop}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2716,15 +2870,44 @@ mod tests {
     }
 
     #[test]
-    fn title_targets_stay_committed() {
+    fn title_targets_uavs_and_msaa_skip_title_piece() {
         use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_DESC1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_FLAG_NONE,
         };
-        assert!(!is_target(D3D12_RESOURCE_FLAG_NONE));
-        assert!(!is_target(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
-        assert!(is_target(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET));
-        assert!(is_target(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        let desc = |flags, samples, format: DXGI_FORMAT| D3D12_RESOURCE_DESC1 {
+            Flags: flags,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+            Format: format,
+            ..Default::default()
+        };
+        assert!(!excludes_title_piece(&desc(D3D12_RESOURCE_FLAG_NONE, 1, DXGI_FORMAT_R8G8B8A8_UNORM)));
+        assert!(excludes_title_piece(&desc(D3D12_RESOURCE_FLAG_NONE, 4, DXGI_FORMAT_R8G8B8A8_UNORM)));
+        assert!(excludes_title_piece(&desc(D3D12_RESOURCE_FLAG_NONE, 1, DXGI_FORMAT_R8G8B8A8_TYPELESS)));
+        assert!(excludes_title_piece(&desc(
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            1,
+            DXGI_FORMAT_R8G8B8A8_UNORM
+        )));
+        assert!(excludes_title_piece(&desc(
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            1,
+            DXGI_FORMAT_R8G8B8A8_UNORM
+        )));
+        assert!(excludes_title_piece(&desc(
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            1,
+            DXGI_FORMAT_R8G8B8A8_UNORM
+        )));
+        assert!(excludes_title_piece(&desc(
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            1,
+            DXGI_FORMAT_R8G8B8A8_UNORM
+        )));
     }
 
     /// A title texture is a piece only where it fits a heap of this run's
@@ -2925,6 +3108,285 @@ mod tests {
             assert_eq!(taken(), 0, "every piece went back");
             assert!(heaps() <= 1, "{} empty heaps kept: none is held past the allocator's rule", heaps());
             quiet("every texture released");
+        }
+    }
+
+    /// Hardware readback verification that a recycled `NOT_ZEROED` D3D12MA title
+    /// piece reads back all zeros after running `texevents::zero_plan_on_device`
+    /// (with a positive control reading back `0xAA` from the first occupant and
+    /// verifying identical `(heap, offset)` reuse). Also verifies
+    /// `vkqueue::is_vkd3d_proton` on the live device.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter; verifies recycled title piece zero-init via GPU readback"]
+    fn recycled_title_piece_reads_back_zeros_after_pre_publish_zero_upload() {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4,
+        };
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        use windows::core::Interface;
+
+        // SAFETY: self-contained hardware D3D12 device, queue, allocator, and
+        // readback buffers; every GPU wait finishes before mapping or dropping.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                eprintln!("skipped: no D3D12 device");
+                return;
+            }
+            let Some(device) = device else {
+                eprintln!("skipped: no D3D12 device");
+                return;
+            };
+            let Ok(placer) = device.cast::<ID3D12Device10>() else {
+                eprintln!("skipped: device lacks ID3D12Device10");
+                return;
+            };
+            if crate::host::on_wine() && !crate::vkqueue::is_vkd3d_proton(&device) {
+                eprintln!("skipped: no vkd3d-proton interop device");
+                return;
+            }
+            use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1};
+            let Ok(adapter) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+            else {
+                eprintln!("skipped: no matching adapter");
+                return;
+            };
+            if !matches!(adapter.GetDesc1(), Ok(desc) if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0) {
+                eprintln!("skipped: no hardware adapter");
+                return;
+            }
+            let adapter: IDXGIAdapter = adapter.into();
+            let mut raw = std::ptr::null_mut();
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK, &mut raw)
+                .ok()
+                .expect("d3d12ma allocator");
+            let allocator = Allocator(raw);
+
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("direct queue");
+            let cmd_alloc: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("command allocator");
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &cmd_alloc, None)
+                .expect("command list");
+            list.Close().expect("initial close");
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            let event: HANDLE = CreateEventW(None, false, false, None).expect("event");
+            let mut fence_value = 0u64;
+
+            let desc1 = D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Alignment: 0,
+                Width: 64,
+                Height: 64,
+                DepthOrArraySize: 1,
+                MipLevels: 2,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+                ..Default::default()
+            };
+            let plain = plain_desc(&desc1);
+            let info = device.GetResourceAllocationInfo(0, &[plain]);
+            assert_ne!(info.SizeInBytes, u64::MAX);
+
+            // Pin the heap alive with a neighbor texture so releasing A recycles
+            // its exact piece rather than destroying the heap.
+            let place = || -> (ID3D12Resource, usize, u64) {
+                let mut d = desc1;
+                let piece = piece_for(&allocator, &device, &mut d, info.SizeInBytes, info.Alignment, true, true)
+                    .expect("title piece");
+                let heap_ptr = piece.heap().as_raw() as usize;
+                let offset = piece.offset();
+                let mut tex: Option<ID3D12Resource> = None;
+                placer
+                    .CreatePlacedResource2(
+                        piece.heap(),
+                        offset,
+                        &d,
+                        D3D12_BARRIER_LAYOUT_COMMON,
+                        None,
+                        None,
+                        &mut tex,
+                    )
+                    .expect("CreatePlacedResource2");
+                let tex = tex.expect("placed texture");
+                assert!(piece.attach(&tex));
+                (tex, heap_ptr, offset)
+            };
+
+            let (total, plan) = crate::texevents::zero_plan_on_device(&device, &plain).expect("zero plan");
+            assert_eq!(plan.len(), 2, "both mips covered");
+
+            let make_buf = |heap_type, state| -> ID3D12Resource {
+                let mut buf: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: total,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut buf,
+                    )
+                    .expect("buffer");
+                buf.expect("buffer")
+            };
+
+            let upload = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let readback = make_buf(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+
+            let mut run_copy = |tex: &ID3D12Resource, fill: Option<u8>| -> Vec<u8> {
+                if let Some(byte) = fill {
+                    let mut ptr = std::ptr::null_mut();
+                    upload.Map(0, None, Some(&mut ptr)).expect("map upload");
+                    std::ptr::write_bytes(ptr.cast::<u8>(), byte, total as usize);
+                    upload.Unmap(0, None);
+                }
+                cmd_alloc.Reset().expect("reset alloc");
+                list.Reset(&cmd_alloc, None).expect("reset list");
+                if fill.is_some() {
+                    let to_dst = D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: std::mem::transmute_copy(tex),
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: D3D12_RESOURCE_STATE_COMMON,
+                                StateAfter: D3D12_RESOURCE_STATE_COPY_DEST,
+                            }),
+                        },
+                    };
+                    list.ResourceBarrier(&[to_dst]);
+                    for &(sub, footprint, _) in &plan {
+                        let dst = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(tex),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+                        };
+                        let src = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&upload),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                        };
+                        list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                    }
+                    let to_src = D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: std::mem::transmute_copy(tex),
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                                StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            }),
+                        },
+                    };
+                    list.ResourceBarrier(&[to_src]);
+                } else {
+                    let to_src = D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: std::mem::transmute_copy(tex),
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: D3D12_RESOURCE_STATE_COMMON,
+                                StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            }),
+                        },
+                    };
+                    list.ResourceBarrier(&[to_src]);
+                }
+                for &(sub, footprint, _) in &plan {
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&readback),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                    };
+                    let src = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(tex),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+                    };
+                    list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                }
+                let to_common = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: std::mem::transmute_copy(tex),
+                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            StateAfter: D3D12_RESOURCE_STATE_COMMON,
+                        }),
+                    },
+                };
+                list.ResourceBarrier(&[to_common]);
+                list.Close().expect("close list");
+                let lists: [Option<ID3D12CommandList>; 1] = [Some(list.cast().expect("ID3D12CommandList"))];
+                queue.ExecuteCommandLists(&lists);
+                fence_value += 1;
+                queue.Signal(&fence, fence_value).expect("signal");
+                if fence.GetCompletedValue() < fence_value {
+                    fence.SetEventOnCompletion(fence_value, event).expect("set event");
+                    assert_eq!(WaitForSingleObject(event, 10_000), WAIT_OBJECT_0);
+                }
+                let mut ptr = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut ptr)).expect("map readback");
+                let out = std::slice::from_raw_parts(ptr.cast::<u8>(), total as usize).to_vec();
+                readback.Unmap(0, None);
+                out
+            };
+
+            let (_anchor, _, _) = place();
+            let (tex_a, heap_a, off_a) = place();
+            // Positive control: fill tex_a with 0xAA and verify both mips read back 0xAA.
+            let before = run_copy(&tex_a, Some(0xAA));
+            for &(_, fp, rows) in &plan {
+                let row_bytes = (fp.Footprint.Width * 4) as usize;
+                for r in 0..rows as usize {
+                    let start = fp.Offset as usize + r * fp.Footprint.RowPitch as usize;
+                    assert!(before[start..start + row_bytes].iter().all(|&b| b == 0xAA), "positive control failed");
+                }
+            }
+            drop(tex_a);
+
+            // Recycle the exact same (heap, offset) for tex_b, run the zero plan, and verify all zeros.
+            let (tex_b, heap_b, off_b) = place();
+            assert_eq!((heap_b, off_b), (heap_a, off_a), "expected recycled piece at identical heap/offset");
+            let after = run_copy(&tex_b, Some(0x00));
+            for &(_, fp, rows) in &plan {
+                let row_bytes = (fp.Footprint.Width * 4) as usize;
+                for r in 0..rows as usize {
+                    let start = fp.Offset as usize + r * fp.Footprint.RowPitch as usize;
+                    assert!(after[start..start + row_bytes].iter().all(|&b| b == 0x00), "stale non-zero texel leaked");
+                }
+            }
+            drop((tex_b, _anchor));
+            let _ = CloseHandle(event);
         }
     }
 

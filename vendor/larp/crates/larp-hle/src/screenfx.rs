@@ -38,7 +38,7 @@ const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
 const BUILD_CALL_SITE: usize = 0x0162_dda4;
 const BUILDER: usize = 0x0162_ddb0;
 /// The frame's values, one `f32` a variable, by the variable's index.
-const VALUES: usize = 0x0ab4_8d40;
+pub(crate) const VALUES: usize = 0x0ab4_8d40;
 /// The vignettes asked for: two tables, each four entries of 0x40 bytes
 /// from +0x10.
 const VIGNETTE_TABLES: [usize; 2] = [0x0765_9a80, 0x0765_9b90];

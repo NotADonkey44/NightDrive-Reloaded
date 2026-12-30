@@ -1,5 +1,8 @@
 use std::path::Path;
 
+#[path = "buffer_deadline.rs"]
+mod buffer_deadline;
+
 use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
@@ -167,6 +170,8 @@ pub fn run(
         return Ok(());
     }
 
+    // A mod that brings its own keyboard and mouse: before anything of ours for them.
+    larp_hle::modules::gameinput::look_for_native_kbm_mod();
     // The title's own keyboard and mouse input (`LARP_NATIVE_KBM`, build 1.0.2.1
     // only). Before the direct mode and the prompts, which ask whether it is on.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -279,10 +284,23 @@ pub fn run(
         }
     }
     let _pad_release = PadReleaseGuard;
+    // The thread that looks after threads below normal sets back what it
+    // raised and ends when `run` returns or unwinds.
+    struct LowTurnGuard;
+    impl Drop for LowTurnGuard {
+        fn drop(&mut self) {
+            larp_gpu::starved::stop();
+        }
+    }
+    let _low_turn = LowTurnGuard;
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    // Freeze the saved/environment choice before any live menu changes.
+    if execute {
+        larp_gpu::dlssfg::start_xefg();
+    }
     // A new install: the recommended settings for this PC are offered once
     // (asked, never applied unasked).
     if execute {
@@ -345,6 +363,17 @@ pub fn run(
         crate::hooks::record_set_guard(&hash, image.base(), image.info().size_of_image as usize);
     }
     crate::hooks::frame_batch_take(&hash, image.base());
+    // SAFETY: the mapped title image, never unmapped; no title thread runs yet.
+    unsafe {
+        larp_loader::draw_search::install(&hash, image.base());
+        larp_loader::spare_jobs::install(&hash, image.base());
+    }
+    // SAFETY: the mapped title image, which is never unmapped; no title thread runs yet.
+    unsafe {
+        larp_loader::frame_heap_wait::install(&hash, image.base(), image.info().size_of_image as usize);
+        larp_loader::load_list::install(&hash, image.base());
+        larp_loader::option_change::install(&hash, image.base(), image.info().size_of_image as usize);
+    }
     larp_loader::entry_type::install(&hash, image.base());
     let sections = image.info().sections.iter().map(|s| (s.name.as_str(), s.rva, s.virtual_size));
     // SAFETY: the mapped title image, never unmapped; no title thread runs yet.
@@ -365,7 +394,19 @@ pub fn run(
     crate::hooks::wcheap_final(&hash, image.base());
     // SAFETY: the mapped title image, never unmapped; no title thread runs yet.
     unsafe { larp_loader::detail_points::install(&hash, image.base()) };
-    larp_loader::empty_reads::install(&hash, image.base(), image.info().size_of_image as usize);
+    // SAFETY: as above.
+    unsafe { larp_loader::queue_turn::install(&hash, image.base()) };
+    // SAFETY: as above.
+    unsafe { larp_loader::element_pool::install(&hash, image.base()) };
+    larp_loader::empty_reads::install(
+        &hash,
+        image.base(),
+        image.info().size_of_image as usize,
+        larp_hle::settings::safe_mode(),
+    );
+    // SAFETY: the loaded image stays mapped, its code and step table are
+    // readable, and no title thread runs yet.
+    unsafe { larp_loader::script_calls::install(&hash, image.base(), image.info().size_of_image as usize) };
     dlss(&hash, &image)?;
     if larp_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
@@ -376,14 +417,21 @@ pub fn run(
     }
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
+    // The limit on texture upgrades at driving speed (LARP_STREAM_SPEED_RULE), before the title runs.
+    // SAFETY: the mapped title image, never unmapped; no title thread runs yet.
+    unsafe { larp_hle::stream_speed::install(&hash, image.base()) };
     crate::hooks::settings(&hash, image.base());
     crate::hooks::frame_reset_guard(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::phone_exposure::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::turn_limit(&hash, image.base());
     // The vignette switch (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::screenfx::install(&hash, image.base()) };
+    // The warm colour filter's strength (F10), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::color_filter::install(&hash, image.base(), image.info().size_of_image as usize) };
     // The gameplay camera's field of view (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::fov::install(&hash, image.base()) };
@@ -395,10 +443,18 @@ pub fn run(
     // (LARP_FIRST_MOVE, build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::first_move::install(&hash, image.base()) };
+    // The loading screen's ticks handed over without the ends of two sleeps between
+    // (LARP_LOAD_HAND_OVER, build 1.0.2.1 only), before the title sleeps.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::loadwait::install(&hash, image.base()) };
     // Ray-traced reflections at the full render size at GI High (build 1.0.2.1 only), before
     // the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::reflection_size::install(&hash, image.base()) };
+    // The world loading thread's priority while it is late (LARP_WORLD_LOADER_PRIORITY,
+    // build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image of this hash; no title thread runs yet.
+    unsafe { larp_hle::worldloader::install(&hash, image.base()) };
     // The reflections' second list of tiles keeps its own buffers over a change of the global
     // illumination setting (LARP_REFLECTION_TILE_LISTS, build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -432,21 +488,32 @@ pub fn run(
     // Live Cascade 0 sun shadow sharpness (F10 / LARP_SHADOW_SHARPNESS), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { crate::sunshadow::install(image.base(), image.info().size_of_image as usize) };
+    // Lamps' fine shadows farther away (LARP_LAMP_SHADOW_REACH), before the title runs.
+    // SAFETY: the mapped title image of this hash; no title thread runs yet.
+    unsafe { crate::lamp_reach::install(&hash, image.base()) };
     // The shadow maps made smaller by drawing (LARP_SHADOW_BY_DRAWING), before the title runs.
     // SAFETY: the mapped title image of this hash; no title thread runs yet.
     unsafe { crate::shadow_drawing::install(&hash, image.base()) }.map_err(anyhow::Error::msg)?;
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    // Levels a texture was just given stay for a moment (LARP_LEVEL_HOLD_MS).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::level_hold::install(&hash, image.base()) };
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
+    // SAFETY: the mapped image before title execution. This same record
+    // plan is installed next, or the stock count stays in place.
+    unsafe { crate::constant_room::install(&hash, image.base(), record_room.as_ref()) };
     if let Some(plan) = record_room {
         // SAFETY: this is the image loaded from the plan's input, before title execution.
         unsafe { plan.install(&image) };
     }
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { crate::texture_room::install(&hash, image.base()) };
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::object_room::install(&hash, image.base()) };
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { crate::instance_room::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::heap_events::heap_events(&hash, image.base());
@@ -475,6 +542,12 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // How long the title waits for a save's memory. Its two functions store and read one
+    // deadline, so one of them replaced alone must not run.
+    if buffer_deadline::enabled() {
+        buffer_deadline::install(&hash, image.base())
+            .context("the save buffer's deadline could not be placed (LARP_BUFFER_DEADLINE=0 starts without it)")?;
+    }
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
@@ -754,11 +827,13 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 }
 
 /// Unless `LARP_UPSCALER=off` (or `0`): the title's FidelityFX upscaler is answered
-/// by DLSS, FSR or DittoSR (`larp_gpu::dlss`, `larp_gpu::fsr`): the four
+/// by DLSS, FSR, DittoSR or XeSS (`larp_gpu::dlss`, `larp_gpu::fsr`,
+/// `larp_gpu::xess`): the four
 /// FidelityFX imports go to the layer and the title's upscaler pick is
 /// detoured to the FidelityFX path. Everything is checked first (the build's
-/// hooks, the imports, NGX, AMD's runtime and DittoSR's on the host device);
-/// each one missing is said, and with none the title is left as it is.
+/// hooks, the imports, NGX, AMD's runtime and DittoSR's on the host device,
+/// XeSS's file); each one missing is said, and with none the title is left
+/// as it is.
 fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
     const DLL: &str = "amd_fidelityfx_loader_xbox";
@@ -816,10 +891,20 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
             }
         }
     }
+    // XeSS's library is loaded when XeSS is first chosen: here only what is
+    // known of it by now, its file if it was not chosen yet.
+    match larp_hle::xess::found() {
+        Ok(line) => {
+            println!("dlss           XeSS: {line}");
+            ready = true;
+        }
+        Err(why) => {
+            println!("dlss           XeSS not there: {why}");
+            dlss::missing(dlss::XESS, &why);
+        }
+    }
     if !ready {
         not_used("neither DLSS, FSR nor DittoSR is there");
-        // #4191: frame generation goes by the layer's upscaler, and the menu
-        // still takes it; said here, with what an UPDATE package alone lacks.
         println!("dlss           no frame generation in this run either: it goes by the layer's upscaler");
         if let Some(hint) = std::env::current_exe().ok().as_deref().and_then(Path::parent).and_then(runtimes_hint) {
             println!("dlss           {hint}");
@@ -834,6 +919,8 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         tracing::debug!("hook: {symbol} (LARP_UPSCALER)");
     }
     if crate::hooks::upscaler_mode(image.base(), &mode) {
+        // The title chooses which pixels to mark by stencil class and G-buffer flag.
+        crate::hooks::upscaler_masks(image.base(), &mode);
         // Frame generation goes by the upscaler dispatch's inputs.
         crate::hooks::camera_source(hash, image.base());
         // Each generator's answer: NGX's where DLSS's prepare made it
@@ -848,24 +935,20 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     Ok(())
 }
 
-/// What to say where neither the `fsr` nor the `dlss` folder is in
-/// `exe_dir` (larp.exe's): an UPDATE package extracted into a new folder
-/// has neither, and then no upscaler or frame generation of the layer's.
 fn runtimes_hint(exe_dir: &Path) -> Option<&'static str> {
     (!exe_dir.join("fsr").is_dir() && !exe_dir.join("dlss").is_dir()).then_some(
-        "neither an fsr nor a dlss folder is beside larp.exe: the FULL package carries both, the UPDATE package neither (it goes over a FULL install)",
+        "fsr and dlss folders missing beside larp.exe. Use Repair in the launcher or restore both from the matching FULL zip.",
     )
 }
 
 #[cfg(test)]
 mod runtimes_hint_tests {
-    /// #4191: the UPDATE package alone has no `fsr` folder.
     #[test]
     fn the_hint_is_given_only_where_both_folders_are_missing() {
         let dir = std::env::temp_dir().join(format!("larp-runtimes-hint-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(super::runtimes_hint(&dir).is_some());
+        assert!(super::runtimes_hint(&dir).is_some_and(|hint| hint.contains("FULL zip")));
         std::fs::create_dir_all(dir.join("fsr")).unwrap();
         assert!(super::runtimes_hint(&dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1267,6 +1350,22 @@ mod prompt_style_tests {
 /// with any other.
 const LAMP_CONTACT_SHADOWS: &str = "LARP_LAMP_CONTACT_SHADOWS";
 
+/// What the menu's frame generation backend gives `LARP_FG_BACKEND`: either one chosen by name
+/// stands against the one an unlocker or OptiScaler has larp pick. `auto` gives nothing.
+const FG_BACKEND_CHOICE: fn(&str) -> Option<&'static str> = |v| match v {
+    "ngx" => Some("ngx"),
+    "streamline" => Some("streamline"),
+    _ => None,
+};
+
+/// What the menu's unlocker option gives `LARP_MFG_UNLOCKER`: `0` keeps one out that is in larp's
+/// folder and would be used unasked. `auto` gives nothing.
+const MFG_UNLOCKER_CHOICE: fn(&str) -> Option<&'static str> = |v| match v {
+    "1" => Some("1"),
+    "0" => Some("0"),
+    _ => None,
+};
+
 /// Whether the `upscaler` asked for (as written, none for the default) is the title's own.
 fn title_upscales(upscaler: Option<&str>) -> bool {
     upscaler.is_some_and(|u| u.trim() == "0" || u.trim().eq_ignore_ascii_case("off"))
@@ -1374,8 +1473,14 @@ pub(crate) fn menu_choices_from_settings(
             "1" => Some("1"),
             _ => None,
         }),
-        ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
-        ("fg_backend", "LARP_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
+        ("lamp_shadow_reach", "LARP_LAMP_SHADOW_REACH", |v| match v {
+            "1.5" => Some("1.5"),
+            "2" => Some("2"),
+            "2.5" => Some("2.5"),
+            _ => None,
+        }),
+        ("mfg_unlocker", "LARP_MFG_UNLOCKER", MFG_UNLOCKER_CHOICE),
+        ("fg_backend", "LARP_FG_BACKEND", FG_BACKEND_CHOICE),
         ("dlss_preset", "LARP_DLSS_PRESET", |v| match v {
             "J" => Some("J"),
             "K" => Some("K"),
@@ -1407,6 +1512,7 @@ pub(crate) fn menu_choices_from_settings(
             _ => None,
         }),
         ("display_mode", "LARP_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
+        ("tearing", "LARP_TEARING", |v| (v == "0").then_some("0")),
         ("panel_corner", "LARP_PANEL_CORNER", |v| match v {
             "top-right" => Some("top-right"),
             "bottom-left" => Some("bottom-left"),
@@ -1810,7 +1916,7 @@ mod lamp_contact_shadows_tests {
         for own in ["off", " OFF ", "0"] {
             assert!(title_upscales(Some(own)), "{own:?}");
         }
-        for other in [None, Some("default"), Some("dlss"), Some("fsr"), Some("dittosr"), Some("1")] {
+        for other in [None, Some("default"), Some("dlss"), Some("fsr"), Some("dittosr"), Some("xess"), Some("1"), Some("4")] {
             assert!(!title_upscales(other), "{other:?}");
         }
     }
@@ -1818,7 +1924,7 @@ mod lamp_contact_shadows_tests {
     /// Unset keeps the shadows with every upscaler; only a chosen `auto` goes by it.
     #[test]
     fn only_a_chosen_auto_goes_by_the_upscaler() {
-        for upscaler in [None, Some("off"), Some("dlss"), Some("fsr"), Some("dittosr")] {
+        for upscaler in [None, Some("off"), Some("dlss"), Some("fsr"), Some("dittosr"), Some("xess")] {
             for choice in [None, Some("1"), Some("0")] {
                 assert!(!auto_leaves_lamp_shadows_out(choice, upscaler), "{choice:?} {upscaler:?}");
             }

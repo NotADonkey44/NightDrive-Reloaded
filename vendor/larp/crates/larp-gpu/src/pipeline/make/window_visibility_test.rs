@@ -175,15 +175,7 @@ fn window_visibility_dispatch_records_its_wait() {
     };
     let pending = Pending::new(vec![shader.clone()], None);
     assert!(pending.made.set(Some(Box::new(made))).is_ok());
-    let mut title = Box::new(super::super::Pipeline {
-        object: crate::object::Object::new(&super::super::FUNCTIONS),
-        packet: [0; 8],
-        shaders: vec![shader],
-        bound: AtomicBool::new(false),
-        host: Arc::new(pending),
-        quad: OnceLock::new(),
-        builder: false,
-    });
+    let mut title = Box::new(super::super::Pipeline::new(vec![shader], Arc::new(pending), false));
 
     let list = host.new_list().unwrap();
     let mut state = Box::<crate::draw::State>::default();

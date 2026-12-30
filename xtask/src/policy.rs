@@ -253,7 +253,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         4 * MAX_FILE_SIZE
     } else if path == "vendor/larp/crates/larp-gpu/src/host.rs" {
         // Larp's host module exceeds the default limit; all other checks still apply.
-        2 * MAX_FILE_SIZE + 128 * 1024
+        2 * MAX_FILE_SIZE + 256 * 1024
     } else if path == "vendor/larp/crates/larp-shader/src/emit/lower.rs" {
         MAX_FILE_SIZE + 512 * 1024
     } else {
@@ -447,7 +447,7 @@ mod tests {
     #[test]
     fn upstream_host_module_size_allowance_still_refuses_game_sized_blobs() {
         let host = format!("vendor/larp/crates/larp-gpu/src/host.rs");
-        let just_under = vec![b' '; 2 * MAX_FILE_SIZE + 128 * 1024];
+        let just_under = vec![b' '; 2 * MAX_FILE_SIZE + 256 * 1024];
         assert!(check(&host, &just_under).is_empty());
         assert!(!check("vendor/larp/crates/larp-gpu/src/other.rs", &just_under).is_empty());
         assert!(!check(&host, b"MZ\x90\0").is_empty());

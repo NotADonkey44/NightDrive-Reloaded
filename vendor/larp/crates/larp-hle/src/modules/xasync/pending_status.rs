@@ -7,6 +7,7 @@ use super::*;
 pub(crate) fn pending_status<W>(
     block: *mut AsyncBlock,
     identity: *const c_void,
+    spawn_failed: impl FnOnce(std::io::Error),
     prepare: impl FnOnce() -> Result<W, HRESULT>,
 ) -> HRESULT
 where
@@ -29,9 +30,57 @@ where
                 .name("XGameSave commit".into())
                 .spawn(job)
                 .map(|_| ())
-                .map_err(|_| E_OUTOFMEMORY)
+                .map_err(|error| {
+                    spawn_failed(error);
+                    E_OUTOFMEMORY
+                })
         },
     )
+}
+
+/// Claim a save's block before changing any files, even on the caller's thread.
+/// The work drops its disk turn before completion can reenter the title.
+pub(crate) fn inline_status(
+    block: *mut AsyncBlock,
+    identity: *const c_void,
+    work: impl FnOnce() -> HRESULT,
+) -> HRESULT {
+    let token = match register(block, identity) {
+        Ok(token) => token,
+        Err(hr) => return hr,
+    };
+    let hr = work();
+    complete_with_context(block, Arc::as_ptr(&token) as usize, hr, 0);
+    S_OK
+}
+
+fn register(block: *mut AsyncBlock, identity: *const c_void) -> Result<Arc<()>, HRESULT> {
+    extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+        if op == OP_CLEANUP {
+            // SAFETY: exactly one raw strong reference belongs to this provider.
+            let context = unsafe { (*data).context.cast::<()>() };
+            // SAFETY: CLEANUP consumes the provider reference exactly once.
+            drop(unsafe { Arc::from_raw(context) });
+        }
+        S_OK
+    }
+    // Keep a live identity through registration and completion, even on block reuse.
+    let identity_token = Arc::new(());
+    let context = Arc::into_raw(identity_token.clone());
+    let hr = begin(
+        block,
+        context.cast_mut().cast(),
+        identity,
+        Some(provider),
+        Cancellation::FinishSave,
+    );
+    if hr < 0 {
+        // Refused before registration: the provider will not receive CLEANUP.
+        // SAFETY: begin refused the raw reference from into_raw above.
+        drop(unsafe { Arc::from_raw(context) });
+        return Err(hr);
+    }
+    Ok(identity_token)
 }
 
 fn pending_status_on<W>(
@@ -43,32 +92,11 @@ fn pending_status_on<W>(
 where
     W: FnOnce() -> HRESULT + Send + 'static,
 {
-    extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
-        if op == OP_CLEANUP {
-            // SAFETY: exactly one raw strong reference belongs to this provider.
-            let context = unsafe { (*data).context.cast::<()>() };
-            drop(unsafe { Arc::from_raw(context) });
-        }
-        S_OK
-    }
-    // A live allocation identity, not just a block address. Keep this owner
-    // through begin, rejection, and worker dispatch, even if a concurrent
-    // cancel finishes the first call and the title immediately reuses its block.
-    let identity_token = Arc::new(());
-    let context = Arc::into_raw(identity_token.clone());
-    let hr = XAsyncBegin(
-        block,
-        context.cast_mut().cast(),
-        identity,
-        std::ptr::null(),
-        Some(provider),
-    );
-    if hr < 0 {
-        // Refused before registration: the provider will not receive CLEANUP.
-        drop(unsafe { Arc::from_raw(context) });
-        return hr;
-    }
-    let id = context as usize;
+    let identity_token = match register(block, identity) {
+        Ok(token) => token,
+        Err(hr) => return hr,
+    };
+    let id = Arc::as_ptr(&identity_token) as usize;
     let address = block as usize;
     let dispatched = prepare().and_then(|work| {
         let worker_token = identity_token.clone();
@@ -107,7 +135,7 @@ mod pending_save_tests {
     }
 
     #[test]
-    fn cancelled_write_finishes_without_signalling_a_reused_block() {
+    fn cancellation_waits_for_the_accepted_write_before_block_reuse() {
         let mut b = block();
         let id = std::ptr::null();
         let mut tasks: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
@@ -130,7 +158,11 @@ mod pending_save_tests {
         );
         assert_eq!(XAsyncGetStatus(&mut b, false), E_PENDING);
         XAsyncCancel(&mut b);
-        assert_eq!(XAsyncGetStatus(&mut b, false), E_ABORT);
+        assert_eq!(XAsyncGetStatus(&mut b, false), E_PENDING);
+        assert_eq!(inline_status(&mut b, id, || panic!("still busy")), E_INVALIDARG);
+        tasks.remove(0)();
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        assert_eq!(XAsyncGetStatus(&mut b, false), S_OK);
         assert_eq!(
             pending_status_on(
                 &mut b,
@@ -143,11 +175,48 @@ mod pending_save_tests {
             ),
             S_OK
         );
-        tasks.remove(0)();
-        assert_eq!(writes.load(Ordering::SeqCst), 1);
         assert_eq!(XAsyncGetStatus(&mut b, false), E_PENDING);
         tasks.remove(0)();
         assert_eq!(XAsyncGetStatus(&mut b, false), E_FAIL);
+    }
+
+    #[test]
+    fn late_provider_calls_cannot_finish_a_save_on_a_reused_block() {
+        extern "system" fn idle(_: u32, _: *const ProviderData) -> HRESULT {
+            S_OK
+        }
+
+        let mut b = block();
+        assert_eq!(XTaskQueueCreate(3, 3, &mut b.queue), S_OK);
+        let address = &raw mut b;
+        let id = std::ptr::null();
+        let start = || XAsyncBegin(address, std::ptr::null_mut(), id, std::ptr::null(), Some(idle));
+        assert_eq!(start(), S_OK);
+        XAsyncCancel(address);
+        assert_eq!(XAsyncGetStatus(address, false), E_ABORT);
+
+        // The previous provider may still have the address. On an immediate
+        // queue even a stray DoWork would publish success before the write.
+        let mut job = None;
+        assert_eq!(pending_status_on(address, id, || Ok(|| E_FAIL), |work| {
+            job = Some(work);
+            Ok(())
+        }), S_OK);
+        XAsyncComplete(address, S_OK, 0);
+        assert_eq!(XAsyncGetStatus(address, false), E_PENDING);
+        assert_eq!(XAsyncSchedule(address, 0), E_INVALIDARG);
+        assert_eq!(XAsyncGetStatus(address, false), E_PENDING);
+        job.expect("the save was dispatched")();
+        assert_eq!(XAsyncGetStatus(address, false), E_FAIL);
+
+        // Both operations still work for a normal provider.
+        assert_eq!(start(), S_OK);
+        assert_eq!(XAsyncSchedule(address, 0), S_OK);
+        assert_eq!(XAsyncGetStatus(address, false), S_OK);
+        assert_eq!(start(), S_OK);
+        XAsyncComplete(address, E_ABORT, 0);
+        assert_eq!(XAsyncGetStatus(address, false), E_ABORT);
+        XTaskQueueCloseHandle(b.queue);
     }
 
     #[test]

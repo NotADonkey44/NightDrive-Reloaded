@@ -132,8 +132,19 @@ fn disk_free_result(ok: i32, free: u64) -> Option<u64> {
 
 /// What the host disk under `dir` has free, or `None` when it cannot be queried.
 pub(crate) fn disk_free(dir: &Path) -> Option<u64> {
+    try_disk_free(dir).ok()
+}
+
+/// Preserve the Windows error for callers that can retry or tell the player.
+pub(super) fn try_disk_free(dir: &Path) -> io::Result<u64> {
     use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    // std::fs handles long paths itself. This direct Win32 call needs
+    // the extended form too, including for a redirected profile.
+    if wide.len() > windows_sys::Win32::Foundation::MAX_PATH as usize {
+        let full = std::fs::canonicalize(dir)?;
+        wide = full.as_os_str().encode_wide().chain([0]).collect();
+    }
     let mut free = 0;
     let null = std::ptr::null_mut();
     // SAFETY: a NUL-terminated path and a valid output.
@@ -145,7 +156,7 @@ pub(crate) fn disk_free(dir: &Path) -> Option<u64> {
             null,
         )
     };
-    disk_free_result(ok, free)
+    disk_free_result(ok, free).ok_or_else(io::Error::last_os_error)
 }
 
 fn space() -> Result<SpaceInfo, HRESULT> {
@@ -153,15 +164,38 @@ fn space() -> Result<SpaceInfo, HRESULT> {
 }
 
 fn space_of(title: &runtime::Title) -> Result<SpaceInfo, HRESULT> {
-    let used = used_bytes(&title.storage).map_err(|(path, error)| {
-        tracing::warn!(path = %path.display(), %error, "could not read persistent storage usage");
+    space_for(title, 0)
+}
+
+fn space_for(title: &runtime::Title, requested: u64) -> Result<SpaceInfo, HRESULT> {
+    let io = super::xgamesave::SaveIo::default();
+    let mut failed = title.storage.clone();
+    let used = io.retry(|| {
+        used_bytes(&title.storage).map_err(|(path, error)| {
+            failed = path;
+            error
+        })
+    }).map_err(|error| {
+        super::xgamesave::io_error("scan persistent storage", &failed, &error);
         E_FAIL
     })?;
     let free = title.storage_bytes.saturating_sub(used);
+    let disk = match io.free(&title.storage) {
+        Ok(bytes) => {
+            if requested > free.min(bytes) {
+                super::xgamesave::local_space(&title.storage, requested, free.min(bytes));
+            }
+            bytes
+        }
+        Err(error) => {
+            super::xgamesave::io_error("query persistent space", &title.storage, &error);
+            0
+        }
+    };
     Ok(SpaceInfo {
         // Writable now: the quota's rest, as far as the host disk allows.
         // Unknown host free space must not be presented as writable capacity.
-        available_free: free.min(disk_free(&title.storage).unwrap_or(0)),
+        available_free: free.min(disk),
         total_free: free,
         used,
         total: title.storage_bytes,
@@ -183,7 +217,8 @@ static PROMPT: u8 = 0;
 
 /// Without a user to free space, only bytes writable now can be granted.
 extern "system" fn prompt_for_space(_: This, bytes: u64, block: *mut AsyncBlock) -> HRESULT {
-    xasync::finished(block, (&raw const PROMPT).cast(), answer(bytes, space()))
+    let result = answer(bytes, space_for(&runtime::title(), bytes));
+    xasync::finished(block, (&raw const PROMPT).cast(), result)
 }
 
 /// A usage that could not be read fails the prompt rather than granting it.

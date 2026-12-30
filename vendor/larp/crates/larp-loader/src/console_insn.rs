@@ -1006,6 +1006,36 @@ unsafe fn patch_wait(at: u64, op: Op) {
     REPLACING.store(false, std::sync::atomic::Ordering::Release);
 }
 
+/// Changes the byte at `at` of the title's code from `old` to `new` while its
+/// threads run through it: a number inside one instruction. Refused where
+/// `old` is not there.
+///
+/// No thread sees a torn instruction. The byte changes with one locked
+/// compare-exchange of the aligned 8 bytes around it ([`exchange`]), as the
+/// waits' patches do, and every other byte of the instruction is the same
+/// before and after: a processor that fetches it meanwhile has the old number
+/// or the new one, and both are the same whole instruction. The page is made
+/// writable for the exchange only, and one thread at a time does this
+/// ([`REPLACING`]), so that each gives back the protection it found.
+///
+/// # Safety
+/// `at` is code of the process, and the instruction the byte lies in may be
+/// run with either value.
+#[cfg(windows)]
+pub unsafe fn change_byte(at: usize, old: u8, new: u8) -> Result<(), &'static str> {
+    // Whoever holds it is done after a few system calls and waits for nobody.
+    while REPLACING.swap(true, std::sync::atomic::Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    let done = match span(at as u64, 1) {
+        // SAFETY: the byte lies in code of the process, by contract.
+        Some(span) => unsafe { exchange(span, &[old], &[new]) },
+        None => Err("no aligned span holds it"),
+    };
+    REPLACING.store(false, std::sync::atomic::Ordering::Release);
+    done
+}
+
 /// Writes `new` over `old` in `span` with one compare-exchange, the span
 /// made writable meanwhile and given its protection back. Ok when the new
 /// bytes are there after it.
@@ -1335,6 +1365,83 @@ mod tests {
         Regions, SITES, Sites,
         Span, Splice, classify, retry_undecoded, span, splice, wait_patch,
     };
+
+    /// The number of a `mov al, 3` changes while other threads run through the
+    /// function: they see the one or the other. The page is as it was after it,
+    /// and a byte that is not the one named is left alone.
+    #[cfg(windows)]
+    #[test]
+    fn a_number_in_running_code_changes_whole() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+        };
+        // sub rsp, 1C8h; (nops up to +0x11, where the title has it in its line;) mov al, 3; add rsp, 1C8h; ret.
+        let mut code = vec![0x48, 0x81, 0xEC, 0xC8, 1, 0, 0];
+        code.resize(0x11, 0x90);
+        code.extend([0xB0, 3, 0x48, 0x81, 0xC4, 0xC8, 1, 0, 0, 0xC3]);
+        const NUMBER: usize = 0x12;
+        // SAFETY: a page of the test's own, freed after the last call.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            assert!(!page.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page.cast(), code.len());
+            let mut was = 0;
+            assert_ne!(VirtualProtect(page, 0x1000, PAGE_EXECUTE_READ, &mut was), 0);
+            let at = page as usize;
+            let answer: extern "system" fn() -> u8 = std::mem::transmute(at);
+            assert_eq!(answer(), 3);
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                // A failed exchange must stop the readers before scope joins them.
+                struct Stop<'a>(&'a AtomicBool);
+                impl Drop for Stop<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(true, Relaxed);
+                    }
+                }
+                let stop_on_exit = Stop(&stop);
+                let (ready, started) = std::sync::mpsc::channel();
+                let runs: Vec<_> = (0..2)
+                    .map(|_| {
+                        let ready = ready.clone();
+                        let stop = &stop;
+                        s.spawn(move || {
+                            let mut seen = [0u64; 256];
+                            seen[usize::from(answer())] += 1;
+                            let _ = ready.send(());
+                            while !stop.load(Relaxed) {
+                                seen[usize::from(answer())] += 1;
+                            }
+                            seen
+                        })
+                    })
+                    .collect();
+                drop(ready);
+                for _ in &runs {
+                    started.recv_timeout(std::time::Duration::from_secs(10)).expect("reader ran");
+                }
+                for _ in 0..500 {
+                    super::change_byte(at + NUMBER, 3, 1).expect("the number of the title");
+                    assert_eq!(answer(), 1);
+                    super::change_byte(at + NUMBER, 1, 3).expect("and back");
+                    assert_eq!(answer(), 3);
+                }
+                drop(stop_on_exit);
+                for run in runs {
+                    let seen = run.join().expect("no fault");
+                    assert!(seen.iter().enumerate().all(|(n, &times)| times == 0 || n == 1 || n == 3));
+                }
+            });
+            super::change_byte(at + NUMBER, 2, 1).expect_err("another number is there");
+            assert_eq!(std::slice::from_raw_parts(page.cast::<u8>(), code.len()), code);
+            let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            assert_ne!(VirtualQuery(page, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()), 0);
+            assert_eq!(info.Protect, PAGE_EXECUTE_READ);
+            VirtualFree(page, 0, MEM_RELEASE);
+        }
+    }
 
     /// A span's bytes as the value [`splice`] takes.
     fn value(bytes: [u8; 16]) -> u128 {

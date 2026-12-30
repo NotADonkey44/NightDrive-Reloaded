@@ -728,6 +728,16 @@ impl LogTailer {
     }
 }
 
+/// Explains the 1% low on Home and in the copy of the score.
+pub fn low_note(res: &BenchResult) -> String {
+    // laps::figures rounds the count up once for both scored laps together.
+    let slowest = match res.frames.div_ceil(100) {
+        1 => "single slowest game frame".to_owned(),
+        n => format!("{n} slowest game frames"),
+    };
+    format!("The 1% low is the rate for the {slowest}. A big drop from average can mean stutter.")
+}
+
 /// Plain-text summary for sharing or comparing benchmark runs.
 /// Uses the title frozen at launch and the GPU logged by this run (never the
 /// launcher's live recommendation summary).
@@ -787,6 +797,8 @@ Frames over 50 ms: {}\r\n",
     if let Some(gap) = res.route_update_gap_s {
         card.push_str(&format!("Route update gap (s): {gap:.1}\r\n"));
     }
+    card.push_str(&low_note(res));
+    card.push_str("\r\n");
     card.push_str(res.fg_shown.note());
     card.push_str("\r\n");
     card
@@ -899,6 +911,25 @@ mod tests {
         assert!(card.contains("Frame generation (laps 2-3): active"), "{card}");
         assert!(!card.contains("118.4"), "must never emit interpolated FPS: {card}");
         assert!(!card.contains("118.0"), "must never emit 5s host FPS: {card}");
+    }
+
+    #[test]
+    fn copied_low_uses_the_scored_frame_count_rounded_up() {
+        let mut tracker = BenchTracker::new("Series X", "", "Sample Title", "bench.log");
+        for line in COMPLETE_LOG.lines() {
+            tracker.feed_line(line);
+        }
+        let mut result = tracker.completed_result().expect("scored laps").clone();
+        for (frames, expected) in [
+            (100, "the single slowest game frame."),
+            (101, "the 2 slowest game frames."),
+            (38_000, "the 380 slowest game frames."),
+        ] {
+            result.frames = frames;
+            let card = result_card(&result);
+            assert!(card.contains("1% low FPS: 44.20"), "{card}");
+            assert!(card.contains(expected), "{card}");
+        }
     }
 
     #[test]

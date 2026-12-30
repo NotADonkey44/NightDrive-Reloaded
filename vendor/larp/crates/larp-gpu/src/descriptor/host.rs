@@ -639,6 +639,8 @@ impl AheadClear {
 }
 
 pub(crate) struct HostHeap {
+    /// Identifies this allocation even if the title reuses a heap address.
+    pub(crate) id: u64,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
@@ -679,6 +681,9 @@ pub(crate) struct HostHeap {
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a taker needs, the search is not made.
     free: std::sync::atomic::AtomicU32,
+    /// Tells the limit of lists in the air how much of `dynamic` is free
+    /// (under `next`'s lock).
+    room: crate::inair::Slots,
     /// The shortest run that found no free slots since slots were last
     /// given back (changed under `next`'s lock; `u32::MAX`: none). Until
     /// something is given back the free runs only shrink, so a run of that
@@ -1091,6 +1096,17 @@ fn wide_view_heap_fits_caps(
     true
 }
 
+/// A successful probe does not reserve memory for the later heaps. Keep
+/// AMD on the portable layout unless the player requests a wider one.
+fn should_probe_wide_heap(word: Option<&str>, missing: usize, amd: bool) -> bool {
+    match word {
+        Some("portable") => false,
+        Some("uncapped") => true,
+        Some("auto") => missing == 0,
+        _ => !amd && missing == 0,
+    }
+}
+
 pub(crate) fn probe_view_limit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -1118,16 +1134,9 @@ pub(crate) fn probe_view_limit() {
             }
             made.map(drop)
         };
-        // Port of iceboerg00/larp-amd (45cc4f60): replacement shaders (`shader-replace`)
-        // have `PORTABLE_VIEWS` (1,000,000) slot indices built in (null slot 999,999, title
-        // end 606,782, heap view 606,783). Giving AMD `UNCAPPED_VIEWS` (2,097,152) shifted
-        // those slots so lighting & RT shadows read garbage and rendered pitch black!
-        // `LARP_VIEW_HEAP=uncapped` opts back into the larger heap if needed.
-        let uncapped = larp_core::switch::word("LARP_VIEW_HEAP", &["uncapped"]).is_some();
-        // Other vendors keep the larger heap when every replacement has its
-        // variant for it (as before the port).
-        let missing_wide_variants = crate::shader_replace::missing_wide_variants();
-        let wide_ok = missing_wide_variants == 0 && !host.is_amd();
+        let view_heap_word = crate::shader_replace::view_heap_word();
+        let uncapped = view_heap_word == Some("uncapped");
+        let missing_wide_variants = crate::shader_replace::missing_wide_variants(view_heap_word);
         if uncapped && missing_wide_variants > 0 {
             tracing::warn!(
                 missing_wide_variants,
@@ -1135,7 +1144,8 @@ pub(crate) fn probe_view_limit() {
                  lighting can render wrong with them"
             );
         }
-        let (views, uncapped_probe_hresult) = if uncapped || wide_ok {
+        let probe = should_probe_wide_heap(view_heap_word, missing_wide_variants, host.is_amd());
+        let (views, uncapped_probe_hresult) = if probe {
             let (tier, max_view_descriptors) = view_heap_caps(host);
             if !wide_view_heap_fits_caps(tier, max_view_descriptors, UNCAPPED_VIEWS) {
                 tracing::info!(
@@ -1371,6 +1381,7 @@ impl HostHeap {
         let mode = mode_from(std::env::var("LARP_DESCRIPTOR_STRIPES").ok().as_deref());
         let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
+            id: crate::host::fresh_id(),
             heap,
             cpu,
             gpu,
@@ -1396,6 +1407,7 @@ impl HostHeap {
             // the report's, `crate::loopreport`.)
             next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
+            room: Default::default(),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             shifts,
@@ -1685,8 +1697,11 @@ pub(crate) mod drawstat {
     pub(crate) const WRITE_SAME: usize = WRITE_CALLS + 1;
     /// Writes whose record changed or which force a remake.
     pub(crate) const WRITE_CHANGED: usize = WRITE_SAME + 1;
+    /// Fed heap reads inside the existing bounds and those counted in full.
+    pub(crate) const FED_COVERED: usize = WRITE_CHANGED + 1;
+    pub(crate) const FED_CHECKED: usize = FED_COVERED + 1;
     /// Contended stripe and ahead-slot waits for title writes.
-    pub(crate) const WRITE_LOCK_WAITS: usize = WRITE_CHANGED + 1;
+    pub(crate) const WRITE_LOCK_WAITS: usize = FED_CHECKED + 1;
     pub(crate) const WRITE_LOCK_WAIT_T: usize = WRITE_LOCK_WAITS + 1;
     /// Acquired stripe holds for title writes.
     pub(crate) const WRITE_LOCK_HOLDS: usize = WRITE_LOCK_WAIT_T + 1;
@@ -1695,7 +1710,11 @@ pub(crate) mod drawstat {
     /// the last (`LARP_SKIP_REPEATED_TARGETS`; both 0 with it off).
     pub(crate) const BINDS_RECORDED: usize = WRITE_LOCK_HOLD_T + 1;
     pub(crate) const BINDS_REPEATED: usize = BINDS_RECORDED + 1;
-    const N: usize = BINDS_REPEATED + 1;
+    /// Root UAVs using an unused slot of a list's existing reservation.
+    pub(crate) const ROOT_UAV_SPARES: usize = BINDS_REPEATED + 1;
+    /// Root offsets taken from the copy without another resource address query.
+    pub(crate) const ROOT_OFFSETS: usize = ROOT_UAV_SPARES + 1;
+    const N: usize = ROOT_OFFSETS + 1;
 
     /// The bucket for a call to `readable`: empty views return before any
     /// other classification; otherwise keep the classification found.
@@ -1904,8 +1923,9 @@ pub(crate) mod drawstat {
             free => format!("the fewest free were {free}"),
         };
         tracing::debug!(
-            "  dynamic slots taken per frame: {:.0} by the one-view tables of root UAVs; since the last report {fewest}",
+            "  dynamic slots for root UAVs per frame: {:.0} fresh, {:.0} from list reserves, since the last report {fewest}",
             v[SLOTS_ROOT_UAVS],
+            v[ROOT_UAV_SPARES],
         );
         tracing::debug!(
             "  descriptor tables as lists of view slots per frame: {:.0} stage binds through lists {:.1} ms, {:.0} binds of \
@@ -1948,7 +1968,7 @@ pub(crate) mod drawstat {
              buffers {:.0}, root constant views {:.0}, root shader resource views {:.0}, root view biases {:.0}, tables' \
              constant views {:.0}, indirect \
              arguments and counts {:.0}, tables' buffer views resolved again {:.0} and buffer views staged {:.0}, one to \
-             three finds each); check: {:.0} compared, {:.1} different with no change told \
+             three finds each); {:.0} root offsets without a buffer address query; check: {:.0} compared, {:.1} different with no change told \
              since the answer's stamp that meets it, {:.1} different after such a change",
             v[RESOLVED_STAGED],
             v[RESOLVED_MEMO],
@@ -1963,6 +1983,7 @@ pub(crate) mod drawstat {
             finds[5],
             finds[6],
             finds[7],
+            v[ROOT_OFFSETS],
             v[CHECK_COMPARED],
             v[CHECK_DIFFERENT],
             v[CHECK_DIFFERENT_TOLD],
@@ -1978,7 +1999,7 @@ pub(crate) mod drawstat {
              new, {:.0} with it held already, {:.0} of them reads of a buffer object's copy (a table's entry again \
              after a write lock on an object opens); {:.0} unordered views through a copy whose writes do not stay \
              (asked at every use); host copies held by lists (every asker) {:.0} first, \
-             {:.0} again; check: {:.0} entries named with no more work compared, {:.1} \
+             {:.0} again; fed views using existing bounds {:.0}, counted in full {:.0}; check: {:.0} entries named with no more work compared, {:.1} \
              whose refresh, copy hold or open-lock note the list did not have",
             sights[0],
             sights[1],
@@ -1993,6 +2014,8 @@ pub(crate) mod drawstat {
             v[UNORDERED_DECLARED],
             v[COPIES_HELD],
             v[COPIES_HELD_AGAIN],
+            v[FED_COVERED],
+            v[FED_CHECKED],
             v[REPEAT_COMPARED],
             v[REPEAT_DIFFERENT],
         );
@@ -2115,7 +2138,7 @@ impl HostHeap {
             static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let failures = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if dynamic_refusal_due(failures) {
-                tracing::warn!(n, failures, "dynamic descriptor slots: no free run, what asked for it is not made");
+                tracing::warn!(n, failures, "dynamic descriptor slots: no free run for this request");
             }
             #[cfg(feature = "diagnostics")]
             {
@@ -2128,9 +2151,10 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         taken[first..first + n].fill(true);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
+        let left = self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed) - n as u32;
+        self.room.note(left, self.dynamic);
         #[cfg(feature = "diagnostics")]
-        drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
+        drawstat::free_left(left);
         *next = ((first + n) % self.dynamic as usize) as u32;
         Some(self.dynamic_base + first as u32)
     }
@@ -2803,7 +2827,8 @@ impl HostHeap {
             return;
         };
         give_back(&self.next, &self.kept, self.dynamic_base, at, n, retired, |given| {
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+            let left = self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed) + given;
+            self.room.note(left, self.dynamic);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         });
     }
@@ -4679,7 +4704,8 @@ fn buffer_format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
 /// view with no element inside keeps its count (and is refused).
 /// Bytes a typed buffer view that is read reaches past the last element the
 /// title gave it, within its host copy ([`elements_inside`] still bounds it there; owned
-/// copies are whole 64 KiB). The console does not stop a typed access at the
+/// copies are whole 64 KiB, and a small one placed on 4 KiB has these bytes
+/// past the title's: `crate::tightcopies` `TAIL`). The console does not stop a typed access at the
 /// view's last element: `CS_GenerateRayCoords` (022eb4531da1421b) appends
 /// 80 x 46 ray-tile blocks to a two-class list of 80 x 45 entries a class, and
 /// the classified reconstructions (d9978c76c746d809, 982f3cccd5c04294) read
@@ -4690,7 +4716,7 @@ fn buffer_format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
 ///
 /// A view that is written ends with its last element
 /// ([`written_views_reach`]).
-const VIEW_SLACK: u64 = 4096;
+pub(crate) const VIEW_SLACK: u64 = 4096;
 
 /// `count` elements of `element` bytes, and [`VIEW_SLACK`] bytes more.
 fn with_slack(count: u32, element: u64) -> u32 {
@@ -6026,8 +6052,10 @@ fn make_with(
                 if !shader_view_fits(texture, desc.as_mut(), copy.casts()) {
                     return None;
                 }
-                // SAFETY: a live texture and a slot of our heap.
+                // Lists already running may read the slot: no queue holds
+                // those back for a texture still on its way.
                 crate::async_residency::settle(texture);
+                // SAFETY: a live texture and a slot of our heap.
                 unsafe {
                     device.CreateShaderResourceView(
                         texture,
@@ -7632,6 +7660,51 @@ mod tests {
         assert_eq!(with_slack(0, 4), 0);
     }
 
+    /// In a small copy placed on 4 KiB (`crate::tightcopies`) a view to the
+    /// title's last element keeps its whole slack, as in a copy on 64 KiB,
+    /// and no view reaches past the buffer: the host loses the device for
+    /// one that does.
+    #[test]
+    fn views_in_a_small_copy_keep_their_slack_and_end_with_its_buffer() {
+        const { assert!(crate::tightcopies::TAIL >= VIEW_SLACK) };
+        // The fog's ray-tile list again, in the buffer a small copy gets.
+        let width = crate::tightcopies::width(28800).expect("a small copy");
+        assert!(width < 1 << 16);
+        let count = with_slack(7200, 4);
+        assert_eq!(elements_inside(0, count, 4, width), count, "the 80 entries past the list are in the buffer");
+        for len in [1u64, 12, 100, 4095, 4096, 4097, 12_000, 28_800, 44 << 10] {
+            let width = crate::tightcopies::width(len).expect("a small copy");
+            for element in [4u64, 12, 16, 24, 2048] {
+                let inside = (len / element) as u32;
+                // A view of all the title's elements, and one of its last.
+                for first in [0, inside.saturating_sub(1)] {
+                    let count = with_slack(inside - first, element);
+                    if count == 0 {
+                        continue;
+                    }
+                    assert_eq!(elements_inside(u64::from(first), count, element, width), count, "{len} {element} {first}");
+                    assert!((u64::from(first) + u64::from(count)) * element <= width, "{len} {element} {first}");
+                }
+                // A view the title made past its buffer's end ends with the
+                // host buffer, where it ended at 64 KiB before.
+                let far = elements_inside(0, with_slack(u32::MAX / 2, element), element, width);
+                assert_eq!(u64::from(far), width / element, "{len} {element}");
+                assert_eq!(u64::from(elements_inside(0, with_slack(u32::MAX / 2, element), element, 1 << 16)), (1 << 16) / element);
+                // One that begins past the host buffer keeps its count and is refused.
+                let first = width / element;
+                assert_eq!(elements_inside(first, 16, element, width), 16);
+                if element == 4 {
+                    // (Raw views: the host's own check of a view, to the dword.)
+                    let ok = |first: u64| buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, first, 16, 0, true, width, false);
+                    assert!(ok(first - 16), "{len}: the buffer's last 16 dwords");
+                    assert!(!ok(first - 12), "{len}: 4 dwords past the buffer");
+                    assert!(!ok(first), "{len}: wholly past the buffer");
+                    assert_eq!(refusal(DXGI_FORMAT_R32_TYPELESS, first, 16, true, 4, width), buffer_null::PAST_END);
+                }
+            }
+        }
+    }
+
     #[test]
     fn only_a_view_the_title_made_empty_has_no_elements_on_the_host() {
         // The world-entry view of our logs and #2297: raw, 0 elements, well
@@ -8742,6 +8815,28 @@ mod tests {
         assert!(host.log_messages().is_some(), "the debug layer is not on: the test told nothing");
     }
 
+    /// What lists take of a heap's dynamic slots, and what they give back,
+    /// is what the limit of lists in the air goes by.
+    #[test]
+    fn taken_dynamic_slots_are_told_to_the_limit_of_lists_in_the_air() {
+        if host().is_none() {
+            eprintln!("no D3D12 host: skipped");
+            return;
+        }
+        use crate::inair::Free;
+        let heap = HostHeap::new(false, 64).expect("a host view heap");
+        assert_eq!(heap.room.free(), Free::Half);
+        // (The first dynamic slots are never handed out.)
+        let first = heap.dynamic(SINGLES / 2).expect("half the slots");
+        assert_eq!(heap.room.free(), Free::Quarter);
+        let second = heap.dynamic(SINGLES / 4).expect("a quarter more");
+        assert_eq!(heap.room.free(), Free::Little);
+        heap.release(second, SINGLES / 4);
+        assert_eq!(heap.room.free(), Free::Quarter);
+        heap.release(first, SINGLES / 2);
+        assert_eq!(heap.room.free(), Free::Half);
+    }
+
     #[test]
     fn null_fill_bounds_preserve_sampler_fallbacks_and_cap_block() {
         assert_eq!(null_fill_count(true, 128, 2048), 128);
@@ -9466,6 +9561,10 @@ mod tests {
     /// shows its texture after, whoever made it, and none is still held.
     #[test]
     fn worker_and_drain_at_once_lose_no_held_slot() {
+        // The host, slot-upkeep worker and retirement counters are process-wide.
+        // A fresh process preserves this test's two-thread race without another
+        // GPU fixture resetting the state or servicing these private test slots.
+        crate::pipeline::isolated_pipeline_test(&[], || {
         const ROUNDS: usize = 100;
         let Some(mut s) = Streamed::new() else { return };
         let texture = streamed_texture();
@@ -9501,6 +9600,7 @@ mod tests {
                 assert_eq!(s.state(i), (key, at, None), "round {round}: slot {i}");
             }
         }
+        });
     }
 
     /// The running worker makes a slot handed to it, and a held one once its
@@ -10167,10 +10267,22 @@ mod free_run_tests {
 
 #[cfg(test)]
 mod view_limit_tests {
-    use super::{PORTABLE_VIEWS, UNCAPPED_VIEWS, wide_view_heap_fits_caps};
+    use super::{PORTABLE_VIEWS, UNCAPPED_VIEWS, should_probe_wide_heap, wide_view_heap_fits_caps};
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_BINDING_TIER_1, D3D12_RESOURCE_BINDING_TIER_2, D3D12_RESOURCE_BINDING_TIER_3,
     };
+
+    #[test]
+    fn wide_heap_auto_is_opt_in_on_amd_and_requires_the_selected_variants() {
+        for amd in [false, true] {
+            assert_eq!(should_probe_wide_heap(None, 0, amd), !amd);
+            assert!(!should_probe_wide_heap(None, 1, amd));
+            assert!(should_probe_wide_heap(Some("auto"), 0, amd));
+            assert!(!should_probe_wide_heap(Some("auto"), 1, amd));
+            assert!(should_probe_wide_heap(Some("uncapped"), 3, amd));
+            assert!(!should_probe_wide_heap(Some("portable"), 0, amd));
+        }
+    }
 
     #[test]
     fn nvidia_tier3_one_million_cap_skips_wide_probe() {

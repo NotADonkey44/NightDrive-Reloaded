@@ -294,6 +294,31 @@ fn a_sample_of_too_few_decides_nothing() {
     assert_eq!(judged(0, 0, 0), None);
 }
 
+#[test]
+fn excluded_pipelines_do_not_use_up_the_refill_failure_limit() {
+    super::super::isolated_pipeline_test(&[("LARP_WARM_BAD", "1")], || {
+        let dir = Scratch::new();
+        super::super::blobs::use_pipeline_cache(dir.0.clone());
+        let pending = Pending::new(Vec::new(), None);
+        std::fs::write(dir.0.join(make::WARM_BAD_FILE), pending.key()).unwrap();
+        let skipped = pending.create_for_driver(usize::MAX);
+        assert_eq!(skipped, DriverCreation::Excluded);
+        let place = Place::at(&dir.0, "larp.exe", &SETTINGS, false);
+        let start = Instant::now();
+        let list = keys(u8::try_from(MOST_FAILED + 2).unwrap());
+        let fill = Fill::new(&place, &list, start, rules);
+        for at in 0..MOST_FAILED {
+            assert!(!fill.took(at, skipped, start));
+        }
+        assert_eq!(fill.failed.load(Relaxed), 0);
+        assert!(fill.marks().given.is_empty());
+        assert!(fill.took(MOST_FAILED, DriverCreation::VerifiedSuccess(None), start));
+        assert!(!fill.took(MOST_FAILED + 1, DriverCreation::Failed, start));
+        assert_eq!(fill.failed.load(Relaxed), 1);
+        assert_eq!(fill.marks().given, proofs(&list[MOST_FAILED..=MOST_FAILED]));
+    });
+}
+
 /// One that failed, or that a draw asked for and nobody saw made, is not named by the
 /// record, those behind it are, and the whole is never claimed.
 #[test]

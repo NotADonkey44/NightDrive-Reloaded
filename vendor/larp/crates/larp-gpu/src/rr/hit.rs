@@ -256,7 +256,10 @@ fn make_copy_pipeline(device: &ID3D12Device, shader: &str) -> Option<CopyPipelin
 pub(crate) struct Route {
     distance_host: usize,
     owners_host: usize,
+    // The three addresses group repeated writes for snapshot reuse. Only
+    // the ID can identify the evaluation depth after an address is recycled.
     depth_host: usize,
+    depth_id: u64,
     grid: [u32; 2],
     render: [u32; 2],
     last_frame: u64,
@@ -726,22 +729,21 @@ pub(super) fn has_route_for(render: [u32; 2], frame: u64) -> bool {
         .is_some_and(|(r, f)| r == render && frame.abs_diff(f) < MAX_AGE_FRAMES)
 }
 
-/// Selects the exact-frame route matching `render` (and `depth_host` when
-/// known) from `entries`. Fails closed (`None`) if more than one distinct
-/// route or depth surface exists for `frame`.
+/// Selects the exact-frame route matching `render` (and `depth_id` when
+/// known) from `entries`. Two distinct routes left after filtering give no tile.
 fn select_from_iter<'a>(
     entries: impl Iterator<Item = &'a Route>,
     frame: u64,
     render: [u32; 2],
-    depth_host: Option<usize>,
+    depth_id: Option<u64>,
 ) -> Option<Route> {
     let mut best: Option<&'a Route> = None;
     for r in entries {
         if r.render != render || r.last_frame != frame {
             continue;
         }
-        if let Some(depth) = depth_host
-            && r.depth_host != depth
+        if let Some(depth) = depth_id
+            && r.depth_id != depth
         {
             continue;
         }
@@ -761,19 +763,18 @@ fn select_from_iter<'a>(
     best.cloned()
 }
 
-/// Selects the exact-frame route matching `render` (and `depth_host` when
-/// known). Fails closed (`None`) if the frame is closed or if more than one
-/// distinct route or depth surface exists for `frame`.
+/// Selects the exact-frame route matching `render` (and `depth_id` when
+/// known). Rejects closed frames and ties among matching routes.
 fn select_route(
     table: &RouteTable,
     frame: u64,
     render: [u32; 2],
-    depth_host: Option<usize>,
+    depth_id: Option<u64>,
 ) -> Option<Route> {
     if table.is_closed(frame) {
         return None;
     }
-    select_from_iter(table.entries.iter(), frame, render, depth_host)
+    select_from_iter(table.entries.iter(), frame, render, depth_id)
 }
 
 fn route_to_tile(route: Route, frame: u64, place: &'static str) -> Option<HitTile> {
@@ -802,14 +803,14 @@ pub(super) fn take_from_slice(
     routes_on_list: &[Route],
     frame: u64,
     render: [u32; 2],
-    depth_host: Option<usize>,
+    depth_id: Option<u64>,
 ) -> Option<HitTile> {
     let epoch = GENERATION.load(Acquire);
     let route = select_from_iter(
         routes_on_list.iter().filter(|r| r.generation == epoch),
         frame,
         render,
-        depth_host,
+        depth_id,
     )?;
     route_to_tile(route, frame, "inline")
 }
@@ -819,9 +820,9 @@ pub(super) fn take_from_slice(
 pub(super) fn take_submitted(
     frame: u64,
     render: [u32; 2],
-    depth_host: Option<usize>,
+    depth_id: Option<u64>,
 ) -> Option<HitTile> {
-    let route = select_route(&submitted_routes(), frame, render, depth_host)?;
+    let route = select_route(&submitted_routes(), frame, render, depth_id)?;
     route_to_tile(route, frame, "prelude")
 }
 
@@ -888,6 +889,7 @@ pub(crate) fn note(
         distance_host: distance.resource.as_raw() as usize,
         owners_host: owners.resource.as_raw() as usize,
         depth_host: depth.resource.as_raw() as usize,
+        depth_id: depth.host.id(),
         grid,
         render,
         last_frame: frame,
@@ -1128,6 +1130,7 @@ mod tests {
             distance_host: host,
             owners_host: host + 1,
             depth_host: host + 2,
+            depth_id: host as u64 + 100,
             grid,
             render,
             last_frame: frame,
@@ -1408,11 +1411,11 @@ mod tests {
         insert_route(&mut table, b.clone());
         assert!(select_route(&table, 10, [1968, 1104], None).is_none());
         assert_eq!(
-            select_route(&table, 10, [1968, 1104], Some(a.depth_host)).map(|r| r.distance_host),
+            select_route(&table, 10, [1968, 1104], Some(a.depth_id)).map(|r| r.distance_host),
             Some(a.distance_host)
         );
         assert_eq!(
-            select_route(&table, 10, [1968, 1104], Some(b.depth_host)).map(|r| r.distance_host),
+            select_route(&table, 10, [1968, 1104], Some(b.depth_id)).map(|r| r.distance_host),
             Some(b.distance_host)
         );
     }
@@ -1522,6 +1525,40 @@ mod tests {
     }
 
     #[test]
+    fn a_lone_reflection_from_another_scene_cannot_guide_the_dispatch() {
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        let list = crate::rr::OnList::default();
+        list.records_for(0);
+        let size = [1280, 720];
+        let pair = sample_snapshot_pair(size);
+        let route = sample_route_with_snapshot(7, size, size, 5, pair.clone());
+        let address = route.depth_host;
+        let here = Some(route.depth_id);
+        let other = Some(route.depth_id + 1);
+        list.note_hit(route);
+        assert!(list.own_hit_tile(5, size, other).is_none());
+        assert!(Arc::ptr_eq(&list.own_hit_tile(5, size, here).unwrap().pair, &pair));
+        assert!(take_submitted(5, size, here).is_none(), "the list still waits");
+
+        submitted(&list.hit_events().unwrap());
+        assert!(take_submitted(5, size, other).is_none());
+        assert!(Arc::ptr_eq(&take_submitted(5, size, here).unwrap().pair, &pair));
+        assert!(take_submitted(5, size, None).is_some(), "guard off");
+
+        let decoy = sample_route_with_snapshot(8, size, size, 5, sample_snapshot_pair(size));
+        submitted(&[decoy]);
+        assert!(take_submitted(5, size, None).is_none(), "two scenes");
+        assert!(Arc::ptr_eq(&take_submitted(5, size, here).unwrap().pair, &pair));
+
+        let mut second = sample_route_with_snapshot(20, size, size, 5, sample_snapshot_pair(size));
+        second.depth_host = address;
+        second.depth_id = here.unwrap();
+        submitted(&[second]);
+        assert!(take_submitted(5, size, here).is_none(), "two routes for the same depth");
+    }
+
+    #[test]
     fn inline_take_rejects_pre_forget_generation() {
         let _alone = crate::rr::Alone::new();
         forget();
@@ -1552,6 +1589,37 @@ mod tests {
         // Ambiguity control: two distinct fresh routes for the same frame fail closed.
         let fresh2 = sample_route_with_snapshot(9, grid, render, 5, sample_snapshot_pair(grid));
         assert!(take_from_slice(&[fresh, fresh2], 5, render, None).is_none());
+    }
+
+    #[test]
+    fn a_recycled_depth_address_frees_the_old_snapshot_without_matching_its_id() {
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        let size = [1280, 720];
+        let old = sample_snapshot_pair(size);
+        let first = sample_route_with_snapshot(1, size, size, 10, old.clone());
+        let old_id = first.depth_id;
+        submitted(&[first]);
+        assert!(take_submitted(10, size, Some(old_id)).is_some());
+
+        // The depth was recreated at the same address. The other two
+        // textures stayed put. The table must release its hold on the old pair.
+        let new = sample_snapshot_pair(size);
+        let mut next = sample_route_with_snapshot(1, size, size, 11, new.clone());
+        next.depth_id = old_id + 1;
+        submitted(&[next]);
+        assert_eq!(Arc::strong_count(&old), 1);
+        assert!(take_submitted(11, size, Some(old_id)).is_none());
+        let current = take_submitted(11, size, Some(old_id + 1)).expect("new depth");
+        assert!(Arc::ptr_eq(&current.pair, &new));
+
+        // With matching off, a same-frame rewrite still replaces the route.
+        let mut again = sample_route_with_snapshot(1, size, size, 11, old.clone());
+        again.depth_id = old_id + 2;
+        submitted(&[again]);
+        let latest = take_submitted(11, size, None).expect("one route with the guard off");
+        assert!(Arc::ptr_eq(&latest.pair, &old));
+        assert!(take_submitted(11, size, Some(old_id + 1)).is_none());
     }
 
     #[test]

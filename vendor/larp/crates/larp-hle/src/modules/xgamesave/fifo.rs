@@ -28,6 +28,8 @@ struct State {
     // keeping `seal_and_drain` open until they finish.
     inline_writes: usize,
     sealed: bool,
+    // The process is being ended: not even an inline write is taken in any more.
+    closed: bool,
     queue: VecDeque<Arc<()>>,
 }
 
@@ -89,13 +91,17 @@ impl Fifo {
     /// so previous-provider cleanup during XAsync registration remains free to run.
     pub(super) fn admit(&self, bytes: Option<usize>) -> Admission<'_> {
         let mut s = self.lock();
+        if s.closed {
+            return Admission::Closed;
+        }
         if let Some(bytes) = bytes
             && let Ok(permit) = self.reserve_locked(&mut s, bytes)
         {
             return Admission::Snapshot(permit);
         }
         // Inline writes don't consume snapshot bounds and are never refused,
-        // even after a finished drain: the title may still run then.
+        // even after a finished drain: the title may still run then. Only
+        // `close` ends that.
         s.inline_writes += 1;
         Admission::Inline(InlineWrite { fifo: self })
     }
@@ -107,6 +113,16 @@ impl Fifo {
     }
     pub(super) fn observer(&self) -> Turn<'_> {
         self.enqueue(&mut self.lock())
+    }
+    /// The process is ended with the title's threads running: from here on
+    /// nothing is taken in, inline writes included. `also` is done under the lock
+    /// admission takes: a save is counted before both, or refused after both.
+    /// What was counted is waited for by [`Self::seal_and_drain`].
+    pub(super) fn close(&self, also: impl FnOnce()) {
+        let mut s = self.lock();
+        s.sealed = true;
+        s.closed = true;
+        also();
     }
     /// Wait for retained write snapshots and in-flight synchronous fallback writes,
     /// never for a title callback or observer. A timeout is incomplete; the caller
@@ -133,6 +149,8 @@ impl Fifo {
 pub(super) enum Admission<'a> {
     Snapshot(Permit<'a>),
     Inline(InlineWrite<'a>),
+    /// The process is being ended: the write must not begin.
+    Closed,
 }
 
 pub(super) struct Permit<'a> {
@@ -395,6 +413,55 @@ mod tests {
         );
         drop(late);
         assert_eq!(q.seal_and_drain(Duration::ZERO), Ok(()));
+    }
+
+    #[test]
+    fn a_closed_queue_takes_nothing_in_and_waits_for_what_it_had() {
+        let q = Fifo::new(1, 16);
+        // An orderly drain leaves the inline way open; closing ends it.
+        assert_eq!(q.seal_and_drain(Duration::ZERO), Ok(()));
+        let Admission::Inline(before) = q.admit(Some(8)) else {
+            panic!("sealed queue must fall back inline");
+        };
+        let waiting = Pending { jobs: 0, bytes: 0, inline_writes: 1 };
+        q.close(|| ());
+        assert_eq!(q.seal_and_drain(Duration::ZERO), Err(waiting));
+        assert!(matches!(q.admit(Some(8)), Admission::Closed));
+        assert!(matches!(q.admit(None), Admission::Closed));
+        // A later orderly drain does not open it again.
+        assert_eq!(q.seal_and_drain(Duration::ZERO), Err(waiting));
+        assert!(matches!(q.admit(Some(1)), Admission::Closed));
+        drop(before);
+        assert_eq!(q.seal_and_drain(Duration::ZERO), Ok(()));
+    }
+
+    /// A save that comes at the very moment of the closing: `also` has been done,
+    /// and the lock is not free yet. It is refused, never counted.
+    #[test]
+    fn a_save_that_comes_during_the_closing_is_refused() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for bytes in [Some(8), None] {
+            let q = Fifo::new(1, 16);
+            let begun = AtomicBool::new(false);
+            let (coming, came) = mpsc::channel();
+            let (taken, answer) = mpsc::channel();
+            std::thread::scope(|s| {
+                let (q, begun) = (&q, &begun);
+                q.close(move || {
+                    begun.store(true, Ordering::SeqCst);
+                    s.spawn(move || {
+                        assert!(begun.load(Ordering::SeqCst));
+                        coming.send(()).unwrap();
+                        taken.send(matches!(q.admit(bytes), Admission::Closed)).unwrap();
+                    });
+                    came.recv_timeout(Duration::from_secs(60)).unwrap();
+                    // It is at the door, and not let in or counted while this lasts.
+                    std::thread::sleep(Duration::from_millis(50));
+                });
+            });
+            assert!(answer.recv().unwrap(), "{bytes:?} was let in");
+            assert_eq!(q.pending(), Pending { jobs: 0, bytes: 0, inline_writes: 0 });
+        }
     }
 
     #[test]

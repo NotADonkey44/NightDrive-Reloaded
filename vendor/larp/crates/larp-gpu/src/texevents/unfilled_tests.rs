@@ -90,6 +90,7 @@ impl Placed {
         hosted.enter();
         let entry = Entry {
             key: crate::resource::placed_desc_key(&key),
+            overlap_from: address,
             first: 0,
             serial: SERIAL.fetch_add(1, Relaxed),
             kind: NEW,

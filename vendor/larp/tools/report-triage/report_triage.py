@@ -85,18 +85,37 @@ def crashes(text):
     for line in text.splitlines():
         head = HEAD.match(line)
         if head:
-            now = {"time": int(head[1]), "what": "", "cause": "", "helps": ""}
+            now = {"time": int(head[1]), "process": head[2], "what": "", "cause": "", "helps": "", "first": ""}
             found.append(now)
         elif now is not None:
             part = line.strip()
             if part.startswith("larp:") and not now["what"]:
                 now["what"] = part[5:].strip()
+            elif part.startswith("first crash:"):
+                now["first"] = part[12:].strip()
             elif part.startswith("known cause:"):
                 now["cause"] = part[12:].strip()
             elif part.startswith("what helps:"):
                 now["helps"] = part[11:].strip()
-    # An entry that only says where the dump went belongs to the crash before it.
-    return [c for c in found if c["what"] and not c["what"].startswith("memory dump")]
+    # An entry that only says where the dump went, or that the title's crash reporter
+    # failed too, belongs to the crash before it.
+    after = ("memory dump", "no memory dump", "later exception")
+    crashed = []
+    for c in found:
+        # The later one names the crash, whose own report is missing if its thread never came to it.
+        if c["what"].startswith("later exception") and c["first"]:
+            if not any(_is_of(c, own) for own in found + crashed):
+                crashed.append({**c, "what": f"unhandled {c['first']}", "cause": "", "helps": "", "first": ""})
+        elif c["what"] and not c["what"].startswith(after):
+            crashed.append(c)
+    return crashed
+
+
+def _is_of(later, own):
+    """Whether `own` is the report of the crash that `later` names: the same process, code and address."""
+    crash = f"unhandled {later['first']}"
+    rest = own["what"][len(crash):]
+    return own["process"] == later["process"] and own["what"].startswith(crash) and rest[:1] in ("", " ")
 
 
 def signature(what):

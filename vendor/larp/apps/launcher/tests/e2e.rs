@@ -311,6 +311,130 @@ fn last_kind(app: &App) -> NoticeKind {
     app.notices.last().expect("a notice").kind
 }
 
+// Same-flavour update from an older release to one with only FULL. The two
+// fixtures share a large member after the files whose contents change.
+fn full_only(tag: &str) -> (Fixture, String, Vec<u8>) {
+    let mut f = setup(tag);
+    f.app.refresh_releases(false);
+    wait(&mut f.app, "the release list", |a| a.releases.is_some());
+    let msg = install(&mut f, "v9.0.0");
+    assert!(msg.contains("checksum matched"), "{msg}");
+    let name = format!("larp-v9.1.0-rc.1-{}-FULL.zip", infix());
+    let bytes = std::fs::read(f.home.join("served").join(&name)).unwrap();
+    let release = f
+        .app
+        .releases
+        .as_mut()
+        .unwrap()
+        .releases
+        .iter_mut()
+        .find(|r| r.tag == "v9.1.0-rc.1")
+        .unwrap();
+    release.assets.retain(|a| !a.name.ends_with("-UPDATE.zip"));
+    let asset = release.assets.iter_mut().find(|a| a.name == name).unwrap();
+    asset.size = bytes.len() as u64;
+    (f, name, bytes)
+}
+
+#[test]
+fn full_only_ranges_repair_files_and_roll_back() {
+    let (mut f, name, bytes) = full_only("ranges");
+    let filler = f.root.join("bin/filler.bin");
+    let options = f.root.join("options.ini");
+    std::fs::write(&filler, b"damaged").unwrap();
+    std::fs::write(&options, b"mine").unwrap();
+    let msg = install(&mut f, "v9.1.0-rc.1");
+    assert!(msg.contains("checksum matched"), "{msg}");
+    let hits = f.server.hits_for(&name);
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    let mut received = 0;
+    for hit in hits {
+        assert_eq!(hit.status, 206);
+        let range = hit.range.unwrap();
+        let (a, b) = range
+            .strip_prefix("bytes=")
+            .unwrap()
+            .split_once('-')
+            .unwrap();
+        received += b.parse::<usize>().unwrap() + 1 - a.parse::<usize>().unwrap();
+    }
+    assert!(received < bytes.len() / 4, "{received} bytes");
+    assert_eq!(
+        std::fs::read(f.app.dirs.downloads().join(name)).unwrap(),
+        bytes
+    );
+    assert_eq!(std::fs::metadata(&filler).unwrap().len(), 600_000);
+    assert_eq!(read(&options), "mine");
+    assert!(read(&f.root.join("bin/larp.exe")).contains("v9.1.0-rc.1"));
+    f.app.rollback();
+    assert_eq!(read(&filler), "damaged");
+    assert_eq!(read(&options), "mine");
+    assert_eq!(f.app.larp_version().as_deref(), Some("v9.0.0"));
+}
+
+#[test]
+fn corrupt_cached_member_retries_the_whole_zip() {
+    let (mut f, name, bytes) = full_only("ranges-cache");
+    let old = install::read_record(&f.root).unwrap();
+    let path = f.app.dirs.downloads().join(old.asset);
+    let mut cached = std::fs::read(&path).unwrap();
+    cached[200_000] ^= 1; // In the filler, leaving its central record unchanged.
+    std::fs::write(&path, cached).unwrap();
+    let msg = install(&mut f, "v9.1.0-rc.1");
+    assert!(msg.contains("checksum matched"), "{msg}");
+    let hits = f.server.hits_for(&name);
+    assert_eq!(
+        hits.iter().map(|h| h.status).collect::<Vec<_>>(),
+        [206, 206, 200]
+    );
+    assert_eq!(
+        std::fs::read(f.app.dirs.downloads().join(name)).unwrap(),
+        bytes
+    );
+}
+
+#[test]
+fn changed_range_and_bad_full_fail_before_install() {
+    let (mut f, name, mut bytes) = full_only("ranges-wrong");
+    bytes[0] ^= 1; // The first local header, outside both the reused member and the tail.
+    f.server.route(&format!("/dl/v9.1.0-rc.1/{name}"), bytes);
+    let msg = install(&mut f, "v9.1.0-rc.1");
+    assert!(msg.contains("SHA-256"), "{msg}");
+    let hits = f.server.hits_for(&name);
+    assert_eq!(
+        hits.iter().map(|h| h.status).collect::<Vec<_>>(),
+        [206, 206, 200]
+    );
+    assert!(!f.app.dirs.downloads().join(name).exists());
+    assert_eq!(f.app.larp_version().as_deref(), Some("v9.0.0"));
+    assert!(!f.root.join("bin/new-in-9.1.dll").exists());
+}
+
+#[test]
+fn cut_range_then_cut_full_leaves_old_install_and_resumes() {
+    let (mut f, name, bytes) = full_only("ranges-cut");
+    f.server
+        .cut_range_after
+        .store(50, std::sync::atomic::Ordering::Relaxed);
+    f.server.cut_next(&name, 1024);
+    let msg = install(&mut f, "v9.1.0-rc.1");
+    assert_eq!(last_kind(&f.app), NoticeKind::Error, "{msg}");
+    assert_eq!(f.app.larp_version().as_deref(), Some("v9.0.0"));
+    assert!(read(&f.root.join("bin/larp.exe")).contains("v9.0.0"));
+    assert!(!f.root.join("bin/new-in-9.1.dll").exists());
+    let dest = f.app.dirs.downloads().join(&name);
+    assert!(!dest.exists() && !dest.with_extension("zip.ranges").exists());
+    let msg = install(&mut f, "v9.1.0-rc.1");
+    assert!(msg.contains("checksum matched"), "{msg}");
+    let hits = f.server.hits_for(&name);
+    assert_eq!(
+        hits.iter().map(|h| h.status).collect::<Vec<_>>(),
+        [206, 200, 206]
+    );
+    assert_eq!(hits[2].range.as_deref(), Some("bytes=1024-"));
+    assert_eq!(std::fs::read(dest).unwrap(), bytes);
+}
+
 #[test]
 fn install_update_rollback_and_play() {
     let mut f = setup("flow");
@@ -751,6 +875,19 @@ fn a_new_version_in_its_own_folder_is_taken_up_with_settings_and_saves() {
     assert_eq!(app.larp_root(), new);
     assert_eq!(read(&new.join("user.env")), env);
     assert!(app.confirm.is_none());
+}
+
+#[test]
+fn an_interrupted_windows_folder_without_its_program_is_not_a_settings_source() {
+    let (d, mut app) = windows_app("own-folder-windows-incomplete");
+    assert!(d.larp_root.join("user.env").is_file());
+    std::fs::create_dir(d.larp_root.join(".launcher-rollback.new")).unwrap();
+    std::fs::rename(d.larp_root.join("bin/larp.exe"), d.home.join("aside")).unwrap();
+    let new = newer_folder(&d, &mut app);
+    assert_eq!(app.own_folder.offer.as_ref().unwrap().used_build, None);
+    app.use_own_folder();
+    assert_eq!(app.larp_root(), new);
+    assert!(!new.join("user.env").exists());
 }
 
 #[test]
@@ -1871,7 +2008,7 @@ fn settings_the_small_card_profile_holds_say_so() {
     assert!(read(&own).contains("small_card = on\n"), "{}", read(&own));
     assert!(read(&own).contains("resolution = 2560x1440\n"), "the player's own is kept");
     // Frame generation has a line in this player's user.env.
-    assert_eq!(held(&app), ["LARP_RESOLUTION", "LARP_UPSCALER_SCALE", "stream_budget"]);
+    assert_eq!(held(&app), ["LARP_RESOLUTION", "LARP_UPSCALER_SCALE", "stream_budget", "card_budget"]);
     app.set_setting(setting("LARP_SMALL_CARD"), None);
     assert!(held(&app).is_empty());
 }
@@ -1948,6 +2085,545 @@ fn old_saves_are_brought_in_after_asking() {
     app.look_for_old_saves(&d.home.join("mods").to_string_lossy());
     assert!(app.confirm.is_none());
     assert_eq!(last_kind(&app), NoticeKind::Error);
+}
+
+/// `linux/run.sh` or umu-run starts the game without the launcher.
+#[cfg(target_os = "linux")]
+#[test]
+fn saves_are_not_replaced_under_a_game_started_elsewhere() {
+    use larpcity_launcher::core::saves;
+    use larpcity_launcher::ui::app::Confirm;
+    let (d, mut app) = app_here("saves-elsewhere");
+    let proc = app.processes.clone();
+    let process = |pid: &str, line: &str| {
+        std::fs::create_dir_all(proc.join(pid)).unwrap();
+        std::fs::write(proc.join(pid).join("cmdline"), line).unwrap();
+    };
+    let slot = app.saves_folder().join("saves/0001/slot.bin");
+    app.backup_saves();
+    let backup = app.backups[0].path.clone();
+    let old = d.home.join("Old Larp/data").join(demo::PROFILE);
+    for (rel, text) in [("saves/0001/slot.bin", "old save"), ("storage/user.cfg", "old")] {
+        std::fs::create_dir_all(old.join(rel).parent().unwrap()).unwrap();
+        std::fs::write(old.join(rel), text).unwrap();
+    }
+    app.look_for_old_saves(&d.home.join("Old Larp").to_string_lossy());
+    let Some(Confirm::BringInSaves(found)) = app.confirm.take() else {
+        panic!("nothing was found: {:?}", app.notices);
+    };
+    let restore = Confirm::RestoreSaves(backup);
+    let bring_in = Confirm::BringInSaves(found);
+
+    process("77", "vim\0/games/Larp/bin/larp.exe\0");
+    process("4242", "Z:\\games\\Larp\\bin\\larp.exe\0run\0");
+    std::fs::write(&slot, "being played").unwrap();
+    for (what, why) in [
+        (&restore, "Close the game before restoring saves."),
+        (&bring_in, "Close the game before bringing in saves."),
+    ] {
+        app.confirmed(what.clone());
+        assert_eq!(read(&slot), "being played", "{what:?}");
+        assert_eq!(app.notices.last().unwrap().text, why);
+        assert_eq!(app.backups.len(), 1, "{what:?}");
+    }
+    half_replaced(&mut app);
+    app.unfinished = saves::unfinished(&app.data_dir(), &app.dirs.save_backups());
+    assert!(app.unfinished.is_some());
+    let backups = app.backups.len();
+    app.go_back_to_saves();
+    assert_eq!(read(&slot), "half");
+    assert_eq!(app.backups.len(), backups, "refused before anything is copied");
+    assert_eq!(app.notices.last().unwrap().text, "Close the game before restoring saves.");
+
+    // The game is closed. The editor that has its file open does not count.
+    std::fs::remove_dir_all(proc.join("4242")).unwrap();
+    app.confirmed(restore);
+    assert_eq!(read(&slot), "demo save", "{:?}", app.notices);
+    app.confirmed(bring_in);
+    assert_eq!(read(&slot), "old save", "{:?}", app.notices);
+}
+
+/// The game among the made-up processes, as Wine names it. The editor beside it that has
+/// its file open is not one.
+#[cfg(target_os = "linux")]
+fn game_elsewhere(app: &App, open: bool) {
+    for (pid, line) in [("77", "vim\0/games/Larp/bin/larp.exe\0"), ("4242", "Z:\\games\\Larp\\bin\\larp.exe\0run\0")] {
+        let dir = app.processes.join(pid);
+        let _ = std::fs::remove_dir_all(&dir);
+        if open || pid == "77" {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("cmdline"), line).unwrap();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn f10s_files_are_not_written_under_a_game_started_elsewhere() {
+    let (_d, mut app) = app_here("f10-elsewhere");
+    let variables = app.places().env_file;
+    std::fs::create_dir_all(variables.parent().unwrap()).unwrap();
+    std::fs::write(&variables, "; mine\nLARP_RESOLUTION = 4k\n").unwrap();
+    app.reload_files();
+    let own = app.saves_folder().join("settings.ini");
+    let menu = app.saves_folder().join("menu_style.ini");
+    std::fs::write(&menu, "display_mode = borderless\n").unwrap();
+    let controls = app.larp_root().join("controls.ini");
+    std::fs::write(&controls, "profile = classic\nmove_up = W\n").unwrap();
+    app.reload_files();
+    let files = || (read(&variables), std::fs::read_to_string(&own).ok(), read(&menu), read(&controls));
+    let before = files();
+
+    game_elsewhere(&app, true);
+    assert!(!app.set_setting(setting("smooth_steering"), Some("off")));
+    let why = &app.notices.last().unwrap().text;
+    assert!(why.contains("close the game") && !why.contains("F10"), "{why}");
+    assert_eq!(files(), before);
+    let presses: [(&str, fn(&mut App)); 5] = [
+        ("a setting", |a| {
+            a.set_setting(setting("LARP_DISPLAY_MODE"), Some("windowed"));
+        }),
+        ("a control", |a| {
+            assert!(!a.set_setting(setting("profile"), Some("modern")));
+        }),
+        ("the reset without a game folder", |a| {
+            let known = a.game_settings.take();
+            a.reset_settings();
+            a.game_settings = known;
+        }),
+        ("the move", |a| a.free_for_f10()),
+        ("the reset", |a| a.reset_settings()),
+    ];
+    for (what, press) in presses {
+        app.notices.clear();
+        press(&mut app);
+        assert_eq!(files(), before, "{what}");
+        assert_eq!(last_kind(&app), NoticeKind::Error, "{what}");
+        assert!(app.notices.last().unwrap().text.starts_with("The game is open."), "{what}");
+    }
+    // The start script reads this one, and the game never writes it.
+    assert!(app.set_setting(setting("LARP_REFLEX"), Some("boost")));
+    assert!(read(&variables).contains("LARP_REFLEX"));
+
+    game_elsewhere(&app, false);
+    app.set_setting(setting("LARP_DISPLAY_MODE"), Some("windowed"));
+    assert!(read(&menu).contains("display_mode = windowed"), "{:?}", app.notices);
+    app.free_for_f10();
+    assert!(!read(&variables).contains("LARP_RESOLUTION") && own.is_file(), "{:?}", app.notices);
+    assert!(app.set_setting(setting("profile"), Some("modern")));
+    assert_eq!(read(&controls), "profile = modern\nmove_up = W\n");
+    app.reset_settings();
+    assert_eq!(last_kind(&app), NoticeKind::Success);
+    assert!(!read(&menu).contains("windowed"));
+    assert_eq!(read(&controls), "move_up = W\n");
+}
+
+/// F10 writes the bindings while the launcher is open. The game is closed again.
+#[test]
+fn what_f10_wrote_to_the_controls_is_kept() {
+    let (d, mut app) = app_here("controls-reread");
+    let controls = d.larp_root.join("controls.ini");
+    std::fs::write(&controls, "profile = classic\nmove_up = W\n").unwrap();
+    app.reload_files();
+    std::fs::write(&controls, "profile = classic\nmove_up = UP\n").unwrap();
+    assert!(app.set_setting(setting("profile"), Some("modern")));
+    assert_eq!(read(&controls), "profile = modern\nmove_up = UP\n");
+
+    std::fs::write(&controls, "profile = modern\nmove_up = I\n").unwrap();
+    app.reset_settings();
+    assert_eq!(read(&controls), "move_up = I\n");
+
+    // Gone, it is not made again from what was read before.
+    std::fs::remove_file(&controls).unwrap();
+    assert!(!app.set_setting(setting("profile"), Some("modern")));
+    assert!(!controls.exists());
+    // The first control changed in F10 makes it.
+    std::fs::write(&controls, "move_up = W\n").unwrap();
+    assert!(
+        app.set_setting(setting("profile"), Some("modern")),
+        "{:?}",
+        app.notices
+    );
+    assert!(
+        read(&controls).contains("profile = modern") && read(&controls).contains("move_up = W")
+    );
+}
+
+/// The answers of the setup wait for the end of such a game, and are not lost.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_setup_waits_for_a_game_started_elsewhere() {
+    let (_d, mut app) = app_here("setup-elsewhere");
+    std::fs::remove_dir_all(app.saves_folder()).unwrap();
+    std::fs::create_dir_all(app.saves_folder()).unwrap();
+    app.cfg.onboarded = true;
+    app.cfg.first_full_screen = Some(false);
+    let menu = app.saves_folder().join("menu_style.ini");
+
+    game_elsewhere(&app, true);
+    app.notices.clear();
+    app.reload_files();
+    assert!(!menu.exists());
+    assert_eq!(app.cfg.first_full_screen, Some(false));
+    assert!(app.notices.is_empty(), "nobody pressed anything: {:?}", app.notices);
+    app.run_setup_again();
+    assert!(!app.in_setup());
+    assert_eq!(app.notices.last().unwrap().text, "Close the game before going through the setup.");
+
+    game_elsewhere(&app, false);
+    app.reload_files();
+    assert!(read(&menu).contains("display_mode = windowed"));
+    assert_eq!(app.cfg.first_full_screen, None);
+    app.run_setup_again();
+    assert!(app.in_setup());
+}
+
+/// A setup gone through again, with the answers "Window" and "Use these settings", that
+/// is finished while a game from elsewhere runs. The files of F10 are not there yet.
+#[cfg(target_os = "linux")]
+fn setup_ends_under_a_game(tag: &str) -> (demo::Demo, TestApp) {
+    let (d, mut app) = app_here(tag);
+    std::fs::remove_dir_all(app.saves_folder()).unwrap();
+    app.gpu = GpuInfo::from_adapters(vec![Adapter {
+        name: "NVIDIA GeForce RTX 3070".into(),
+        vendor: Vendor::Nvidia,
+        vram: 8 << 30,
+        driver: "1.0".into(),
+    }]);
+    app.run_setup_again();
+    app.first_window.full_screen = false;
+    app.look_for_setup();
+    assert!(app.setup_pc.any_ticked(), "{}", app.setup_pc.none);
+    app.setup_pc.agreed = true;
+    game_elsewhere(&app, true);
+    app.notices.clear();
+    app.finish_onboarding();
+    assert!(!app.in_setup() && !app.saves_folder().exists());
+    let kept = Config::load(&app.dirs);
+    assert_eq!(kept.first_full_screen, Some(false));
+    assert!(kept.first_recommended.is_some(), "{:?}", app.notices);
+    assert_eq!(app.notices.len(), 1);
+    assert_eq!(last_kind(&app), NoticeKind::Info);
+    assert!(
+        app.notices[0].text.contains("once the game is closed"),
+        "{:?}",
+        app.notices
+    );
+    (d, app)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn play_writes_the_answers_that_waited_for_a_game_started_elsewhere() {
+    let (d, mut app) = setup_ends_under_a_game("setup-elsewhere-play");
+    game_elsewhere(&app, false);
+    // The stand-in keeps what the game would find at its start.
+    let (files, seen) = (app.saves_folder(), d.home.join("seen"));
+    std::fs::create_dir_all(&seen).unwrap();
+    std::fs::write(
+        d.larp_root.join("linux/run.sh"),
+        format!(
+            "#!/usr/bin/env bash\ncp '{0}/menu_style.ini' '{0}/settings.ini' '{1}'\necho \"$*\" > '{1}/arguments'\n",
+            files.display(),
+            seen.display()
+        ),
+    )
+    .unwrap();
+    app.play();
+    assert!(app.running.is_some(), "{:?}", app.notices);
+    wait(&mut app, "the stand-in to end", |a| a.running.is_none());
+    let found = |name: &str| std::fs::read_to_string(seen.join(name)).unwrap_or_default();
+    assert!(
+        found("menu_style.ini").contains("display_mode = windowed"),
+        "{:?}",
+        app.notices
+    );
+    assert!(
+        found("settings.ini").contains("upscaler_mode = balanced"),
+        "{:?}",
+        app.notices
+    );
+    assert!(
+        found("arguments").contains("--console series-s"),
+        "{}",
+        found("arguments")
+    );
+    let kept = Config::load(&app.dirs);
+    assert!(kept.first_full_screen.is_none() && kept.first_recommended.is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn another_page_writes_the_answers_once_the_game_started_elsewhere_is_closed() {
+    use larpcity_launcher::ui::app::Action;
+    let (_d, mut app) = setup_ends_under_a_game("setup-elsewhere-page");
+    let menu = app.saves_folder().join("menu_style.ini");
+    app.run_action(Action::Go(Page::Mods));
+    assert!(!menu.exists());
+    assert_eq!(app.cfg.first_full_screen, Some(false));
+
+    game_elsewhere(&app, false);
+    app.run_action(Action::Go(Page::Home));
+    assert!(read(&menu).contains("display_mode = windowed"));
+    assert!(app.cfg.first_full_screen.is_none() && app.cfg.first_recommended.is_none());
+    assert!(app.undo_offered());
+
+    // Once: what the player chooses after that stays.
+    app.set_setting(setting("LARP_DISPLAY_MODE"), Some("borderless"));
+    app.run_action(Action::Go(Page::Mods));
+    assert!(read(&menu).contains("display_mode = borderless"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_settings_shortcut_retries_both_setup_answers_after_the_game_closes() {
+    use larpcity_launcher::ui::app::Action;
+    let (_d, mut app) = setup_ends_under_a_game("setup-elsewhere-shortcut");
+    let files = app.saves_folder();
+    app.run_action(Action::BrowseMods);
+    assert!(!files.join("menu_style.ini").exists());
+    game_elsewhere(&app, false);
+    app.run_action(Action::CarryCache);
+    assert!(read(&files.join("menu_style.ini")).contains("display_mode = windowed"));
+    assert!(read(&files.join("settings.ini")).contains("upscaler_mode = balanced"));
+    let kept = Config::load(&app.dirs);
+    assert!(kept.first_full_screen.is_none() && kept.first_recommended.is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_interrupted_folder_keeps_its_settings_when_the_launcher_script_is_missing() {
+    let (d, mut app) = app_here("own-folder-interrupted");
+    std::fs::create_dir(d.larp_root.join(".launcher-rollback.new")).unwrap();
+    std::fs::rename(d.larp_root.join("linux/run.sh"), d.home.join("aside")).unwrap();
+    std::fs::write(d.larp_root.join("options.ini"), "frame_rate = 60\n").unwrap();
+    let new = newer_folder(&d, &mut app);
+    game_elsewhere(&app, true);
+    app.use_own_folder();
+    assert_eq!(app.larp_root(), d.larp_root);
+    assert!(read(&new.join("options.ini")).contains("frame_rate = 30"));
+    game_elsewhere(&app, false);
+    app.use_own_folder();
+    assert_eq!(app.larp_root(), new);
+    assert!(read(&new.join("options.ini")).contains("frame_rate = 60"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_larp_folder_is_not_changed_under_a_game_started_elsewhere() {
+    let (d, mut app) = app_here("own-folder-elsewhere");
+    let new = newer_folder(&d, &mut app);
+    assert!(app.own_folder.offer.is_some());
+    game_elsewhere(&app, true);
+    app.use_own_folder();
+    assert_eq!(app.larp_root(), d.larp_root);
+    assert_eq!(
+        app.notices.last().unwrap().text,
+        "Close the game and wait for other jobs before changing the Larp folder."
+    );
+    game_elsewhere(&app, false);
+    app.use_own_folder();
+    assert_eq!(app.larp_root(), new);
+}
+
+/// Nothing is copied from a folder without a LARP, so there is nothing to wait for.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_larp_folder_that_is_gone_is_replaced_under_a_game_started_elsewhere() {
+    let (d, mut app) = app_here("own-folder-gone");
+    std::fs::rename(&d.larp_root, d.home.join("moved away")).unwrap();
+    let new = newer_folder(&d, &mut app);
+    assert_eq!(app.own_folder.offer.as_ref().unwrap().used_build, None);
+    game_elsewhere(&app, true);
+    app.use_own_folder();
+    assert_eq!(app.larp_root(), new, "{:?}", app.notices);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_running_executable_without_a_script_keeps_its_folder() {
+    let (d, mut app) = app_here("exe-without-script");
+    std::fs::rename(d.larp_root.join("linux/run.sh"), d.home.join("aside")).unwrap();
+    assert!(d.larp_root.join("bin/larp.exe").is_file());
+    let new = newer_folder(&d, &mut app);
+    game_elsewhere(&app, true);
+    app.use_own_folder();
+    assert_eq!(app.larp_root(), d.larp_root);
+    game_elsewhere(&app, false);
+    app.use_own_folder();
+    assert_eq!(app.larp_root(), new);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_executable_added_during_download_is_protected_before_install() {
+    use eframe::egui;
+    let mut f = setup("exe-during-download");
+    f.app.refresh_releases(false);
+    wait(&mut f.app, "the release list", |a| a.releases.is_some());
+    let exe = f.root.join("bin/larp.exe");
+    assert!(!exe.exists() && !f.app.larp_installed());
+    let appeared = exe.clone();
+    let ctx = egui::Context::default();
+    let start = f.app.processes.join("4343");
+    ctx.set_request_repaint_callback(move |_| {
+        if !appeared.exists() {
+            std::fs::create_dir_all(appeared.parent().unwrap()).unwrap();
+            std::fs::write(&appeared, "running").unwrap();
+            std::fs::create_dir_all(&start).unwrap();
+            std::fs::write(start.join("comm"), "larp.exe\n").unwrap();
+        }
+    });
+    f.app.attach(&ctx);
+    let close = "Close the game and wait for other jobs before installing.";
+    assert_eq!(install(&mut f, "v9.0.0"), close);
+    assert_eq!(read(&exe), "running");
+    assert!(!install::interrupted(&f.root));
+    let hits = f.server.hits_for("/dl/v9.0.0/").len();
+    assert!(hits > 0);
+    assert_eq!(install(&mut f, "v9.0.0"), close);
+    assert_eq!(f.server.hits_for("/dl/v9.0.0/").len(), hits);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn versions_are_not_exchanged_under_a_game_started_elsewhere() {
+    use eframe::egui;
+    const CLOSE: &str = "Close the game and wait for other jobs before installing.";
+    let mut f = setup("version-elsewhere");
+    f.app.refresh_releases(false);
+    wait(&mut f.app, "the release list", |a| a.releases.is_some());
+    // There is no LARP in the folder yet, so none can run from it.
+    game_elsewhere(&f.app, true);
+    let said = install(&mut f, "v9.0.0");
+    assert!(said.contains("v9.0.0 is installed"), "{said}");
+
+    let build = read(&f.root.join("BUILD.txt"));
+    let looks = f.server.hits_for("/dl/v9.1.0-rc.1/").len();
+    assert_eq!(install(&mut f, "v9.1.0-rc.1"), CLOSE);
+    assert_eq!(f.server.hits_for("/dl/v9.1.0-rc.1/").len(), looks, "nothing is downloaded for it");
+
+    // Started while the new version was downloaded: the first word of its progress.
+    game_elsewhere(&f.app, false);
+    let ctx = egui::Context::default();
+    let game = f.app.processes.join("4343");
+    let start = game.clone();
+    ctx.set_request_repaint_callback(move |_| {
+        std::fs::create_dir_all(&start).unwrap();
+        std::fs::write(start.join("cmdline"), "Z:\\games\\Larp\\bin\\larp.exe\0run\0").unwrap();
+    });
+    f.app.attach(&ctx);
+    assert_eq!(install(&mut f, "v9.1.0-rc.1"), CLOSE);
+    assert!(f.server.hits_for("/dl/v9.1.0-rc.1/").len() > looks);
+    assert_eq!(read(&f.root.join("BUILD.txt")), build);
+    f.app.attach(&egui::Context::default());
+
+    std::fs::remove_dir_all(&game).unwrap();
+    let said = install(&mut f, "v9.1.0-rc.1");
+    assert!(said.contains("v9.1.0-rc.1 is installed"), "{said}");
+    let newer = read(&f.root.join("BUILD.txt"));
+    assert_ne!(newer, build);
+    game_elsewhere(&f.app, true);
+    f.app.rollback();
+    assert_eq!(f.app.notices.last().unwrap().text, "Close the game first.");
+    assert_eq!(read(&f.root.join("BUILD.txt")), newer);
+    game_elsewhere(&f.app, false);
+    f.app.rollback();
+    assert_eq!(read(&f.root.join("BUILD.txt")), build);
+}
+
+/// An update that was cut short is not taken back under the game that runs from its folder.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unfinished_install_waits_for_a_game_started_elsewhere() {
+    let mut f = setup("unfinished-elsewhere");
+    f.app.refresh_releases(false);
+    wait(&mut f.app, "the release list", |a| a.releases.is_some());
+    let said = install(&mut f, "v9.0.0");
+    assert!(said.contains("v9.0.0 is installed"), "{said}");
+    // What a crash leaves: the plan, and the file from before beside the new one.
+    let exe = f.root.join("bin/larp.exe");
+    let store = f.root.join(".launcher-rollback.new");
+    std::fs::create_dir_all(store.join("bin")).unwrap();
+    std::fs::write(
+        store.join("rollback.json"),
+        r#"{"previous":null,"replaced":["bin/larp.exe"],"added":[]}"#,
+    )
+    .unwrap();
+    std::fs::rename(&exe, store.join("bin/larp.exe")).unwrap();
+    std::fs::write(&exe, "half").unwrap();
+
+    game_elsewhere(&f.app, true);
+    let next = TestApp(App::new(f.app.dirs.clone(), Net::new(true), nvidia()));
+    assert_eq!(next.larp_root(), f.root);
+    assert_eq!(read(&exe), "half", "{:?}", next.notices);
+    assert!(install::interrupted(&f.root));
+    assert!(
+        next.notices
+            .iter()
+            .any(|n| n.text.contains("Close the game")),
+        "{:?}",
+        next.notices
+    );
+    f.app.notices.clear();
+    f.app.play();
+    assert!(f.app.running.is_none());
+    assert!(
+        f.app
+            .notices
+            .last()
+            .unwrap()
+            .text
+            .contains("Close the game"),
+        "{:?}",
+        f.app.notices
+    );
+    assert_eq!(read(&exe), "half");
+    // Cut short between two files, the folder may not look like a LARP.
+    let script = f.root.join("linux/run.sh");
+    let aside = f.home.join("run.sh");
+    std::fs::rename(&script, &aside).unwrap();
+    let reopened = TestApp(App::new(f.app.dirs.clone(), Net::new(true), nvidia()));
+    let notice = reopened.notices.iter().find(|n| n.text.contains("cut short")).unwrap();
+    assert!(!notice.text.contains("PLAY") && notice.text.contains("launcher"), "{notice:?}");
+    assert!(!f.app.larp_installed());
+    let said = install(&mut f, "v9.1.0-rc.1");
+    assert_eq!(
+        said,
+        "Close the game and wait for other jobs before installing."
+    );
+    assert!(install::interrupted(&f.root) && read(&exe) == "half");
+    std::fs::rename(&aside, &script).unwrap();
+
+    game_elsewhere(&f.app, false);
+    f.app.play();
+    assert!(f.app.running.is_some(), "{:?}", f.app.notices);
+    assert!(read(&exe).contains("v9.0.0") && !install::interrupted(&f.root));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mods_are_not_changed_under_a_game_started_elsewhere() {
+    const CLOSE: &str = "Close the game before changing mods.";
+    let (d, mut app) = app_here("mods-elsewhere");
+    let dropped = d.home.join("Dropped.asi");
+    std::fs::write(&dropped, "a mod").unwrap();
+    let at = app.mods.iter().position(|m| m.enabled).unwrap();
+    let there = app.mods[at].path.clone();
+    let count = app.mods.len();
+
+    game_elsewhere(&app, true);
+    app.add_mods(std::slice::from_ref(&dropped));
+    assert_eq!(app.notices.pop().unwrap().text, CLOSE);
+    app.switch_mod(at, false);
+    assert_eq!(app.notices.pop().unwrap().text, CLOSE);
+    assert!(there.is_file() && app.mods.len() == count && app.mods[at].enabled);
+
+    game_elsewhere(&app, false);
+    app.switch_mod(at, false);
+    assert!(!there.exists() && !app.mods[at].enabled);
+    app.add_mods(&[dropped]);
+    assert_eq!(app.mods.len(), count + 1);
 }
 
 /// A second launcher with its own made-up install, for the same game.

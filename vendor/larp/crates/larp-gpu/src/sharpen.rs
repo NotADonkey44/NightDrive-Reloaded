@@ -3,7 +3,8 @@
 //! its own RCAS, given the strength in its dispatch (`crate::fsr`); DLSS
 //! has no sharpening of its own, so an NVIDIA Image Scaling pass of ours in
 //! its sharpen-only mode runs on DLSS's output, in the title's list where
-//! the dispatch stands. With the title's own upscaler nothing is sharpened,
+//! the dispatch stands. XeSS has none either, and gets the same pass
+//! (`crate::xess`). With the title's own upscaler nothing is sharpened,
 //! nor is DLSS's picture while Ray Reconstruction runs (`crate::rr`): NVIDIA
 //! advises no added sharpening with it ([`sharpens`]).
 //!
@@ -125,7 +126,7 @@ static RING_FULL: AtomicU64 = AtomicU64::new(0);
 
 fn give_up(why: String) {
     if GIVEN_UP.set(why.clone()).is_ok() {
-        tracing::warn!("sharpening: NVIDIA Image Scaling given up for the run; DLSS's picture is not sharpened: {why}");
+        tracing::warn!("sharpening: NVIDIA Image Scaling given up for the run; the upscaled picture is not sharpened: {why}");
     }
 }
 
@@ -327,12 +328,16 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
 }
 
 fn should_reclaim_idle(strength: f32, upscaler: u32, rr_running: bool) -> bool {
-    strength <= 0.0 || upscaler != crate::dlss::DLSS || rr_running
+    match upscaler {
+        crate::dlss::DLSS => strength <= 0.0 || rr_running,
+        crate::dlss::XESS => strength <= 0.0,
+        _ => true,
+    }
 }
 
 /// Releases the full-resolution NIS copy texture (`Pool::Sharpen`) once
-/// sharpening is turned off, DLSS is no longer active or Ray Reconstruction
-/// runs ([`sharpens`]: nothing is sharpened then). The opt-in pressure path
+/// sharpening is turned off, neither DLSS nor XeSS is active any longer or
+/// Ray Reconstruction runs ([`sharpens`]: nothing is sharpened then). The opt-in pressure path
 /// also trims the long-unused copy or one whose pass was given up. `record` attaches
 /// the texture to its recording command list via `list.keep(&copy)`, and
 /// `host::retire_references` defers COM release past in-flight submissions.
@@ -528,7 +533,7 @@ impl Pass {
             format = desc.Format.0,
             mode = if hdr { "linear HDR" } else { "SDR" },
             strength = strength(),
-            "sharpening: NVIDIA Image Scaling on DLSS's picture; a copy of the output made for its size and format"
+            "sharpening: NVIDIA Image Scaling on the upscaled picture; a copy of the output made for its size and format"
         );
         copy.install(made.clone());
         copy.note_use_if(self.idle_trim, crate::frame::current);
@@ -570,6 +575,43 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         return;
     }
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
+    record_behind(Behind::Dlss, list, state, output, hdr);
+}
+
+/// An XeSS dispatch was recorded into `list` (`crate::xess` `dispatch`),
+/// writing `output` as [`record`] has it: where a strength is asked, the
+/// pass is recorded behind it.
+pub(crate) fn record_after_xess(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
+    record_behind(Behind::Xess, list, state, output, hdr);
+}
+
+/// The upscaler whose picture a pass sharpens: for what the pass is called
+/// where the card's time is summed and the list's operations are noted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Behind {
+    Dlss,
+    Xess,
+}
+
+impl Behind {
+    #[cfg(feature = "diagnostics")]
+    fn name(self) -> &'static str {
+        match self {
+            Behind::Dlss => "DLSS",
+            Behind::Xess => "XeSS",
+        }
+    }
+
+    /// The pass's zone in the `LARP_CARD_TIMES` sums.
+    fn zone(self) -> &'static str {
+        match self {
+            Behind::Dlss => "layer: NIS sharpening of DLSS's picture",
+            Behind::Xess => "layer: NIS sharpening of XeSS's picture",
+        }
+    }
+}
+
+fn record_behind(behind: Behind, list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
     HDR.store(hdr, Relaxed);
     let strength = strength();
     if strength <= 0.0 || GIVEN_UP.get().is_some() {
@@ -581,8 +623,8 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     let Some(host) = crate::host::host() else { return };
     let Some(pass) = pass(&host.device) else { return };
     let Some((slot, token)) = take_views(&pass.ring) else {
-        // DLSS's result is already in the output. Do not copy or change
-        // descriptors when no pair has finished its recording lifetime.
+        // The upscaler's result is already in the output. Do not copy or
+        // change descriptors when no pair has finished its recording lifetime.
         #[cfg(feature = "diagnostics")]
         RING_FULL.fetch_add(1, Relaxed);
         return;
@@ -615,9 +657,9 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     };
     let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
     let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
-    crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
+    crate::cardzones::own(list, behind.zone());
     #[cfg(feature = "diagnostics")]
-    list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
+    list.note_op(|| format!("NIS sharpening (ours): {}'s output copied, sharpened back into it", behind.name()));
     let l = &list.list;
     // SAFETY: an open list; slots of our heap; the output, live, and our
     // texture, which the list keeps; our heap, root signature and pipeline,
@@ -627,9 +669,9 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         crate::shows::wrote(cpu(0), Some(&copy), "as NIS's view of its copy of the upscaled picture");
         host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
         crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the upscaled picture");
-        crate::barriers::record_textures(l, &[output_there, copy_there]);
+        crate::barriers::record_global(list, None, &[output_there, copy_there]);
         l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
-        crate::barriers::record_textures(l, &[output_back, copy_back]);
+        crate::barriers::record_global(list, None, &[output_back, copy_back]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);
@@ -662,6 +704,7 @@ pub fn status() -> String {
             larp_core::i18n::format("status.sharpen_nis_mode", &[&mode])
         }
         crate::dlss::DLSS => larp_core::i18n::text("status.sharpen_nis").to_owned(),
+        crate::dlss::XESS => larp_core::i18n::text("status.sharpen_nis_xess").to_owned(),
         crate::dlss::FSR => larp_core::i18n::text("status.sharpen_fsr").to_owned(),
         _ => larp_core::i18n::text("status.sharpen_title_unsupported").to_owned(),
     }
@@ -857,5 +900,11 @@ mod tests {
         assert!(should_reclaim_idle(0.2, crate::dlss::FSR, false));
         assert!(should_reclaim_idle(0.2, 0, false));
         assert!(should_reclaim_idle(0.2, crate::dlss::DLSS, true), "nothing is sharpened while ray reconstruction runs");
+        // XeSS's picture is sharpened by the same pass, whatever Ray
+        // Reconstruction, which runs with DLSS alone, last said.
+        assert!(!should_reclaim_idle(0.2, crate::dlss::XESS, false));
+        assert!(!should_reclaim_idle(0.2, crate::dlss::XESS, true));
+        assert!(should_reclaim_idle(0.0, crate::dlss::XESS, false));
+        assert!(should_reclaim_idle(0.2, crate::dlss::DITTO, false));
     }
 }

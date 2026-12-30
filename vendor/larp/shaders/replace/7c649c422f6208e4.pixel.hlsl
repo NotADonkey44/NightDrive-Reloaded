@@ -111,6 +111,7 @@
 //   console's in the last bits and out of range; the console's fused multiply-adds are mad, which the host may
 //   round as a multiply and an add; the host's samplers filter their own way; the f16 packing rounding toward
 //   zero (above) is not made.
+// - The first 3-D look-up's coordinates are kept finite (safe_log2): a NaN there reads its dark end.
 //
 // Names are the decompile's; what the title calls the values is not known.
 
@@ -137,6 +138,14 @@ Texture2DArray<float4> heap_tex2darr(uint i) { Texture2DArray<float4> r = Resour
 
 // The console's v_max_f32 of 0 and x as the translation gives it: +0 for +-0 and a NaN, x above 0.
 float max_zero(float x) { return x > 0.0f ? x : 0.0f; }
+#ifdef LARP_FINITE_DECALS
+// log2 for a coordinate of the grading LUT, always finite: a NaN, 0 or a negative value goes to the
+// LUT's dark end, +Inf to its bright end, as every finite value above the LUT's range does (no finite
+// float's log2 is above 128; the sampler clamps both).
+float safe_log2(float x) { return x > 0.0f ? min(log2(x), 128.0f) : -126.0f; }
+#else
+#define safe_log2 log2
+#endif
 
 static float4 gl_FragCoord;
 static float4 TEXCOORD;
@@ -977,7 +986,7 @@ void frag_main()
         uint _3095 = (((_499 + 96u) >> 5u) << 2u);
         uint _3100 = _9.Load(_3095);
         uint _3101 = min(_3100, NULL_SLOT);
-        float4 _3131 = heap_tex3d(min(_9.Load(((_499 + 576u) >> 5u) << 2u), NULL_SLOT)).SampleLevel(_13, float3(mad(0.069264076650142669677734375f, log2(_201), 0.5922052860260009765625f), mad(0.069264076650142669677734375f, log2(_203), 0.5922052860260009765625f), mad(0.069264076650142669677734375f, log2(_202), 0.5922052860260009765625f)), 0.0f);
+        float4 _3131 = heap_tex3d(min(_9.Load(((_499 + 576u) >> 5u) << 2u), NULL_SLOT)).SampleLevel(_13, float3(mad(0.069264076650142669677734375f, safe_log2(_201), 0.5922052860260009765625f), mad(0.069264076650142669677734375f, safe_log2(_203), 0.5922052860260009765625f), mad(0.069264076650142669677734375f, safe_log2(_202), 0.5922052860260009765625f)), 0.0f);
         float _3132 = _3131.x;
         float _3134 = _3131.y;
         float _3136 = _3131.z;

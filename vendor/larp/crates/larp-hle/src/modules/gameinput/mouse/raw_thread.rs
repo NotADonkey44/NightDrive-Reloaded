@@ -11,16 +11,20 @@
 //!
 //! Here a message-only window on its own thread is registered for the
 //! mouse with `RIDEV_INPUTSINK`, so each report is read the moment it
-//! arrives. Each `WM_INPUT` goes through the same handling as before
-//! ([`super::handle_window_message`], for the window that holds the
-//! capture), only while the mouse is captured; buttons, the wheel and the
-//! pointer keep coming to the title's window as before. The process has one
+//! arrives. In play each `WM_INPUT` turns the camera at once, only while the
+//! mouse is captured. With a menu or the map up it is posted to the window
+//! that holds the capture, and with the mouse free to the title's window if
+//! that is in front, which handles it as before
+//! ([`super::raw_thread_packet`]): letting the mouse go and taking it back
+//! stay with the window's thread. Buttons, the wheel and the pointer keep
+//! coming to the title's window as before. The process has one
 //! raw mouse registration: while this thread holds it the title's window is
-//! not registered ([`super::os_register_raw_mouse`]). Once a second the
+//! not registered ([`super::register_raw_mouse_inner`]). Once a second the
 //! thread checks it still holds it; if another part of the process (a mod)
-//! took it, the thread stops and the title's window is registered again on
-//! its next message, as without this switch. When the thread stops for any
-//! other reason, it removes the registration only if it is still its own.
+//! took it, the thread stops. Once the other part lets go, a window message
+//! or the input poll can register the title's window again
+//! ([`super::restore_raw_mouse`]). A stopping thread removes the registration
+//! only if it is still its own.
 //!
 //! Start-up is a handoff ([`Handoff`]): [`start`] waits up to half a second
 //! for the thread, and the thread registers only while [`start`] still
@@ -30,7 +34,7 @@
 //! The idea and the ownership check follow VODKA (`mouselook.rs`,
 //! `start_raw_input_thread`), adapted to this module's capture handling.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -40,8 +44,9 @@ use windows_sys::Win32::UI::Input::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-/// The thread holds the mouse's raw input now.
-static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The raw thread's window until hand-back, or zero. Another module can
+/// take its registration before the next ownership check.
+static WINDOW: AtomicUsize = AtomicUsize::new(0);
 /// The ownership check's timer on the thread's window, and its period.
 const OWNER_TIMER: usize = 1;
 const OWNER_CHECK_MS: u32 = 1000;
@@ -144,14 +149,21 @@ impl Handoff {
     }
 }
 
-/// Whether the raw-input thread holds the mouse's raw input now.
-pub(super) fn active() -> bool {
-    ACTIVE.load(Ordering::Acquire)
+/// The window to check for ownership while holding the registration lock.
+pub(super) fn window() -> Option<usize> {
+    // Acquire pairs with the Release stores in take_with and hand_back_with.
+    let hwnd = WINDOW.load(Ordering::Acquire);
+    (hwnd != 0).then_some(hwnd)
 }
 
-/// Where the process's mouse raw input goes, against the thread's window.
-#[derive(Debug, PartialEq, Eq)]
-enum MouseOwner {
+/// Whether the raw-input thread has yet to hand the mouse back.
+pub(super) fn active() -> bool {
+    window().is_some()
+}
+
+/// Where the process's mouse raw input goes relative to the window being checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MouseOwner {
     Ours,
     /// Another window (0: no window, the input follows the focus).
     Other(usize),
@@ -166,6 +178,11 @@ fn mouse_owner(devices: &[(u16, u16, usize)], ours: usize) -> MouseOwner {
         Some(&(_, _, target)) => MouseOwner::Other(target),
         None => MouseOwner::Unregistered,
     }
+}
+
+/// The process's raw mouse owner relative to `ours`, or None if the query failed.
+pub(super) fn registered_mouse(ours: usize) -> Option<MouseOwner> {
+    registered().map(|devices| mouse_owner(&devices, ours))
 }
 
 /// The process's raw-input registrations (`None`: they could not be read).
@@ -192,13 +209,13 @@ fn registered() -> Option<Vec<(u16, u16, usize)>> {
 /// Whether the thread still holds the mouse; logs who took it otherwise.
 /// An unreadable list keeps the thread (no registration fight on a guess).
 fn still_ours(ours: usize) -> bool {
-    let Some(devices) = registered() else { return true };
-    match mouse_owner(&devices, ours) {
+    let Some(owner) = registered_mouse(ours) else { return true };
+    match owner {
         MouseOwner::Ours => true,
         owner => {
             tracing::warn!(
                 ?owner,
-                "mouse: another part of the process took the raw mouse input; the raw-input thread stops and the game window reads the mouse again"
+                "mouse: the raw-input thread no longer owns the mouse and stops (said once)"
             );
             false
         }
@@ -213,39 +230,39 @@ fn release_on_stop(devices: Option<&[(u16, u16, usize)]>, ours: usize) -> bool {
     devices.is_some_and(|d| mouse_owner(d, ours) == MouseOwner::Ours)
 }
 
-/// The window a `WM_INPUT` of the thread is handled for: the one holding
+/// The window whose camera a `WM_INPUT` of the thread turns: the one holding
 /// the capture, and none while the mouse is not captured (focus lost, F10,
-/// the map), so the thread's input then turns nothing.
+/// the map).
 fn forward_target(captured: bool, capture_hwnd: usize) -> Option<usize> {
     (captured && capture_hwnd != 0).then_some(capture_hwnd)
 }
 
-/// A `WM_INPUT` of the thread, handled as if it had come to the window that
-/// holds the capture ([`forward_target`]). `false`: the mouse is not
-/// captured, and the packet turns nothing.
-pub(super) fn forward_input(wparam: usize, lparam: isize) -> bool {
-    let Some(target) = forward_target(super::is_captured(), super::capture_hwnd()) else {
+/// A `WM_INPUT` of the thread, for the window that holds the capture
+/// ([`forward_target`]) or the one in front that a free mouse would go to
+/// ([`super::raw_thread_packet`]). `false`: there is neither, and nothing
+/// comes of the packet.
+pub(super) fn forward_input(lparam: isize) -> bool {
+    let held_by = forward_target(super::is_captured(), super::capture_hwnd());
+    let Some(target) = held_by.or_else(super::retake::free_mouse_window) else {
         return false;
     };
-    let _ = std::panic::catch_unwind(|| super::handle_window_message(target as HWND, wm::WM_INPUT, wparam, lparam));
+    let _ = std::panic::catch_unwind(|| super::raw_thread_packet(target, lparam));
     true
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
     if msg == wm::WM_INPUT {
-        forward_input(wparam, lparam);
+        forward_input(lparam);
     }
     // SAFETY: `WM_INPUT` must reach `DefWindowProcW` so the system frees its data.
     unsafe { wm::DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 /// Registers the mouse to the thread's window. The game window's
-/// registration lock is held for the flag and the call, so the game window
-/// can neither register between them nor count itself registered on a flag
-/// that is then taken back. A failed call changes no registration: a game
-/// window that was registered stays registered.
+/// registration lock covers both the window handle and the call. A failed
+/// call leaves the game window's registration in place.
 fn take_mouse(hwnd: HWND) -> Result<(), String> {
-    take_with(|| {
+    take_with(hwnd as usize, || {
         let rid = RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x02, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd };
         // SAFETY: one device entry for this thread's window.
         if unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
@@ -256,20 +273,21 @@ fn take_mouse(hwnd: HWND) -> Result<(), String> {
 }
 
 /// [`take_mouse`] around the system's call (`register`): the lock, and the
-/// flag set before the call and taken back when it fails.
-pub(super) fn take_with(register: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+/// window published before the call and taken back when it fails.
+pub(super) fn take_with(hwnd: usize, register: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     let _windows = super::RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner());
-    ACTIVE.store(true, Ordering::Release);
+    // Release pairs with window's Acquire, including on a failed start.
+    WINDOW.store(hwnd, Ordering::Release);
     let taken = register();
     if taken.is_err() {
-        ACTIVE.store(false, Ordering::Release);
+        WINDOW.store(0, Ordering::Release);
     }
     taken
 }
 
 /// Gives the mouse back when the thread stops: removes the registration
-/// if it is still the thread's own ([`release_on_stop`]), clears the flag,
-/// and lets the game window register again on its next message. Under the
+/// if it is still the thread's own ([`release_on_stop`]), clears the handle,
+/// and lets the game window check ownership on its next message. Under the
 /// game window's registration lock, as [`take_mouse`].
 fn hand_back(hwnd: HWND) {
     hand_back_with(hwnd as usize, registered, || {
@@ -291,9 +309,10 @@ pub(super) fn hand_back_with(
     if release_on_stop(registered().as_deref(), ours) {
         remove();
     }
-    ACTIVE.store(false, Ordering::Release);
+    // Release pairs with window's Acquire.
+    WINDOW.store(0, Ordering::Release);
     // While the thread held the mouse a window only counted itself
-    // registered; now it registers for real.
+    // registered. It must check who owns the mouse before registering again.
     *windows = 0;
 }
 

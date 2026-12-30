@@ -22,6 +22,30 @@ larp: unhandled exception 0x80000003 at larp-image-b99f876b74d4a77f.dll+0x10
 
 unix time 3000, process 3
 larp: memory dump written: C:\\Users\\Someone\\crash.dmp (1 MB)
+
+unix time 3001, process 3
+larp: later exception 0x80000003 at larp-image-b99f876b74d4a77f.dll+0x20
+  not the cause: it came while the process was already ending from the first crash
+  first crash: exception 0x80000003 at larp-image-b99f876b74d4a77f.dll+0x10
+
+unix time 3001, process 3
+larp: no memory dump: one already written by this process
+"""
+# As `later_note` in crates/larp-loader/src/crash.rs writes it.
+LATER = """unix time 5000, process 7
+larp: later exception 0x80000003 at larp-image-b99f876b74d4a77f.dll+0x20
+  not the cause: it came while the process was already ending from the first crash
+  first crash: exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+0x30
+  rax 0x1
+
+unix time 5010, process 7
+larp: memory dump written: C:\\Users\\Someone\\crash.dmp (1 MB)
+  it is of the later exception: the thread of the crash did not come to its own
+"""
+OWN = """unix time 5001, process {}
+larp: unhandled exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+{} (read 0x0: nothing mapped there)
+  known cause: a cause
+
 """
 PLAY = (
     "\x1b[2m2026-01-01T00:00:00Z\x1b[0m  WARN larp: slot 12 of 0xff\n"
@@ -40,7 +64,34 @@ class ReportTriage(unittest.TestCase):
         self.assertIn("Known cause: a cause", got)
         self.assertIn("What helps: some help", got)
         self.assertNotIn("dump", got)
+        self.assertNotIn("title+0x20", got)
         self.assertLess(got.index("title+0x10"), got.index("0x887A0006"), "the newest comes first")
+
+    def test_a_crash_without_a_report_of_its_own_is_named_by_the_later_one(self):
+        got = rt.report({"crashes.log": rt.clean(LATER)})
+        self.assertIn("1 x exception 0xc0000005 at title+0x30", got)
+        self.assertNotIn("title+0x20", got)
+        self.assertNotIn("dump", got)
+        # Two later ones name the same crash.
+        got = rt.report({"crashes.log": rt.clean(LATER + "\n" + LATER)})
+        self.assertIn("1 x exception 0xc0000005 at title+0x30", got)
+
+    def test_the_crash_s_own_report_wins_over_the_later_one(self):
+        own = OWN.format(7, "0x30")
+        for log in (own + LATER, LATER + "\n" + own):
+            got = rt.report({"crashes.log": rt.clean(log)})
+            self.assertIn("1 x exception 0xc0000005 at title+0x30", got)
+            self.assertIn("Known cause: a cause", got)
+            self.assertNotIn("title+0x20", got)
+
+    def test_an_older_crash_is_not_the_one_the_later_one_names(self):
+        # The same crash in an earlier run, and others of the same run.
+        got = rt.report({"crashes.log": rt.clean(OWN.format(6, "0x30") + LATER)})
+        self.assertIn("2 x exception 0xc0000005 at title+0x30", got)
+        for at in ("0x10", "0x301"):
+            got = rt.report({"crashes.log": rt.clean(OWN.format(7, at) + LATER)})
+            self.assertIn(f"1 x exception 0xc0000005 at title+{at}*", got)
+            self.assertIn("1 x exception 0xc0000005 at title+0x30*", got)
 
     def test_warnings_that_differ_in_numbers_are_counted_together(self):
         got = rt.report({"logs/play.log": rt.clean(PLAY)})

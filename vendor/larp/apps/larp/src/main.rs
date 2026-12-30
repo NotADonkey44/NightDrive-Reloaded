@@ -28,7 +28,12 @@ mod agility;
 mod benchsave;
 mod census;
 mod check_files;
+mod constant_room;
 mod copyback;
+// Only in a Windows MSVC build with AVX. The ordinary build runs on any x86-64 processor; one
+// for x86-64-v2, or with single features but no AVX, has no check.
+#[cfg(all(target_os = "windows", target_env = "msvc", target_arch = "x86_64", any(test, target_feature = "avx")))]
+mod cpu_guard;
 mod doctor;
 mod fast_defaults;
 mod fgtools;
@@ -36,15 +41,19 @@ mod gpu_report;
 mod header;
 mod heap_events;
 mod hooks;
+mod lamp_reach;
 mod letterbox;
 mod host_name;
 mod hud_virtual;
 mod inspect;
 mod mips;
+mod level_hold;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod object_room;
 mod own_log;
+mod phone_exposure;
 mod pieces;
 mod recommend;
 mod instance_room;
@@ -527,6 +536,55 @@ enum Console {
 
 const MAX_BUDGET_MB: u64 = 1_048_576;
 
+// The packaged launcher starts bin/larp.exe. Linux can also use the
+// cross build under target/x86_64-pc-windows-msvc/<profile>.
+fn options_path(exe: &Path) -> Option<PathBuf> {
+    let bin = exe.parent()?;
+    let root = if bin.file_name()?.to_str()?.eq_ignore_ascii_case("bin") {
+        bin.parent()?
+    } else {
+        let triple = bin.parent()?;
+        if triple.file_name()? != "x86_64-pc-windows-msvc" || triple.parent()?.file_name()? != "target" {
+            return None;
+        }
+        triple.parent()?.parent()?
+    };
+    Some(root.join("options.ini"))
+}
+
+// Both start scripts already use these defaults without a file. Give the
+// player an editable copy, even when another budget won on the command line.
+fn create_options(path: &Path) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Write};
+
+    if path.try_exists()? {
+        return Ok(());
+    }
+    let defaults = match std::fs::read(path.with_file_name("options.example.ini")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()), // Source tree or older package.
+        Err(e) => return Err(e),
+    };
+    // The launcher or another start may have created it since the check.
+    match std::fs::File::create_new(path) {
+        Ok(mut file) => file.write_all(&defaults),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+// Match the launcher's INI reader. A later default cancels an earlier
+// number and leaves the F10 choice in force.
+fn options_card_budget(text: &str) -> Option<u64> {
+    let value = text.trim_start_matches('\u{feff}').lines().rev().find_map(|line| {
+        let (key, value) = line.split([';', '#']).next()?.split_once('=')?;
+        key.trim().eq_ignore_ascii_case("card_budget").then(|| value.trim())
+    })?;
+    let value = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\''))
+        .unwrap_or_else(|| larp_core::switch::unquoted(value));
+    parse_budget_mb(value.trim()).ok()
+}
+
 fn parse_budget_mb(value: &str) -> Result<u64, String> {
     let mb = value
         .parse::<u64>()
@@ -788,7 +846,8 @@ fn main() -> Result<()> {
                     strict_requested,
                     &cache_dir,
                     safe_mode::Given { console, stream_budget, card_budget },
-                );
+                )
+                .with_rt_positions(std::env::var("LARP_RT_POSITIONS_MB").ok().as_deref());
                 if previous_crash {
                     plan = plan.from_previous_crash(safe_asked);
                 }
@@ -819,6 +878,33 @@ fn main() -> Result<()> {
                 .or_else(|| std::env::current_exe().ok());
             #[cfg(not(windows))]
             let own_exe: Option<std::path::PathBuf> = None;
+            if execute {
+                let marker = marker.clone();
+                larp_gpu::dlssfg::configure_xefg(
+                    own_exe.as_deref(),
+                    safe_requested,
+                    marker.as_ref().is_some_and(safe_mode::CrashMarker::previous_xefg),
+                    move || marker.as_ref().is_some_and(safe_mode::CrashMarker::mark_xefg),
+                    |file| header::hash_reader(file),
+                );
+            }
+            // Before a mod can change the executable name. CLI and recovery
+            // budgets win. The small-card profile still decides in menu_choices.
+            let options = std::env::current_exe().ok().as_deref().and_then(options_path);
+            if execute
+                && let Some(path) = &options
+                && let Err(error) = create_options(path)
+            {
+                tracing::warn!(
+                    "options: could not create options.ini ({error}). Check the folder permissions or \
+                     copy options.example.ini to options.ini if missing (said once)"
+                );
+            }
+            let card_budget = card_budget.or_else(|| {
+                let mb = options_card_budget(&std::fs::read_to_string(options?).ok()?)?;
+                larp_hle::settings::set_options_card_budget(mb);
+                Some(mb)
+            });
             let host = execute.then(host_name::apply);
             #[cfg(windows)]
             let read = nvprofile::startup_heap(own);
@@ -1036,6 +1122,45 @@ mod tests {
                 })
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn first_start_copies_only_missing_options() {
+        use std::fs;
+
+        let root = std::env::temp_dir().join(format!("larp-first-options-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = super::options_path(&root.join("bin/larp.exe")).unwrap();
+        super::create_options(&path).unwrap();
+        assert!(!path.exists(), "no template in a source build");
+
+        let defaults = b"; defaults\r\nframe_rate = 60\r\nfsr_fg_version = default\r\n";
+        fs::write(root.join("options.example.ini"), defaults).unwrap();
+        super::create_options(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), defaults.as_slice());
+        for own in [b"".as_slice(), b"; mine\nframe_rate = 40\n", b"\xff\xfe"] {
+            fs::write(&path, own).unwrap();
+            super::create_options(&path).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), own);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_package_card_budget_reaches_run_independently_of_streaming() {
+        use std::path::Path;
+        for exe in ["pkg/bin/larp.exe", "pkg/target/x86_64-pc-windows-msvc/release/larp.exe"] {
+            assert_eq!(super::options_path(Path::new(exe)).as_deref(), Some(Path::new("pkg/options.ini")));
+        }
+        assert_eq!(super::options_path(Path::new("pkg/other/larp.exe")), None);
+        let read = super::options_card_budget;
+        assert_eq!(read("\u{feff}Card_Budget = \"12288\" ; spare\r\nstream_budget = 4000"), Some(12288));
+        assert_eq!(read("stream_budget=12288\n# card_budget=9000"), None);
+        assert_eq!(read("card_budget=4096\ncard_budget='8192'"), Some(8192));
+        assert_eq!(read("card_budget=' 8192 '"), Some(8192));
+        for last in ["default", "0", "12 GB", "1048577", ""] {
+            assert_eq!(read(&format!("card_budget=4096\ncard_budget={last}")), None);
         }
     }
 

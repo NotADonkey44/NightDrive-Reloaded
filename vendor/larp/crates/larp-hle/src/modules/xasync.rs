@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use super::xgameruntime::{Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing};
@@ -69,17 +70,12 @@ impl Mode {
     }
 }
 
-/// A queued callback (either a task-queue callback or an async completion routine).
-#[derive(Clone, Copy)]
-enum TaskCallback {
-    Queue(Callback),
-    Completion(CompletionRoutine),
-}
 
 /// A title callback and its context (addresses, so tasks can cross threads).
 ///
 /// A task is `Copy`, but a task's context may own a reference (an
-/// `Arc<Call>` from `XAsyncSchedule`, reclaimed by `on_drop`): such a task
+/// `Arc<Call>` from `XAsyncSchedule`, an `Arc<Routine>` of a completed
+/// call, reclaimed by `on_drop`): such a task
 /// must run at most once, because running it takes that reference back.
 /// `on_drop` (0 when the context owns nothing) is called exactly once ---
 /// by [`ScheduledTask`]'s `Drop`, or by `Queue::submit` when it refuses a
@@ -87,7 +83,7 @@ enum TaskCallback {
 #[derive(Clone, Copy)]
 struct Task {
     context: usize,
-    callback: TaskCallback,
+    callback: Callback,
     on_drop: usize,
 }
 
@@ -95,15 +91,7 @@ impl Task {
     fn new(context: *mut c_void, callback: Callback) -> Task {
         Task {
             context: context as usize,
-            callback: TaskCallback::Queue(callback),
-            on_drop: 0,
-        }
-    }
-
-    fn completion(block: *mut AsyncBlock, routine: CompletionRoutine) -> Task {
-        Task {
-            context: block as usize,
-            callback: TaskCallback::Completion(routine),
+            callback,
             on_drop: 0,
         }
     }
@@ -129,10 +117,7 @@ impl Task {
     }
 
     fn run(self, canceled: bool) {
-        match self.callback {
-            TaskCallback::Queue(callback) => callback(self.context as *mut c_void, canceled),
-            TaskCallback::Completion(routine) => routine(self.context as *mut AsyncBlock),
-        }
+        (self.callback)(self.context as *mut c_void, canceled);
     }
 }
 
@@ -1698,20 +1683,77 @@ const OP_CLEANUP: u32 = 4;
 
 #[derive(Default)]
 struct CallState {
+    /// Claimed by the one completion that counts.
     completing: bool,
     done: bool,
     retiring: bool,
+    /// What the call ended with, once `done`: a waiter reads it here, as the
+    /// completion routine it waited for may have given the block away.
+    result: HRESULT,
+    /// The completion routine has returned, will never run, or there is none.
+    routine_over: bool,
+    /// The thread the completion routine runs on, meanwhile.
+    routine_on: Option<ThreadId>,
+}
+
+/// How long a wait for a call may last before the log names what it waits for.
+const WAIT_NOTE_AFTER: Duration = Duration::from_secs(10);
+
+enum Cancellation {
+    Abort,
+    // A save accepted for publication must finish with its actual disk result.
+    FinishSave,
 }
 
 /// One call in flight, until its result is taken or it fails.
 struct Call {
+    cancellation: Cancellation,
     provider: Provider,
     context: usize,
     identity: usize,
     /// The block it runs on, for work queued for it ([`XAsyncSchedule`]).
     block: usize,
     state: Mutex<CallState>,
+    /// Woken once `routine_over` is set.
     finished: Condvar,
+}
+
+/// The completion routine a call still has to run. Waits for the call end
+/// when the last reference goes: after the routine has returned, or when a
+/// queue is closed with it still in a manual port and nothing will run it.
+struct Routine {
+    call: Arc<Call>,
+    routine: CompletionRoutine,
+}
+
+impl Routine {
+    fn run(&self) {
+        lock(&self.call.state).routine_on = Some(std::thread::current().id());
+        (self.routine)(self.call.block as *mut AsyncBlock);
+        lock(&self.call.state).routine_on = None;
+    }
+
+    /// The task that runs it, for the block's completion port.
+    fn task(self: &Arc<Self>) -> Task {
+        extern "system" fn run(context: *mut c_void, _canceled: bool) {
+            // SAFETY: the reference from `Arc::into_raw` below, taken back
+            // once: a task runs once.
+            let routine = unsafe { Arc::from_raw(context.cast_const().cast::<Routine>()) };
+            routine.run();
+        }
+        extern "system" fn discard(context: *mut c_void) {
+            // SAFETY: as in `run`, for a task discarded without running.
+            drop(unsafe { Arc::from_raw(context.cast_const().cast::<Routine>()) });
+        }
+        Task::owning(Arc::into_raw(Arc::clone(self)).cast_mut().cast(), run, discard)
+    }
+}
+
+impl Drop for Routine {
+    fn drop(&mut self) {
+        lock(&self.call.state).routine_over = true;
+        self.call.finished.notify_all();
+    }
 }
 
 impl Call {
@@ -1737,6 +1779,12 @@ static CALLS: LazyLock<Mutex<HashMap<usize, Arc<Call>>>> = LazyLock::new(Default
 
 fn call(block: *mut AsyncBlock) -> Option<Arc<Call>> {
     lock(&CALLS).get(&(block as usize)).cloned()
+}
+
+// A late provider call only carries the block address. It cannot own a
+// save that reused the block. Only complete_with_context has its token.
+fn provider_call(block: *mut AsyncBlock) -> Option<Arc<Call>> {
+    call(block).filter(|c| matches!(c.cancellation, Cancellation::Abort))
 }
 
 /// The block's status and result-size words.
@@ -1777,6 +1825,16 @@ pub fn XAsyncBegin(
     _identity_name: *const u8,
     provider: Option<Provider>,
 ) -> HRESULT {
+    begin(block, context, identity, provider, Cancellation::Abort)
+}
+
+fn begin(
+    block: *mut AsyncBlock,
+    context: *mut c_void,
+    identity: *const c_void,
+    provider: Option<Provider>,
+    cancellation: Cancellation,
+) -> HRESULT {
     let Some(provider) = provider else {
         return E_INVALIDARG;
     };
@@ -1784,6 +1842,7 @@ pub fn XAsyncBegin(
         return E_INVALIDARG;
     }
     let call = Arc::new(Call {
+        cancellation,
         provider,
         context: context as usize,
         identity: identity as usize,
@@ -1865,7 +1924,7 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
     if block.is_null() {
         return E_INVALIDARG;
     }
-    let Some(call) = call(block) else {
+    let Some(call) = provider_call(block) else {
         return E_INVALIDARG;
     };
     if lock(&call.state).retiring {
@@ -1884,10 +1943,10 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
     queue.submit(WORK, delay_ms, Task::owning(context.cast_mut().cast(), work, drop_call))
 }
 
-/// Records the result (the first one wins), wakes waiters and queues the
-/// completion routine on the block's completion port.
+/// Records the result (the first one wins) and queues the completion routine
+/// on the block's completion port. Waiters wake once the routine has returned.
 pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
-    let Some(call) = call(block) else { return };
+    let Some(call) = provider_call(block) else { return };
     complete_call(call, block, result, required_size);
 }
 
@@ -1954,17 +2013,31 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
         size.store(required_size, Ordering::Release);
         status.store(result as u32 as usize, Ordering::Release);
         state.done = true;
-        call.finished.notify_all();
+        state.result = result;
+        if routine.is_none() {
+            state.routine_over = true;
+            call.finished.notify_all();
+        }
     }
     if let Some(routine) = routine {
-        let task = Task::completion(block, routine);
-        match completion_queue {
-            Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
-            _ => task.run(true),
+        // Kept until the end, so that a refused task, which drops its own
+        // reference, does not let the waiters go before the routine below.
+        let routine = Arc::new(Routine { call, routine });
+        let queued = completion_queue
+            .is_some_and(|queue| queue.submit(COMPLETION, 0, routine.task()) == S_OK);
+        if !queued {
+            routine.run();
         }
     }
 }
 
+/// The call's status. With `wait`, a call still filed is waited for until its
+/// completion routine has returned, as the title may free the block and what
+/// the routine uses right after. A call that is over (it failed or left no
+/// result to fetch) answers at once, whatever its routine does. Both as in
+/// Microsoft's published `AsyncLib.cpp` (libHttpClient), and without a limit
+/// as there; only a wait from inside the routine itself, which could never
+/// end, answers at once here.
 pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
     if block.is_null() {
         return E_INVALIDARG;
@@ -1980,11 +2053,28 @@ pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
         }
         call
     };
-    if let Some(call) = call {
-        let state = lock(&call.state);
-        drop(call.finished.wait_while(state, |s| !s.done));
+    let Some(call) = call else {
+        return status(block);
+    };
+    let me = std::thread::current().id();
+    let waiting = |s: &mut CallState| !(s.routine_over || s.done && s.routine_on == Some(me));
+    let (mut state, late) = call
+        .finished
+        .wait_timeout_while(lock(&call.state), WAIT_NOTE_AFTER, waiting)
+        .unwrap_or_else(|e| e.into_inner());
+    if late.timed_out() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        let ended = state.done;
+        SAID.call_once(|| {
+            tracing::warn!(
+                "xasync: a wait for a call lasts longer than {} s: {} (said once)",
+                WAIT_NOTE_AFTER.as_secs(),
+                if ended { "its completion routine has not returned" } else { "the call has not ended" },
+            );
+        });
+        state = call.finished.wait_while(state, waiting).unwrap_or_else(|e| e.into_inner());
     }
-    status(block)
+    state.result
 }
 
 pub fn XAsyncGetResultSize(block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
@@ -2006,9 +2096,9 @@ pub fn XAsyncGetResultSize(block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
 }
 
 /// Asks the provider to cancel; the call fails with `E_ABORT` unless the
-/// provider completed it first.
+/// provider completed it first. Accepted save mutations cannot be cancelled.
 pub fn XAsyncCancel(block: *mut AsyncBlock) {
-    if let Some(call) = call(block) {
+    if let Some(call) = provider_call(block) {
         if lock(&call.state).completing {
             return;
         }
@@ -2227,7 +2317,7 @@ pub fn pending_with(
 }
 
 mod pending_status;
-pub(super) use pending_status::pending_status;
+pub(super) use pending_status::{inline_status, pending_status};
 
 /// The result of a call begun with [`finished_with`] for `identity`, as a
 /// `T` written through `out`.
@@ -3975,6 +4065,149 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         XTaskQueueCloseHandle(q);
+    }
+
+    const S_FALSE: HRESULT = 1;
+
+    /// A completion routine's context in the wait tests.
+    #[derive(Default)]
+    struct Waited {
+        ran: AtomicBool,
+        inner: AtomicUsize,
+    }
+
+    /// Starts a call with a result of four bytes on `block` and waits for it
+    /// on a thread of its own, which sends the wait's answer and whether the
+    /// completion routine had run by then.
+    fn wait_for_result(
+        block: &mut AsyncBlock,
+        queue: *const Queue,
+        routine: CompletionRoutine,
+        seen: &'static Waited,
+    ) -> (impl FnOnce(HRESULT) + use<>, std::sync::mpsc::Receiver<(HRESULT, bool)>) {
+        extern "system" fn provider(_op: u32, _data: *const ProviderData) -> HRESULT {
+            S_OK
+        }
+        *block = AsyncBlock {
+            queue,
+            context: std::ptr::from_ref(seen).cast_mut().cast(),
+            callback: Some(routine),
+            internal: [0; 4],
+        };
+        let at = std::ptr::from_mut(block) as usize;
+        assert_eq!(
+            XAsyncBegin(block, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), Some(provider)),
+            S_OK
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let hr = XAsyncGetStatus(at as *mut AsyncBlock, true);
+            let _ = tx.send((hr, seen.ran.load(Ordering::SeqCst)));
+        });
+        (move |hr| XAsyncComplete(at as *mut AsyncBlock, hr, 4), rx)
+    }
+
+    extern "system" fn note_run(block: *mut AsyncBlock) {
+        // SAFETY: the block and its `Waited` are alive for the test.
+        unsafe { &*(*block).context.cast::<Waited>() }.ran.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_wait_lasts_until_the_completion_routine_has_returned() {
+        static SEEN: Waited = Waited { ran: AtomicBool::new(false), inner: AtomicUsize::new(0) };
+        let q = manual_queue();
+        // Leaked: a failing run must not free it under the waiter.
+        let block = Box::leak(Box::new(AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        }));
+        let (complete, answer) = wait_for_result(block, q, note_run, &SEEN);
+        complete(S_FALSE);
+        assert_eq!(XAsyncGetStatus(block, false), S_FALSE, "the status is there at once");
+        assert!(
+            answer.recv_timeout(Duration::from_millis(100)).is_err(),
+            "the wait returned before the completion routine had run"
+        );
+        assert!(XTaskQueueDispatch(q, COMPLETION, 0));
+        assert_eq!(answer.recv_timeout(Duration::from_secs(60)).unwrap(), (S_FALSE, true));
+        // The result is still there to fetch, and a later wait does not block.
+        assert_eq!(XAsyncGetStatus(block, true), S_FALSE);
+        let mut out = [0u8; 4];
+        assert_eq!(
+            XAsyncGetResult(block, std::ptr::null(), 4, out.as_mut_ptr().cast(), std::ptr::null_mut()),
+            S_OK
+        );
+        XTaskQueueCloseHandle(q);
+    }
+
+    /// A terminated queue refuses the routine, which then runs on the thread
+    /// that completes the call: the wait lasts until it has.
+    #[test]
+    fn a_wait_lasts_until_a_refused_completion_routine_has_returned() {
+        static SEEN: Waited = Waited { ran: AtomicBool::new(false), inner: AtomicUsize::new(0) };
+        extern "system" fn slow(block: *mut AsyncBlock) {
+            // Time for a waiter let go too early to look at `ran`.
+            std::thread::sleep(Duration::from_millis(50));
+            note_run(block);
+        }
+        let q = manual_queue();
+        let block = Box::leak(Box::new(AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        }));
+        let (complete, answer) = wait_for_result(block, q, slow, &SEEN);
+        assert_eq!(XTaskQueueTerminate(q, false, std::ptr::null_mut(), None), S_OK);
+        complete(S_OK);
+        assert_eq!(answer.recv_timeout(Duration::from_secs(60)).unwrap(), (S_OK, true));
+        XTaskQueueCloseHandle(q);
+    }
+
+    /// Nothing will ever run a routine left in the manual port of a closed
+    /// queue, so the wait for it ends.
+    #[test]
+    fn a_wait_ends_when_the_completion_routine_is_discarded_with_its_queue() {
+        static SEEN: Waited = Waited { ran: AtomicBool::new(false), inner: AtomicUsize::new(0) };
+        let q = manual_queue();
+        let block = Box::leak(Box::new(AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        }));
+        let (complete, answer) = wait_for_result(block, q, note_run, &SEEN);
+        complete(S_OK);
+        XTaskQueueCloseHandle(q);
+        assert_eq!(answer.recv_timeout(Duration::from_secs(60)).unwrap(), (S_OK, false));
+    }
+
+    #[test]
+    fn a_wait_from_inside_the_completion_routine_answers_at_once() {
+        static SEEN: Waited = Waited { ran: AtomicBool::new(false), inner: AtomicUsize::new(0) };
+        extern "system" fn waits(block: *mut AsyncBlock) {
+            // SAFETY: as in `note_run`.
+            let seen = unsafe { &*(*block).context.cast::<Waited>() };
+            seen.inner.store(XAsyncGetStatus(block, true) as u32 as usize, Ordering::SeqCst);
+            note_run(block);
+        }
+        let q = manual_queue();
+        let block = Box::leak(Box::new(AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        }));
+        let (complete, answer) = wait_for_result(block, q, waits, &SEEN);
+        complete(S_FALSE);
+        // On its own thread: a routine that waits for itself must fail the
+        // test, not hang it.
+        let at = q as usize;
+        std::thread::spawn(move || XTaskQueueDispatch(at as *const Queue, COMPLETION, 0));
+        assert_eq!(answer.recv_timeout(Duration::from_secs(60)).unwrap(), (S_FALSE, true));
+        assert_eq!(SEEN.inner.load(Ordering::SeqCst) as u32 as i32, S_FALSE);
     }
 
     #[test]

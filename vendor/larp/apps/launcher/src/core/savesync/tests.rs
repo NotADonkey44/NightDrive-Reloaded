@@ -43,6 +43,7 @@ impl Pc {
             profile: PROFILE.into(),
             backups: self.backups(),
             larp_exe: self.top.join("larp.exe"),
+            processes: self.top.join("proc"),
             pc_name: self.name.into(),
             phase,
             now: CLOCK.fetch_add(60, Ordering::Relaxed),
@@ -94,7 +95,7 @@ impl Pc {
             .into_iter()
             .map(|b| {
                 let to = temp_dir("sync-look");
-                saves::restore(&b.path, &to, &to.join("none"), 1).unwrap();
+                saves::restore(&b.path, &to, &to.join("none"), 1, &|| Ok(())).unwrap();
                 let there = Pc {
                     top: to.clone(),
                     folder: PathBuf::new(),
@@ -300,7 +301,7 @@ fn both_played_and_the_player_chooses() {
             .into_iter()
             .find(|b| desk.in_backups("auto").iter().any(|(n, t)| *n == b.name && t == goes))
             .unwrap();
-        saves::restore(&backup.path, &desk.top.join("data"), &desk.backups(), 5).unwrap();
+        saves::restore(&backup.path, &desk.top.join("data"), &desk.backups(), 5, &|| Ok(())).unwrap();
         assert_eq!(desk.slot("auto"), goes);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -611,7 +612,7 @@ fn saves_that_were_half_replaced_are_not_sent() {
     assert_eq!(names(&laptop.folder), sent);
 
     let data = laptop.top.join("data");
-    assert_eq!(saves::go_back(&data, &laptop.backups(), 5), Ok(false));
+    assert_eq!(saves::go_back(&data, &laptop.backups(), 5, &|| Ok(())), Ok(false));
     assert_eq!(laptop.slot("auto"), "one");
     assert!(matches!(laptop.sync(Phase::BeforePlay), Outcome::Took { .. }));
     assert_eq!(laptop.slot("auto"), "two");
@@ -831,6 +832,110 @@ fn a_second_launcher_window_waits_its_turn() {
 }
 
 #[test]
+fn linux_distinguishes_the_game_from_a_file_argument() {
+    let proc = temp_dir("sync-program");
+    let pid = proc.join("42");
+    fs::create_dir_all(&pid).unwrap();
+    for (line, running) in [
+        ("/usr/bin/python3\0-c\0pass\0/tmp/larp.exe\0", false),
+        ("/usr/bin/sha256sum\0/games/larp.exe\0", false),
+        ("wine\0notepad.exe\0Z:\\games\\larp.exe\0", false),
+        ("wine64\0Z:\\games\\LARP.EXE\0run\0", true),
+        ("/usr/bin/wine\0/games with spaces/larp.exe\0", true),
+        ("wine64-preloader\0/usr/bin/wine64\0/games/larp.exe\0", true),
+        (
+            "python3\0/tools/proton\0waitforexitandrun\0/games/larp.exe\0",
+            true,
+        ),
+        ("umu-run\0/games/larp.exe\0", true),
+        ("Z:\\games\\larp.exe\0run\0", true),
+        ("larp.exe", true),
+        // Proton starts the game through a helper of its own.
+        (
+            "/tools/wine-preloader\0/tools/wine\0c:\\windows\\system32\\umu.exe\0/games/larp.exe\0run\0",
+            true,
+        ),
+        ("c:\\windows\\system32\\umu.exe\0/games/larp.exe\0", true),
+        ("c:\\windows\\system32\\steam.exe\0Z:\\games\\larp.exe\0", true),
+        ("umu.exe\0notepad.exe\0/games/larp.exe\0", false),
+        ("steam.exe\0notepad.exe\0/games/larp.exe\0", false),
+        // Wine starts a program it cannot load itself this way.
+        ("C:\\windows\\system32\\start.exe\0/exec\0Z:\\games\\larp.exe\0run\0", true),
+        ("wine\0start.exe\0/exec\0/games/larp.exe\0", true),
+        ("start.exe\0/exec\0notepad.exe\0Z:\\games\\larp.exe\0", false),
+        ("start.exe\0/games/exec\0/games/larp.exe\0", false),
+        // Scripts, by the interpreter in their first line.
+        ("/usr/bin/python3\0/nix/store/umu/bin/.umu-run-wrapped\0/games/larp.exe\0", true),
+        ("python3\0-u\0/usr/bin/umu-run\0/games/larp.exe\0", true),
+        ("/usr/bin/python3\0-sP\0/usr/bin/umu-run\0/games/larp.exe\0", true),
+        ("/bin/sh\0/usr/bin/wine\0/games/larp.exe\0", true),
+        ("/bin/sh\0-e\0/usr/bin/wine\0/games/larp.exe\0", true),
+        ("python3\0-u\0-c\0pass\0/usr/bin/umu-run\0/games/larp.exe\0", false),
+        ("python3\0-c\0/usr/bin/umu-run\0/games/larp.exe\0", false),
+        ("python3\0-u\0/tools/check.py\0/games/larp.exe\0", false),
+        ("python3\0-u\0/games/larp.exe\0", false),
+        ("/bin/sh\0-c\0/usr/bin/wine\0/games/larp.exe\0", false),
+        ("/bin/sh\0/usr/bin/lesspipe\0/games/larp.exe\0", false),
+        ("/bin/sh\0/usr/bin/wine\0notepad.exe\0/games/larp.exe\0", false),
+        ("/usr/bin/python3\0/usr/share/umu/umu_run.py\0/games/larp.exe\0", true),
+        ("wine\0start\0/wait\0/unix\0/games/larp.exe\0", true),
+        ("wine\0start\0/unix\0notepad.exe\0/games/larp.exe\0", false),
+        // Steam: its reaper, the runtime's entry point, then Proton.
+        (
+            "/steam/reaper\0SteamLaunch\0AppId=1\0--\0/rt/_v2-entry-point\0--verb=run\0--\0/pt/proton\0run\0/games/larp.exe\0",
+            true,
+        ),
+        ("/bin/bash\0/rt/_v2-entry-point\0--\0/pt/proton\0run\0/games/larp.exe\0", true),
+        ("/rt/pv-adverb\0--fd\011\0--\0/pt/proton\0run\0/games/larp.exe\0", true),
+        ("/steam/reaper\0SteamLaunch\0/games/larp.exe\0", false),
+        ("/steam/reaper\0--\0vim\0/games/larp.exe\0", false),
+        // linux/run.sh, before Wine has started the game.
+        ("/usr/sbin/python3\0/usr/bin/umu-run\0cmd\0/c\0Z:\\c\\larp-launch.a1B2c3.cmd\0", true),
+        ("C:\\windows\\system32\\cmd.exe\0/c\0Z:\\c\\larp-launch.a1B2c3.cmd\0\0\0", true),
+        ("umu-run\0cmd\0/c\0Z:\\c\\setup.cmd\0", false),
+        ("vim\0/c/larp-launch.a1B2c3.cmd\0", false),
+        ("wine\0START.EXE\0/WAIT\0/Unix\0/games/larp.exe\0", true),
+        ("START\0/EXEC\0notepad.exe\0/games/larp.exe\0", false),
+        ("STEAM.EXE\0UMU.EXE\0start.exe\0/EXEC\0Z:\\games\\larp.exe\0", true),
+        ("umu-run\0CMD.EXE\0/C\0Z:\\c\\larp-launch.a1B2c3.cmd\0", true),
+        ("cmd\0/C\0Z:\\c\\setup.cmd\0", false),
+        // Programs that only read or show the file.
+        ("vim\0/games/larp.exe\0", false),
+        ("grep\0-r\0larp.exe\0/games\0", false),
+        ("tail\0-f\0/games/larp.exe\0", false),
+        ("/usr/bin/dolphin\0--select\0/games/larp.exe\0", false),
+        ("vim\0/usr/bin/umu-run\0/games/larp.exe\0", false),
+    ] {
+        fs::write(pid.join("cmdline"), line).unwrap();
+        assert_eq!(runs_in(&proc), running, "{line:?}");
+    }
+    fs::write(pid.join("cmdline"), b"").unwrap();
+    fs::write(pid.join("comm"), b"LARP.exe\n").unwrap();
+    assert!(runs_in(&proc));
+    fs::remove_dir_all(proc).unwrap();
+}
+
+#[test]
+fn an_unreaped_game_stops_blocking_only_after_its_last_thread_exits() {
+    let proc = temp_dir("sync-unreaped");
+    let pid = proc.join("42");
+    fs::create_dir_all(&pid).unwrap();
+    fs::write(pid.join("cmdline"), b"").unwrap();
+    fs::write(pid.join("comm"), b"larp.exe\n").unwrap();
+    assert!(runs_in(&proc));
+    for (status, running) in [
+        ("State:\tS (sleeping)\nThreads:\t1\n", true),
+        ("State:\tZ (zombie)\nThreads:\t2\n", true),
+        ("State:\tZ (zombie)\n", true),
+        ("State:\tZ (zombie)\nThreads:\t1\n", false),
+    ] {
+        fs::write(pid.join("status"), status).unwrap();
+        assert_eq!(runs_in(&proc), running, "{status}");
+    }
+    fs::remove_dir_all(proc).unwrap();
+}
+
+#[test]
 fn a_running_game_is_seen_on_linux_too() {
     let proc = temp_dir("sync-proc");
     let process = |pid: &str, line: &[u8]| {
@@ -845,6 +950,20 @@ fn a_running_game_is_seen_on_linux_too() {
     assert!(runs_in(&proc));
     assert!(!runs_in(&proc.join("gone")));
     fs::remove_dir_all(proc).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn nothing_is_synced_under_a_game_among_the_processes() {
+    let pcs = temp_dir("sync-under");
+    let pc = Pc::new(&pcs, &pcs.join("shared"), "Desk");
+    let game = pc.job(Phase::BeforePlay).processes.join("7");
+    fs::create_dir_all(&game).unwrap();
+    fs::write(game.join("cmdline"), "Z:\\Larp\\bin\\larp.exe\0").unwrap();
+    assert_eq!(pc.report(Phase::BeforePlay).outcome, Err(GAME_OPEN.to_owned()));
+    fs::remove_dir_all(&game).unwrap();
+    assert_ne!(pc.report(Phase::BeforePlay).outcome, Err(GAME_OPEN.to_owned()));
+    fs::remove_dir_all(pcs).unwrap();
 }
 
 #[test]

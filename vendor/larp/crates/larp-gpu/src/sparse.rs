@@ -24,7 +24,7 @@
 //! mapping not yet on a queue) or mapped. A taken chunk whose users go to none gives its piece
 //! back at once: nothing on a queue maps it. A mapped chunk with no user for [`IDLE_US`] is
 //! unmapped: a structure freed and another built in its place a frame later costs no queue
-//! operation.
+//! operation. Ray tracing can opt into longer retention ([`keeps_idle`]).
 //!
 //! Acceleration structures (the ray-tracing specification, "Acceleration structure memory
 //! restrictions"): "if a tile is ever mapped into an ASB and a non-ASB simultaneously ... this
@@ -84,6 +84,94 @@ fn idle_expired(age: u64, short: impl FnOnce() -> bool) -> bool {
     age >= IDLE_US || (age >= PRESSURE_IDLE_US && short())
 }
 
+const KEEP_IDLE: &str = "LARP_RT_KEEP_IDLE";
+
+fn keep_idle_requested(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in(KEEP_IDLE, value).unwrap_or(false)
+}
+
+/// With `LARP_RT_KEEP_IDLE=1`, idle ray-tracing chunks stay mapped until memory is
+/// wanted ([`wanted_back`]). They also go back with
+/// their buffer: not before the submissions started by its end have finished, and
+/// [`ENDED_FRAMES`] more. Off, or for streamed geometry, an idle chunk goes after [`IDLE_US`] and an
+/// ended buffer's at the next [`send`].
+///
+/// Those unmappings are in the queue's order behind all that may read the chunk, on every card. Even
+/// so an RX 9060 XT lost the device (0x887A0006) in the rays of 3592426e3e9142d8 in 3 of 4 runs with
+/// them and in none without: so a commit text of the Mandy fork, which quotes another port. ka1qux
+/// (Clancy) and OreoFR (Mandy) keep the chunks in theirs.
+fn keeps_idle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = keep_idle_requested(std::env::var_os(KEEP_IDLE).as_deref());
+        if on {
+            tracing::info!(
+                "ray tracing: memory its structures leave stays in place until the card runs short (LARP_RT_KEEP_IDLE=0 \
+                 gives it back after two seconds)"
+            );
+        }
+        on
+    })
+}
+
+/// The frames begun before the chunks of an ended ray-tracing buffer go, where [`keeps_idle`].
+const ENDED_FRAMES: u64 = 4;
+
+/// The last submission started when a buffer ended, and the frame.
+#[derive(Clone, Copy)]
+struct Ended {
+    after: u64,
+    frame: u64,
+}
+
+impl Ended {
+    fn now() -> Self {
+        Self { after: crate::host::started(), frame: crate::frame::current() }
+    }
+
+    /// Whether the submissions up to it have `finished`, and its frames have begun by `frame`.
+    fn is_past(self, finished: u64, frame: u64) -> bool {
+        finished >= self.after && frame.saturating_sub(self.frame) >= ENDED_FRAMES
+    }
+}
+
+/// [`short`] now. (It neither asks the system nor waits.)
+fn scarce() -> bool {
+    short(crate::cardmem::pressure_level(), idle_by_full_card(), crate::cardmem::small_card_full)
+}
+
+/// How many frames a refusal counts for ([`refused_lately`]).
+const REFUSED_FRAMES: u64 = 120;
+
+/// The frame ray tracing was last refused memory of the card in, plus one; 0: in none.
+static REFUSED_IN: AtomicU64 = AtomicU64::new(0);
+
+/// Ray tracing was refused memory of the card for something other than a chunk.
+pub(crate) fn ray_tracing_refused() {
+    note_refused(&REFUSED_IN, Class::Structures, crate::frame::current());
+}
+
+fn note_refused(refused_in: &AtomicU64, class: Class, frame: u64) {
+    if class.ray_tracing() {
+        // (The threads that are refused may come here out of order.)
+        refused_in.fetch_max(frame + 1, Ordering::Relaxed);
+    }
+}
+
+fn refused_lately(refused_in: &AtomicU64, frame: u64) -> bool {
+    let n = refused_in.load(Ordering::Relaxed);
+    n != 0 && (frame + 1).saturating_sub(n) < REFUSED_FRAMES
+}
+
+/// Whether what [`keeps_idle`] keeps is wanted back: memory is [`scarce`], ray tracing was refused
+/// some lately, or the card is over its budget by the last look. The streaming pressure alone does
+/// not tell: it passes 2 only where the title's textures are refused. (It neither asks the system
+/// nor waits.)
+fn wanted_back() -> bool {
+    let over = || crate::cardmem::last_figures().is_some_and(|f| f.over_budget());
+    scarce() || refused_lately(&REFUSED_IN, crate::frame::current()) || over()
+}
+
 /// Whether idle chunks are wanted back early: the streaming pressure is severe
 /// (`pressure`), or, with `LARP_SPARSE_IDLE_FULL_CARD=1` (`asked`), a small card
 /// is full. A full card alone raises the pressure only to
@@ -114,6 +202,10 @@ pub(crate) enum Class {
 const CLASSES: usize = 3;
 
 impl Class {
+    fn ray_tracing(self) -> bool {
+        self != Class::Geometry
+    }
+
     /// The pool of the memory account its chunks' memory is counted in.
     fn pool(self) -> crate::hostmem::Pool {
         match self {
@@ -185,18 +277,90 @@ struct Entry<T = crate::heaps::Tiles, R = Free<ID3D12Resource>> {
 }
 
 /// The buffers alive and the work for the next [`send`]: chunks taken (to be mapped), chunks
-/// whose last user went (by that time, oldest first; one used again since is passed over), and
-/// buffers ended with chunks mapped.
+/// whose last user went (by that time, oldest first; one used again since is passed over),
+/// idle ones left mapped until they are wanted ([`keeps_idle`]; some are used again since), and
+/// buffers ended with chunks mapped, and when.
 struct Registry<T = crate::heaps::Tiles, R = Free<ID3D12Resource>> {
     buffers: BTreeMap<u64, Entry<T, R>>,
     next: u64,
     to_map: BTreeSet<(u64, u32)>,
     idle: VecDeque<(u64, u64, u32)>,
-    dead: Vec<u64>,
+    kept: BTreeSet<(u64, u32)>,
+    dead: Vec<(u64, Ended)>,
 }
 
-static SPARSE: Mutex<Registry> =
-    Mutex::new(Registry { buffers: BTreeMap::new(), next: 0, to_map: BTreeSet::new(), idle: VecDeque::new(), dead: Vec::new() });
+impl<T, R> Registry<T, R> {
+    const fn new() -> Self {
+        Self {
+            buffers: BTreeMap::new(),
+            next: 0,
+            to_map: BTreeSet::new(),
+            idle: VecDeque::new(),
+            kept: BTreeSet::new(),
+            dead: Vec::new(),
+        }
+    }
+
+    /// The mapped chunks that stood with no user long enough by `now` (less long where memory is
+    /// `short`) to go. While it `keeps` ray tracing's, none of those; else those kept before too.
+    fn take_idle(&mut self, now: u64, keeps: bool, mut short: impl FnMut() -> bool) -> Vec<(u64, u32)> {
+        let mut gone = Vec::new();
+        while let Some(&(at, id, c)) = self.idle.front() {
+            if !idle_expired(now.saturating_sub(at), &mut short) {
+                break;
+            }
+            self.idle.pop_front();
+            let Some(e) = self.buffers.get(&id) else { continue };
+            if e.idle_since(c) != Some(at) {
+                continue;
+            }
+            if keeps && e.class.ray_tracing() {
+                self.kept.insert((id, c));
+            } else {
+                self.kept.remove(&(id, c));
+                gone.push((id, c));
+            }
+        }
+        if !keeps {
+            // One used again since has as long as any other; one with a user is not idle at all.
+            self.kept.retain(|&(id, c)| {
+                let Some(at) = self.buffers.get(&id).and_then(|e| e.idle_since(c)) else { return false };
+                let goes = idle_expired(now.saturating_sub(at), &mut short);
+                if goes {
+                    gone.push((id, c));
+                }
+                !goes
+            });
+        }
+        gone
+    }
+
+    /// The ended buffers whose chunks go now: every one, but with `keeps` ray tracing's only once
+    /// their end is `past`.
+    fn take_ended(&mut self, keeps: bool, past: impl Fn(Ended) -> bool) -> Vec<(u64, Entry<T, R>)> {
+        let mut gone = Vec::new();
+        for (id, ended) in std::mem::take(&mut self.dead) {
+            let waits = |e: &Entry<T, R>| keeps && e.class.ray_tracing() && !past(ended);
+            if self.buffers.get(&id).is_some_and(waits) {
+                self.dead.push((id, ended));
+            } else if let Some(e) = self.buffers.remove(&id) {
+                self.kept.retain(|&(of, _)| of != id);
+                gone.push((id, e));
+            }
+        }
+        gone
+    }
+}
+
+impl<T, R> Entry<T, R> {
+    /// Since when chunk `c` stands mapped with no user; `None` in a buffer that ended.
+    fn idle_since(&self, c: u32) -> Option<u64> {
+        let k = self.chunks.get(&c).filter(|k| !self.dead && k.mapped && k.users == 0)?;
+        k.idle_at
+    }
+}
+
+static SPARSE: Mutex<Registry> = Mutex::new(Registry::new());
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
@@ -204,6 +368,9 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 
 /// Whether [`send`] has work: set under [`SPARSE`]'s lock, read without it.
 static PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether chunks are kept that go when they are wanted ([`Registry::kept`]). Set as [`PENDING`].
+static KEPT: AtomicBool = AtomicBool::new(false);
 
 /// The device's tiled resources tier, asked once (-1: not yet).
 static TIER: AtomicI32 = AtomicI32::new(-1);
@@ -340,7 +507,7 @@ fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> 
 /// driver/OS reserves a few dozen MiB (for example, cards reporting ~16,064 to
 /// 16,338 MiB instead of 16,384 MiB), while keeping 8–12 GB GPUs on sparse
 /// tile-mapped buffers.
-const GEOMETRY_WHOLE_VRAM: u64 = 14 << 30;
+pub(crate) const GEOMETRY_WHOLE_VRAM: u64 = 14 << 30;
 
 /// Physical system RAM threshold for committing streamed geometry buffers
 /// whole: 20 GiB.
@@ -356,12 +523,11 @@ const GEOMETRY_WHOLE_VRAM: u64 = 14 << 30;
 /// tile-mapped buffers.
 const GEOMETRY_WHOLE_RAM: u64 = 20 << 30;
 
-/// Whether a host with `dedicated_vram` bytes of dedicated VRAM and
-/// `physical_ram` bytes of physical system RAM commits streamed geometry
-/// buffers whole instead of tile-mapping them.
-#[inline]
-fn geometry_whole_fits(dedicated_vram: u64, physical_ram: u64) -> bool {
-    dedicated_vram >= GEOMETRY_WHOLE_VRAM && physical_ram >= GEOMETRY_WHOLE_RAM
+/// The launch may make a large card behave like a smaller one. A whole
+/// buffer commits even its unused chunks for as long as one piece lives.
+fn geometry_whole_fits(dedicated: u64, physical_ram: u64, limit: u64) -> bool {
+    crate::cardmem::known_card_memory_of(dedicated, limit) >= GEOMETRY_WHOLE_VRAM
+        && physical_ram >= GEOMETRY_WHOLE_RAM
 }
 
 #[cfg(feature = "diagnostics")]
@@ -393,12 +559,11 @@ fn log_geometry_fallback(
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
-    /// ([`Class::tier`]), for streamed geometry on hosts with at least 14 GiB dedicated VRAM and
-    /// 20 GiB physical RAM, or where it cannot be made (said once): the caller makes the buffer
-    /// whole.
+    /// ([`Class::tier`]), for streamed geometry with at least 14 GiB of card memory after the
+    /// launch limit and 20 GiB physical RAM, or on failure. The caller then makes the buffer whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
-        // Streamed geometry on a host with >= 14 GiB dedicated VRAM and >= 20 GiB
+        // Streamed geometry with >= 14 GiB after the launch limit and >= 20 GiB
         // physical RAM: commit whole instead of tile-mapping so the large
         // geometry buffers avoid per-chunk tile-map overhead. `pieces` commits
         // a DEFAULT buffer whole when `None` is returned, and WDDM charges all of it
@@ -409,7 +574,8 @@ impl Sparse {
         } else {
             (0, 0)
         };
-        if class == Class::Geometry && geometry_whole_fits(vram, ram) {
+        let limit = crate::cardmem::launch_limit();
+        if class == Class::Geometry && geometry_whole_fits(vram, ram, limit) {
             #[cfg(feature = "diagnostics")]
             log_geometry_fallback(
                 size,
@@ -530,7 +696,7 @@ impl Sparse {
         // Said only once a reserved buffer exists, so it never contradicts a
         // whole buffer made for another reason (tier, `LARP_WINE_NO_SPARSE`,
         // `LARP_RT_WHOLE`, a failed creation).
-        if class == Class::Geometry && vram >= GEOMETRY_WHOLE_VRAM {
+        if class == Class::Geometry && crate::cardmem::known_card_memory_of(vram, limit) >= GEOMETRY_WHOLE_VRAM {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::info!(
@@ -578,6 +744,7 @@ impl Sparse {
         })
         .is_none()
         {
+            note_refused(&REFUSED_IN, self.class, crate::frame::current());
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::warn!(
@@ -743,7 +910,7 @@ impl Drop for Sparse {
                 r.buffers.remove(&self.id).map(|e| e.resource.0)
             } else {
                 entry.dead = true;
-                r.dead.push(self.id);
+                r.dead.push((self.id, Ended::now()));
                 PENDING.store(true, Ordering::Release);
                 None
             }
@@ -858,9 +1025,16 @@ struct Op<R = ID3D12Resource, H = ID3D12Heap> {
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
-/// back once this submission has finished (and an ended buffer with it).
+/// back once this submission has finished (and an ended buffer with it). ([`keeps_idle`]: ray
+/// tracing's later.)
 pub(crate) fn send(host: &crate::host::Host) {
-    if !PENDING.load(Ordering::Acquire) {
+    let pending = PENDING.load(Ordering::Acquire);
+    if !pending && !KEPT.load(Ordering::Relaxed) {
+        return;
+    }
+    let keeps = keeps_idle();
+    let wanted = keeps && wanted_back();
+    if !pending && !wanted {
         return;
     }
     let now = crate::host::now_us();
@@ -869,7 +1043,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
         let mut r = registry();
-        let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
+        let Registry { buffers, to_map, .. } = &mut *r;
         for (id, c) in std::mem::take(to_map) {
             let Some(e) = buffers.get_mut(&id) else { continue };
             let Some(k) = e.chunks.get_mut(&c) else { continue };
@@ -892,19 +1066,10 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        // Sampled at most once, and only for entries whose age needs it.
         let mut memory_short = None;
-        while let Some(&(at, id, c)) = idle.front() {
-            // Sample at most once, only for entries whose age needs it. (The registry's
-            // lock is held: neither of the two asks the system or waits.)
-            let look = || short(crate::cardmem::pressure_level(), idle_by_full_card(), crate::cardmem::small_card_full);
-            if !idle_expired(now.saturating_sub(at), || *memory_short.get_or_insert_with(look)) {
-                break;
-            }
-            idle.pop_front();
-            let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
-            if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
-                continue;
-            }
+        for (id, c) in r.take_idle(now, keeps && !wanted, || *memory_short.get_or_insert_with(scarce)) {
+            let Some(e) = r.buffers.get_mut(&id) else { continue };
             let Some(k) = e.chunks.remove(&c) else { continue };
             let tiles = (e.chunk / TILE) as u32;
             let op = Op { resource: e.resource.0.clone(), tile: c * tiles, tiles, heap: None };
@@ -919,8 +1084,8 @@ pub(crate) fn send(host: &crate::host::Host) {
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
         }
-        for id in std::mem::take(dead) {
-            let Some(e) = buffers.remove(&id) else { continue };
+        let (finished, frame) = (crate::host::finished(), crate::frame::current());
+        for (_, e) in r.take_ended(keeps, |ended| ended.is_past(finished, frame)) {
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             let to_copy = uses_copy_queue(e.class);
             for (c, k) in e.chunks {
@@ -939,7 +1104,8 @@ pub(crate) fn send(host: &crate::host::Host) {
             BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
             ended.push(e.resource.0);
         }
-        PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
+        PENDING.store(!r.to_map.is_empty() || !r.idle.is_empty() || !r.dead.is_empty(), Ordering::Release);
+        KEPT.store(!r.kept.is_empty(), Ordering::Relaxed);
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
@@ -1105,7 +1271,24 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod span_tests {
-    use super::{geometry_whole_fits, round_up_to_chunk, span_chunks, wine_no_sparse};
+    use super::{round_up_to_chunk, span_chunks, wine_no_sparse};
+
+    fn geometry_whole_fits(vram: u64, ram: u64) -> bool {
+        super::geometry_whole_fits(vram, ram, 0)
+    }
+
+    #[test]
+    fn a_launch_limit_keeps_large_geometry_tiled_on_a_larger_card() {
+        for gb in [8, 12, 16, 24] {
+            let fits = |limit| super::geometry_whole_fits(gb << 30, RAM_32GB, limit);
+            assert!(!fits(12 << 30), "{gb} GiB");
+            assert_eq!(fits(0), gb >= 16);
+            assert_eq!(fits(24 << 30), gb >= 16);
+        }
+        assert!(!super::geometry_whole_fits(0, RAM_32GB, 16 << 30));
+        assert!(!super::geometry_whole_fits(24 << 30, 16 << 30, 16 << 30));
+        assert!(super::geometry_whole_fits(16 << 30, RAM_32GB, 14 << 30));
+    }
 
     /// Ample system RAM, so only the VRAM side decides.
     const RAM_32GB: u64 = 32 << 30;
@@ -1233,8 +1416,267 @@ mod span_tests {
 }
 
 #[cfg(test)]
+mod keeps_idle_tests {
+    use super::*;
+
+    #[test]
+    fn retaining_idle_ray_tracing_memory_requires_opt_in() {
+        assert!(!keep_idle_requested(None));
+        for value in ["", "0", "off", "unknown"] {
+            assert!(!keep_idle_requested(Some(std::ffi::OsStr::new(value))), "{value}");
+        }
+        assert!(keep_idle_requested(Some(std::ffi::OsStr::new("1"))));
+    }
+
+    /// Buffer 0 of `class` with two mapped chunks, whose last users went at 100 and 200.
+    fn idle(class: Class) -> Registry<(), ()> {
+        let mut r = Registry::new();
+        let chunk = |at| Chunk { users: 0, tiles: (), mapped: true, idle_at: Some(at) };
+        let chunks = BTreeMap::from([(0, chunk(100)), (1, chunk(200))]);
+        r.buffers.insert(0, Entry { resource: (), chunk: TILE, width: 2 * TILE, class, chunks, dead: false });
+        r.idle.extend([(100, 0, 0), (200, 0, 1)]);
+        r
+    }
+
+    const LATER: u64 = 200 + IDLE_US;
+    const BOTH: [(u64, u32); 2] = [(0, 0), (0, 1)];
+
+    #[test]
+    fn ray_tracings_idle_chunks_stay_until_they_are_wanted() {
+        for class in [Class::Structures, Class::Positions] {
+            let mut r = idle(class);
+            assert_eq!(r.take_idle(LATER, true, || false), []);
+            assert!(r.idle.is_empty() && r.buffers[&0].chunks.len() == 2, "looked at once, and still there");
+            assert_eq!(r.take_idle(10 * LATER, true, || false), []);
+            assert_eq!(r.take_idle(10 * LATER, false, || false), BOTH);
+            assert!(r.kept.is_empty());
+            assert_eq!(idle(class).take_idle(LATER, false, || false), BOTH, "wanted from the start, or switched off");
+        }
+    }
+
+    #[test]
+    fn streamed_geometrys_idle_chunks_go_as_before() {
+        assert_eq!(idle(Class::Geometry).take_idle(LATER, true, || false), BOTH);
+        assert_eq!(idle(Class::Geometry).take_idle(LATER - 1, true, || false), [(0, 0)]);
+        assert_eq!(idle(Class::Geometry).take_idle(200 + PRESSURE_IDLE_US, true, || true), BOTH);
+    }
+
+    #[test]
+    fn a_refusal_to_ray_tracing_gives_back_what_is_kept_at_pressure_two() {
+        assert!(!short(2, false, || true), "the title's textures were refused nothing");
+        for (class, wants) in [(Class::Structures, true), (Class::Positions, true), (Class::Geometry, false)] {
+            let refused_in = AtomicU64::new(0);
+            assert!(!refused_lately(&refused_in, 0) && !refused_lately(&refused_in, 50), "none yet");
+            let mut r = idle(Class::Structures);
+            assert_eq!(r.take_idle(LATER, !refused_lately(&refused_in, 50), || false), []);
+            note_refused(&refused_in, class, 50);
+            assert_eq!(refused_lately(&refused_in, 50), wants, "{}", class as usize);
+            assert_eq!(refused_lately(&refused_in, 49 + REFUSED_FRAMES), wants);
+            assert!(!refused_lately(&refused_in, 50 + REFUSED_FRAMES), "for a while only");
+            let gone = r.take_idle(LATER, !refused_lately(&refused_in, 50), || false);
+            assert_eq!(gone, if wants { BOTH.to_vec() } else { vec![] });
+        }
+    }
+
+    #[test]
+    fn the_newest_refusal_counts_in_whatever_order_they_are_noted() {
+        let refused_in = AtomicU64::new(0);
+        for frame in [51, 50] {
+            note_refused(&refused_in, Class::Structures, frame);
+        }
+        assert!(refused_lately(&refused_in, 50 + REFUSED_FRAMES) && !refused_lately(&refused_in, 51 + REFUSED_FRAMES));
+    }
+
+    #[test]
+    fn a_kept_chunk_used_again_goes_no_sooner_than_another() {
+        // With memory short, and with only ray tracing refused some or the card over its budget.
+        for (short, wait) in [(true, PRESSURE_IDLE_US), (false, IDLE_US)] {
+            let mut r = idle(Class::Structures);
+            r.take_idle(LATER, true, || false);
+            let chunks = &mut r.buffers.get_mut(&0).unwrap().chunks;
+            // One has a user, the other's went just now.
+            let used = chunks.get_mut(&0).unwrap();
+            (used.users, used.idle_at) = (1, None);
+            chunks.get_mut(&1).unwrap().idle_at = Some(LATER);
+            r.idle.push_back((LATER, 0, 1));
+            assert_eq!(r.take_idle(LATER + 1, false, || short), []);
+            assert_eq!(r.take_idle(LATER + wait - 1, false, || short), [], "short: {short}");
+            assert_eq!(r.take_idle(LATER + wait, false, || short), [(0, 1)], "once");
+            assert!(r.kept.is_empty() && r.idle.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_kept_chunk_that_is_not_due_stays_noted() {
+        let mut r = idle(Class::Structures);
+        // Taken off the idle ones while memory was short, and wanted when it no longer is.
+        assert_eq!(r.take_idle(200 + PRESSURE_IDLE_US, true, || true), []);
+        assert!(r.idle.is_empty());
+        assert_eq!(r.take_idle(LATER - 101, false, || false), []);
+        assert_eq!(r.take_idle(LATER, false, || false), BOTH);
+        assert!(r.kept.is_empty());
+    }
+
+    #[test]
+    fn an_ended_ray_tracing_buffer_waits_for_its_submissions_and_some_frames() {
+        let ended = Ended { after: 10, frame: 50 };
+        assert!(!ended.is_past(9, 50 + ENDED_FRAMES), "one started before its end runs");
+        assert!(!ended.is_past(10, 49 + ENDED_FRAMES));
+        assert!(ended.is_past(10, 50 + ENDED_FRAMES));
+
+        let end = |class, keeps, past| {
+            let mut r = idle(class);
+            r.take_idle(LATER, keeps, || false);
+            r.buffers.get_mut(&0).unwrap().dead = true;
+            r.dead.push((0, ended));
+            let gone = r.take_ended(keeps, |_| past).len();
+            assert_eq!((r.dead.len(), r.buffers.len()), (1 - gone, 1 - gone));
+            assert!(gone == 0 || r.kept.is_empty(), "nothing is kept of a buffer that went");
+            gone
+        };
+        for class in [Class::Structures, Class::Positions] {
+            assert_eq!(end(class, true, false), 0);
+            assert_eq!(end(class, true, true), 1);
+            assert_eq!(end(class, false, false), 1, "switched off");
+        }
+        assert_eq!(end(Class::Geometry, true, false), 1);
+    }
+
+    const MARK: u32 = 0x5eed_0001;
+
+    /// Runs a list that writes `mark` over the start of both chunks of `buffer`, or without one
+    /// reads it there, ahead of which [`send`] does its work.
+    fn run(host: &'static crate::host::Host, buffer: &ID3D12Resource, mark: Option<u32>) -> [u32; 2] {
+        let list = host.new_list().unwrap();
+        let back = host.read_back_buffer(crate::hostmem::Pool::RayTracing, 8).unwrap();
+        let from = host.upload_buffer(crate::hostmem::Pool::Upload, 4).unwrap();
+        // SAFETY: an open list of ours, live buffers it keeps, and mapped memory of that size.
+        unsafe {
+            from.1.cast::<u32>().write(mark.unwrap_or(0));
+            for chunk in 0..2 {
+                if mark.is_some() {
+                    list.list.CopyBufferRegion(buffer, chunk * TILE, &from.0, 0, 4);
+                } else {
+                    list.list.CopyBufferRegion(&back, 4 * chunk, buffer, chunk * TILE, 4);
+                }
+            }
+        }
+        for kept in [buffer, &back, &from.0] {
+            list.keep(kept);
+        }
+        list.close();
+        host.execute(&[&list]);
+        crate::host::settle_for_fence();
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: the list has run; the buffer has these bytes.
+        unsafe {
+            back.Map(0, None, Some(&mut mapped)).unwrap();
+            let read = mapped.cast::<[u32; 2]>().read();
+            back.Unmap(0, None);
+            read
+        }
+    }
+
+    /// A buffer of ray tracing's on the card, whose user goes and which then ends: what is read at
+    /// its address after each. A chunk that is not mapped reads as 0.
+    fn read_after_use_and_after_the_end(keeps: bool, refused: bool) {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no host GPU here");
+            return;
+        };
+        // The fixture reads unmapped tiles, which requires tier 2 even for positions.
+        if std::env::var_os(crate::host::TEST_WARP).is_some() || tier(&host.device) < D3D12_TILED_RESOURCES_TIER_2.0 {
+            eprintln!("skipped: sparse readback needs hardware with tiled resources tier 2 enabled");
+            return;
+        }
+        let Ok(messages) = host.device.cast::<ID3D12InfoQueue>() else {
+            eprintln!("skipped: sparse readback needs Graphics Tools");
+            return;
+        };
+        // SAFETY: this process runs this test alone.
+        unsafe { messages.ClearStoredMessages() };
+        crate::frame::set_current(100);
+        let sparse = Sparse::new(2 * TILE, TILE, D3D12_RESOURCE_STATE_COMMON, Class::Positions).unwrap();
+        let (id, buffer) = (sparse.id, sparse.resource().clone());
+        let held = || HELD[Class::Positions as usize].load(Ordering::Relaxed);
+
+        let span = sparse.span(0, 2 * TILE).unwrap();
+        run(host, &buffer, Some(MARK));
+        assert_eq!(run(host, &buffer, None), [MARK; 2]);
+        drop(span);
+        std::thread::sleep(std::time::Duration::from_micros(IDLE_US + 100_000));
+        let stands = if keeps { [MARK; 2] } else { [0; 2] };
+        assert_eq!(run(host, &buffer, None), stands, "no user for longer than two seconds");
+        assert_eq!(held(), if keeps { 2 * TILE } else { 0 });
+        if refused {
+            ray_tracing_refused();
+            assert_eq!(run(host, &buffer, None), [0; 2], "its memory is wanted");
+            assert_eq!(held(), 0);
+            // SAFETY: a plain query.
+            assert_eq!(unsafe { messages.GetNumStoredMessages() }, 0, "the debug layer has nothing to say");
+            return;
+        }
+
+        drop(sparse);
+        assert_eq!(run(host, &buffer, None), stands, "the buffer ended in this frame");
+        assert_eq!(registry().buffers.contains_key(&id), keeps);
+        crate::frame::set_current(100 + ENDED_FRAMES);
+        assert_eq!(run(host, &buffer, None), [0; 2], "and some frames ago");
+        assert!(!registry().buffers.contains_key(&id));
+        assert_eq!(held(), 0);
+        // SAFETY: a plain query.
+        assert_eq!(unsafe { messages.GetNumStoredMessages() }, 0, "the debug layer has nothing to say");
+    }
+
+    #[test]
+    #[ignore = "starts a host with tiled resources disabled"]
+    fn readback_skips_when_buffers_are_whole() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "readback_skips_when_buffers_are_whole",
+            &[("LARP_RT_WHOLE", "1")],
+            || read_after_use_and_after_the_end(true, false),
+        );
+    }
+
+    /// `cargo test -p larp-gpu --lib sparse::keeps_idle_tests -- --ignored`
+    #[test]
+    #[ignore = "requires a D3D12 card with tiled resources and Graphics Tools"]
+    fn an_ended_buffers_memory_stays_mapped_until_its_wait_is_over() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "an_ended_buffers_memory_stays_mapped_until_its_wait_is_over",
+            &[("LARP_RT_KEEP_IDLE", "1"), ("LARP_D3D12_DEBUG", "1")],
+            || read_after_use_and_after_the_end(true, false),
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 card with tiled resources and Graphics Tools"]
+    fn switched_off_an_idle_chunk_goes_after_two_seconds() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "switched_off_an_idle_chunk_goes_after_two_seconds",
+            &[("LARP_RT_KEEP_IDLE", "0"), ("LARP_D3D12_DEBUG", "1")],
+            || read_after_use_and_after_the_end(false, false),
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 card with tiled resources and Graphics Tools"]
+    fn a_refusal_to_ray_tracing_gives_idle_chunks_back() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "a_refusal_to_ray_tracing_gives_idle_chunks_back",
+            &[("LARP_RT_KEEP_IDLE", "1"), ("LARP_D3D12_DEBUG", "1")],
+            || read_after_use_and_after_the_end(true, true),
+        );
+    }
+}
+
+#[cfg(test)]
 mod sparse_ops_tests {
-    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -1287,13 +1729,7 @@ mod sparse_ops_tests {
     }
 
     fn make_registry() -> Arc<Mutex<Registry<TestTiles, ()>>> {
-        let mut reg = Registry {
-            buffers: BTreeMap::new(),
-            next: 1,
-            to_map: BTreeSet::new(),
-            idle: VecDeque::new(),
-            dead: Vec::new(),
-        };
+        let mut reg = Registry { next: 1, ..Registry::new() };
         reg.buffers.insert(
             0,
             Entry {

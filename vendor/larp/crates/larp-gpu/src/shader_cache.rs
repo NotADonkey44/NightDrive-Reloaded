@@ -133,6 +133,9 @@ struct SettingsKeyInputs<'a> {
     /// Whether compute groups of several rows are declared as one row
     /// (`larp_shader::emit::row_groups`).
     row_groups: bool,
+    /// Whether the halves of a host wave of 64 lanes are the console's waves in pixel and vertex
+    /// programs (`larp_shader::emit::graphics_wave_halves`).
+    graphics_wave_halves: bool,
     /// Whether 16-bit float code is native `half` code (`larp_shader::emit::native_f16`).
     native_f16: bool,
     /// Whether f32 values narrowed toward zero to f16 use the host's conversion
@@ -142,8 +145,12 @@ struct SettingsKeyInputs<'a> {
     barycentrics_emulated: bool,
     /// Whether the host is an Intel card, whose replaced programs take Intel's forms.
     host_is_intel: bool,
+    /// The Xe2 profile stays distinct even when its quad setting matches other Intel cards.
+    host_is_intel_xe2: bool,
     /// The forms for an Intel card under Windows (`larp_shader::emit::intel_forms`): 0 where none is on.
     intel_forms: u8,
+    /// Intel form overrides can match under Wine, where the quad is read across.
+    asks_quad_by_lane: bool,
     /// Whether user data take the dense layout (`LARP_USER_DATA_DENSE`), as
     /// `larp_shader::emit::user_data_layout` answers it for the process.
     user_data_dense: bool,
@@ -196,16 +203,19 @@ fn sources_digest_from<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 3
 
 /// Canonicalizes `larp_shader::SWITCHES` from `lookup`:
 /// - `LARP_SHADER_LOOP_LIMIT`, `LARP_SHADER_OPT`, `LARP_SHADER_D2`,
-///   `LARP_SHADER_STRUCT_LIFT`, `LARP_LOOP_REPORT`, `LARP_HOST_FLOAT`,
+///   `LARP_SHADER_STRUCT_LIFT`, `LARP_LOOP_FOLD`, `LARP_LOOP_REPORT`, `LARP_HOST_FLOAT`,
 ///   `LARP_FAST_BUF_ADDR`, `LARP_LEGACY_MUL_ONE_COMPARE`, `LARP_MESH_OUTPUTS_ONCE`,
 ///   `LARP_MESH_EDGE_FLAGS`, `LARP_HOST_NATIVE16`, `LARP_HOST_F32TOF16`,
 ///   `LARP_PLAIN_WAVE_COUNTER`, `LARP_USER_DATA_DENSE`, `LARP_USER_TABLE_WORDS`,
+///   `LARP_GRAPHICS_WAVE_HALVES`,
 ///   `LARP_PROMOTE_SRVS`, `LARP_ROW_GROUPS` and `LARP_W32_BARRIER_OPT` are represented by
 ///   typed [`SettingsKeyInputs`] fields rather than raw strings.
+/// - `LARP_GI_ULTRA_PROBES` is keyed by the rules of the affected programs.
 /// - `LARP_WIDE_JOINS_ANY_GROUP`, `LARP_HEAT_HAZE`, `LARP_LAMP_CONTACT_SHADOWS`,
-///   `LARP_LOW_LIGHT_HISTORY` and `LARP_DEPTH_OF_FIELD` are keyed by
+///   `LARP_LOW_LIGHT_HISTORY`, `LARP_DEPTH_OF_FIELD` and `LARP_SOUND_RAYS` are keyed by
 ///   [`emit::static_rules_for`] and
 ///   [`emit::rules_for_with_code`] only for the programs it affects.
+/// - `LARP_KILLS_BY_DEPTH` is keyed by the rules of the affected programs.
 /// - Any other switch is omitted when unset (`None`), and otherwise included
 ///   by name and raw bytes (including present-empty `Some("")`, since `!= "0"`
 ///   switches treat an empty value as enabled).
@@ -222,20 +232,25 @@ fn collect_extra_switches<'a>(
             | "LARP_SHADER_OPT"
             | "LARP_SHADER_D2"
             | "LARP_SHADER_STRUCT_LIFT"
+            | "LARP_LOOP_FOLD"
             | "LARP_LOOP_REPORT"
             | "LARP_MESH_EDGE_FLAGS"
             | "LARP_LEGACY_MUL_ONE_COMPARE"
             | "LARP_MESH_OUTPUTS_ONCE"
             | "LARP_PLAIN_WAVE_COUNTER"
             | "LARP_ROW_GROUPS"
+            | "LARP_GRAPHICS_WAVE_HALVES"
             | "LARP_HOST_NATIVE16"
             | "LARP_HOST_F32TOF16"
             | "LARP_USER_DATA_DENSE"
             | "LARP_USER_TABLE_WORDS"
             | "LARP_PROMOTE_SRVS"
             | "LARP_W32_BARRIER_OPT" => {}
+            "LARP_GI_ULTRA_PROBES" => {}
+            "LARP_SUMMED_ADDS" => {} // Keyed by the lowering rules for each program.
             "LARP_WIDE_JOINS_ANY_GROUP" | "LARP_HEAT_HAZE" | "LARP_LAMP_CONTACT_SHADOWS" => {}
-            "LARP_DEPTH_OF_FIELD" | "LARP_LOW_LIGHT_HISTORY" => {}
+            "LARP_DEPTH_OF_FIELD" | "LARP_LOW_LIGHT_HISTORY" | "LARP_SOUND_RAYS" => {}
+            "LARP_KILLS_BY_DEPTH" => {}
             _ => match lookup(name) {
                 Some(value) => {
                     extra.insert(name, value.as_encoded_bytes().to_vec());
@@ -321,6 +336,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     if settings.row_groups {
         hash_tagged(hash, b"opt", b"row_groups", &[1]);
     }
+    if settings.graphics_wave_halves {
+        hash_tagged(hash, b"opt", b"graphics_wave_halves", &[1]);
+    }
     if settings.native_f16 {
         hash_tagged(hash, b"opt", b"native_f16", &[1]);
     }
@@ -333,8 +351,17 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     if settings.host_is_intel {
         hash_tagged(hash, b"opt", b"host_intel", &[1]);
     }
-    if settings.intel_forms != 0 {
-        hash_tagged(hash, b"opt", b"intel_forms", &[settings.intel_forms]);
+    if settings.host_is_intel_xe2 {
+        hash_tagged(hash, b"opt", b"host_intel_xe2", &[1]);
+    }
+    // The summed adds already reach both caches through the named program's rules.
+    let global_forms = settings.intel_forms & !emit::INTEL_SUMMED_ADDS;
+    if global_forms != 0 {
+        hash_tagged(hash, b"opt", b"intel_forms", &[global_forms]);
+    }
+    // No extra bytes for hosts that keep the two reads across the quad.
+    if settings.asks_quad_by_lane {
+        hash_tagged(hash, b"opt", b"asks_quad_by_lane", &[1]);
     }
     // The layout's answers, not the switches' text: `0`, an empty value, or
     // list words without the dense layout keep the default key.
@@ -423,11 +450,14 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         mesh_outputs_once: larp_shader::emit::mesh_outputs_once(),
         plain_wave_counter: larp_shader::emit::plain_wave_counter(),
         row_groups: larp_shader::emit::row_groups(),
+        graphics_wave_halves: larp_shader::emit::graphics_wave_halves(),
         native_f16: larp_shader::emit::native_f16(),
         host_f32tof16: larp_shader::emit::host_f32tof16(),
         barycentrics_emulated: larp_shader::emit::barycentrics_emulated(),
         host_is_intel: larp_shader::emit::host_is_intel(),
+        host_is_intel_xe2: larp_shader::emit::host_is_intel_xe2(),
         intel_forms: larp_shader::emit::intel_forms(),
+        asks_quad_by_lane: larp_shader::emit::asks_quad_by_lane(),
         user_data_dense,
         user_table_words,
         promote_srvs: emit::promote_srvs().key(),
@@ -630,6 +660,9 @@ enum Form {
     ConsoleLayout,
     /// For a mesh pipeline on a host without barycentrics ([`host_shader_triangles`]).
     Triangles,
+    /// For a pipeline whose depth test rejects the program's killed pixels
+    /// ([`host_shader_kills_by_depth`]).
+    KillsByDepth,
 }
 
 /// The cache's name for a translation: the program's, its quad mask
@@ -645,6 +678,10 @@ fn entry_id(form: Form, quad_masked: bool, plain: bool) -> &'static str {
         (Form::Triangles, true, false) => "shader-triangles-quad-mask.dxil",
         (Form::Triangles, false, true) => "shader-triangles-plain.dxil",
         (Form::Triangles, true, true) => "shader-triangles-quad-mask-plain.dxil",
+        (Form::KillsByDepth, false, false) => "shader-kills-by-depth.dxil",
+        (Form::KillsByDepth, true, false) => "shader-kills-by-depth-quad-mask.dxil",
+        (Form::KillsByDepth, false, true) => "shader-kills-by-depth-plain.dxil",
+        (Form::KillsByDepth, true, true) => "shader-kills-by-depth-quad-mask-plain.dxil",
         // Made of replaced programs only, which bind plainly and have no quad mask variant.
         (Form::ConsoleLayout, _, _) => "shader-console-layout.dxil",
     }
@@ -664,6 +701,21 @@ pub(crate) fn host_shader_triangles(
         .map(|(shader, _)| shader)
 }
 
+/// The translation of a pixel program that rejects its killed pixels by the depth it exports
+/// (`larp_shader::emit::with_kills_by_depth`), for a pipeline whose depth test makes that the
+/// same picture, from the cache when there is one: entries of their own, beside the program's
+/// translations. `plain`: as for [`host_shader_triangles`]. A program that has no such form
+/// comes back as it is (`larp_shader::emit::rejects_by_depth` tells).
+pub(crate) fn host_shader_kills_by_depth(
+    container: &[u8],
+    full_hash: Option<&[u8; 32]>,
+    quad_masked: bool,
+    plain: bool,
+) -> Result<HostShader, String> {
+    emit::with_kills_by_depth(|| translation(container, full_hash, quad_masked, plain, Form::KillsByDepth))
+        .map(|(shader, _)| shader)
+}
+
 /// The translation of a program whose code is replaced by our own
 /// (`crate::shader_replace`), with its user data at the console layout's
 /// places (`larp_shader::emit::with_console_layout`), from the cache when
@@ -678,6 +730,12 @@ pub(crate) fn host_shader_console_layout(
         return host_shader(container, full_hash, false);
     }
     emit::with_console_layout(|| translation(container, full_hash, false, false, Form::ConsoleLayout))
+}
+
+// An unexpected program is worth reporting even if translation fails. A positive count
+// says the translation succeeded, not just that the code matched the table.
+fn gi_ultra_report(stretches: Option<usize>, translated: bool) -> Option<usize> {
+    stretches.filter(|&n| n == 0 || translated)
 }
 
 fn translate_cold(
@@ -713,8 +771,24 @@ fn translate_cold(
              the picture may be wrong with the depth of field off"
         ),
     }
-    let (shader, diag) =
-        emit::translate_native(c, hash64, native, quad_masked, with_diag).map_err(|e| e.to_string())?;
+    emit::take_folded_loops();
+    let translated = emit::translate_native(c, hash64, native, quad_masked, with_diag);
+    match gi_ultra_report(emit::gi_ultra_stretches(hash64, code_key), translated.is_ok()) {
+        None => {}
+        Some(0) => tracing::warn!(
+            "LARP_GI_ULTRA_PROBES: program {hash64:016x} is not as expected and keeps the title's arithmetic; \
+             light may flicker at global illumination Ultra"
+        ),
+        Some(n) => tracing::info!(
+            "LARP_GI_ULTRA_PROBES: program {hash64:016x} translated for the light probes of Ultra ({n} stretches)"
+        ),
+    }
+    let (shader, diag) = translated.map_err(|e| e.to_string())?;
+    match emit::take_folded_loops() {
+        None => {}
+        Some(0) => tracing::warn!("LARP_LOOP_FOLD: program {hash64:016x} has no loop whose limit can lead behind it"),
+        Some(n) => tracing::info!("LARP_LOOP_FOLD: program {hash64:016x} translated, the limit of {n} loops leads behind them"),
+    }
     let meta = native_meta(&programs, diag);
     Ok((shader, meta, code_key, facts, rules))
 }

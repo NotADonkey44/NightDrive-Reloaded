@@ -1372,7 +1372,7 @@ fn adapter_info(
     }
 }
 
-fn adapter_name(desc: &DXGI_ADAPTER_DESC1) -> String {
+pub(crate) fn adapter_name(desc: &DXGI_ADAPTER_DESC1) -> String {
     let end = desc
         .Description
         .iter()
@@ -1639,9 +1639,9 @@ fn reg_string(key: &str, value: &str) -> Option<String> {
 
 /// The upscaler/frame-generation files `larp` knows, looked for in the
 /// executable's folder and the folders it loads them from (`dlss\`,
-/// `streamline\`, `fsr\`, `dittosr\`). Relative names only.
+/// `streamline\`, `fsr\`, `dittosr\`, `xess\`, `xefg\`). Relative names only.
 fn libraries_beside(exe_dir: Option<&Path>) -> Vec<LibraryInfo> {
-    const FILES: [(&str, &str); 13] = [
+    const FILES: &[(&str, &str)] = &[
         ("DLSS super resolution", "nvngx_dlss.dll"),
         ("DLSS frame generation", "nvngx_dlssg.dll"),
         ("NGX core", "_nvngx.dll"),
@@ -1662,11 +1662,17 @@ fn libraries_beside(exe_dir: Option<&Path>) -> Vec<LibraryInfo> {
         ("Streamline Reflex", "sl.reflex.dll"),
         ("Streamline PCL", "sl.pcl.dll"),
     ];
-    const FOLDERS: [&str; 5] = ["", "dlss", "streamline", "fsr", "dittosr"];
+    const FOLDERS: &[&str] = &["", "dlss", "streamline", "fsr", "dittosr", "xess"];
+    // An external mod beside larp.exe can have the same name as a missing
+    // package DLL. Check the dedicated XeSS folders directly.
+    let files = FILES.iter().map(|&(name, file)| (name, file, FOLDERS)).chain(
+        larp_core::xess_files::DLLS.iter().map(|dll| {
+            (dll.name, dll.file, std::slice::from_ref(&dll.folder))
+        }),
+    );
     let Some(exe_dir) = exe_dir else {
-        return FILES
-            .iter()
-            .map(|&(library, file)| LibraryInfo {
+        return files
+            .map(|(library, file, _)| LibraryInfo {
                 library,
                 file,
                 status: LibraryStatus::Missing,
@@ -1675,10 +1681,9 @@ fn libraries_beside(exe_dir: Option<&Path>) -> Vec<LibraryInfo> {
             })
             .collect();
     };
-    FILES
-        .iter()
-        .map(|&(library, file)| {
-            for folder in FOLDERS {
+    files
+        .map(|(library, file, folders)| {
+            for &folder in folders {
                 let path: PathBuf = if folder.is_empty() {
                     exe_dir.join(file)
                 } else {
@@ -2668,6 +2673,23 @@ mod tests {
             !markdown.contains("Radeon \"RX\" \\ 7900 XTX\nC:"),
             "{markdown}"
         );
+    }
+
+    #[test]
+    fn xess_inventory_checks_the_package_folders_even_with_a_mod_beside_the_exe() {
+        let dir = std::env::temp_dir().join(format!("larp-gpu-report-xess-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("xess")).unwrap();
+        std::fs::create_dir_all(dir.join("xefg")).unwrap();
+        std::fs::write(dir.join("xess/libxess.dll"), b"upscaler").unwrap();
+        std::fs::write(dir.join("libxess_fg.dll"), b"mod").unwrap();
+        std::fs::write(dir.join("xefg/dlssg_to_xefg_intel_is_better.dll"), b"bridge").unwrap();
+        let libraries = libraries_beside(Some(&dir));
+        let entry = |name: &str| libraries.iter().find(|lib| lib.file == name).unwrap();
+        assert_eq!(entry("libxess.dll").location.as_deref(), Some("xess\\"));
+        assert_eq!(entry("libxess_fg.dll").status, LibraryStatus::Missing);
+        assert_eq!(entry("dlssg_to_xefg_intel_is_better.dll").location.as_deref(), Some("xefg\\"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

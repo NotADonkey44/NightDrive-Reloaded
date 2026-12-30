@@ -49,6 +49,14 @@
 //! read at this dispatch ([`Fallback::earlier_guides_stand_in`]), the guides
 //! of a frame next to it stand in ([`earlier_guides`]), as long as one was
 //! converted within [`FRESH_FRAMES`] of it.
+//!
+//! A dispatch may also be recorded before the list that draws its frame's
+//! pass is submitted, with none known that it could read: the first frame
+//! after the map, a pause or a load, and the frame of a camera cut, whose
+//! earlier passes show another view. That a list drew the pass is known at
+//! once ([`gbuffer::drawn_near`]), so such a frame leaves its guides to its
+//! submission too ([`late`], [`gather_late`]), which reads the pass that is
+//! the latest there, or writes the defaults.
 
 mod convert;
 pub(crate) mod gbuffer;
@@ -140,10 +148,16 @@ const SAY_EVERY_MS: u64 = 10_000;
 ///
 /// NGX records its `Reset` parameter with the command list, before a prelude
 /// recorded ahead of it is submitted. So while one of another evaluation
-/// waits, whether that frame had guides is not known, and an evaluation
-/// recorded then starts the history again ([`HistoryToken::evaluates`]). It
-/// never reads the defaults that prelude may write either: it has guides of
-/// its own, or was given none ([`convert::Use::ConvertOrClear`]).
+/// waits, whether that frame had guides is not known. The title records a
+/// frame's lists beside the last frame's all the time (some 30 to 40 of the
+/// evaluations of a minute's play), and a prelude that picked its pass at
+/// the recording holds the targets and skips only where they are lost in
+/// between, so an evaluation recorded beside one keeps the history: if that
+/// prelude does skip, the next evaluation recorded is told
+/// ([`prelude_skipped`]). Beside one that knew no pass ([`Waits::Late`]) it
+/// starts the history again ([`HistoryToken::evaluates`]). It never reads
+/// the defaults a prelude may write either: it has guides of its own, or was
+/// given none ([`convert::Use::ConvertOrClear`]).
 #[derive(Clone, Default)]
 pub(crate) struct HistoryToken(Arc<TokenState>);
 
@@ -152,6 +166,26 @@ struct TokenState {
     dirty: AtomicBool,
     /// The feature's preludes recorded and not submitted yet.
     waiting: AtomicUsize,
+    /// Of those, the ones that knew no pass at their recording
+    /// ([`Waits::Late`]).
+    unsure: AtomicUsize,
+}
+
+/// What a prelude knows of its G-buffer while it waits for its submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Waits {
+    /// Its recording picked a pass and holds the targets.
+    Picked,
+    /// Its recording knew none ([`Late`]): its submission may find none.
+    Late,
+}
+
+/// `LARP_RR_CAUTIOUS_HISTORY` (off): an evaluation recorded beside any
+/// prelude that waits starts the history again, as before
+/// [`Waits::Picked`] was told apart.
+fn cautious_history() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_RR_CAUTIOUS_HISTORY"))
 }
 
 impl HistoryToken {
@@ -172,38 +206,67 @@ impl HistoryToken {
         self.0.dirty.swap(false, Relaxed)
     }
 
-    /// A prelude of the feature is recorded: it waits until its submission, or
-    /// until its recording goes.
-    pub(crate) fn wait(&self) -> PreludeWait {
+    /// A prelude of the feature is recorded, knowing `as_` much of its
+    /// G-buffer: it waits until its submission, or until its recording goes.
+    pub(crate) fn wait(&self, as_: Waits) -> PreludeWait {
+        if as_ == Waits::Late {
+            self.0.unsure.fetch_add(1, Relaxed);
+        }
         self.0.waiting.fetch_add(1, Relaxed);
-        PreludeWait { token: self.clone(), over: AtomicBool::new(false) }
+        PreludeWait { token: self.clone(), as_, over: AtomicBool::new(false) }
     }
 
     /// The `Reset` of an evaluation recorded now: the title's own, that of a
-    /// prelude that skipped, or because one that waits still may. `own`: the
-    /// evaluation has a prelude itself, which is not one of those.
-    pub(crate) fn evaluates(&self, own: bool, title_reset: bool) -> bool {
+    /// prelude that skipped, or because one that waits and knows no pass
+    /// still may. `own`: the evaluation's own prelude, which is not one of
+    /// those.
+    pub(crate) fn evaluates(&self, own: Option<Waits>, title_reset: bool) -> bool {
+        self.evaluates_as(cautious_history(), own, title_reset)
+    }
+
+    /// [`Self::evaluates`], where `cautious` ([`cautious_history`]) starts
+    /// the history again beside every prelude that waits.
+    fn evaluates_as(&self, cautious: bool, own: Option<Waits>, title_reset: bool) -> bool {
         // Ahead of the flag, which a prelude sets before it stops waiting.
-        let waits = self.0.waiting.load(Acquire) > usize::from(own);
+        let beside = self.0.waiting.load(Acquire) > usize::from(own.is_some());
+        let unsure = self.0.unsure.load(Acquire) > usize::from(own == Some(Waits::Late));
+        let waits = if cautious { beside } else { unsure };
         let reset = self.take_dirty() || title_reset;
         if waits && !reset {
             RESET_BESIDE_PRELUDE.fetch_add(1, Relaxed);
+        } else if beside && !reset {
+            KEPT_BESIDE_PRELUDE.fetch_add(1, Relaxed);
         }
         waits || reset
     }
 }
 
+/// [`KEPT_BESIDE_PRELUDE`], for a test of another module.
+#[cfg(test)]
+pub(crate) fn kept_beside_prelude_for_test() -> u64 {
+    KEPT_BESIDE_PRELUDE.load(Relaxed)
+}
+
 /// A prelude's wait for its submission ([`HistoryToken::wait`]).
 pub(crate) struct PreludeWait {
     token: HistoryToken,
+    as_: Waits,
     over: AtomicBool,
 }
 
 impl PreludeWait {
+    /// What the prelude knew of its G-buffer at its recording.
+    pub(crate) fn as_(&self) -> Waits {
+        self.as_
+    }
+
     /// What the prelude does is known, and told where it skips
     /// ([`prelude_skipped`]).
     pub(crate) fn submitted(&self) {
         if !self.over.swap(true, Relaxed) {
+            if self.as_ == Waits::Late {
+                self.token.0.unsure.fetch_sub(1, Release);
+            }
             self.token.0.waiting.fetch_sub(1, Release);
         }
     }
@@ -684,6 +747,9 @@ static PRELUDES_SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// Evaluations that started the history again only because a prelude of the
 /// feature still waited ([`HistoryToken::evaluates`]).
 static RESET_BESIDE_PRELUDE: AtomicU64 = AtomicU64::new(0);
+/// Evaluations recorded beside a prelude that waited with its pass picked,
+/// which kept the history ([`HistoryToken::evaluates`]).
+static KEPT_BESIDE_PRELUDE: AtomicU64 = AtomicU64::new(0);
 static STOOD_IN: [AtomicU64; Fallback::COUNT] = [const { AtomicU64::new(0) }; Fallback::COUNT];
 /// Frames whose conversion was left to their list's submission for a target
 /// given away ([`Place::PreludeGivenAway`]), counted at the recording as the
@@ -697,12 +763,19 @@ static WARNED: AtomicU32 = AtomicU32::new(0);
 /// The reasons said for which a frame next to it gave a frame its guides
 /// ([`earlier_guides`]), a bit each by [`Fallback::index`].
 static SAID_STOOD_IN: AtomicU32 = AtomicU32::new(0);
+/// Frames that knew no pass at their recording and left their guides to
+/// their submission ([`late`]); one whose submission then reads nothing is
+/// among the preludes skipped too.
+static LEFT_LATE: AtomicU64 = AtomicU64::new(0);
 
 /// A frame went without ray reconstruction, for `why`: counted, and said
 /// once a reason but for [`Fallback::NoGbuffer`].
 pub(crate) fn fell_back(why: Fallback) {
     let idx = why.index();
     FELL_BACK[idx].fetch_add(1, Relaxed);
+    if why == Fallback::Budget {
+        note_refused(&REFUSED_AT, USED.load(Relaxed));
+    }
     frame_told(true);
     LAST_WHY.store(idx as u32 + 1, Relaxed);
     if FALLBACK_STREAK.fetch_add(1, Relaxed).saturating_add(1) >= WAITING_AFTER {
@@ -715,6 +788,40 @@ pub(crate) fn fell_back(why: Fallback) {
             why.label()
         );
     }
+}
+
+/// For how many frames upscaled with ray reconstruction a frame that went
+/// without it for want of room is remembered
+/// ([`guides_refused_for_memory`]). A choice, not a measurement: fifteen
+/// looks of super resolution's release rule (`crate::dlss`), about a minute
+/// of play. Long enough for a card on which such frames keep coming to be
+/// told from one that was full once.
+const REFUSAL_REMEMBERED: u64 = 3600;
+
+/// The frames upscaled with ray reconstruction ([`USED`]) when a frame last
+/// went without it for want of room, and 1; 0: none in this run.
+static REFUSED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a frame went without ray reconstruction because the card had no
+/// room for its guides ([`Fallback::Budget`]) fewer than
+/// [`REFUSAL_REMEMBERED`] frames with ray reconstruction ago: on such a card
+/// that comes again. A card that was full once and has had room since is
+/// taken as any other again.
+pub(crate) fn guides_refused_for_memory() -> bool {
+    refused_lately(REFUSED_AT.load(Relaxed), USED.load(Relaxed))
+}
+
+/// Notes in `at` ([`REFUSED_AT`]) a refusal with `used` frames upscaled so
+/// far. Lists are recorded on several threads, so one that read `used` before
+/// another can come here after it: the newest stays.
+fn note_refused(at: &AtomicU64, used: u64) {
+    at.fetch_max(used.saturating_add(1), Relaxed);
+}
+
+/// [`guides_refused_for_memory`] of a last refusal noted as `at`
+/// ([`REFUSED_AT`]) with `used` frames upscaled so far.
+fn refused_lately(at: u64, used: u64) -> bool {
+    at != 0 && used.saturating_sub(at - 1) < REFUSAL_REMEMBERED
 }
 
 /// A frame's place in [`LATELY`].
@@ -814,9 +921,11 @@ struct Counts {
     no_camera: u64,
     preludes_skipped: u64,
     reset_beside_prelude: u64,
+    kept_beside_prelude: u64,
     water_applied: u64,
     water_refused: u64,
     left_given_away: u64,
+    left_late: u64,
     stood_in: [u64; Fallback::COUNT],
     #[cfg(any(feature = "diagnostics", test))]
     barriers: gbuffer::AliasingBarriers,
@@ -831,9 +940,11 @@ impl Counts {
         no_camera: 0,
         preludes_skipped: 0,
         reset_beside_prelude: 0,
+        kept_beside_prelude: 0,
         water_applied: 0,
         water_refused: 0,
         left_given_away: 0,
+        left_late: 0,
         stood_in: [0; Fallback::COUNT],
         #[cfg(any(feature = "diagnostics", test))]
         barriers: gbuffer::AliasingBarriers { null_side: 0, pooled: 0 },
@@ -849,9 +960,11 @@ impl Counts {
             no_camera: NO_CAMERA.load(Relaxed),
             preludes_skipped: PRELUDES_SKIPPED.load(Relaxed),
             reset_beside_prelude: RESET_BESIDE_PRELUDE.load(Relaxed),
+            kept_beside_prelude: KEPT_BESIDE_PRELUDE.load(Relaxed),
             water_applied: WATER_APPLIED.load(Relaxed),
             water_refused: WATER_REFUSED.load(Relaxed),
             left_given_away: LEFT_GIVEN_AWAY.load(Relaxed),
+            left_late: LEFT_LATE.load(Relaxed),
             stood_in: std::array::from_fn(|i| STOOD_IN[i].load(Relaxed)),
             #[cfg(any(feature = "diagnostics", test))]
             barriers: gbuffer::aliasing_barriers(),
@@ -870,9 +983,11 @@ impl Counts {
             no_camera: self.no_camera.wrapping_sub(earlier.no_camera),
             preludes_skipped: self.preludes_skipped.wrapping_sub(earlier.preludes_skipped),
             reset_beside_prelude: self.reset_beside_prelude.wrapping_sub(earlier.reset_beside_prelude),
+            kept_beside_prelude: self.kept_beside_prelude.wrapping_sub(earlier.kept_beside_prelude),
             water_applied: self.water_applied.wrapping_sub(earlier.water_applied),
             water_refused: self.water_refused.wrapping_sub(earlier.water_refused),
             left_given_away: self.left_given_away.wrapping_sub(earlier.left_given_away),
+            left_late: self.left_late.wrapping_sub(earlier.left_late),
             stood_in: std::array::from_fn(|i| {
                 self.stood_in[i].wrapping_sub(earlier.stood_in[i])
             }),
@@ -987,6 +1102,13 @@ fn write_counts(line: &mut String, c: &Counts) {
             c.reset_beside_prelude
         );
     }
+    if c.kept_beside_prelude != 0 {
+        let _ = write!(
+            line,
+            ", {} frames that kept the history beside a list not submitted yet",
+            c.kept_beside_prelude
+        );
+    }
     if c.water_applied != 0 {
         let _ = write!(line, ", water applied {} frames", c.water_applied);
     }
@@ -998,6 +1120,13 @@ fn write_counts(line: &mut String, c: &Counts) {
             line,
             ", {} frames left to their submission for a target given away",
             c.left_given_away
+        );
+    }
+    if c.left_late != 0 {
+        let _ = write!(
+            line,
+            ", {} frames left to their submission for a pass no list had submitted yet",
+            c.left_late
         );
     }
     #[cfg(any(feature = "diagnostics", test))]
@@ -1071,6 +1200,22 @@ pub(crate) struct OnList {
     prelude: Mutex<Option<Arc<Prelude>>>,
     /// The reads of a frame's guides next to its own, until the submission.
     earlier: Mutex<Vec<convert::Claim>>,
+    /// The list holds an upscaler dispatch recorded while ray reconstruction
+    /// was asked for: the last list of its frame that the guides care for
+    /// ([`OnList::dispatch_submitted`]).
+    dispatch: AtomicBool,
+    /// That dispatch was not submitted yet, and is counted as waiting
+    /// ([`gbuffer::dispatch_recorded`]).
+    dispatch_waits: AtomicBool,
+}
+
+impl Drop for OnList {
+    fn drop(&mut self) {
+        // A discarded host list need never reach clear or submission.
+        if *self.dispatch_waits.get_mut() {
+            gbuffer::dispatch_dropped();
+        }
+    }
 }
 
 impl OnList {
@@ -1089,12 +1234,31 @@ impl OnList {
         recording_id: u64,
     ) {
         if self.graphics.load(Relaxed) {
+            gbuffer::note_drawn(&pass, frame);
             self.noting().drew(pass, frame, recording_id);
         }
     }
 
     pub(crate) fn is_graphics(&self) -> bool {
         self.graphics.load(Relaxed)
+    }
+
+    /// An upscaler dispatch is recorded into the list.
+    pub(crate) fn note_dispatch(&self) {
+        self.dispatch.store(true, Relaxed);
+        if !self.dispatch_waits.swap(true, Relaxed) {
+            gbuffer::dispatch_recorded();
+        }
+    }
+
+    /// The list goes to the card, each time it does, behind the passes it
+    /// drew itself ([`gbuffer::submitted`]): with a dispatch in it, the
+    /// passes submitted from here on are a later frame's
+    /// ([`gbuffer::since_last_dispatch`]).
+    pub(crate) fn dispatch_submitted(&self) {
+        if self.dispatch.load(Relaxed) {
+            gbuffer::dispatch_submitted(self.dispatch_waits.swap(false, Relaxed));
+        }
     }
 
     /// A pooled aliasing barrier can invalidate a pass recorded on any queue.
@@ -1262,8 +1426,16 @@ impl OnList {
     }
 
     /// Whether the list must run for what it holds of ray reconstruction's.
+    /// One that holds an upscaler dispatch is its frame's boundary for the
+    /// passes behind it ([`OnList::dispatch_submitted`]), whatever else it
+    /// holds: left out of its submission it would leave them the frame's
+    /// before.
     pub(crate) fn has_work(&self) -> bool {
-        self.noted.load(Relaxed) || self.hit_noted.load(Relaxed) || self.water_noted.load(Relaxed) || self.uses_guides()
+        self.noted.load(Relaxed)
+            || self.hit_noted.load(Relaxed)
+            || self.water_noted.load(Relaxed)
+            || self.dispatch.load(Relaxed)
+            || self.uses_guides()
     }
 
     /// Publishes water only when its recording reaches the graphics queue.
@@ -1297,12 +1469,12 @@ impl OnList {
         }
     }
 
-    fn own_hit_tile(&self, frame: u64, render: [u32; 2]) -> Option<hit::HitTile> {
+    fn own_hit_tile(&self, frame: u64, render: [u32; 2], depth: Option<u64>) -> Option<hit::HitTile> {
         if !self.hit_noted.load(Relaxed) {
             return None;
         }
         let guard = self.hits.lock().unwrap_or_else(|e| e.into_inner());
-        hit::take_from_slice(&guard, frame, render, None)
+        hit::take_from_slice(&guard, frame, render, depth)
     }
 
     pub(crate) fn clear(&self) {
@@ -1320,6 +1492,10 @@ impl OnList {
         drop(recorded);
         self.earlier.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.conversion.store(CONVERSION_NONE, Relaxed);
+        self.dispatch.store(false, Relaxed);
+        if self.dispatch_waits.swap(false, Relaxed) {
+            gbuffer::dispatch_dropped();
+        }
     }
 }
 
@@ -1656,7 +1832,9 @@ pub(crate) fn preflight(
 
 /// Records into `list`, or leaves to its submission ([`Place`]), the
 /// conversion of what [`preflight`] found for it into the guides, with the
-/// dispatch's camera where it is known. `history` is the owning RR feature's
+/// dispatch's camera where it is known. `cut`: the dispatch carries the
+/// title's reset, which a conversion left to the submission asks the order
+/// of submission about ([`settle`]). `history` is the owning RR feature's
 /// invalidation token, stored on any deferred [`Prelude`]. Err: why the frame
 /// goes without them, for the caller to count ([`fell_back`]); nothing was
 /// recorded then.
@@ -1665,6 +1843,8 @@ pub(crate) fn gather(
     state: &mut crate::draw::State,
     sources: &Sources,
     view: Option<crate::dlssfg::DispatchView>,
+    depth: Option<u64>,
+    cut: bool,
     history: &HistoryToken,
 ) -> Result<Guides, Fallback> {
     // Worked out again: a submission of another list may have left a target
@@ -1679,9 +1859,6 @@ pub(crate) fn gather(
         NO_CAMERA.fetch_add(1, Relaxed);
     }
     let mut reads = sources.reads.clone();
-    // `gbuffer::Bound` does not carry the depth texture identity, so pass `None`
-    // and rely on `hit` selection to fail closed if multiple depth surfaces or
-    // routes exist for the same frame (e.g. a second view of the same size).
     let attach_hit = |list: &HostList, tile: hit::HitTile, target: &mut convert::Reads| {
         let [dist_tex, owners_tex] = &tile.pair.textures;
         if let Ok(distance_view) = convert::read_view(
@@ -1705,7 +1882,7 @@ pub(crate) fn gather(
     };
     let (guides, specular_hit_distance) = match place {
         Place::Inline(from) => {
-            if let Some(tile) = list.rr.own_hit_tile(sources.frame, sources.render) {
+            if let Some(tile) = list.rr.own_hit_tile(sources.frame, sources.render, depth) {
                 attach_hit(list, tile, &mut reads);
             }
             let mut brackets = convert::Brackets::default();
@@ -1753,7 +1930,7 @@ pub(crate) fn gather(
                 reads: &reads,
                 camera,
             };
-            let prelude = convert::ahead(list, &pass, sources.bound, history.clone(), want_hit)?;
+            let prelude = convert::ahead(list, &pass, sources.bound, cut, history.clone(), want_hit, depth)?;
             let guides = prelude.guides();
             let hit_out = if want_hit { prelude.hit_guide() } else { None };
             // (The targets are not named as a use of the list's: it is none,
@@ -1810,6 +1987,102 @@ pub(crate) fn earlier_guides(
     })
 }
 
+/// A frame that knows no pass to read at its recording, and leaves its
+/// guides to its submission ([`late`], for [`gather_late`] in the same
+/// list).
+pub(crate) struct Late {
+    hit_room: Option<u64>,
+    render: [u32; 2],
+    frame: u64,
+    /// The dispatch carries the title's reset, a camera cut: only its own
+    /// frame's pass guides the new view.
+    cut: bool,
+}
+
+/// `LARP_RR_LATE_GUIDES` (on; an off word turns it off): [`late`] answers.
+fn late_guides_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_RR_LATE_GUIDES") != Some(false))
+}
+
+/// Whether a dispatch that was refused for `why` leaves its guides to its
+/// submission: it found no pass, or none of its frame or its size, while
+/// some list recorded one of its size in a frame next to it (`drawn`), and
+/// its own list neither reads the guides already nor bound the pass without
+/// a target (`taken`). Not where a pass was found and cannot be read: the
+/// submission would read the same one.
+fn leaves_late(on: bool, why: Fallback, drawn: bool, taken: bool) -> bool {
+    on && drawn && !taken && matches!(why, Fallback::NoGbuffer | Fallback::Stale | Fallback::Size)
+}
+
+/// For a dispatch of `frame` at `render` pixels in `list` (the host's list of
+/// a title list of type `kind`) that [`preflight`] refused for `why` and no
+/// frame next to it has guides for ([`earlier_guides`]): whether its guides
+/// are left to its submission ([`leaves_late`]), with `headroom` bytes of
+/// the card free. `cut`: the dispatch carries the title's reset. Records
+/// nothing. Err: why the frame goes without them, for the caller to count
+/// ([`fell_back`]).
+pub(crate) fn late(
+    list: &HostList,
+    kind: Option<u32>,
+    why: Fallback,
+    render: [u32; 2],
+    frame: u64,
+    cut: bool,
+    headroom: Option<u64>,
+) -> Result<Late, Fallback> {
+    if !active() || !on_graphics_queue(kind) {
+        return Err(why);
+    }
+    let drawn = gbuffer::drawn_near(render, frame, FRESH_FRAMES);
+    let taken = list.rr.uses_guides() || list.rr.forgot_gbuffer(render);
+    if !leaves_late(late_guides_on(), why, drawn, taken) {
+        return Err(why);
+    }
+    // (Refused here, the frame is told the card's reason and not `why`.)
+    let hit_room = convert::admit(render, headroom, frame, convert::Use::ConvertOrClear)?;
+    Ok(Late { hit_room, render, frame, cut })
+}
+
+/// Leaves the conversion for `late` to the submission of `list`
+/// ([`convert::ahead_late`]), with the dispatch's camera where it is known.
+/// `history` is the owning RR feature's invalidation token. Err: why the
+/// frame goes without guides, for the caller to count ([`fell_back`]);
+/// nothing was recorded then.
+pub(crate) fn gather_late(
+    list: &HostList,
+    late: &Late,
+    view: Option<crate::dlssfg::DispatchView>,
+    depth: Option<u64>,
+    history: &HistoryToken,
+) -> Result<Guides, Fallback> {
+    // As [`place`] has it: one list holds one conversion, and none behind a
+    // read of the guides.
+    if list.rr.uses_guides() {
+        return Err(Fallback::Layout);
+    }
+    if !list.has_rr_side() {
+        return Err(Fallback::Conversion);
+    }
+    let camera = view.as_ref().map(convert::Camera::of);
+    if camera.is_none() {
+        NO_CAMERA.fetch_add(1, Relaxed);
+    }
+    let want_hit = hit::has_route_for(late.render, late.frame);
+    let pass = convert::Frame { hit_room: late.hit_room, render: late.render, frame: late.frame, camera };
+    let prelude = convert::ahead_late(list, &pass, late.cut, history.clone(), want_hit, depth)?;
+    let [diffuse_albedo, specular_albedo, normals_roughness] = prelude.guides();
+    let specular_hit_distance = if want_hit { prelude.hit_guide() } else { None };
+    list.rr.set_prelude(prelude);
+    if LEFT_LATE.fetch_add(1, Relaxed) == 0 {
+        tracing::info!(
+            "ray reconstruction: a frame whose G-buffer pass no list had submitted yet left its guides to its \
+             submission (said once; counted)"
+        );
+    }
+    Ok(Guides { own: true, diffuse_albedo, specular_albedo, normals_roughness, specular_hit_distance })
+}
+
 /// A frame was given the guides of a frame next to it, its own G-buffer not
 /// readable for `why`: counted, and said once a reason.
 pub(crate) fn stood_in(why: Fallback) {
@@ -1833,8 +2106,12 @@ enum Latest {
     Another(gbuffer::Bound),
 }
 
-/// Which pass a dispatch of `frame` reads whose recording found `picked`,
-/// where `found` is the latest one submitted ahead of it. Err: none.
+/// Which pass a dispatch of `frame` reads whose recording found `picked`
+/// (`None`: it knew none, [`Late`]), where `found` is the latest one
+/// submitted ahead of it. `own`, for a dispatch that carries a camera cut,
+/// whatever its recording knew: whether that pass is its own frame's
+/// ([`gbuffer::since_last_dispatch`]), as one of the frame before shows
+/// another view. Err: none.
 ///
 /// Not [`fresh`]: the title's lists are recorded side by side, so one
 /// submitted ahead of the dispatch's may have drawn the pass in a frame the
@@ -1842,18 +2119,18 @@ enum Latest {
 /// the dispatch's.
 fn reconcile(
     found: gbuffer::Found,
-    picked: &gbuffer::Bound,
+    picked: Option<&gbuffer::Bound>,
     frame: u64,
+    own: impl FnOnce(&gbuffer::Bound) -> bool,
 ) -> Result<Latest, Fallback> {
     let now = found.pass()?;
     gbuffer::alias_check(&now)?;
-    if now.frame.abs_diff(frame) > FRESH_FRAMES {
+    if now.frame.abs_diff(frame) > FRESH_FRAMES || !own(&now) {
         return Err(Fallback::Stale);
     }
-    Ok(if now.targets == picked.targets {
-        Latest::Picked
-    } else {
-        Latest::Another(now)
+    Ok(match picked {
+        Some(picked) if now.targets == picked.targets => Latest::Picked,
+        _ => Latest::Another(now),
     })
 }
 
@@ -1865,10 +2142,24 @@ fn reconcile(
 pub(crate) fn settle(list: &HostList, prelude: &Prelude) -> Result<Source, Fallback> {
     let render = prelude.render();
     let found = gbuffer::latest_submitted_for(render);
-    let mut source = match reconcile(found, &prelude.picked, prelude.frame)? {
+    let picked = match &prelude.picked {
+        convert::Picked::Known(bound, reads) => Some((bound, reads)),
+        convert::Picked::Late => None,
+    };
+    // A camera cut reads its own frame's pass alone, also where its
+    // recording picked one: a dispatch recorded ahead of it may have waited
+    // then, and the pass picked by its frame may be that one's, the view
+    // before the cut (`gbuffer::Order::keeps_at_cut`). Here every list ahead
+    // has run, and the order tells. (This list's own passes and its dispatch
+    // are told behind this.)
+    let cut = prelude.cut;
+    let own = |pass: &gbuffer::Bound| !cut || gbuffer::since_last_dispatch(pass);
+    let mut source = match (reconcile(found, picked.map(|(bound, _)| bound), prelude.frame, own)?, picked) {
         // Held since the recording.
-        Latest::Picked => Source::of(prelude.reads.clone())?,
-        Latest::Another(pass) => {
+        (Latest::Picked, Some((_, reads))) => Source::of(reads.clone())?,
+        // (No recording without a pass picks one.)
+        (Latest::Picked, None) => return Err(Fallback::NoGbuffer),
+        (Latest::Another(pass), _) => {
             let (_, reads) = readable(&pass.targets, render)?;
             // Reject any replacement target that the dispatch list had already
             // written or transitioned on subresource 0 before recording its RR
@@ -1889,12 +2180,12 @@ pub(crate) fn settle(list: &HostList, prelude: &Prelude) -> Result<Source, Fallb
             source
         }
     };
-    source.original = matches!(found, gbuffer::Found::Matched(bound) if bound == prelude.picked);
+    source.original = matches!(found, gbuffer::Found::Matched(bound) if Some(&bound) == prelude.picked());
     // Select only an already-submitted exact-frame reflection snapshot at
     // submission time so the prelude never reads before the copy runs.
     source.set_hit(None);
     if prelude.hit_guide().is_some()
-        && let Some(tile) = hit::take_submitted(prelude.frame, render, None)
+        && let Some(tile) = hit::take_submitted(prelude.frame, render, prelude.depth)
     {
         let [dist_tex, owners_tex] = &tile.pair.textures;
         if let Ok(distance_view) = convert::read_view(
@@ -1933,6 +2224,8 @@ impl Alone {
         let held = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         ask(None);
         start_again();
+        // A test before may have cut at a frame past this test's.
+        convert::forget_cut_for_test();
         // A test before may have told frames while it was not asked for.
         tell_anew();
         SAID_RUNNING.store(false, Relaxed);
@@ -1992,6 +2285,62 @@ mod tests {
     use super::*;
 
     const RENDER: [u32; 2] = [2560, 1440];
+
+    #[test]
+    fn a_frame_without_guides_for_want_of_memory_is_remembered_for_a_minute_of_frames() {
+        let _alone = Alone::new();
+        let before = REFUSED_AT.swap(0, Relaxed);
+        assert!(!guides_refused_for_memory(), "a run begins without");
+        // Other reasons are none of the card's memory.
+        for why in [Fallback::NoGbuffer, Fallback::Stale, Fallback::Layout, Fallback::Refused] {
+            fell_back(why);
+        }
+        assert!(!guides_refused_for_memory());
+
+        // A card that was full once: remembered while frames with ray
+        // reconstruction follow, up to the last of the stretch, then not.
+        fell_back(Fallback::Budget);
+        assert!(guides_refused_for_memory(), "at once, before any frame with it");
+        note_used();
+        assert!(guides_refused_for_memory());
+        USED.fetch_add(REFUSAL_REMEMBERED - 2, Relaxed);
+        assert!(guides_refused_for_memory(), "one frame short of the stretch");
+        note_used();
+        assert!(!guides_refused_for_memory(), "the stretch is over");
+        USED.fetch_add(10 * REFUSAL_REMEMBERED, Relaxed);
+        assert!(!guides_refused_for_memory());
+
+        // A card on which such frames keep coming: each one begins the
+        // stretch anew, so it is never forgotten between them.
+        for _ in 0..4 {
+            fell_back(Fallback::Budget);
+            USED.fetch_add(REFUSAL_REMEMBERED - 1, Relaxed);
+            assert!(guides_refused_for_memory(), "forgotten between two refusals less than a stretch apart");
+        }
+        // Frames without it for other reasons do not begin one.
+        USED.fetch_add(1, Relaxed);
+        fell_back(Fallback::Stale);
+        assert!(!guides_refused_for_memory());
+
+        // The rule by itself, at the ends of the counter.
+        assert!(!refused_lately(0, 0) && !refused_lately(0, u64::MAX), "none noted");
+        assert!(refused_lately(1, 0) && refused_lately(1, REFUSAL_REMEMBERED - 1));
+        assert!(!refused_lately(1, REFUSAL_REMEMBERED));
+        assert!(refused_lately(u64::MAX, u64::MAX), "no wrap at the counter's end");
+
+        // The newest refusal counts, in whatever order two threads note them.
+        for order in [[100, 101], [101, 100]] {
+            let at = AtomicU64::new(0);
+            for used in order {
+                note_refused(&at, used);
+            }
+            assert!(refused_lately(at.load(Relaxed), 100 + REFUSAL_REMEMBERED), "{order:?}");
+            assert!(!refused_lately(at.load(Relaxed), 101 + REFUSAL_REMEMBERED), "{order:?}");
+        }
+        assert_eq!(REFUSAL_REMEMBERED, 3600);
+        // (The mark is the process's: what a test before this one left stays.)
+        REFUSED_AT.store(before, Relaxed);
+    }
 
     #[test]
     fn wildcard_alias_reports_an_unreadable_target_without_losing_the_precise_log_reason() {
@@ -2740,10 +3089,10 @@ mod tests {
             assert_eq!(place_for(before, 10), Err(why));
             // The submission refuses it, unless its frame's pass came in ahead.
             let latest = || gbuffer::latest_submitted_for(RENDER);
-            assert_eq!(reconcile(latest(), &before, 11), Err(why));
+            assert_eq!(reconcile(latest(), Some(&before), 11, |_| true), Err(why));
             gbuffer::submitted(&gbuffer::barriers_for_test(&[(Some(0xdead), Some(ids[NORMALS]))]), 11);
             draw(11);
-            assert_eq!(reconcile(latest(), &before, 11), Ok(Latest::Picked), "{why:?}");
+            assert_eq!(reconcile(latest(), Some(&before), 11, |_| true), Ok(Latest::Picked), "{why:?}");
         }
         drop(titles);
     }
@@ -2855,7 +3204,7 @@ mod tests {
         let latest = || gbuffer::latest_submitted_for(RENDER);
         gbuffer::submitted(&pass_of(0x1000, 10), 1);
         let picked = latest().pass().expect("the recording's");
-        let says = || reconcile(latest(), &picked, 10);
+        let says = || reconcile(latest(), Some(&picked), 10, |_| true);
         assert_eq!(says(), Ok(Latest::Picked), "nothing submitted since");
         // Drawn to again since: the same targets, held already.
         gbuffer::submitted(&pass_of(0x1000, 11), 2);
@@ -2874,9 +3223,120 @@ mod tests {
         let mut one = picked;
         one.targets[SPECULAR].host += 1;
         assert_eq!(
-            reconcile(gbuffer::Found::Matched(one), &picked, 10),
+            reconcile(gbuffer::Found::Matched(one), Some(&picked), 10, |_| true),
             Ok(Latest::Another(one))
         );
+    }
+
+    #[test]
+    fn a_dispatch_that_knew_no_pass_reads_the_latest_at_its_submission() {
+        let alone = Alone::new();
+        alone.active();
+        let latest = || gbuffer::latest_submitted_for(RENDER);
+        // `cut`: the dispatch carries a camera cut, as `settle` asks.
+        let says = |frame, cut: bool| {
+            reconcile(latest(), None, frame, |pass| !cut || gbuffer::since_last_dispatch(pass))
+        };
+        // Nothing submitted ahead of it: the defaults.
+        assert_eq!(says(10, false), Err(Fallback::NoGbuffer));
+        gbuffer::submitted(&pass_of(0x1000, 10), 1);
+        let pass = latest().pass().expect("the frame's pass, submitted ahead of the dispatch");
+        assert_eq!(says(10, false), Ok(Latest::Another(pass)));
+        // Two frames either way, as for a pass the recording picked.
+        assert_eq!(says(12, false), Ok(Latest::Another(pass)));
+        assert_eq!(says(13, false), Err(Fallback::Stale));
+        // A camera cut whose list was opened two frames after its G-buffer's:
+        // the pass was submitted behind the last dispatch, so it is the cut's.
+        assert_eq!(says(12, true), Ok(Latest::Another(pass)));
+        // That frame's dispatch is submitted. The next frame is a cut with no
+        // pass of its own submitted ahead: the one there shows the view before.
+        let (dispatching, _log) = crate::host::pix_test_support::mock_host_list();
+        dispatching.rr.dispatch_submitted();
+        assert_eq!(says(11, true), Ok(Latest::Another(pass)), "a list without a dispatch ends no frame");
+        dispatching.rr.note_dispatch();
+        dispatching.rr.dispatch_submitted();
+        assert_eq!(says(11, true), Err(Fallback::Stale));
+        assert_eq!(says(11, false), Ok(Latest::Another(pass)), "no cut: the targets are drawn to again by then");
+        // The same for a cut whose recording picked that pass (while the
+        // dispatch ahead of it waited, its frame alone spoke for it).
+        let picked = |cut: bool| {
+            reconcile(latest(), Some(&pass), 11, |pass| !cut || gbuffer::since_last_dispatch(pass))
+        };
+        assert_eq!(picked(true), Err(Fallback::Stale), "the view before's pass, picked at the recording");
+        assert_eq!(picked(false), Ok(Latest::Picked), "positive control: no cut reads what it picked");
+        gbuffer::submitted(&pass_of(0x1000, 11), 2);
+        let after = latest().pass().expect("the pass of the new view");
+        assert_eq!(says(11, true), Ok(Latest::Another(after)));
+        // The list is reset: it holds no dispatch.
+        dispatching.rr.clear();
+        gbuffer::submitted(&pass_of(0x1000, 12), 3);
+        dispatching.rr.dispatch_submitted();
+        assert!(says(12, true).is_ok());
+        // Only a pass of another size is there.
+        gbuffer::reset(None);
+        gbuffer::submit_for_test([1024; 2], 10);
+        assert_eq!(says(10, false), Err(Fallback::Size));
+    }
+
+    #[test]
+    fn the_history_goes_on_beside_a_prelude_that_holds_its_pass() {
+        // (The counts are another test's too.)
+        let _alone = Alone::new();
+        let token = HistoryToken::new();
+        let says = |cautious, own| token.evaluates_as(cautious, own, false);
+        assert!(!says(false, None) && !says(true, None), "none waits");
+        let sure = token.wait(Waits::Picked);
+        assert_eq!(sure.as_(), Waits::Picked);
+        // The evaluation's own prelude is not one beside it.
+        assert!(!says(false, Some(Waits::Picked)) && !says(true, Some(Waits::Picked)));
+        assert!(!says(false, None), "another frame's, with its pass picked");
+        assert!(says(true, None), "LARP_RR_CAUTIOUS_HISTORY: as before");
+        let unsure = token.wait(Waits::Late);
+        assert!(says(false, None) && says(false, Some(Waits::Picked)), "another frame's, which knows no pass");
+        assert!(!says(false, Some(Waits::Late)), "its own");
+        assert!(says(true, Some(Waits::Late)), "cautious: the sure one beside it counts");
+        // A second one that knows none is beside the first one's evaluation.
+        let second = token.wait(Waits::Late);
+        assert!(says(false, Some(Waits::Late)));
+        second.submitted();
+        unsure.submitted();
+        unsure.submitted();
+        assert!(!says(false, None), "submitted, once");
+        // A skip is told once, whatever waits; the title's reset goes through.
+        token.mark_dirty();
+        assert!(says(false, None) && !says(false, None));
+        assert!(token.evaluates_as(false, None, true));
+        drop(sure);
+        assert!(!says(true, None));
+    }
+
+    #[test]
+    fn guides_are_left_late_only_for_a_pass_that_is_drawn_and_not_found() {
+        for why in Fallback::ALL {
+            let unfound = matches!(why, Fallback::NoGbuffer | Fallback::Stale | Fallback::Size);
+            assert_eq!(leaves_late(true, why, true, false), unfound, "{why}");
+            // No list drew the pass (a menu, a loading screen): super resolution's frame.
+            assert!(!leaves_late(true, why, false, false), "{why}: not drawn");
+            // The list reads the guides already, or bound the pass without a target.
+            assert!(!leaves_late(true, why, true, true), "{why}: taken");
+            assert!(!leaves_late(false, why, true, false), "{why}: turned off");
+        }
+    }
+
+    #[test]
+    fn a_dispatch_is_not_left_late_off_the_graphics_queue_or_while_it_is_off() {
+        let alone = Alone::new();
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        list.rr.records_for(0);
+        let ask = |kind| late(&list, kind, Fallback::NoGbuffer, RENDER, 9, false, None).err();
+        // Not asked for: the reason it came with, and nothing asked of the card.
+        assert_eq!(ask(Some(0)), Some(Fallback::NoGbuffer));
+        alone.active();
+        // A compute queue's list writes no guides.
+        assert_eq!(ask(Some(2)), Some(Fallback::NoGbuffer));
+        assert_eq!(late(&list, None, Fallback::Stale, RENDER, 9, true, None).err(), Some(Fallback::Stale));
+        // No list drew the pass (a menu, a loading screen): as before.
+        assert_eq!(ask(Some(0)), Some(Fallback::NoGbuffer));
     }
 
     #[test]
@@ -2886,7 +3346,7 @@ mod tests {
         let latest = || gbuffer::latest_submitted_for(RENDER);
         gbuffer::submitted(&pass_of(0x1000, 10), 1);
         let picked = latest().pass().expect("the recording's");
-        let says = |frame| reconcile(latest(), &picked, frame);
+        let says = |frame| reconcile(latest(), Some(&picked), frame, |_| true);
         // Two frames either way: lists recorded side by side.
         for (frame, verdict) in [
             (8, Ok(Latest::Picked)),
@@ -2948,6 +3408,12 @@ mod tests {
         list.rr.clear();
         assert!(!list.rr.has_work() && list.rr.gbuffer_events().is_none());
         list.rr.note_inline_conversion(convert::Conversion::for_test(1));
+        assert!(list.rr.has_work());
+        list.rr.clear();
+        assert!(!list.rr.has_work());
+        // A list with nothing but an upscaler dispatch is submitted too: the
+        // passes behind it are told from the frame's before by it.
+        list.rr.note_dispatch();
         assert!(list.rr.has_work());
         list.rr.clear();
         assert!(!list.rr.has_work());
@@ -3132,20 +3598,20 @@ mod tests {
         let latest = || gbuffer::latest_submitted_for(RENDER);
         gbuffer::submitted(&pass_of(0x1000, 10), 1);
         let picked = latest().pass().expect("the recording's");
-        assert_eq!(reconcile(latest(), &picked, 10), Ok(Latest::Picked));
+        assert_eq!(reconcile(latest(), Some(&picked), 10, |_| true), Ok(Latest::Picked));
         // A list of any queue, submitted ahead, has a barrier with a NULL side.
         let (list, _log) = crate::host::pix_test_support::mock_host_list();
         list.rr.note_aliasing_barrier(None, None, true);
         gbuffer::submitted(&list.rr.gbuffer_events().expect("the barrier"), 2);
         assert_eq!(
-            reconcile(latest(), &picked, 10),
+            reconcile(latest(), Some(&picked), 10, |_| true),
             Err(Fallback::AliasedWildcard)
         );
         // One naming a target retires the pass as aliased, whatever came before.
         let named =
             gbuffer::barriers_for_test(&[(Some(picked.targets[ALBEDO].host_id), Some(0xdead))]);
         gbuffer::submitted(&named, 3);
-        assert_eq!(reconcile(latest(), &picked, 10), Err(Fallback::Aliased));
+        assert_eq!(reconcile(latest(), Some(&picked), 10, |_| true), Err(Fallback::Aliased));
 
         // A pass with no target in the pool is kept past one, and counted.
         let mut independent = gbuffer::OnList::default();
@@ -3157,7 +3623,7 @@ mod tests {
         gbuffer::submitted(&independent, 4);
         let own = latest().pass().expect("the independent pass");
         gbuffer::submitted(&list.rr.gbuffer_events().expect("the barrier"), 5);
-        assert_eq!(reconcile(latest(), &own, 11), Ok(Latest::Picked));
+        assert_eq!(reconcile(latest(), Some(&own), 11, |_| true), Ok(Latest::Picked));
         line.clear();
         report_into(&mut line);
         assert_eq!(
@@ -3192,6 +3658,15 @@ mod tests {
         assert_eq!(
             line,
             format!("{plain}, 2 frames that started the history again beside a list not submitted yet")
+        );
+        line.clear();
+        write_report(&mut line, true, &Counts { kept_beside_prelude: 31, left_late: 2, ..counts(100, 1, 0) });
+        assert_eq!(
+            line,
+            format!(
+                "{plain}, 31 frames that kept the history beside a list not submitted yet, 2 frames left to their \
+                 submission for a pass no list had submitted yet"
+            )
         );
         // Said when nothing else was counted and it is no longer asked for.
         line.clear();

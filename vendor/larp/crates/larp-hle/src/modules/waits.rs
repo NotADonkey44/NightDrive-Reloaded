@@ -36,6 +36,9 @@ const MAX_PACER_THREADS: u32 = 6;
 const IDLE_PACER_BUSY_PERCENT: u64 = 5;
 const MOST_PACER_THREADS: u32 = 16;
 
+thread_local! {
+    static TIMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 /// Short-sleep audio pacer threads in `"Pro Audio"` now (at most [`pacer_places`]).
 static PACERS: AtomicU32 = AtomicU32::new(0);
 
@@ -274,9 +277,10 @@ fn pacer(ms: u32) {
         if state.explicit { return; }
         let short = (1..=2).contains(&ms);
         if state.eligible.is_none() && short {
-            let (name, _, start) = who();
+            let (name, priority, start) = who();
             let eligible = eligible_clock(&name, start.starts_with("title+"));
             state.eligible = Some(eligible);
+            TIMED.set(eligible && priority >= 0);
             if !eligible {
                 tracing::info!(name, start, "audio: thread excluded from inferred clock scheduling");
             }
@@ -320,21 +324,39 @@ fn pacer(ms: u32) {
 /// only here, before any frame of ours.
 #[unsafe(naked)]
 extern "system" fn Sleep(_ms: u32) {
-    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym sleep_from)
+    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym sleep_from::<false>)
+}
+
+#[unsafe(naked)]
+extern "system" fn timed_Sleep(_ms: u32) {
+    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym sleep_from::<true>)
 }
 
 /// `Sleep(ms)` called from `caller`.
-extern "system" fn sleep_from(ms: u32, caller: usize) {
+extern "system" fn sleep_from<const TIMED_AUDIO: bool>(ms: u32, caller: usize) {
     // An offset past the image's end is a caller above the title, and
     // reads as one.
     let place = runtime::main_image()
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
     pacer(ms);
-    // SAFETY: plain wait.
-    larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
-        windows_sys::Win32::System::Threading::Sleep(ms)
+    let began = ((1..=2).contains(&ms) && TIMED.get()).then(Instant::now);
+    let sleep = || {
+        if !crate::loadwait::sleeps(place, ms) {
+            // SAFETY: plain wait.
+            unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
+        }
+    };
+    larp_gpu::framewaits::title_sleep(place, ms, || {
+        if TIMED_AUDIO {
+            super::apu::workers::timed_sleep(place, ms, sleep);
+        } else {
+            sleep();
+        }
     });
+    if let Some(began) = began {
+        super::audio::late::title(Duration::from_millis(ms.into()), began.elapsed());
+    }
 }
 
 /// Maximum spin window accepted from the environment. Longer windows
@@ -463,7 +485,11 @@ extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alerta
 }
 
 pub(crate) fn module() -> HleModule {
-    let mut exports = vec![hle_export!(Sleep)];
+    let mut sleep_export = hle_export!(Sleep);
+    if super::apu::workers::timing_enabled() {
+        sleep_export.address = timed_Sleep as *const () as usize;
+    }
+    let mut exports = vec![sleep_export];
     // Do not install wait hooks at all unless explicitly enabled. The default
     // path therefore adds no per-wait branch or atomic read.
     if wait_spin_us() != 0 {

@@ -408,6 +408,7 @@ fn steam_family(handle: u64, kind: c_int) -> Option<Sony> {
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
+    id: u32,
     state: PadState,
     input: LastInput,
     steam: Option<Sony>,
@@ -430,11 +431,35 @@ pub(super) struct Sdl {
     shared: Arc<Shared>,
     packets: Packets,
     steam: [Option<Sony>; PADS],
+    reset_slots: bool,
+    ids: [Option<u32>; PADS],
+    replaced: [bool; PADS],
+}
+
+impl Sdl {
+    fn new(shared: Arc<Shared>, reset_slots: bool) -> Self {
+        Self {
+            shared,
+            packets: Packets::default(),
+            steam: [None; PADS],
+            reset_slots,
+            ids: [None; PADS],
+            replaced: [false; PADS],
+        }
+    }
 }
 
 impl Source for Sdl {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
-        let Some(pad) = lock(&self.shared.pads)[slot] else {
+        // One SDL scan can close a pad and fill its slot before the next poll.
+        // Take the ID and axes from the same snapshot, even after another tick.
+        let sample = lock(&self.shared.pads)[slot];
+        let old = std::mem::replace(&mut self.ids[slot], sample.map(|p| p.id));
+        self.replaced[slot] = self.reset_slots && matches!((old, sample), (Some(id), Some(p)) if id != p.id);
+        if self.replaced[slot] {
+            self.packets.gone(slot);
+        }
+        let Some(pad) = sample else {
             self.steam[slot] = None;
             self.packets.gone(slot);
             return None;
@@ -446,6 +471,10 @@ impl Source for Sdl {
 
     fn input_kind(&self, slot: usize) -> Option<LastInput> {
         self.packets.input_kind(slot)
+    }
+
+    fn replaced_slots(&self) -> [bool; PADS] {
+        self.replaced
     }
 
     fn steam_pads(&self) -> [Option<Sony>; PADS] {
@@ -481,11 +510,8 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
     match started.recv_timeout(START_WAIT) {
         Ok(Ok(what)) => {
             tracing::info!("host pads: from {what}");
-            Ok(Box::new(Sdl {
-                shared,
-                packets: Packets::default(),
-                steam: [None; PADS],
-            }))
+            let reset_slots = larp_core::switch::asked("LARP_SDL_SLOT_RESET").unwrap_or(true);
+            Ok(Box::new(Sdl::new(shared, reset_slots)))
         }
         Ok(Err(why)) => Err(why),
         Err(RecvTimeoutError::Timeout) => Err(format!(
@@ -521,11 +547,11 @@ fn sdl() -> Result<(Api, String, bool), String> {
         configure_device_events(
             |event, enabled| {
                 // SAFETY: this SDL-owned thread configures a valid SDL event type.
-                unsafe { (api.set_event_enabled)(event, enabled) }
+                (api.set_event_enabled)(event, enabled)
             },
             |event| {
                 // SAFETY: this SDL-owned thread queries a valid SDL event type.
-                unsafe { (api.event_enabled)(event) }
+                (api.event_enabled)(event)
             },
         )
     };
@@ -914,6 +940,7 @@ impl Thread<'_> {
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
+                id,
                 state: raw.state(),
                 input,
                 steam,
@@ -947,6 +974,7 @@ impl Thread<'_> {
                 pad.raw = raw;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
                 changed[slot] = Some(Snapshot {
+                    id: pad.id,
                     state: raw.state(),
                     input: pad.input,
                     steam,
@@ -1038,6 +1066,47 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pad_replaced_between_polls_starts_at_its_own_rest() {
+        use super::super::{ACTIVITY, HOST_PAD_USED, mouse, takeover::Takeover};
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let _guard = mouse::test_lock();
+        let used = HOST_PAD_USED.load(Relaxed);
+        for reset in [true, false] {
+            ACTIVITY.gone(1);
+            let shared = Arc::new(Shared {
+                pads: Mutex::new([None; PADS]),
+                rumble: Mutex::new([None; PADS]),
+            });
+            let mut source = Sdl::new(shared.clone(), reset);
+            let mut routing = Takeover::default();
+            let mut poll = |id, changes, left_x, blocked| {
+                lock(&shared.pads)[1] = Some(Snapshot {
+                    id, changes, input: LastInput::Pad, steam: None, down: 0,
+                    state: PadState { left_x, ..Default::default() },
+                });
+                let pad = source.pad(1).map(|pad| if blocked { PadState::default() } else { pad });
+                let mut pads = [Some(PadState::default()), pad, None, None];
+                routing.reset_replaced(source.replaced_slots());
+                routing.poll(&mut pads, false, blocked).switched_from
+            };
+            assert_eq!(poll(10, 1, 0.0, false), None);
+            // Same family, new ID. No poll saw the slot empty.
+            assert_eq!(poll(11, 3, 0.4, false), None);
+            assert_eq!(ACTIVITY.until[1].load(Relaxed) == 0, reset, "a resting stick took priority");
+            // A third pad arrived while the menu held input. Its first
+            // unblocked reading is the baseline, even with a stuck stick.
+            assert_eq!(poll(12, 4, 0.8, true), None);
+            assert_eq!(poll(12, 5, 0.8, false), if reset { None } else { Some(0) });
+            assert_eq!(poll(12, 6, 0.0, false), None);
+            assert_eq!(poll(12, 7, 0.8, false), if reset { Some(0) } else { None });
+            assert_eq!(routing.rumble_slot(0), Some(1));
+        }
+        ACTIVITY.gone(1);
+        HOST_PAD_USED.store(used, Relaxed);
+    }
 
     #[test]
     fn body_rumble_retries_only_a_refused_stop() {
@@ -1639,12 +1708,14 @@ mod tests {
         connect(&[23, 21]); // combined Joy-Con pair reuses the vacant slot
         thread.tick();
         let paired = *lock(&shared.pads);
+        assert_eq!(paired[0].unwrap().id, 23);
         assert_eq!(paired[0].unwrap().input, LastInput::NintendoPad);
         assert_eq!(paired[0].unwrap().state.buttons, A);
         assert_eq!(paired[1].unwrap().input, LastInput::Pad);
         LEFT_X.set(16_000);
         thread.tick(); // a changed state keeps the identity in the next snapshot
         let moved = lock(&shared.pads)[0].unwrap();
+        assert_eq!(moved.id, 23);
         assert!(moved.state.left_x > 0.4);
         assert_eq!(moved.input, LastInput::NintendoPad);
         assert!(moved.changes > paired[0].unwrap().changes);
@@ -1760,7 +1831,7 @@ mod tests {
             trigger_rumble_refused: false,
         };
         // The levels as the hub hands them on.
-        let mut ask = Sdl { shared: shared.clone(), packets: Packets::default(), steam: [None; PADS] }.rumbler();
+        let mut ask = Sdl::new(shared.clone(), true).rumbler();
         let both = |low, high, left, right| Motors { low, high, triggers: (left, right) };
         let sent = || (BODY.take(), TRIGGERS.take());
 

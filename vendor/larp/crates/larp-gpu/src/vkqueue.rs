@@ -173,16 +173,30 @@ struct VulkanDevice {
     physical_device: *mut c_void,
 }
 
-/// Gets the Vulkan instance and physical device behind a vkd3d-proton D3D12 device.
-fn vulkan_device(device: &ID3D12Device) -> Result<VulkanDevice, String> {
+/// Queries vkd3d-proton's `ID3D12DXVKInteropDevice` interface from `device`.
+fn interop(device: &ID3D12Device) -> Result<Interop, String> {
     let mut raw = std::ptr::null_mut();
-    // SAFETY: a live device; `raw` receives a referenced interface on success.
+    // SAFETY: a live device; `raw` receives a referenced interface on success,
+    // which `Interop` releases on drop.
     unsafe { device.query(&IID_DXVK_INTEROP_DEVICE, &mut raw) }
         .ok()
         .map_err(|e| {
             format!("the D3D12 device is not vkd3d-proton's (no ID3D12DXVKInteropDevice: {e})")
         })?;
-    let interop = Interop(raw);
+    if raw.is_null() {
+        return Err("the D3D12 device returned a null ID3D12DXVKInteropDevice".to_owned());
+    }
+    Ok(Interop(raw))
+}
+
+/// Whether `device` exposes vkd3d-proton's `ID3D12DXVKInteropDevice` interface.
+pub(crate) fn is_vkd3d_proton(device: &ID3D12Device) -> bool {
+    interop(device).is_ok()
+}
+
+/// Gets the Vulkan instance and physical device behind a vkd3d-proton D3D12 device.
+fn vulkan_device(device: &ID3D12Device) -> Result<VulkanDevice, String> {
+    let interop = interop(device)?;
     let (mut instance, mut physical_device, mut vk_device) = (
         std::ptr::null_mut(),
         std::ptr::null_mut(),

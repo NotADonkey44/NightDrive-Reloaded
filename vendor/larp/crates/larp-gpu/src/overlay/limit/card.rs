@@ -127,7 +127,9 @@ mod tests {
     }
 
     /// The count follows the card: near the whole time while a queue always has a copy to run,
-    /// near none without work. Prints what a reading costs.
+    /// near none without work. Windows counts a piece of work when it is over, up to some tenths of
+    /// a second late: that of the start (the device, the buffers) is over before the first reading
+    /// that counts. Prints what a reading costs.
     /// `cargo test -p larp-gpu --lib windows_share -- --ignored --nocapture`
     #[test]
     #[ignore = "needs a card on Windows that no other program works on"]
@@ -170,26 +172,34 @@ mod tests {
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
 
             let mut share = Share::of(device.GetAdapterLuid()).expect("Windows' count");
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            let idle = share.read().expect("a share");
-            let (started, mut sent) = (Instant::now(), 0);
-            while started.elapsed().as_millis() < 2000 {
-                if sent < fence.GetCompletedValue() + 3 {
-                    queue.ExecuteCommandLists(&list);
-                    sent += 1;
-                    queue.Signal(&fence, sent).expect("a signal");
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+            let mut sent = 0;
+            // As the panel reads it: once a second, and the mean of the last seconds counts.
+            let seconds: [f64; super::super::SECONDS + 1] = std::array::from_fn(|_| {
+                let started = Instant::now();
+                while started.elapsed().as_millis() < 1000 {
+                    if sent < fence.GetCompletedValue() + 3 {
+                        queue.ExecuteCommandLists(&list);
+                        sent += 1;
+                        queue.Signal(&fence, sent).expect("a signal");
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
                 }
-            }
-            let busy = share.read().expect("a share");
+                share.read().expect("a share")
+            });
+            println!("busy, each second: {seconds:.3?}");
+            let busy = seconds[1..].iter().sum::<f64>() / super::super::SECONDS as f64;
             fence.SetEventOnCompletion(sent, HANDLE::default()).expect("the end of the work");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            share.read().expect("a share");
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            let idle = share.read().expect("a share");
             let started = Instant::now();
             for _ in 0..100 {
                 share.read().expect("a share");
             }
             println!("idle {idle:.3}, busy {busy:.3}, {} engines, {:?} a reading", share.last.engines.len(), started.elapsed() / 100);
-            assert!(idle < 0.1 && busy > 0.85, "idle {idle}, busy {busy}");
+            assert!(idle < 0.05 && busy > 0.9, "idle {idle}, busy {busy}");
         }
     }
 }

@@ -114,11 +114,16 @@ pub(super) fn thinned(times: &[f32], places: usize) -> Vec<f32> {
 }
 
 /// The upscaler's chip, from what ran of late: DLSS's features (its ray reconstruction, if `rr`),
-/// or the FidelityFX runtime's.
-fn upscaler(dlss: bool, rr: bool, ffx: bool, ditto: bool) -> Option<&'static str> {
-    match (dlss, ffx) {
+/// or another library's (`other`), named by the upscaler that answers (`answers`, `crate::dlss`'s
+/// number).
+fn upscaler(dlss: bool, rr: bool, other: bool, answers: u32) -> Option<&'static str> {
+    match (dlss, other) {
         (true, _) => Some(if rr { "DLSS RR" } else { "DLSS" }),
-        (_, true) => Some(if ditto { "DittoSR" } else { "FSR" }),
+        (_, true) => Some(match answers {
+            crate::dlss::DITTO => "DittoSR",
+            crate::dlss::XESS => "XeSS",
+            _ => "FSR",
+        }),
         _ => None,
     }
 }
@@ -145,9 +150,10 @@ impl Runs {
     }
 }
 
-/// DLSS's evaluations so far, the FidelityFX runtime's, and the title's dispatches that trace rays.
+/// DLSS's evaluations so far, the FidelityFX runtime's with XeSS's, and the title's dispatches
+/// that trace rays.
 fn counts() -> [u64; 3] {
-    [crate::dlss::evaluated(), crate::fsr::evaluated(), crate::rt::traced()]
+    [crate::dlss::evaluated(), crate::fsr::evaluated() + crate::xess::evaluated(), crate::rt::traced()]
 }
 
 /// The last minute's pictures: when each ended (ms, on a clock of their own) and its time.
@@ -262,7 +268,7 @@ impl Past {
             title_fps,
             shown_fps: generator.and(shown_fps),
             generator,
-            upscaler: upscaler(dlss, crate::rr::running(), ffx, crate::dlss::upscaler() == crate::dlss::DITTO),
+            upscaler: upscaler(dlss, crate::rr::running(), ffx, crate::dlss::upscaler()),
             rays,
             title_only: generator.is_some() && !measured && !times.is_empty(),
             times,
@@ -353,12 +359,15 @@ mod tests {
 
     #[test]
     fn the_upscalers_chip_names_what_ran() {
-        assert_eq!(upscaler(true, false, false, false), Some("DLSS"));
-        assert_eq!(upscaler(true, true, false, false), Some("DLSS RR"));
-        assert_eq!(upscaler(false, false, true, false), Some("FSR"));
-        assert_eq!(upscaler(false, false, true, true), Some("DittoSR"));
-        // Ray reconstruction and DittoSR chosen, but nothing upscaled.
-        assert_eq!(upscaler(false, true, false, true), None);
+        use crate::dlss::{DITTO, DLSS, FSR, XESS};
+        assert_eq!(upscaler(true, false, false, DLSS), Some("DLSS"));
+        assert_eq!(upscaler(true, true, false, DLSS), Some("DLSS RR"));
+        assert_eq!(upscaler(false, false, true, FSR), Some("FSR"));
+        assert_eq!(upscaler(false, false, true, DITTO), Some("DittoSR"));
+        assert_eq!(upscaler(false, false, true, XESS), Some("XeSS"));
+        // Ray reconstruction and DittoSR or XeSS chosen, but nothing upscaled.
+        assert_eq!(upscaler(false, true, false, DITTO), None);
+        assert_eq!(upscaler(false, false, false, XESS), None);
     }
 
     #[test]

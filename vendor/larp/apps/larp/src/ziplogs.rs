@@ -865,6 +865,7 @@ pub fn run(play_log: Option<&Path>) -> Result<()> {
     let explicit_data = larp_core::config::env_path("LARP_DATA_DIR");
     let mut entries = Vec::new();
     add_logs(&mut entries, root, bin_dir, play_log, explicit_data.as_deref())?;
+    entries.push(("xess-files.txt".into(), larp_core::xess_files::report(bin_dir).into_bytes()));
     let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
 
     // 2. options.ini & controls.ini, and the package's build note

@@ -64,6 +64,22 @@ pub(crate) fn schedule(work: fn()) {
     let _ = schedule_on(&QUEUE, work);
 }
 
+/// What the runtime logs with the memory lines, once a minute at most, in every build.
+static ON_MINUTE: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what is logged with the memory lines (`larp-hle`: whether threads of the sound path ran
+/// late). It runs on their thread. The first one set stays.
+pub fn on_minute(report: fn()) {
+    let _ = ON_MINUTE.set(report);
+}
+
+/// Runs what [`on_minute`] set.
+pub(crate) fn minute() {
+    if let Some(report) = ON_MINUTE.get() {
+        report();
+    }
+}
+
 /// Whether `LARP_LOG_MEMORY_MAP` opts into the background address-space walk.
 fn memory_map_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -317,6 +333,11 @@ pub(crate) fn log_after_memory_line(mem: ProcessMemory) {
     };
     tracing::info!("{}", format_commit_owners_line(owners));
     tracing::info!("{}", format_heaps_and_arena_line(owners));
+    if let Some(line) = crate::rt::positions_line() {
+        tracing::info!("{line}");
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    crate::driver_priority::log_line();
 
     if memory_map_enabled() {
         let started = std::time::Instant::now();
@@ -792,6 +813,16 @@ fn format_address_space_line(summary: &AddressSpaceSummary, elapsed_ms: f64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_set_for_the_minute_runs_with_it() {
+        static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        on_minute(|| {
+            RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        minute();
+        assert_ne!(RUNS.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn report_worker_start_is_idempotent() {

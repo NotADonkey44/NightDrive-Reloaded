@@ -44,6 +44,18 @@ pub(crate) fn depth_that_shaders_write() -> (usize, impl Sized) {
     (texture.guest() as usize, texture)
 }
 
+/// A depth texture with stencil that the title made with `more` flags, in its layout for draws: the title's object,
+/// the host's texture, and what keeps them.
+pub(crate) fn depth_and_stencil(more: i32) -> (This, ID3D12Resource, impl Sized) {
+    let texture = TitleTexture::new(
+        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        D3D12_RESOURCE_FLAGS(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | more),
+        1,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    );
+    (texture.guest(), texture.1.texture.clone(), texture)
+}
+
 /// A texture of whole numbers that shaders write, in the common layout: the title's object, the
 /// host's texture, and what keeps them.
 pub(crate) fn texture_that_shaders_write() -> (usize, ID3D12Resource, impl Sized) {
@@ -601,7 +613,7 @@ fn generated_copyback_scopes_on_hardware() {
 
     // Submit the inspected list separately and balance the producer's readback bookkeeping.
     let done: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
-    host.run_own(&behind.list.cast().unwrap(), &done, 1, None)
+    host.run_own(&behind.list.cast().unwrap(), &done, 1, &[], None)
         .unwrap();
     unsafe { done.SetEventOnCompletion(1, Default::default()) }.unwrap(); // null event waits synchronously
     discard.land_readbacks_for_test();
@@ -2160,6 +2172,200 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
     still(NEXT, &next);
     assert!(next.1.pooled());
     assert_clean();
+}
+
+/// The title let go of its pool's members and places the pool again while a
+/// list it began after that is live: the old heap is off the card when the
+/// new one is made, not once the list has run, and is evicted that once.
+#[test]
+#[ignore = "requires hardware D3D12 enhanced barriers; run in isolation"]
+fn a_replaced_pool_leaves_the_card_ahead_of_the_next_ones_heaps_on_hardware() {
+    use crate::{descriptor::stage::Live, poolheap};
+    // SAFETY: this fixture runs alone before the host starts its threads.
+    unsafe {
+        std::env::set_var("LARP_ALIAS_SHARE", "1");
+        std::env::set_var("LARP_ALIAS_EVICT_FIRST", "1");
+    }
+    if host().is_none() {
+        eprintln!("skipped: no D3D12 host with enhanced barriers here");
+        return;
+    }
+    const HALF: usize = 64 << 20;
+    // Never given back: the title's memory outlives its resources.
+    let room = std::alloc::Layout::from_size_align(2 * HALF, 64 << 10).unwrap();
+    let base = unsafe { std::alloc::alloc_zeroed(room) } as usize;
+    assert_ne!(base, 0);
+    POOL_AT.store(base, Relaxed);
+    POOL_PART.store(HALF, Relaxed);
+    crate::regions::mapped_pages_from(parts_share);
+    let member = pool_target();
+    let members = [(base, &member), (base + HALF, &member)];
+
+    place_pool(base, 2);
+    let old = TitleTexture::in_pool(members);
+    let at = poolheap::heap_of(&old[0].1.texture).expect("placed in the pool's heap");
+    let mut before = Live::default();
+    before.begin();
+    drop(old);
+    let mut after = Live::default();
+    after.begin();
+
+    // A list begun before the release may name them: the heap stays.
+    place_pool(base, 2);
+    let next = TitleTexture::in_pool(members);
+    assert_ne!(poolheap::heap_of(&next[0].1.texture), Some(at));
+    assert_eq!(poolheap::evictions(), (0, 0), "a list begun before the release is live");
+
+    // With the lists live at the placement ended it goes as before, on the worker.
+    before.end();
+    drop(next);
+    let mut last = Live::default();
+    last.begin();
+    after.end();
+    let waiting = std::time::Instant::now();
+    while poolheap::evictions() != (1, 1) {
+        assert!(waiting.elapsed() < std::time::Duration::from_secs(10), "{:?}", poolheap::evictions());
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    // Only a list begun after the release is live: the second goes ahead of the next.
+    place_pool(base, 2);
+    let _third = TitleTexture::in_pool(members);
+    assert_eq!(poolheap::evictions(), (1, 2), "(handed to retirement, evicted) while a list begun since is live");
+    last.end();
+    assert_eq!(poolheap::evictions().0, 2);
+    // The worker, should it still run, evicts neither again.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(poolheap::evictions(), (2, 2));
+}
+
+/// A title list names a member of the pool with a command that binds nothing,
+/// the title lets go of the pool's members, and only then the list comes to
+/// its first draw. While the list is not submitted the old heap stays on the
+/// card at the next placement: the list, submitted after that, copies what the
+/// old member held. One that only set a member as its target holds the heap
+/// too, until the title drops it.
+#[test]
+#[ignore = "requires hardware D3D12 enhanced barriers"]
+fn a_list_that_named_a_replaced_pool_before_its_first_draw_keeps_the_heap_on_hardware() {
+    // The title's calls are recorded as it makes them.
+    crate::host::alone_in_process::alone(
+        module_path!(),
+        "a_list_that_named_a_replaced_pool_before_its_first_draw_keeps_the_heap_on_hardware",
+        &[("LARP_ALIAS_SHARE", "1"), ("LARP_DEFER_LISTS", "0"), ("LARP_ALIAS_EVICT_FIRST", "1")],
+        named_before_its_first_draw,
+    );
+}
+
+fn named_before_its_first_draw() {
+    use crate::{descriptor::stage::Live, list::wait_tests as title, poolheap};
+    const DIRECT: u32 = D3D12_COMMAND_LIST_TYPE_DIRECT.0 as u32;
+    const HALF: usize = 64 << 20;
+    let Some(host) = host() else {
+        eprintln!("skipped: no host GPU here");
+        return;
+    };
+    // Never given back: the title's memory outlives its resources.
+    let room = std::alloc::Layout::from_size_align(2 * HALF, 64 << 10).unwrap();
+    let base = unsafe { std::alloc::alloc_zeroed(room) } as usize;
+    assert_ne!(base, 0);
+    POOL_AT.store(base, Relaxed);
+    POOL_PART.store(HALF, Relaxed);
+    crate::regions::mapped_pages_from(parts_share);
+    let member = D3D12_RESOURCE_DESC1 { Width: 64, Height: 4, ..pool_target() };
+    let members = [(base, &member), (base + HALF, &member)];
+    let evicted = |both: (u64, u64)| {
+        let waiting = std::time::Instant::now();
+        while poolheap::evictions() != both {
+            assert!(waiting.elapsed() < std::time::Duration::from_secs(10), "{:?}", poolheap::evictions());
+            title::pump();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+
+    // The old member is white.
+    place_pool(base, 2);
+    let old = TitleTexture::in_pool(members);
+    let at = poolheap::heap_of(&old[0].1.texture).expect("placed in the pool's heap");
+    const NOTHING: (u32, u32, u32) = (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED);
+    const TARGET: (u32, u32, u32) = (SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET, LAYOUT_RENDER_TARGET);
+    const COPY_FROM: (u32, u32, u32) = (SYNC_COPY, ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE);
+    let list = host.new_list().unwrap();
+    title_barrier(&list, old[0].entry(NOTHING, TARGET, 1));
+    let rtv = host.rtv(0, Some(&old[0].1.texture), None);
+    unsafe { list.list.ClearRenderTargetView(rtv, &[1.0; 4], None) };
+    title_barrier(&list, old[0].entry(TARGET, COPY_FROM, 0));
+    list.close();
+    host.execute(&[&list]);
+    drop(list);
+
+    // The title's list copies from it, and nothing else yet.
+    let kept = TitleTexture::new(
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    let list = title::list(DIRECT, false);
+    // SAFETY: slot 17 of the list's table is CopyResource.
+    let copy: extern "system" fn(This, This, This) = unsafe { std::mem::transmute(list.slot(17)) };
+    copy(list.0, kept.guest(), old[0].guest());
+    assert!(crate::listgate::direct_lists());
+    assert_ne!(crate::list::host_list(list.0).unwrap().order_place(), 0, "the copy already counts");
+    drop(old);
+    // Its first draw or dispatch.
+    let mut bound = Live::default();
+    bound.begin();
+
+    place_pool(base, 2);
+    let next = TitleTexture::in_pool(members);
+    assert_ne!(poolheap::heap_of(&next[0].1.texture), Some(at));
+    assert_eq!(poolheap::evictions(), (0, 0), "a list that copies from the old member is not submitted yet");
+    // Retirement declines eviction while any direct list exists. Keep
+    // the later serial until the title has released its list, even if
+    // submission completes inline. It cannot block early eviction.
+    let queue = title::queue(DIRECT);
+    title::submit_now(&queue, &list);
+    drop(list);
+    assert!(!crate::listgate::direct_lists());
+    bound.end();
+    evicted((1, 1));
+    let list = host.new_list().unwrap();
+    let (from, to) = (D3D12_RESOURCE_STATE_COPY_DEST.0 as u32, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+    title_transition(&list, kept.guest() as usize, u32::MAX, from, to);
+    let (buffer, placed) = crate::capture::read_back(&host.device, &list.list, &kept.1.texture).unwrap();
+    let shape = placed.Footprint;
+    let (row, rows) = (shape.Width as usize * 8, shape.Height as usize);
+    let mut texels = vec![0u16; row / 2 * rows];
+    list.defer_read_back(buffer, texels.as_mut_ptr().cast(), [row, rows, shape.RowPitch as usize]);
+    list.close();
+    host.execute(&[&list]);
+    drop(list);
+    let white = 0x3C00;
+    assert!(texels.iter().all(|&t| t == white), "what the old member held");
+
+    // A list that set a member as its target and drew nothing yet.
+    let list = title::list(DIRECT, false);
+    let mut view = [0u64; 14];
+    let view = view.as_mut_ptr() as u64;
+    crate::descriptor::create_rtv(null(), next[0].guest(), null(), view);
+    // SAFETY: slot 50 of the list's table is OMSetRenderTargets.
+    let targets: extern "system" fn(This, u32, *const u64, i32, *const u64) =
+        unsafe { std::mem::transmute(list.slot(50)) };
+    let before = Arc::strong_count(&next[0].1);
+    targets(list.0, 1, &view, 0, null());
+    targets(list.0, 0, null(), 0, null());
+    assert!(Arc::strong_count(&next[0].1) > before, "the recording still names the first target");
+    assert_ne!(crate::list::host_list(list.0).unwrap().order_place(), 0, "binding alone counts");
+    drop(next);
+    bound.begin();
+    place_pool(base, 2);
+    let _third = TitleTexture::in_pool(members);
+    assert_eq!(poolheap::evictions(), (1, 1), "a list that has the old member as its target is not submitted yet");
+    drop(list);
+    assert!(!crate::listgate::direct_lists());
+    bound.end();
+    evicted((2, 2));
 }
 
 /// After a frame reset (alias pool replacement) with `LARP_ALIAS_SHARE=0`,

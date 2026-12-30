@@ -83,6 +83,8 @@ enum Change {
 #[derive(Default)]
 pub(crate) struct TimeLeft {
     began: Option<Instant>,
+    last_poll: Option<Instant>,
+    last_progress: Option<(Instant, Queue)>,
     samples: VecDeque<(Instant, Queue)>,
     shown: Option<Left>,
     /// What would change, and since when.
@@ -92,6 +94,22 @@ pub(crate) struct TimeLeft {
 impl TimeLeft {
     /// What to show at `now`. To be called a few times a second with the same batch.
     pub fn update(&mut self, now: Instant, queue: Queue, weight: u64) -> Option<Left> {
+        // The panel polls more often than we sample. A completion between
+        // samples still starts the ten seconds, and a poll still ends a gap.
+        let gap = self.last_poll.replace(now).is_some_and(|at| now.duration_since(at) >= MEASURED_FROM);
+        if gap || self.last_progress.is_none_or(|(_, before)| {
+            before.made != queue.made || before.shaders_made != queue.shaders_made
+        }) {
+            self.last_progress = Some((now, queue));
+        }
+        if gap || self.last_progress.is_some_and(|(at, _)| now.duration_since(at) >= MEASURED_FROM) {
+            // Keep moving the baseline while stalled, so even the last
+            // few seconds of a long pause stay out of the new pace.
+            self.samples.clear();
+            self.began = None;
+            self.shown = None;
+            self.change = None;
+        }
         self.began.get_or_insert(now);
         if self.samples.back().is_none_or(|s| now.duration_since(s.0) >= SAMPLE_EVERY) {
             self.samples.push_back((now, queue));
@@ -208,6 +226,64 @@ mod tests {
         }
         assert!(said > 2000, "{said}");
         assert_eq!(said_whole, 0, "the whole queue at their pace is hours: nothing to say while they are made");
+    }
+
+    #[test]
+    fn a_pause_discards_the_old_time_and_needs_a_new_pace() {
+        for polling in [false, true] {
+            let (start, mut left) = (Instant::now(), TimeLeft::default());
+            let mut at = |s, made| left.update(start + Duration::from_secs(s), plain(made, 6000.0), 0);
+            for s in 0..=20 {
+                let shown = at(s, 10.0 * s as f64);
+                if s == 20 {
+                    assert_eq!(shown, Some(Left::Minutes(10)));
+                }
+            }
+            if polling {
+                for s in 21..30 {
+                    at(s, 200.0);
+                }
+            }
+            assert_eq!(at(30, 200.0), None, "polling={polling}");
+            for s in 31..45 {
+                assert_eq!(at(s, 200.0 + (s - 30) as f64 * 20.0), None);
+            }
+            assert_eq!(at(45, 500.0), Some(Left::Minutes(5)));
+        }
+    }
+
+    #[test]
+    fn a_pause_starts_at_the_last_completion_between_samples() {
+        let (start, mut left) = (Instant::now(), TimeLeft::default());
+        let at = |tick: u64| start + Duration::from_millis(tick * 250);
+        for tick in 0..=81 {
+            left.update(at(tick), plain(5.0 * tick as f64, 6000.0), 0);
+        }
+        assert!(left.shown.is_some());
+        for tick in 82..=120 {
+            left.update(at(tick), plain(405.0, 6000.0), 0);
+        }
+        assert_eq!(left.began, Some(start));
+        for tick in 121..=150 {
+            assert_eq!(left.update(at(tick), plain(405.0, 6000.0), 0), None);
+        }
+        for tick in 151..=210 {
+            let made = 405.0 + 5.0 * (tick - 150) as f64;
+            let shown = left.update(at(tick), plain(made, 6000.0), 0);
+            assert_eq!(shown, (tick == 210).then_some(Left::Minutes(4)));
+        }
+    }
+
+    #[test]
+    fn a_short_polling_gap_does_not_restart_a_moving_queue() {
+        let (start, mut left) = (Instant::now(), TimeLeft::default());
+        for ms in [0, 750, 10_250] {
+            left.update(start + Duration::from_millis(ms), plain(ms as f64, 60_000.0), 0);
+        }
+        assert_eq!(left.began, Some(start));
+        let after_gap = start + Duration::from_millis(20_250);
+        left.update(after_gap, plain(20_250.0, 60_000.0), 0);
+        assert_eq!(left.began, Some(after_gap));
     }
 
     fn plain(made: f64, of: f64) -> Queue {

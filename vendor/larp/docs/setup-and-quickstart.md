@@ -8,14 +8,14 @@
 
 To run the game, you need **two things**:
 1. **Your unpacked game folder** containing `game_scarlett_master.exe`, the `.rpf` archives (`appdata0.rpf`, `common.rpf`, `levels.rpf`, etc.), and `data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes).
-2. **The full Larp runtime folder** (which includes `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\dlss\`, `bin\fsr\`, and `bin\shader-replace\`).
+2. **The full Larp runtime folder** (which includes `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.example.ini`, `bin\dlss\`, `bin\fsr\`, and `bin\shader-replace\`).
 
 > [!WARNING]
 > **Download a `...-FULL.zip` release package (not "Source code (zip)")!**
 > If the runtime cannot resolve a readable `shader-replace/` folder beside `larp.exe` or under its Cargo `target/` tree, startup fails with:
 > `Error: no replacement shaders: none of these folders exists: ...\shader-replace`
 > Run `larp.exe doctor` to see the resolved folder or, when none is found, the searched paths.
-> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://github.com/larpcitybackup/larp/releases/latest) for a first install. For an existing installation, follow the [UPDATE steps](releases.md#updating-without-recompiling-shaders) to replace the shipped shaders and keep your saves and caches.
+> Get your platform's FULL zip from [Releases](https://github.com/larpcitybackup/larp/releases). To update to v1.4.2 or later, press **Switch to** on the launcher's **Versions** page or [unpack the FULL zip over the old folder](releases.md#updating-without-recompiling-shaders). Your own files stay in place.
 
 Expected `Larp\` folder layout:
 ```text
@@ -23,7 +23,8 @@ Larp\
 ├── configure.cmd
 ├── series-s.cmd
 ├── series-x.cmd
-├── options.ini
+├── options.example.ini   (defaults for this build)
+├── options.ini           (created on first start if missing, or copy the example to edit it beforehand)
 ├── user.env              (optional — your own LARP_* variables, one NAME=value a line. The launcher's Settings has a button that makes and opens it. The game does not read user.example.env. Updates keep it)
 ├── user.ps1              (optional — your own launch settings in PowerShell; copy user.example.ps1, which the game does not read. Updates keep it)
 ├── controls.ini          (optional — see docs/controls.example.ini)
@@ -39,10 +40,21 @@ Larp\
     ├── dlss\               (DLSS; can also hold the Streamline DLLs)
     ├── streamline\         (NVIDIA Streamline, in the Windows NVIDIA package from v1.4-rc.2: sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll; loaded only for MFG Unlocker, OptiScaler or LARP_FG_BACKEND=streamline)
     ├── fsr\
+    ├── xess\               (Intel XeSS upscaling, libxess.dll)
+    ├── xefg\               (Intel frame generation, libxess_fg.dll and dlssg_to_xefg_intel_is_better.dll)
     ├── sdl\                (from v1.4-rc.2: a copy of SDL3.dll with its README; larp does not load it from here)
     ├── mfg\                (optional — MFG Unlocker winmm.dll, alternative to Larp\mfg\)
     └── shader-replace\
 ```
+
+All four v1.4.2 packages include both XeSS folders and their licences.
+In F10, choose **XeSS** under **Upscaler** for [upscaling](frame-generation.md#xess-super-resolution)
+or under **Frame generation method** for [frame generation](frame-generation.md#xess-frame-generation-in-f10).
+You can choose both. Frame generation with XeSS takes effect after a restart.
+The defaults stay the same. If a folder or DLL is missing or a DLL is the
+wrong version, unzip the matching FULL package again and restart. Updates replace any copy of
+`bin\xess\libxess.dll` you added earlier. To keep a separate copy, store it
+outside the package and point `LARP_XESS_PATH` at its folder.
 
 ---
 
@@ -81,10 +93,10 @@ Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardw
 |---|---|---|---|
 | **16–32 GB** (RTX 4080/4090/5070 Ti/5080/5090, RX 7900/9070 XT) | `series-x.cmd` | `stream_budget = default` | DLSS/FSR Quality, Frame Gen 2x–4x, Reflex On |
 | **12 GB** (RTX 3060 12GB, 4070, 5070, RX 6700 XT / 9060 XT) | `series-s.cmd` *(or `series-x.cmd` w/ budget)* | `stream_budget = 3000` (if Series X) | DLSS/FSR Quality or Balanced, Frame Gen 2x |
-| **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **`series-s.cmd`** | `stream_budget =` unset on 8 GB (auto ≈2400–3860 MB — or the title's own pool if the automatic share reaches it — if unset in `options.ini` and, if you use F10's new look (Menu style = new), Memory → Memory for textures = Auto; a manual value replaces the automatic one: it can lower the title's budget but never raise it — below the auto value it pins lower, above it it gives back the withheld memory); on 10 GB leave unset first and check the `streamed memory:` line in `play.log` (pin to `2500` only if VRAM fills) | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail full or 1 level down |
+| **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **`series-s.cmd`** | `stream_budget =` unset on 8 GB (auto ≈2400–3860 MB — or the title's own pool if the automatic share reaches it — if unset in `options.ini` and, if you use F10's new look (Menu style = new), Memory → Texture and model streaming = Auto; a manual value replaces the automatic one: it can lower the title's budget but never raise it — below the auto value it pins lower, above it it gives back the withheld memory); on 10 GB leave unset first and check the `streamed memory:` line in `play.log` (pin to `2500` only if VRAM fills) | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail full or 1 level down |
 | **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **`series-s.cmd`** | leave `stream_budget` unset (auto: 2400; below about 2200 the game misses roads and faces and may crash, larpcity/larp#3080) | DLSS Performance, Texture Detail 2 levels down, close browsers/overlays |
 
-**16 GB RAM + 8 GB VRAM (e.g. RTX 5060 Ti 8 GB) — example starting point, not a validated preset:** the suggested base is [`options-16gb-8gb.example.ini`](options-16gb-8gb.example.ini) (`frame_rate = 30` and no `stream_budget` line (and, if you use F10's new look (Menu style = new), Memory → Memory for textures = Auto) — automatic on 8 GB cards, the sane default though that automatic value is not yet measured on 8 GB hardware, see the table above; measured on an RTX 5060 Ti 8 GB / 16 GB RAM) plus the `[picture]` rows of [`settings-16gb-8gb.example.ini`](settings-16gb-8gb.example.ini) (Series S, DLSS Performance at 1280×720, texture detail 2 levels down, frame generation **off** to start, Reflex on not Boost) — copy them to `Larp\options.ini` (both launchers read it at every launch: `series-s.cmd`/`series-x.cmd` on Windows, and `linux/run.sh` on Linux) and `Larp\data\<title id>\settings.ini`, or set the same values in F10/options. The Linux FULL package's `linux/run.sh` reads the same file, which sits at the package root beside `linux/`, so `frame_rate = 30` caps it there as it does on Windows. The Linux launcher accepts 15, 20, 25, 30, 40 or 60; export `LARP_FRAME_RATE=30` when the package has no `options.ini`, because a launch with none caps at 60. That file's `[untested]` rows (RT shadows/BVH on Low, title qualities at their low floors) are experimental starting values, not hardware-validated as a set: try them and drop any that look or behave wrong. Leave `LARP_PRELOAD_THREADS` unset (it is RAM-capped automatically). Expect the first compile to take tens of minutes on 16 GB; the world does not load before it is done (see Step 5). Raise one knob at a time only if the F9 VRAM row stays well under target.
+**16 GB RAM + 8 GB VRAM (e.g. RTX 5060 Ti 8 GB) — example starting point, not a validated preset:** the suggested base is [`options-16gb-8gb.example.ini`](options-16gb-8gb.example.ini) (`frame_rate = 30` and no `stream_budget` line (and, if you use F10's new look (Menu style = new), Memory → Texture and model streaming = Auto) — automatic on 8 GB cards, the sane default though that automatic value is not yet measured on 8 GB hardware, see the table above; measured on an RTX 5060 Ti 8 GB / 16 GB RAM) plus the `[picture]` rows of [`settings-16gb-8gb.example.ini`](settings-16gb-8gb.example.ini) (Series S, DLSS Performance at 1280×720, texture detail 2 levels down, frame generation **off** to start, Reflex on not Boost) — copy them to `Larp\options.ini` (both launchers read it at every launch: `series-s.cmd`/`series-x.cmd` on Windows, and `linux/run.sh` on Linux) and `Larp\data\<title id>\settings.ini`, or set the same values in F10/options. The Linux FULL package's `linux/run.sh` reads the same file, which sits at the package root beside `linux/`, so `frame_rate = 30` caps it there as it does on Windows. The Linux launcher accepts 15, 20, 25, 30, 40 or 60; export `LARP_FRAME_RATE=30` when the package has no `options.ini`, because a launch with none caps at 60. That file's `[untested]` rows (RT shadows/BVH on Low, title qualities at their low floors) are experimental starting values, not hardware-validated as a set: try them and drop any that look or behave wrong. Leave `LARP_PRELOAD_THREADS` unset (it is RAM-capped automatically). Expect the first compile to take tens of minutes on 16 GB; the world does not load before it is done (see Step 5). Raise one knob at a time only if the F9 VRAM row stays well under target.
 > [!WARNING]
 > **Don't slash `stream_budget` on small cards.** Left at `default`, the title keeps its own streaming budget (3977 MB with `series-s.cmd`, 6236 MB with `series-x.cmd`). On cards with less than 10 GiB of dedicated VRAM, larp lowers it automatically to the card's memory (or the process's current card budget, whichever is smaller) less 4096 MB, never below 2400 MB, and `play.log` says so: `streamed memory: the title's pool budget lowered from N MB to M MB` (if the automatic share is at or above the title's pool, the title's stays). A manual value far below that starves streaming. Textures and models stay low-detail, missing, or pop in late, and during a scripted streaming wait (prologue, prison → heist, bank heist) the title's own deadlock check can end the run with `0x80000003` at `+0x2279daa` (see [Troubleshooting](troubleshooting-and-crashes.md#3-diagnosing-exit--2147483645-0x80000003-by-exact-crash-offset)). To save VRAM on a 6 GB card, use `series-s.cmd`, lower **Texture Detail** in `F10`, and close other GPU-heavy apps instead.
 
@@ -95,11 +107,13 @@ Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardw
 > **Prefer separate one-click launchers for KB+M, Xbox, and PlayStation gamepads?** See [docs/launchers/README.md](launchers/README.md) for pure-ASCII `.bat` templates with matching on-screen prompts (`keys` / `xbox` / `playstation` + DualSense adaptive triggers).
 
 ### Step 5 — Wait for Shader Precompilation at Startup!
-On first launch (or after clearing the active cache directory shown by `larp.exe config`), larp compiles the game's pipelines, with a counter at the top of the window. On game build 1.0.2.1 the title's idle screen and menu take input while it counts (`play.log`: `pipelines: the title gets its input during warmup`), and once you press Start the loading screen waits until every queued pipeline is made before the world starts. When the count is done, `play.log` prints:
+On first launch (or after clearing the active cache directory shown by `larp.exe config`), larp compiles the game's pipelines, with a counter at the top of the window. On game build 1.0.2.1 the title's idle screen and menu take input while it counts (`play.log`: `pipelines: the title gets its input during warmup`), and once you press Start the loading screen normally waits for the queue to finish. When preparation finishes at the menu, `play.log` prints:
 ```text
 pipelines: every queued one is made, startup warmup complete
 ```
-On a game build larp has no loading hook for (`play.log`: `hook: none for this build (frame_render_phases_create)`), all keyboard, mouse, and controller input is held until the counter reaches 100%, and that line ends `the title gets its input` instead.
+On a game build larp has no loading hook for (`play.log`: `hook: none for this build (frame_render_phases_create)`), all keyboard, mouse, and controller input is normally held until the counter reaches 100%, and that line ends `the title gets its input` instead.
+
+After ten minutes at either screen, including during recovery, you can continue if an hour or more is left, nothing finished in the last five minutes, or there is no useful estimate. Otherwise the wait ends after at most thirty minutes. Once the menu times out, the loading screen skips the wait. Preparation continues in the background and you may see stutter the first time an effect appears. Set `LARP_PRELOAD_LET_GO=0` to wait for everything. Preload-only runs always wait for everything.
 
 The title's idle screen can look like a plain grey screen that waits for a **Start** press — that is expected, not a hang. Press **Enter** (keyboard) or **Start**/**A** (controller) to continue to the title menu.
 
@@ -203,9 +217,9 @@ On RTX 40 Ada and RTX 50 Blackwell, `LARP_MFG_UNLOCKER=1` enables larp's built-i
 
    Or set `LARP_MFG_UNLOCKER_DLL` to the full path of that DLL (this alone is enough; `LARP_MFG_UNLOCKER=1` is then not required). A `winmm.dll` beside `larp.exe` is also the delay-loaded proxy; if that file is already loaded, it is reused as the unlocker.
 
-   From v1.4-rc.1, MFG Unlocker in `Larp\bin\mfg\`, `Larp\mfg\` or as `winmm.dll` beside `larp.exe` is recognised by its version resource and used without `LARP_MFG_UNLOCKER=1` (`play.log`: `MFG Unlocker found in larp's folder`); `LARP_MFG_UNLOCKER=0` turns off only that automatic selection. An unlocker in an `mfg\` folder is then not loaded, but a `winmm.dll` beside `larp.exe` still is: larp loads `winmm.dll` at start in any case, taking the one beside `larp.exe` when there is one, whatever the switch says.
+   From v1.4-rc.1, MFG Unlocker in `Larp\bin\mfg\`, `Larp\mfg\` or as `winmm.dll` beside `larp.exe` is recognised by its version resource and used without `LARP_MFG_UNLOCKER=1` (`play.log`: `MFG Unlocker found in larp's folder`); `LARP_MFG_UNLOCKER=0` (F10: **Multi frame generation unlock** *off*) or `LARP_FG_BACKEND=ngx` (F10: **Frame generation pacing** *larp*) turns that automatic selection off. The unlocker is then not loaded, neither from an `mfg\` folder nor as `winmm.dll` beside `larp.exe`, where larp takes Windows' own instead. Any other `winmm.dll` beside `larp.exe` is still loaded, and up to v1.4.0 the unlocker's was too.
 
-   To rule an external unlocker out, for example to see whether a crash happens without it: quit the game; remove `LARP_MFG_UNLOCKER_DLL` from `Larp\user.env` and `Larp\user.ps1` if you set it there (and from the shell, if you start `larp.exe run` from one); move the `winmm.dll` you added beside `larp.exe` to a folder outside `Larp\`; keep `LARP_MFG_UNLOCKER=0`; start again. Leave Windows' own `winmm.dll` (in `C:\Windows\System32`) where it is. Then check the `winmm.dll:` line in `play.log`: it names the file loaded, and should say `(Windows' own, ...)`. `(proxy beside larp, ...)` there means a `winmm.dll` beside `larp.exe` was still loaded.
+   To rule an external unlocker out, for example to see whether a crash happens without it: quit the game; remove `LARP_MFG_UNLOCKER_DLL` from `Larp\user.env` and `Larp\user.ps1` if you set it there (and from the shell, if you start `larp.exe run` from one); keep `LARP_MFG_UNLOCKER=0`; on v1.4.0 and older also move the `winmm.dll` you added beside `larp.exe` to a folder outside `Larp\`; start again. Leave Windows' own `winmm.dll` (in `C:\Windows\System32`) where it is. Then check the `winmm.dll:` line in `play.log`: it names the file loaded, and should say `(Windows' own, ...)`. `(proxy beside larp, ...)` there means a `winmm.dll` beside `larp.exe` was still loaded.
 
 2. **Streamline DLLs (NVIDIA-signed).** From v1.4-rc.2 the Windows NVIDIA package has them in `bin\streamline\`, and `nvngx_dlssg.dll` in `bin\dlss\`: nothing to do. On an older package, put all of these in one folder:
    `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, and `nvngx_dlssg.dll`.

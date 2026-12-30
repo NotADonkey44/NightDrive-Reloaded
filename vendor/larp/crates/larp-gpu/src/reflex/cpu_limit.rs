@@ -286,8 +286,7 @@ pub(super) fn tick(api: Option<&Api>) {
     let status = switch(&SUBMITTING, &PAUSED, pause, |pause| {
         let wanted = if pause { MARKERS_ONLY } else { given };
         let mut mode = sleep_mode(wanted, api.streamline, min_queue_enabled());
-        // SAFETY: the host device and a structure of the version it names.
-        unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
+        give_sleep_mode(api, &mut mode, &MIN_QUEUE_REFUSED)
     });
     let Some(status) = status else { return };
     match (pause, status) {

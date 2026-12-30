@@ -26,8 +26,8 @@ pub enum Slot {
     Line(Store, String),
 }
 
-/// Every place a line of the table is kept, the one that wins first. The streaming
-/// budget of `options.ini` goes before F10's: LARP's start scripts pass it on.
+/// Every place a line of the table is kept, the one that wins first.
+/// Both budgets in `options.ini` take precedence over F10.
 pub fn slots(key: &str) -> Vec<Slot> {
     let row = |key| Setting::by_key(key).map(Slot::Row);
     let line = |store| Some(Slot::Line(store, key.to_owned()));
@@ -36,8 +36,7 @@ pub fn slots(key: &str) -> Vec<Slot> {
         "resolution" => [row("LARP_RESOLUTION"), None],
         "upscaler_mode" => [row("LARP_UPSCALER_SCALE"), None],
         "frame_generation" => [row("LARP_FRAME_GENERATION"), None],
-        "stream_budget" => [row("stream_budget"), line(Store::Menu)],
-        "card_budget" => [line(Store::Menu), None],
+        "stream_budget" | "card_budget" => [row(key), line(Store::Menu)],
         "texture_detail" | "texture_level_bias" | "global_illumination_quality" => [line(Store::Settings), None],
         _ => [None, None],
     };
@@ -221,7 +220,6 @@ pub fn no_settings(advice: &[Advice]) -> &'static str {
 /// The name of a line, as its row or the F10 menu has it.
 pub fn label(key: &str) -> &'static str {
     match (key, slots(key).first()) {
-        ("card_budget", _) => "Card memory limit",
         ("texture_detail", _) => "Texture detail",
         ("texture_level_bias", _) => "Texture sharpness",
         ("global_illumination_quality", _) => "Global illumination",
@@ -301,6 +299,16 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 9, "{seen:?}");
+    }
+
+    #[test]
+    fn memory_rows_show_the_same_units_in_settings_and_recommendations() {
+        for key in ["stream_budget", "card_budget"] {
+            let row = Setting::by_key(key).expect("memory setting");
+            assert_eq!(label(key), row.label);
+            assert!(row.label.ends_with("(MiB)"), "{key}");
+        }
+        assert_ne!(label("stream_budget"), label("card_budget"));
     }
 
     #[test]

@@ -56,6 +56,7 @@ static ON: AtomicBool = AtomicBool::new(false);
 /// still be off: see [`on`].
 pub fn asked() -> bool {
     crate::input_gates::gates().native
+        && !crate::modules::gameinput::native_kbm::claimed()
 }
 
 /// The mode is on: asked for, the title is build 1.0.2.1, every byte it

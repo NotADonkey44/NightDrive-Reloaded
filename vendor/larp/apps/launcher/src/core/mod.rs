@@ -11,6 +11,7 @@ pub mod config;
 pub mod discord;
 pub mod disk;
 pub mod download;
+pub mod driverstore;
 pub mod endreason;
 pub(crate) mod failpoint;
 pub mod game;
@@ -22,6 +23,7 @@ pub mod large_pages;
 pub mod larp;
 pub mod links;
 pub mod logs;
+pub mod old_switches;
 pub mod own_folder;
 pub mod pccheck;
 pub(crate) mod preflight;
@@ -43,6 +45,8 @@ pub mod sysinfo;
 pub mod timefmt;
 pub mod update;
 pub mod userenv;
+#[cfg(windows)]
+mod winhttp;
 pub mod ziputil;
 
 /// Which operating system a build or code path is for.

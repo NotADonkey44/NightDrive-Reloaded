@@ -23,8 +23,8 @@ use larp_game::settings::{Page, When};
 use crate::modules::gameinput::mouse;
 use crate::modules::xgamesave::conflicts::{self, Conflict};
 
-use super::State;
-use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, UP};
+use super::{State, draft};
+use super::menu::{self, GameAction, APPLY, BACK, CONFIRM, DISCARD, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, UP};
 
 /// Where the cursor is in the new look.
 #[derive(Default)]
@@ -34,8 +34,10 @@ pub(super) struct Place {
     row: Vec<usize>,
     /// Per tab, how far the list is scrolled, in the layout's measures.
     scroll: Vec<f32>,
-    /// Asking whether to set options back to their defaults.
-    ask: Option<Reset>,
+    /// The question asked.
+    ask: Option<Ask>,
+    /// The button at the foot the cursor is on, instead of a row.
+    foot: Option<usize>,
     /// Choosing a value of the row from its list (Enter opened it): the
     /// value the cursor is on.
     pub(super) choosing: Option<usize>,
@@ -52,8 +54,37 @@ impl Place {
         self.choosing = None;
         self.typing = None;
         self.ask = None;
+        self.foot = None;
     }
 }
+
+/// A question in place of the menu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ask {
+    /// Set options back to their defaults?
+    Reset(Reset),
+    /// Discard the changes that wait?
+    Discard,
+    /// Changes wait: apply them, discard them or go on, and what comes after.
+    Unsaved(After),
+    /// Some of what was applied needs a restart: now or later? What "later"
+    /// goes on with, if the changes were applied on the way to it.
+    Restart(Option<After>),
+}
+
+/// What the player was doing when asked about the changes that wait.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum After {
+    Close,
+    /// Pressing the row the cursor is on.
+    Press,
+}
+
+/// The buttons at the foot, on every tab.
+const FOOT_APPLY: usize = 0;
+const FOOT_DISCARD: usize = 1;
+const FOOT_RESET: usize = 2;
+const FOOT: usize = 3;
 
 /// What a question asks to set back to the defaults.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -125,7 +156,7 @@ const LAYOUT: &[(&str, &[(&str, Level, &[&str])])] = &[
     (
         "look.tab.display",
         &[
-            ("look.section.output", Basic, &["+display_mode", "resolution", "frame_rate", "+stretch"]),
+            ("look.section.output", Basic, &["+display_mode", "resolution", "frame_rate", "background_fps", "+tearing", "+stretch"]),
             ("look.section.image", Basic, &["exposure", "gamma"]),
             ("look.section.hdr", Basic, &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
             ("look.section.fov", Basic, &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
@@ -154,7 +185,7 @@ const LAYOUT: &[(&str, &[(&str, Level, &[&str])])] = &[
             (
                 "look.section.effects",
                 Basic,
-                &["motion_blur", "vignette", "screen_gradient", "film_grain", "lens_flares", "+heat_haze", "+depth_of_field"],
+                &["motion_blur", "vignette", "screen_gradient", "film_grain", "lens_flares", "color_filter", "+heat_haze", "+depth_of_field"],
             ),
             ("look.section.weather", Basic, &["weather_fix", "weather_rain_sky"]),
             (
@@ -169,7 +200,7 @@ const LAYOUT: &[(&str, &[(&str, Level, &[&str])])] = &[
                 "look.section.shadows",
                 Advanced,
                 &[
-                    "shadow_sharpness", "local_shadow_quality", "rt_local_shadows", "rt_dynamic_shadows",
+                    "shadow_sharpness", "local_shadow_quality", "+lamp_shadow_reach", "rt_local_shadows", "rt_dynamic_shadows",
                     "rt_lod_light_shadows", "directional_screen_space_shadow_quality", "shadow_soft_shadows",
                     "shadow_long_shadows", "shadow_grass_shadows", "shadow_particle_shadows",
                     "shadow_alpha_shadow_quality", "shadow_alpha_tinted_shadows", "world_height_shadow_quality",
@@ -345,6 +376,21 @@ fn item_of(s: &State, key: &str, native: bool) -> Option<Item> {
     s.opts.iter().position(|o| o.def.key == key).map(Item::Opt)
 }
 
+/// Whether the row picked is one of the performance panel's own.
+pub(super) fn on_panel_row(s: &State) -> bool {
+    let look = &s.menu.look;
+    if look.ask.is_some() {
+        return false;
+    }
+    let tabs = tabs(s);
+    let tab = look.tab.min(tabs.len() - 1);
+    let list = rows(&tabs[tab]);
+    let at = look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
+    let Some(&Item::Start(i)) = list.get(at) else { return false };
+    let key = super::extra::STARTS[i].key;
+    key == "perf_overlay" || key.starts_with("panel_")
+}
+
 /// The tabs as shown: the advanced rows only when they are switched on.
 fn tabs(s: &State) -> Vec<Tab> {
     tabs_with(s, advanced(s))
@@ -368,21 +414,11 @@ fn placed(start: bool, key: &str) -> bool {
 /// Startup options still go through the normal device visibility check.
 fn unplaced(s: &State, tab: &str, section: &mut Section, native: bool) {
     match (tab, section.title) {
-        // The limiter can land before or after this menu. It shares the
-        // normal output section only when the setting is registered.
-        ("look.tab.display", "look.section.output") => {
-            if let Some(limit) = item_of(s, "background_fps", native)
-                && let Some(cap) = item_of(s, "frame_rate", native)
-                && let Some(at) = section.items.iter().position(|row| *row == cap)
-            {
-                section.items.insert(at + 1, limit);
-            }
-        }
         ("look.tab.graphics", "look.section.quality" | "look.section.engine") => {
             let advanced = section.title == "look.section.engine";
             section.items.extend(s.opts.iter().enumerate().filter_map(|(i, opt)| {
                 let key = opt.def.key;
-                ((opt.def.page == Page::Untested) == advanced && key != "background_fps" && !placed(false, key))
+                ((opt.def.page == Page::Untested) == advanced && !placed(false, key))
                     .then_some(Item::Opt(i))
             }));
         }
@@ -626,6 +662,10 @@ fn set_number(s: &mut State, item: Item, typed: &str) {
 }
 
 fn set_sensitivity(s: &mut State, to: f32) {
+    if s.menu.draft.on {
+        draft::set_control(s, "sensitivity", &to.to_string());
+        return;
+    }
     if let Err(e) = mouse::set_sensitivity(to) {
         s.menu.note = Some(larp_core::i18n::format("look.sensitivity.not_saved", &[&e]));
     }
@@ -649,7 +689,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::Start(i) if !super::extra::fixed(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
-        Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
+        Item::KeyboardDriving => Some((2, usize::from(draft::control(s, "keyboard_driving") == "1"))),
         Item::Save(i) => {
             let c = conflicts::list().into_iter().nth(i).filter(|c| c.done.is_none())?;
             let options = menu::saves_options(&c);
@@ -747,6 +787,151 @@ fn set_back(s: &mut State, item: Item) {
     }
 }
 
+/// Whether a change of the row takes effect without Apply: how the menu is
+/// shown, and what has a question of its own.
+fn at_once(item: &Item) -> bool {
+    matches!(item, Item::Advanced | Item::Style | Item::Heap | Item::Save(_))
+}
+
+/// Changes the row by `f`, to be applied later unless it is one of [`at_once`].
+fn by_player(s: &mut State, item: Item, f: impl FnOnce(&mut State)) {
+    if at_once(&item) { f(s) } else { draft::edit(s, f) }
+}
+
+/// Whether the row has a change that is not applied yet.
+fn waits(s: &State, item: &Item) -> bool {
+    match *item {
+        Item::Opt(o) => draft::has_opt(s, o),
+        Item::Start(i) => draft::has(s, super::extra::STARTS[i].key),
+        Item::Text => draft::has(s, "text"),
+        Item::See => draft::has(s, "see"),
+        Item::Console => draft::has(s, "console"),
+        Item::KeyboardDriving => draft::has(s, "keyboard_driving"),
+        _ => false,
+    }
+}
+
+/// Whether pressing the row reads or writes the files, ends the game or takes
+/// this menu away: nothing may wait then.
+fn needs_applied(item: &Item) -> bool {
+    match *item {
+        Item::Export | Item::Import | Item::Recommend | Item::ResetAll | Item::Restart | Item::Quit | Item::Style => true,
+        // A preset saves the player's own values and its own at once.
+        Item::Start(i) => preset_of(i).is_some(),
+        _ => false,
+    }
+}
+
+/// The same unsaved-changes and restart questions take input in both styles.
+pub(super) fn asking(s: &State) -> bool {
+    s.menu.look.ask.is_some()
+}
+
+/// Resumes the selected row in its own menu after the draft is settled.
+pub(super) fn ask_before_press(s: &mut State) {
+    s.menu.look.ask = Some(Ask::Unsaved(After::Press));
+}
+
+/// The player closes the menu while changes wait.
+pub(super) fn ask_to_leave(s: &mut State) {
+    s.menu.look.leave();
+    s.menu.note = None;
+    s.menu.look.ask = Some(Ask::Unsaved(After::Close));
+}
+
+/// Applies what waits. Whether some of it needs a restart; none if it could
+/// not be saved.
+fn apply_waiting(s: &mut State) -> Option<bool> {
+    let (note, restart) = match draft::apply(s) {
+        Ok(n) => (larp_core::i18n::format("look.apply.done", &[&n]), Some(draft::take_restart(s))),
+        Err(e) => (larp_core::i18n::format("look.apply.failed", &[&e]), None),
+    };
+    s.menu.note = Some(note);
+    restart
+}
+
+/// One of the buttons at the foot, or its key, pressed.
+fn press_foot(s: &mut State, button: usize, direct_keys: bool) {
+    match button {
+        FOOT_APPLY | FOOT_DISCARD if draft::count(s) == 0 => s.menu.note = Some(t("look.apply.none").to_owned()),
+        FOOT_APPLY => {
+            if apply_waiting(s) == Some(true) {
+                s.menu.look.ask = Some(Ask::Restart(None));
+            }
+        }
+        FOOT_DISCARD => s.menu.look.ask = Some(Ask::Discard),
+        // The direct key page's rows have their own Restore.
+        _ if direct_keys => {}
+        _ => s.menu.look.ask = Some(Ask::Reset(Reset::Tab)),
+    }
+}
+
+/// The answer to the question `ask`.
+fn answer(s: &mut State, ask: Ask, act: u32, tab: &Tab, run: impl FnOnce(GameAction) -> bool) {
+    let discard = matches!(ask, Ask::Unsaved(_)) && act & (RESET | DISCARD) != 0;
+    let yes = act == CONFIRM || (matches!(ask, Ask::Unsaved(_)) && act & APPLY != 0);
+    if !yes && !discard && act & BACK == 0 {
+        return;
+    }
+    s.menu.look.ask = None;
+    match ask {
+        Ask::Reset(Reset::Everything) if yes => s.menu.note = Some(set_all_back(s)),
+        Ask::Reset(Reset::Tab) if yes => {
+            if matches!(tab.sections.first().and_then(|x| x.items.first()), Some(Item::Key(_))) {
+                s.menu.note = Some(super::keys::restore_all());
+                return;
+            }
+            // The hidden rows too: a change nobody sees is not left behind.
+            let all = tabs_with(s, true);
+            let items = all.iter().filter(|t| t.name == tab.name).flat_map(rows);
+            for item in items.filter(|item| !stays_with_tab(item)) {
+                by_player(s, item, |s| set_back(s, item));
+            }
+            if draft::count(s) > 0 {
+                s.menu.note = Some(t("look.reset.done").to_owned());
+            }
+        }
+        Ask::Discard if yes => {
+            let n = draft::discard(s);
+            s.menu.note = Some(larp_core::i18n::format("look.discard.done", &[&n]));
+            // An Apply that failed halfway may have saved something that needs it.
+            if draft::take_restart(s) {
+                s.menu.look.ask = Some(Ask::Restart(None));
+            }
+        }
+        Ask::Unsaved(after) if yes || discard => {
+            let restart = if yes {
+                let Some(restart) = apply_waiting(s) else { return };
+                restart
+            } else {
+                draft::discard(s);
+                draft::take_restart(s)
+            };
+            // Quit and Restart still need a second press, which can be cancelled.
+            if restart {
+                s.menu.look.ask = Some(Ask::Restart(Some(after)));
+            } else {
+                go_on(s, after, run);
+            }
+        }
+        Ask::Restart(_) if yes => {
+            if !run(GameAction::Restart) {
+                s.menu.note = Some(t("look.restart.failed").to_owned());
+            }
+        }
+        Ask::Restart(Some(after)) => go_on(s, after, run),
+        Ask::Reset(_) | Ask::Discard | Ask::Unsaved(_) | Ask::Restart(None) => {}
+    }
+}
+
+/// What the player was doing goes on, the questions answered.
+fn go_on(s: &mut State, after: After, run: impl FnOnce(GameAction) -> bool) {
+    match after {
+        After::Close => menu::close(s),
+        After::Press => menu::act_on_with(s, CONFIRM, run),
+    }
+}
+
 /// What a tab's reset leaves alone: the switch that shows the rows, the
 /// menu's style, which would take this menu away, and which console it is,
 /// as all the other defaults follow it.
@@ -827,7 +1012,7 @@ pub(super) fn typed(s: &mut State, pressed: &[u8]) -> bool {
     /// Longest number typed: "-10000.25" and one to spare.
     const MOST: usize = 10;
     let place = &s.menu.look;
-    if place.ask.is_some() || place.choosing.is_some() {
+    if place.ask.is_some() || place.choosing.is_some() || place.foot.is_some() {
         return false;
     }
     let mut text = match &place.typing {
@@ -868,7 +1053,7 @@ pub(super) fn typed(s: &mut State, pressed: &[u8]) -> bool {
 }
 
 /// The new look's share of a press: `act`, the actions pressed or repeating.
-pub(super) fn act_on(s: &mut State, act: u32) {
+pub(super) fn act_on_with(s: &mut State, act: u32, run: impl FnOnce(GameAction) -> bool) {
     let tabs = tabs(s);
     let n = tabs.len();
     s.menu.look.row.resize(n, 0);
@@ -876,15 +1061,14 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let tab = s.menu.look.tab;
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
-    let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
-    let quit_armed = s.menu.note.as_deref() == Some(t("look.quit.again"));
+    let armed = s.menu.take_armed();
     s.menu.note = None;
     // A number being typed: Enter takes it, an arrow or back leaves it.
     if let Some(number) = s.menu.look.typing.take() {
         if act & CONFIRM != 0
             && let Some(&item) = list.get(at)
         {
-            set_number(s, item, &number);
+            by_player(s, item, |s| set_number(s, item, &number));
             return;
         }
         if act & (CONFIRM | BACK) != 0 {
@@ -894,6 +1078,49 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             s.menu.look.typing = Some(number);
             return;
         }
+    }
+    if let Some(ask) = s.menu.look.ask {
+        answer(s, ask, act, &tabs[tab], run);
+        return;
+    }
+    // The key is another action's: take it, or leave everything.
+    if let Some(question) = s.menu.key_question.take() {
+        if act & CONFIRM != 0 {
+            s.menu.note = Some(question.take_over());
+        } else if act & BACK != 0 {
+            s.menu.note = Some(t("bindings.cancelled").to_owned());
+        } else {
+            s.menu.key_question = Some(question);
+        }
+        return;
+    }
+    let direct_keys = matches!(list.first(), Some(Item::Binding(_)));
+    if s.menu.look.choosing.is_none() {
+        for (key, button) in [(APPLY, FOOT_APPLY), (DISCARD, FOOT_DISCARD), (RESET_ALL, FOOT_RESET)] {
+            if act & key != 0 {
+                press_foot(s, button, direct_keys);
+                return;
+            }
+        }
+    }
+    if let Some(button) = s.menu.look.foot {
+        if act & LEFT != 0 {
+            s.menu.look.foot = Some((button + FOOT - 1) % FOOT);
+        } else if act & RIGHT != 0 {
+            s.menu.look.foot = Some((button + 1) % FOOT);
+        } else if act & CONFIRM != 0 {
+            press_foot(s, button, direct_keys);
+        } else if act & UP != 0 {
+            s.menu.look.foot = None;
+            s.menu.look.row[tab] = list.len().saturating_sub(1);
+        } else if act & DOWN != 0 {
+            s.menu.look.foot = None;
+            s.menu.look.row[tab] = 0;
+        }
+        if act & (PREV_PAGE | NEXT_PAGE | BACK) == 0 {
+            return;
+        }
+        s.menu.look.foot = None;
     }
     if let Some(&Item::Binding(i)) = list.get(at) {
         let row = &super::bindings::ROWS[i];
@@ -932,42 +1159,6 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             return;
         }
     }
-    // The key is another action's: take it, or leave everything.
-    if let Some(question) = s.menu.key_question.take() {
-        if act & CONFIRM != 0 {
-            s.menu.note = Some(question.take_over());
-        } else if act & BACK != 0 {
-            s.menu.note = Some(t("bindings.cancelled").to_owned());
-        } else {
-            s.menu.key_question = Some(question);
-        }
-        return;
-    }
-    // Set back to the defaults? Yes or no, nothing else.
-    if let Some(what) = s.menu.look.ask {
-        if act & (CONFIRM | BACK) != 0 {
-            s.menu.look.ask = None;
-        }
-        if act & CONFIRM != 0 {
-            match what {
-                Reset::Everything => s.menu.note = Some(set_all_back(s)),
-                Reset::Tab => {
-                    if matches!(list.first(), Some(Item::Key(_))) {
-                        s.menu.note = Some(super::keys::restore_all());
-                    }
-                    // The hidden rows too: a change nobody sees is not left behind.
-                    let name = tabs[tab].name;
-                    let all = tabs_with(s, true);
-                    let items = all.iter().filter(|t| t.name == name).flat_map(rows);
-                    let failed = reset_rows(s, items.filter(|item| !stays_with_tab(item)));
-                    if !failed.is_empty() {
-                        s.menu.note = Some(larp_core::i18n::format("menu.saves.not_written", &[&failed.join(", ")]));
-                    }
-                }
-            }
-        }
-        return;
-    }
     if let Some(&Item::Key(i)) = list.get(at) {
         let changed = super::keys::Table::now().changed(&super::keys::rows()[i]);
         let button = key_button(s.menu.look.binding_button, changed, act);
@@ -994,7 +1185,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             s.menu.look.choosing = Some((k + 1) % n);
         } else if act & CONFIRM != 0 {
             s.menu.look.choosing = None;
-            set_to(s, list[at], k);
+            by_player(s, list[at], |s| set_to(s, list[at], k));
         } else if act & BACK != 0 {
             s.menu.look.choosing = None;
         }
@@ -1002,18 +1193,32 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     }
     if act & UP != 0 {
         s.menu.look.binding_button = 0;
-        s.menu.look.row[tab] = (at + list.len() - 1) % list.len();
+        // Past either end of the list are the buttons at the foot.
+        if at == 0 {
+            s.menu.look.foot = Some(FOOT_APPLY);
+        } else {
+            s.menu.look.row[tab] = at - 1;
+        }
     } else if act & DOWN != 0 {
         s.menu.look.binding_button = 0;
-        s.menu.look.row[tab] = (at + 1) % list.len();
+        if at + 1 >= list.len() {
+            s.menu.look.foot = Some(FOOT_APPLY);
+        } else {
+            s.menu.look.row[tab] = at + 1;
+        }
     } else if act & PREV_PAGE != 0 {
         s.menu.look.binding_button = 0;
         s.menu.look.tab = (tab + n - 1) % n;
     } else if act & NEXT_PAGE != 0 {
         s.menu.look.binding_button = 0;
         s.menu.look.tab = (tab + 1) % n;
-    } else if act & RESET_ALL != 0 {
-        s.menu.look.ask = Some(Reset::Tab);
+    } else if act & (LEFT | RIGHT | CONFIRM) != 0
+        && let Some(item) = list.get(at)
+        && needs_applied(item)
+        && (act & CONFIRM != 0 || *item == Item::Style)
+        && draft::count(s) > 0
+    {
+        ask_before_press(s);
     } else if act & CONFIRM != 0
         && let Some(item) = list.get(at)
         && takes_number(s, item)
@@ -1050,27 +1255,18 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 }
             }
             Some(Item::Restart) => {
-                if act & CONFIRM != 0 {
-                    if !armed {
-                        s.menu.note = Some(t("look.restart.again").to_owned());
-                    } else if !super::extra::restart() {
-                        s.menu.note = Some(t("look.restart.failed").to_owned());
-                    }
+                if act == CONFIRM {
+                    GameAction::Restart.press(s, armed, run);
                 }
             }
             Some(Item::Quit) => {
-                if act & CONFIRM != 0 {
-                    if quit_armed {
-                        menu::close(s);
-                        super::extra::quit();
-                    } else {
-                        s.menu.note = Some(t("look.quit.again").to_owned());
-                    }
+                if act == CONFIRM {
+                    GameAction::Quit.press(s, armed, run);
                 }
             }
             Some(Item::ResetAll) => {
                 if act & CONFIRM != 0 {
-                    s.menu.look.ask = Some(Reset::Everything);
+                    s.menu.look.ask = Some(Ask::Reset(Reset::Everything));
                 }
             }
             // A preset is a button: a press applies it, the next one undoes it.
@@ -1105,10 +1301,14 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             }
             // Left, right and reset do not change a save slot (see above).
             Some(Item::Save(_)) => {}
-            Some(&item) if act & RESET != 0 => set_back(s, item),
+            Some(&item) if act & RESET != 0 => {
+                if item != Item::Style || draft::count(s) == 0 {
+                    by_player(s, item, |s| set_back(s, item));
+                }
+            }
             Some(item) if is_sensitivity(item) => {
-                let steps = (mouse::look_sensitivity() / SENS_STEP).round();
-                set_sensitivity(s, (steps + if back { -1.0 } else { 1.0 }) * SENS_STEP);
+                let steps = (draft::sensitivity(s) / SENS_STEP).round();
+                draft::edit(s, |s| set_sensitivity(s, (steps + if back { -1.0 } else { 1.0 }) * SENS_STEP));
             }
             Some(
                 &(item @ Item::Opt(_)
@@ -1129,12 +1329,12 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 } else {
                     (now + 1) % n
                 };
-                set_to(s, item, to);
+                by_player(s, item, |s| set_to(s, item, to));
             }
             Some(Item::Binding(_) | Item::Key(_)) | None => {}
         }
     } else if act & BACK != 0 {
-        menu::close(s);
+        menu::leave(s);
     }
 }
 
@@ -1163,13 +1363,15 @@ struct Row {
     changed: bool,
     /// Its change waits for the next start.
     pending: bool,
+    /// Its change is not applied yet.
+    waiting: bool,
     /// The number being typed for it.
     typing: Option<String>,
 }
 
 impl Row {
     fn new(label: &str, value: impl Into<String>, control: Control) -> Self {
-        Row { label: label.to_owned(), value: value.into(), control, dim: false, changed: false, pending: false, typing: None }
+        Row { label: label.to_owned(), value: value.into(), control, dim: false, changed: false, pending: false, waiting: false, typing: None }
     }
 }
 
@@ -1254,7 +1456,8 @@ struct Frame {
     list_bottom: f32,
     /// The help's left, top, right and bottom.
     help: (f32, f32, f32, f32),
-    note: f32,
+    /// The middle of the buttons at the foot, and of the keys under them.
+    actions: f32,
     foot: f32,
 }
 
@@ -1273,7 +1476,7 @@ impl Frame {
         let right = left + content;
         let low = high < 760.0;
         let (title, tabs, list_top) = if low { (26.0, 64.0, 98.0) } else { (44.0, 98.0, 146.0) };
-        let bottom = high - if low { 74.0 } else { 90.0 };
+        let bottom = high - if low { 92.0 } else { 108.0 };
         let (list_right, list_bottom, help) = if content >= Self::TWO_COLUMNS {
             let list_right = left + (content * 0.57).round();
             (list_right, bottom, (list_right + 36.0, list_top, right, bottom))
@@ -1281,7 +1484,7 @@ impl Frame {
             let split = list_top + ((bottom - list_top) * 0.56).round();
             (right, split, (left, split + 12.0, right, bottom))
         };
-        Frame { k, left, right, title, tabs, list_right, list_top, list_bottom, help, note: high - 58.0, foot: high - 26.0 }
+        Frame { k, left, right, title, tabs, list_right, list_top, list_bottom, help, actions: high - if low { 64.0 } else { 72.0 }, foot: high - 26.0 }
     }
 
     fn list_height(&self) -> f32 {
@@ -1336,6 +1539,9 @@ struct Help {
     /// The estimated load on each part of the PC, and when a change applies.
     tags: Vec<(String, Tone)>,
     text: String,
+    /// How the row stands in this run. Said above the values: a long list of
+    /// them leaves no room under it.
+    status: Option<String>,
     /// "Default: Low".
     default: Option<String>,
     /// The values, and which one is set.
@@ -1410,12 +1616,32 @@ struct View {
     choosing: Option<usize>,
     foot_note: Option<String>,
     pad: bool,
-    /// The question whether to set options back: its title and text.
-    ask: Option<(String, String)>,
+    ask: Option<Question>,
+    /// Apply, Discard and Reset tab.
+    foot: [FootButton; FOOT],
+    /// The one of them the cursor is on, instead of a row.
+    foot_at: Option<usize>,
     see: u8,
     /// The menu's size, in percent.
     size: u16,
     words: Words,
+}
+
+/// A question in place of the menu, and its answers with their keys.
+#[derive(Clone)]
+struct Question {
+    title: String,
+    text: String,
+    answers: Vec<(String, char)>,
+}
+
+/// A button at the foot.
+#[derive(Clone)]
+struct FootButton {
+    word: String,
+    key: char,
+    /// It has something to do.
+    on: bool,
 }
 
 /// The look's own words in the language shown.
@@ -1424,9 +1650,8 @@ struct Words {
     options: String,
     impact: String,
     restart: String,
-    buttons: [(String, char); 5],
-    yes: String,
-    no: String,
+    waiting: String,
+    buttons: Vec<(String, char)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1549,15 +1774,15 @@ fn control_of(s: &State, item: &Item) -> Control {
 /// Whether the row is set to something else than its default.
 fn is_changed(s: &State, item: &Item) -> bool {
     if is_sensitivity(item) {
-        return (mouse::look_sensitivity() - 1.0).abs() > 1e-4;
+        return (draft::sensitivity(s) - 1.0).abs() > 1e-4;
     }
     !matches!(item, Item::Advanced | Item::Console)
         && values_of(s, item).is_some_and(|(_, at)| default_place(s, item).is_some_and(|default| default != at))
 }
 
 /// The sensitivity as the row shows it: "1.5", "0.05".
-fn sensitivity_text() -> String {
-    let text = format!("{:.2}", mouse::look_sensitivity());
+fn sensitivity_text(s: &State) -> String {
+    let text = format!("{:.2}", draft::sensitivity(s));
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
@@ -1624,20 +1849,22 @@ fn row_of(s: &State, item: Item, saves: &[Conflict]) -> Row {
             let along = |v: f32| (v / SENS_SHOWN).clamp(0.0, 1.0);
             Row::new(
                 t(&format!("look.start.{}.label", super::extra::STARTS[i].key)),
-                sensitivity_text(),
-                Control::Slider { at: along(mouse::look_sensitivity()), default: Some(along(1.0)) },
+                sensitivity_text(s),
+                Control::Slider { at: along(draft::sensitivity(s)), default: Some(along(1.0)) },
             )
         }
         Item::Start(i) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::selection(s, i);
+            let waits = super::extra::waits(s, i);
             // A switch or a slider has no place for a text of its own.
             let control = if at.custom.is_some() { Control::Choice } else { control_of(s, &item) };
             Row {
                 dim: super::extra::fixed(i),
+                pending: waits,
                 ..Row::new(
                     t(&format!("look.start.{}.label", o.key)),
-                    at.custom.unwrap_or_else(|| capital(super::extra::name(o.values[at.index].1))),
+                    at.custom.unwrap_or_else(|| capital(&super::extra::shown_value(o, at.index, super::extra::in_force(o), waits))),
                     control,
                 )
             }
@@ -1657,6 +1884,7 @@ fn row_of(s: &State, item: Item, saves: &[Conflict]) -> Row {
         Item::Binding(_) | Item::Key(_) => Row::new("", "", Control::Choice),
     };
     row.changed = is_changed(s, &item);
+    row.waiting = waits(s, &item);
     row
 }
 
@@ -1757,8 +1985,8 @@ fn help_of(s: &State, item: Item, saves: &[Conflict]) -> Help {
             if menu::console_fixed() {
                 notes.push(menu::console_note().to_owned());
             }
-            notes.push(format!("\t{}", larp_core::i18n::format("menu.status.this_run", &[&console_name(running)])));
             Help {
+                status: Some(larp_core::i18n::format("menu.status.this_run", &[&console_name(running)])),
                 options: vec![(console_name(false).to_owned(), !chosen), (console_name(true).to_owned(), chosen)],
                 notes,
                 ..Help::new(t("look.console.label"), t("look.console.about")).load("console").applies(Applies::Restart)
@@ -1777,6 +2005,16 @@ fn help_of_start(s: &State, i: usize) -> Help {
     let mut help = Help::new(t(&format!("look.start.{}.label", o.key)), t(&format!("look.start.{}.about", o.key)))
         .load(o.key)
         .applies(applies);
+    if let Some(now) = super::extra::in_force(o) {
+        use super::extra::Why;
+        let value = capital(super::extra::name(o.values[now.value].1));
+        help.notes.push(format!("\t{}", larp_core::i18n::format("menu.status.this_run", &[&value])));
+        help.notes.extend(now.why.map(|why| match why {
+            Why::PickedFor(tool) => format!("\t{}", larp_core::i18n::format("look.fg_backend.picked", &[&tool])),
+            Why::Found => format!("\t{}", t("look.mfg_unlocker.found")),
+        }));
+        help.notes.push(format!("\t{}", t(&format!("look.{}.auto", o.key))));
+    }
     if super::extra::fixed(i) {
         help.notes.push(format!(
             "{}\t{}",
@@ -1831,9 +2069,7 @@ fn help_of_option(s: &State, o: usize) -> Help {
             } else {
                 super::ours_status(opt.def.target)
             };
-            if !running.is_empty() {
-                help.notes.push(format!("\t{running}"));
-            }
+            help.status = Some(running).filter(|status| !status.is_empty());
         }
     }
     if opt.def.page == Page::Untested && !KNOWN_TO_WORK.contains(&opt.def.key) {
@@ -1938,6 +2174,67 @@ fn key_help(s: &State, item: Item) -> Option<Help> {
     }
 }
 
+/// The current question and its shortcuts for the classic text panel.
+pub(super) fn classic_question(s: &State) -> Option<Vec<String>> {
+    let question = question_of(s, s.menu.look.ask?);
+    let mut lines = vec![question.title, question.text];
+    for (word, key) in question.answers {
+        lines.push(format!("{} / {}  {word}", key_name(key, false), key_name(key, true)));
+    }
+    Some(lines)
+}
+
+/// The question `ask` as it is shown.
+fn question_of(s: &State, ask: Ask) -> Question {
+    let n = draft::count(s);
+    let (title, text, answers): (_, _, &[(&str, char)]) = match ask {
+        Ask::Reset(Reset::Tab) => ("look.reset.title", t("look.reset.text").to_owned(), &[("look.reset.yes", 'A'), ("look.reset.no", 'B')]),
+        Ask::Reset(Reset::Everything) => {
+            ("look.reset_all.title", t("look.reset_all.text").to_owned(), &[("look.reset.yes", 'A'), ("look.reset.no", 'B')])
+        }
+        Ask::Discard => (
+            "look.discard.title",
+            larp_core::i18n::format("look.discard.text", &[&n]),
+            &[("look.foot.discard", 'A'), ("look.unsaved.keep", 'B')],
+        ),
+        Ask::Unsaved(_) => (
+            "look.unsaved.title",
+            larp_core::i18n::format("look.unsaved.text", &[&n]),
+            &[("look.foot.apply", 'A'), ("look.foot.discard", 'X'), ("look.unsaved.keep", 'B')],
+        ),
+        Ask::Restart(_) => (
+            "look.restart_now.title",
+            t("look.restart_now.text").to_owned(),
+            &[("look.restart.value", 'A'), ("look.restart_now.later", 'B')],
+        ),
+    };
+    Question {
+        title: t(title).to_owned(),
+        text,
+        answers: answers.iter().map(|&(word, key)| (t(word).to_owned(), key)).collect(),
+    }
+}
+
+/// The help of a button at the foot, with the rows that wait.
+fn help_of_foot(s: &State, button: usize, direct_keys: bool) -> Help {
+    let (title, about) = match button {
+        FOOT_APPLY => ("look.foot.apply", "look.apply.about"),
+        FOOT_DISCARD => ("look.foot.discard", "look.discard.about"),
+        _ if direct_keys => return Help::default(),
+        _ => return Help::new(t("look.foot.reset_all"), t("look.reset.text")),
+    };
+    let mut help = Help::new(t(title), t(about));
+    let saves = conflicts::list();
+    let waiting: Vec<String> =
+        tabs_with(s, true).iter().flat_map(rows).filter(|item| waits(s, item)).map(|item| row_of(s, item, &saves).label).collect();
+    help.notes.push(if waiting.is_empty() {
+        format!("\t{}", t("look.apply.none"))
+    } else {
+        larp_core::i18n::format("look.apply.waiting", &[&waiting.join(", ")])
+    });
+    help
+}
+
 fn view(s: &mut State) -> View {
     let typography = Typography::for_language(larp_core::i18n::language());
     let tabs = tabs(s);
@@ -1962,18 +2259,24 @@ fn view(s: &mut State) -> View {
                 if n == at {
                     row.typing.clone_from(&s.menu.look.typing);
                 }
-                pending_any |= row.pending;
+                pending_any |= row.pending && !row.waiting;
                 Line::Row(row)
             });
             lines.push(line);
             n += 1;
         }
     }
-    let help = list.get(at).map_or_else(Help::default, |&item| key_help(s, item).unwrap_or_else(|| help_of(s, item, &saves)));
+    // The native key page resets as the option tabs do; the direct one has no such keys.
+    let direct_keys = matches!(list.first(), Some(Item::Binding(_)));
+    let foot_at = s.menu.look.foot;
+    let help = match foot_at {
+        Some(button) => help_of_foot(s, button, direct_keys),
+        None => list.get(at).map_or_else(Help::default, |&item| key_help(s, item).unwrap_or_else(|| help_of(s, item, &saves))),
+    };
     let mut help = Help { title: typography.heading(&help.title), ..help };
     if s.menu.look.typing.is_some() {
         help.notes.insert(0, t("look.typing").to_owned());
-    } else if !s.menu.look.pad && list.get(at).is_some_and(|item| takes_number(s, item)) {
+    } else if foot_at.is_none() && !s.menu.look.pad && list.get(at).is_some_and(|item| takes_number(s, item)) {
         help.notes.push(format!("\t{}", t("look.type_hint")));
     }
     let foot_note = match &s.menu.note {
@@ -1982,8 +2285,27 @@ fn view(s: &mut State) -> View {
         None if super::safe_mode() => Some(t("look.safe_mode").to_owned()),
         None => None,
     };
-    // The native key page resets as the option tabs do; the direct one has no such keys.
-    let direct_keys = matches!(list.first(), Some(Item::Binding(_)));
+    let waiting = draft::count(s);
+    let foot_button = |word: String, key, on| FootButton { word, key, on };
+    let foot = [
+        foot_button(
+            if waiting > 0 { larp_core::i18n::format("look.foot.apply_n", &[&waiting]) } else { t("look.foot.apply").to_owned() },
+            'P',
+            waiting > 0,
+        ),
+        foot_button(t("look.foot.discard").to_owned(), 'D', waiting > 0),
+        foot_button(t("look.foot.reset_all").to_owned(), 'Y', !direct_keys),
+    ];
+    let mut buttons = Vec::new();
+    if direct_keys {
+        buttons.push((t("bindings.foot.rows").to_owned(), 'U'));
+    }
+    buttons.extend([
+        (t(if direct_keys { "bindings.foot.buttons" } else { "look.foot.reset_default" }).to_owned(), if direct_keys { 'L' } else { 'X' }),
+        (t("look.foot.switch_tab").to_owned(), 'T'),
+        (t("look.foot.select").to_owned(), 'A'),
+        (t("look.foot.back").to_owned(), 'B'),
+    ]);
     let size = size(s);
     let (w, h) = output();
     s.menu.look.scroll.resize(tabs.len(), 0.0);
@@ -2003,28 +2325,17 @@ fn view(s: &mut State) -> View {
         choosing: s.menu.look.choosing,
         foot_note,
         pad: s.menu.look.pad,
-        ask: s.menu.look.ask.map(|what| {
-            let (title, text) = match what {
-                Reset::Tab => ("look.reset.title", "look.reset.text"),
-                Reset::Everything => ("look.reset_all.title", "look.reset_all.text"),
-            };
-            (t(title).to_owned(), t(text).to_owned())
-        }),
+        ask: s.menu.look.ask.map(|ask| question_of(s, ask)),
+        foot,
+        foot_at,
         see: menu::see(s),
         size,
         words: Words {
             options: t("look.options").to_owned(),
             impact: t("look.impact.title").to_owned(),
             restart: t("look.tag.pending").to_owned(),
-            buttons: [
-                (t(if direct_keys { "bindings.foot.rows" } else { "look.foot.reset_all" }).to_owned(), if direct_keys { 'U' } else { 'Y' }),
-                (t(if direct_keys { "bindings.foot.buttons" } else { "look.foot.reset_default" }).to_owned(), if direct_keys { 'L' } else { 'X' }),
-                (t("look.foot.switch_tab").to_owned(), 'T'),
-                (t("look.foot.select").to_owned(), 'A'),
-                (t("look.foot.back").to_owned(), 'B'),
-            ],
-            yes: t("look.reset.yes").to_owned(),
-            no: t("look.reset.no").to_owned(),
+            waiting: t("look.tag.waiting").to_owned(),
+            buttons,
         },
     }
 }
@@ -2709,9 +3020,13 @@ fn draw_control(c: &mut Canvas, f: &Frame, row: &Row, right: f32, mid: f32, pick
     }
 }
 
-/// A button's word and its key at the foot, ending at `right`. Where it begins.
-fn foot_button(c: &mut Canvas, f: &Frame, right: f32, mid: f32, word: &str, key: char, pad: bool) -> f32 {
-    let name = match (key, pad) {
+/// What a key of the menu is called on a pad or a keyboard.
+fn key_name(key: char, pad: bool) -> &'static str {
+    match (key, pad) {
+        ('P', true) => "RT",
+        ('P', false) => "C",
+        ('D', true) => "LT",
+        ('D', false) => "Z",
         ('U' | 'L', true) => "D-Pad",
         ('U', false) => "Up / Down",
         ('L', false) => "Left / Right",
@@ -2725,7 +3040,39 @@ fn foot_button(c: &mut Canvas, f: &Frame, right: f32, mid: f32, word: &str, key:
         ('X', false) => "Space",
         ('Y', false) => "F",
         _ => "Esc",
-    };
+    }
+}
+
+/// The buttons at the foot that are the same on every tab. Where they end.
+fn paint_actions(c: &mut Canvas, v: &View, f: &Frame) -> f32 {
+    let (font, key_font) = ((HEAD_FACE, f.px(16.0), 400), (HEAD_FACE, f.px(13.0), 400));
+    let (mid, half) = (f.s(f.actions), f.s(18.0));
+    let mut x = f.s(f.left);
+    for (i, button) in v.foot.iter().enumerate() {
+        let picked = v.foot_at == Some(i);
+        let name = key_name(button.key, v.pad);
+        let key_w = (c.width(name, key_font) + f.s(14.0)).max(f.s(24.0));
+        let key_x = x + f.s(10.0);
+        let word_x = key_x + key_w + f.s(9.0);
+        let end = word_x + c.width(&button.word, font) + f.s(16.0);
+        let area = (x, mid - half, end, mid + half);
+        c.rounded(area, f.s(9.0), if picked { PINK } else { SURFACE }, 1.0);
+        // Changes wait: the one to press stands out.
+        if i == FOOT_APPLY && button.on && !picked {
+            c.rounded_edge(area, f.s(9.0), f.s(1.6).max(1.0), PINK);
+        }
+        c.rounded((key_x, mid - f.s(11.0), key_x + key_w, mid + f.s(11.0)), f.s(5.0), if picked { INK } else { RAISED }, 1.0);
+        c.text_middle(key_x + key_w / 2.0, mid, name, key_font, if button.on { WHITE } else { DIM });
+        let ink = if picked { INK } else if button.on { WHITE } else { DIM };
+        c.text(word_x, mid, &button.word, font, ink);
+        x = end + f.s(12.0);
+    }
+    x
+}
+
+/// A button's word and its key at the foot, ending at `right`. Where it begins.
+fn foot_button(c: &mut Canvas, f: &Frame, right: f32, mid: f32, word: &str, key: char, pad: bool) -> f32 {
+    let name = key_name(key, pad);
     let font = (BODY_FACE, f.px(16.0), 400);
     let word_x = right - c.width(word, font);
     c.text(word_x, mid, word, font, MUTED);
@@ -2762,9 +3109,9 @@ fn background(px: &mut [u8], w: u32, h: u32, alpha: u8) {
     }
 }
 
-/// The question whether to set options back, in place of the menu: opaque, and the menu is
+/// The question, in place of the menu: opaque, and the menu is
 /// not painted under it (#5116).
-fn paint_question(c: &mut Canvas, v: &View, f: &Frame, (title, text): &(String, String), w: u32, h: u32) {
+fn paint_question(c: &mut Canvas, v: &View, f: &Frame, Question { title, text, answers }: &Question, w: u32, h: u32) {
     background(c.px(), w, h, 255);
     const WIDE: f32 = 640.0;
     const PAD: f32 = 32.0;
@@ -2788,8 +3135,10 @@ fn paint_question(c: &mut Canvas, v: &View, f: &Frame, (title, text): &(String, 
         y += 28.0;
     }
     let mid = f.s(top + high - PAD - 4.0);
-    let right = foot_button(c, f, f.s(x1 - PAD), mid, &v.words.no, 'B', v.pad);
-    foot_button(c, f, right - f.s(26.0), mid, &v.words.yes, 'A', v.pad);
+    let mut right = f.s(x1 - PAD);
+    for (word, key) in answers.iter().rev() {
+        right = foot_button(c, f, right, mid, word, *key, v.pad) - f.s(26.0);
+    }
 }
 
 /// The strip of tabs: the one shown is a pink pill, and the strip slides so that it is in
@@ -2890,7 +3239,7 @@ fn paint_list(c: &mut Canvas, v: &View, f: &Frame) {
         if !whole(i) || (line.is_title() && next.is_some_and(|n| !whole(n))) {
             continue;
         }
-        let picked = i == v.picked;
+        let picked = i == v.picked && v.foot_at.is_none();
         let (y0, y1) = (f.s(f.list_top + bounds[i].0 - scroll), f.s(f.list_top + bounds[i].1 - scroll));
         let mid = (y0 + y1) / 2.0;
         let ink = if picked { WHITE } else { MUTED };
@@ -2906,11 +3255,12 @@ fn paint_list(c: &mut Canvas, v: &View, f: &Frame) {
                 paint_ground(c, f, y0, y1, picked);
                 let right = f.list_right - 20.0;
                 let mut label_right = right - CONTROL_W - 16.0;
-                if row.pending {
-                    let w = c.width(&v.words.restart, small) + f.s(16.0);
+                let tag = if row.waiting { Some((&v.words.waiting, AMBER)) } else { row.pending.then_some((&v.words.restart, PINK)) };
+                if let Some((word, rgb)) = tag {
+                    let w = c.width(word, small) + f.s(16.0);
                     let area = (f.s(label_right) - w, mid - f.s(11.0), f.s(label_right), mid + f.s(11.0));
-                    c.rounded_edge(area, f.s(11.0), f.s(1.2).max(1.0), PINK);
-                    c.text(area.0 + f.s(8.0), mid, &v.words.restart, small, PINK);
+                    c.rounded_edge(area, f.s(11.0), f.s(1.2).max(1.0), rgb);
+                    c.text(area.0 + f.s(8.0), mid, word, small, rgb);
                     label_right = area.0 / f.k - 10.0;
                 }
                 let x = f.left + 24.0;
@@ -3035,17 +3385,38 @@ fn paint_help(c: &mut Canvas, v: &View, f: &Frame) {
         *y += LINE;
         true
     };
+    // At 200% the card can have just two lines below the tags. The row
+    // shows the saved value, so only this card can show the chooser cursor.
+    let choosing = v.choosing.is_some() && help.options.len() > 1;
+    let limit = last - 8.0 - if choosing { LINE } else { 0.0 };
+    let status = help.status.as_deref().map(|s| c.wrap(s, body, room)).unwrap_or_default();
+    let reserve = if status.is_empty() { 0.0 } else { 9.0 + LINE * status.len() as f32 };
+    let start = y;
     for text in c.wrap(&help.text, body, room) {
+        if y + reserve > limit {
+            break;
+        }
         line(c, &mut y, &text, body, MUTED);
     }
-    if let Some(default) = &help.default {
+    if !status.is_empty() && y > start {
+        y += 9.0;
+    }
+    for text in status {
+        if y > limit {
+            break;
+        }
+        line(c, &mut y, &text, body, WHITE);
+    }
+    if let Some(default) = &help.default && (!choosing || y + 9.0 <= limit) {
         y += 9.0;
         let default = c.fitted(default, body, room);
         line(c, &mut y, &default, body, WHITE);
     }
     if help.options.len() > 1 {
-        y += 13.0;
-        line(c, &mut y, &v.words.options, strong, WHITE);
+        if !choosing || y + 13.0 <= limit {
+            y += 13.0;
+            line(c, &mut y, &v.words.options, strong, WHITE);
+        }
         // Count wrapped lines before the cursor so the selected choice stays visible.
         let fit = ((last - y - 8.0) / LINE + 1.0).floor().max(0.0) as usize;
         let at = v.choosing.or_else(|| help.options.iter().position(|o| o.1)).unwrap_or(0).min(help.options.len() - 1);
@@ -3134,21 +3505,29 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     paint_list(&mut c, v, &f);
     paint_help(&mut c, v, &f);
 
-    // The foot: what the menu says at the left, and the keys at the right.
-    let mid = f.s(f.foot);
+    // The foot: the buttons, the keys at the right under them, and what the menu says
+    // beside the first or the second.
+    let after = paint_actions(&mut c, v, &f);
     let mut right = f.s(f.right);
     for (word, key) in v.words.buttons.iter().rev() {
-        let start = foot_button(&mut c, &f, right, mid, word, *key, v.pad);
+        let start = foot_button(&mut c, &f, right, f.s(f.foot), word, *key, v.pad);
         right = start - f.s(24.0);
     }
     if let Some(note) = &v.foot_note {
         let font = (BODY_FACE, f.px(17.0), 400);
-        let beside = right - f.s(f.left);
-        let (mid, room) = if c.width(note, font) <= beside { (mid, beside) } else { (f.s(f.note), f.s(f.right - f.left)) };
-        let note = c.fitted(note, font, room);
-        c.text(f.s(f.left), mid, &note, font, PINK);
+        let (beside, under) = (f.s(f.right) - after - f.s(8.0), right - f.s(f.left));
+        let long = c.width(note, font);
+        let (x, mid, room) =
+            if long <= beside || beside >= under { (after + f.s(8.0), f.actions, beside) } else { (f.s(f.left), f.foot, under) };
+        let (note, font) = squeezed(&mut c, note, font, room);
+        c.text(x, f.s(mid), &note, font, PINK);
     }
     Some((w, h, c.finish()))
+}
+
+#[cfg(test)]
+fn act_on(s: &mut State, act: u32) {
+    act_on_with(s, act, GameAction::run);
 }
 
 #[cfg(test)]
@@ -3221,22 +3600,19 @@ pub(super) mod tests {
         }
     }
 
+    /// The limit for the background stands right under the limit for play.
     #[test]
-    fn background_limit_follows_the_frame_cap_when_available() {
-        use larp_game::settings::{Setting, SETTINGS};
-        const LIMIT: Setting = Setting { key: "background_fps", ..SETTINGS[0] };
-        let mut s = state_in(std::path::Path::new(""));
-        if !s.opts.iter().any(|o| o.def.key == LIMIT.key) {
-            let i = s.opts.iter().position(|o| o.def.key == "gamma").unwrap();
-            s.opts[i].def = &LIMIT;
-        }
+    fn the_background_limit_row_follows_the_frame_rate_limit() {
+        let s = state_in(std::path::Path::new(""));
+        let pair = ["frame_rate", "background_fps"].map(|key| item(&s, key));
         for advanced in [false, true] {
             let tabs = tabs_with(&s, advanced);
-            let output = &tabs.iter().find(|t| t.name == "look.tab.display").unwrap().sections[0];
-            let cap = item(&s, "frame_rate");
-            let limit = item(&s, LIMIT.key);
-            assert!(output.items.windows(2).any(|pair| pair == [cap, limit]));
-            assert_eq!(tabs.iter().flat_map(rows).filter(|x| *x == limit).count(), 1);
+            let display = rows(tabs.iter().find(|t| t.name == "look.tab.display").unwrap());
+            assert!(display.windows(2).any(|rows| rows == pair), "advanced {advanced}");
+            assert_eq!(tabs.iter().flat_map(rows).filter(|x| *x == pair[1]).count(), 1);
+        }
+        for key in ["setting.background_fps.label", "setting.background_fps.about"] {
+            assert_ne!(t(key), key, "{key} has no text");
         }
     }
 
@@ -3423,6 +3799,403 @@ pub(super) mod tests {
         });
     }
 
+    /// Put the cursor on the requested row.
+    pub(in crate::settings) fn go_to(s: &mut State, it: Item) {
+        let all = tabs(s);
+        let (tab, row) = all.iter().enumerate().find_map(|(i, tab)| Some((i, rows(tab).iter().position(|x| *x == it)?))).expect("a row of it");
+        s.menu.look.row.resize(all.len(), 0);
+        (s.menu.look.tab, s.menu.look.row[tab], s.menu.look.foot) = (tab, row, None);
+    }
+
+    /// Runs `f` on a state with all options, its files in a folder of its own.
+    fn with_files(f: impl FnOnce(&mut State, &dyn Fn(&str) -> String)) {
+        with_controls(b"sensitivity = 2\r\njump = E\r\n", |s, path| {
+            let dir = path.parent().unwrap().to_owned();
+            let full = state_in(&dir);
+            s.opts = full.opts;
+            s.path = full.path;
+            s.menu.open = true;
+            menu::set_value(s, "advanced", Some("1"));
+            f(s, &|name| std::fs::read_to_string(dir.join(name)).unwrap_or_default());
+        });
+    }
+
+    fn start_item(key: &str) -> Item {
+        Item::Start(super::super::extra::start(key).expect("a start option"))
+    }
+
+    /// Two values of an option that are not the one it has.
+    fn others(s: &State, it: &Item) -> (usize, usize) {
+        let (n, now) = values_of(s, it).unwrap();
+        ((now + 1) % n, (now + 2) % n)
+    }
+
+    #[test]
+    fn changes_wait_for_apply_and_are_then_saved_once() {
+        with_files(|s, file| {
+            let files = || (file("settings.ini"), file("menu_style.ini"), file("controls.ini"));
+            let before = files();
+            let tess = item(s, "tessellation");
+            let sens = start_item("sensitivity");
+            for it in [tess, Item::Text, sens] {
+                go_to(s, it);
+                act_on(s, RIGHT);
+                assert!(waits(s, &it), "{it:?}");
+            }
+            assert_eq!(draft::count(s), 3);
+            assert_eq!(size(s), 105, "shown at once");
+            assert_eq!(sensitivity_text(s), "2.05");
+            assert_eq!(mouse::look_sensitivity(), 2.0);
+            assert_eq!(files(), before, "and written nowhere");
+            let v = view(s);
+            assert!(v.foot[FOOT_APPLY].word.contains('3') && v.foot[FOOT_DISCARD].on);
+            act_on(s, APPLY);
+            assert_eq!(draft::count(s), 0);
+            assert!(file("settings.ini").contains("tessellation"));
+            assert!(file("menu_style.ini").contains("text = 105"));
+            assert!(file("controls.ini").contains("2.05") && file("controls.ini").contains("jump = E"));
+            assert_eq!(mouse::look_sensitivity(), 2.05);
+            s.menu.look.ask = None;
+            let applied = files();
+            act_on(s, APPLY);
+            assert_eq!(s.menu.note.as_deref(), Some(t("look.apply.none")));
+            assert_eq!(files(), applied, "a second press writes nothing");
+        });
+    }
+
+    #[test]
+    fn only_apply_changes_the_running_frame_generation_request() {
+        with_files(|s, file| {
+            for (key, to) in [("frame_generation", 0), ("frame_generator", 2)] {
+                let Item::Opt(o) = item(s, key) else { unreachable!() };
+                menu::change(s, o, Some(1));
+                let before = file("settings.ini");
+                draft::edit(s, |s| menu::change(s, o, Some(to)));
+                assert_eq!(s.opts[o].wanted, Some(to), "{key}");
+                assert_eq!(s.opts[o].running, Some(1), "{key}");
+                assert_eq!(draft::discard(s), 1);
+                assert_eq!(s.opts[o].wanted, Some(1));
+                assert_eq!(file("settings.ini"), before);
+
+                draft::edit(s, |s| menu::change(s, o, Some(to)));
+                assert_eq!(draft::apply(s).unwrap(), 1);
+                assert_eq!(s.opts[o].running, Some(to));
+                assert_ne!(file("settings.ini"), before);
+            }
+        });
+    }
+
+    #[test]
+    fn a_change_taken_back_by_hand_does_not_wait() {
+        with_files(|s, _| {
+            for it in [item(s, "tessellation"), Item::Text, start_item("sensitivity"), Item::See, start_item("perf_overlay")] {
+                go_to(s, it);
+                act_on(s, RIGHT);
+                assert_eq!(draft::count(s), 1, "{it:?}");
+                act_on(s, LEFT);
+                assert_eq!(draft::count(s), 0, "{it:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn discard_restores_the_gradient_link_after_previewing_vignette() {
+        with_files(|s, file| {
+            let Item::Opt(v) = item(s, "vignette") else { unreachable!() };
+            let Item::Opt(g) = item(s, "screen_gradient") else { unreachable!() };
+            menu::change(s, v, Some(1));
+            let before = file("settings.ini");
+            for undo_vignette in [true, false] {
+                draft::set_opt(s, v, Some(0));
+                assert_eq!(s.opts[g].wanted, Some(0));
+                draft::set_opt(s, g, Some(1));
+                if undo_vignette {
+                    draft::set_opt(s, v, Some(1));
+                }
+                draft::discard(s);
+                assert_eq!((s.opts[v].wanted, s.opts[g].wanted), (Some(1), Some(1)));
+                assert_eq!(file("settings.ini"), before);
+            }
+        });
+    }
+
+    #[test]
+    fn discard_puts_everything_back() {
+        with_files(|s, file| {
+            let tess = item(s, "tessellation");
+            let now = |s: &State| (s.opts.iter().map(|o| o.wanted).collect::<Vec<_>>(), size(s), sensitivity_text(s), menu::see(s));
+            let (before, on_disk) = (now(s), file("settings.ini"));
+            for it in [tess, item(s, "vignette"), Item::Text, Item::See, start_item("sensitivity")] {
+                let (to, _) = others(s, &it);
+                draft::edit(s, |s| set_to(s, it, to));
+            }
+            assert_ne!(now(s), before);
+            act_on(s, DISCARD);
+            assert_eq!(s.menu.look.ask, Some(Ask::Discard));
+            act_on(s, BACK);
+            assert_ne!(now(s), before, "kept when not confirmed");
+            act_on(s, DISCARD);
+            act_on(s, CONFIRM);
+            assert_eq!((now(s), draft::count(s)), (before, 0));
+            assert_eq!(file("settings.ini"), on_disk);
+        });
+    }
+
+    #[test]
+    fn closing_asks_about_what_waits() {
+        with_files(|s, file| {
+            go_to(s, Item::Text);
+            act_on(s, RIGHT);
+            act_on(s, BACK);
+            assert_eq!((s.menu.look.ask, s.menu.open), (Some(Ask::Unsaved(After::Close)), true));
+            assert_eq!(view(s).ask.unwrap().answers.len(), 3);
+            act_on(s, BACK);
+            assert_eq!((s.menu.look.ask, s.menu.open, size(s)), (None, true, 105), "goes on");
+            act_on(s, BACK);
+            act_on(s, RESET);
+            assert_eq!((s.menu.open, size(s)), (false, 100), "discarded and closed");
+            assert!(!file("menu_style.ini").contains("text"));
+            s.menu.open = true;
+            go_to(s, Item::Text);
+            act_on(s, RIGHT);
+            act_on(s, BACK);
+            act_on(s, CONFIRM);
+            assert_eq!((s.menu.open, size(s)), (false, 105), "applied and closed");
+            assert!(file("menu_style.ini").contains("text = 105"));
+        });
+    }
+
+    #[test]
+    fn what_needs_a_restart_asks_for_it_once_applied() {
+        with_files(|s, _| {
+            let it = start_item("dlss_preset");
+            let Item::Start(i) = it else { unreachable!() };
+            if super::super::extra::fixed(i) {
+                return;
+            }
+            draft::edit(s, |s| set_to(s, it, 3));
+            act_on(s, APPLY);
+            assert_eq!(s.menu.look.ask, Some(Ask::Restart(None)));
+            act_on(s, BACK);
+            assert!(s.menu.open, "later");
+            draft::edit(s, |s| set_to(s, it, 0));
+            act_on(s, BACK);
+            act_on(s, CONFIRM);
+            assert_eq!((s.menu.look.ask, s.menu.open), (Some(Ask::Restart(Some(After::Close))), true));
+            act_on(s, BACK);
+            assert!(!s.menu.open);
+        });
+    }
+
+    #[test]
+    fn restart_question_requires_a_plain_confirm() {
+        let _held = super::super::test_globals();
+        let mut s = state_in(std::path::Path::new(""));
+        s.menu.look.ask = Some(Ask::Restart(None));
+        for direction in [LEFT, RIGHT] {
+            act_on_with(&mut s, CONFIRM | direction, |_| panic!("mixed restart"));
+            assert_eq!(s.menu.look.ask, Some(Ask::Restart(None)));
+        }
+        let mut ran = None;
+        act_on_with(&mut s, CONFIRM, |action| {
+            ran = Some(action);
+            true
+        });
+        assert_eq!(ran, Some(GameAction::Restart));
+        assert_eq!(s.menu.look.ask, None);
+    }
+
+    /// The press that made the player apply goes on after the question of the restart.
+    #[test]
+    fn a_press_that_applied_first_still_asks_for_the_restart() {
+        with_files(|s, _| {
+            let it = start_item("dlss_preset");
+            let Item::Start(i) = it else { unreachable!() };
+            if super::super::extra::fixed(i) {
+                return;
+            }
+            draft::edit(s, |s| set_to(s, it, 3));
+            go_to(s, Item::ResetAll);
+            act_on(s, CONFIRM);
+            act_on(s, CONFIRM);
+            assert_eq!((s.menu.look.ask, draft::count(s)), (Some(Ask::Restart(Some(After::Press))), 0));
+            act_on(s, BACK);
+            assert_eq!(s.menu.look.ask, Some(Ask::Reset(Reset::Everything)), "the press goes on");
+            act_on(s, BACK);
+            for (row, to, again) in [(Item::Quit, 0, "look.quit.again"), (Item::Restart, 3, "look.restart.again")] {
+                draft::edit(s, |s| set_to(s, it, to));
+                go_to(s, row);
+                act_on(s, CONFIRM);
+                act_on(s, CONFIRM);
+                assert_eq!(s.menu.look.ask, Some(Ask::Restart(Some(After::Press))));
+                assert!(!draft::take_restart(s), "asked once");
+                act_on(s, BACK);
+                assert_eq!((s.menu.look.ask, s.menu.note.as_deref()), (None, Some(t(again))));
+            }
+        });
+    }
+
+    /// An Apply that failed halfway: the restart that the saved half needs is
+    /// asked for once the rest is applied or discarded.
+    #[cfg(windows)]
+    #[test]
+    fn a_restart_is_still_asked_for_after_an_apply_that_failed_halfway() {
+        use std::os::windows::fs::OpenOptionsExt;
+        with_files(|s, file| {
+            let (it, sens) = (start_item("dlss_preset"), start_item("sensitivity"));
+            let Item::Start(i) = it else { unreachable!() };
+            if super::super::extra::fixed(i) {
+                return;
+            }
+            let hold = || std::fs::OpenOptions::new().read(true).share_mode(1).open(mouse::controls_path()).unwrap();
+            for (to, discard) in [(3, false), (0, true)] {
+                draft::edit(s, |s| set_to(s, it, to));
+                go_to(s, sens);
+                act_on(s, RIGHT);
+                go_to(s, Item::Export);
+                act_on(s, CONFIRM);
+                assert_eq!(s.menu.look.ask, Some(Ask::Unsaved(After::Press)));
+                let held = hold();
+                act_on(s, CONFIRM);
+                assert_eq!((s.menu.look.ask, draft::count(s)), (None, 1), "the sensitivity still waits");
+                assert!(s.menu.note.as_deref().is_some_and(|note| note.contains("controls.ini")));
+                assert_eq!(file("menu_style.ini").contains("dlss_preset"), to != 0, "the other is saved");
+                drop(held);
+                act_on(s, if discard { DISCARD } else { APPLY });
+                if discard {
+                    act_on(s, CONFIRM);
+                }
+                assert_eq!((s.menu.look.ask, draft::count(s)), (Some(Ask::Restart(None)), 0));
+                act_on(s, BACK);
+                assert_eq!(s.menu.look.ask, None);
+                assert!(!draft::take_restart(s), "asked once");
+            }
+        });
+    }
+
+    /// Alt+Enter switches the window at once: what it says no longer waits, and Discard leaves it.
+    #[test]
+    fn alt_enter_settles_a_display_mode_that_waits() {
+        with_files(|s, file| {
+            let it = start_item("display_mode");
+            let Item::Start(i) = it else { unreachable!() };
+            if super::super::extra::fixed(i) {
+                return;
+            }
+            let place = |mode: &str| super::super::extra::STARTS[i].values.iter().position(|(v, _)| *v == mode).unwrap();
+            for (mode, borderless) in [("borderless", true), ("windowed", false)] {
+                draft::edit(s, |s| set_to(s, it, place(mode)));
+                assert!(waits(s, &it), "{mode}");
+                super::super::extra::alt_enter_switched(s, borderless);
+                assert_eq!(draft::count(s), 0, "{mode}");
+                draft::discard(s);
+                assert_eq!(super::super::extra::current(s, i), place(mode));
+                assert_eq!(file("menu_style.ini").contains("display_mode = borderless"), borderless);
+            }
+        });
+    }
+
+    /// A control that could not be saved still waits, and once discarded no later save writes it.
+    #[cfg(windows)]
+    #[test]
+    fn discard_takes_back_a_control_that_could_not_be_saved() {
+        use std::os::windows::fs::OpenOptionsExt;
+        with_files(|s, file| {
+            let (sens, invert) = (start_item("sensitivity"), start_item("invert_y"));
+            go_to(s, sens);
+            act_on(s, RIGHT);
+            let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(mouse::controls_path()).unwrap();
+            act_on(s, APPLY);
+            assert!(waits(s, &sens) && s.menu.look.ask.is_none());
+            assert_eq!(mouse::look_sensitivity(), 2.0, "not used while it is not saved");
+            drop(held);
+            draft::discard(s);
+            assert_eq!((draft::count(s), sensitivity_text(s).as_str()), (0, "2"));
+            let (to, _) = others(s, &invert);
+            draft::edit(s, |s| set_to(s, invert, to));
+            act_on(s, APPLY);
+            assert_eq!(draft::count(s), 0);
+            assert!(file("controls.ini").contains("sensitivity = 2\r\n"), "{}", file("controls.ini"));
+            assert!(file("controls.ini").contains("invert_y = "));
+        });
+    }
+
+    #[test]
+    fn rows_that_use_the_files_ask_first() {
+        with_files(|s, _| {
+            draft::edit(s, |s| set_size(s, 80));
+            let presets = ["graphics_preset", "high_end_preset"].map(start_item);
+            for it in [Item::Export, Item::Import, Item::Recommend, Item::ResetAll, Item::Restart, Item::Quit, Item::Style].into_iter().chain(presets) {
+                go_to(s, it);
+                act_on(s, CONFIRM);
+                assert_eq!(s.menu.look.ask, Some(Ask::Unsaved(After::Press)), "{it:?}");
+                act_on(s, BACK);
+            }
+            go_to(s, Item::Quit);
+            act_on(s, CONFIRM);
+            act_on(s, RESET);
+            assert_eq!((size(s), s.menu.note.as_deref()), (100, Some(t("look.quit.again"))), "the press goes on, still asking");
+        });
+    }
+
+    #[test]
+    fn the_reset_of_a_tab_waits_too() {
+        with_files(|s, file| {
+            let tess = item(s, "tessellation");
+            let (to, _) = others(s, &tess);
+            set_to(s, tess, to);
+            let on_disk = file("settings.ini");
+            menu::set_value(s, "advanced", Some("1"));
+            go_to(s, tess);
+            act_on(s, RESET_ALL);
+            act_on(s, CONFIRM);
+            assert!(!is_changed(s, &tess) && waits(s, &tess));
+            assert_eq!(file("settings.ini"), on_disk);
+            draft::discard(s);
+            assert!(is_changed(s, &tess));
+        });
+    }
+
+    /// What is saved while changes wait is saved without them.
+    #[test]
+    fn a_save_meanwhile_does_not_write_what_waits() {
+        with_files(|s, file| {
+            let (tess, vignette) = (item(s, "tessellation"), item(s, "vignette"));
+            let ((a, _), (b, _)) = (others(s, &tess), others(s, &vignette));
+            draft::edit(s, |s| {
+                set_size(s, 80);
+                set_to(s, tess, a);
+            });
+            menu::set_value(s, "advanced", Some("1"));
+            set_to(s, vignette, b);
+            assert!(file("menu_style.ini").contains("advanced = 1") && !file("menu_style.ini").contains("text"));
+            assert!(!file("settings.ini").contains("tessellation"), "{}", file("settings.ini"));
+            assert_eq!(draft::count(s), 2);
+        });
+    }
+
+    #[test]
+    fn the_buttons_at_the_foot_are_past_both_ends_of_every_tab() {
+        with_files(|s, _| {
+            for tab in 0..tabs(s).len() {
+                s.menu.look.tab = tab;
+                s.menu.look.row = vec![0; tabs(s).len()];
+                act_on(s, UP);
+                assert_eq!(s.menu.look.foot, Some(FOOT_APPLY), "{tab}");
+                act_on(s, RIGHT);
+                act_on(s, RIGHT);
+                assert_eq!(s.menu.look.foot, Some(FOOT_RESET));
+                act_on(s, UP);
+                let last = rows(&tabs(s)[tab]).len() - 1;
+                assert_eq!((s.menu.look.foot, s.menu.look.row[tab]), (None, last));
+                act_on(s, DOWN);
+                assert_eq!(s.menu.look.foot, Some(FOOT_APPLY));
+                act_on(s, DOWN);
+                assert_eq!((s.menu.look.foot, s.menu.look.row[tab]), (None, 0));
+            }
+        });
+    }
+
     #[test]
     fn resolution_can_pin_the_current_output_size() {
         let mut s = state_in(std::path::Path::new(""));
@@ -3453,13 +4226,17 @@ pub(super) mod tests {
                 let file = path.with_file_name(name);
                 let before = std::fs::read(&file).unwrap();
                 let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
-                s.menu.look.ask = Some(Reset::Tab);
+                s.menu.look.ask = Some(Ask::Reset(Reset::Tab));
                 act_on(s, CONFIRM);
+                assert!(waits(s, &row));
+                assert_eq!(std::fs::read(&file).unwrap(), before);
+                assert_eq!(apply_waiting(s), None);
+                assert!(waits(s, &row));
                 assert!(s.menu.note.as_deref().is_some_and(|note| note.contains(name)));
                 assert_eq!(std::fs::read(&file).unwrap(), before);
                 drop(held);
-                s.menu.look.ask = Some(Reset::Tab);
-                act_on(s, CONFIRM);
+                assert!(apply_waiting(s).is_some());
+                assert!(!waits(s, &row));
                 assert!(!is_changed(s, &row));
                 assert_ne!(std::fs::read(&file).unwrap(), before);
                 assert!(!s.menu.note.as_deref().is_some_and(|note| note.contains(name)));
@@ -3526,9 +4303,10 @@ pub(super) mod tests {
             for reset in [Reset::Tab, Reset::Everything] {
                 set_to(s, tess, to);
                 s.menu.look.tab = tab;
-                s.menu.look.ask = Some(reset);
+                s.menu.look.ask = Some(Ask::Reset(reset));
                 act_on(s, CONFIRM);
                 assert_eq!(s.menu.look.ask, None);
+                draft::apply(s).unwrap();
                 assert!(!is_changed(s, &tess) && menu::series_s(s));
                 assert!(std::fs::read_to_string(s.path.with_file_name("menu_style.ini")).unwrap().contains("console = series-s"));
             }
@@ -3588,7 +4366,7 @@ pub(super) mod tests {
 
     #[test]
     fn the_upscaler_mode_size_is_the_one_the_upscaler_gets() {
-        use larp_gpu::dlss::{DITTO, DLSS, FSR};
+        use larp_gpu::dlss::{DITTO, DLSS, FSR, XESS};
         let third = 1.0 / 3.0;
         assert_eq!(upscaler_size((1920, 1080), third, DLSS), (640, 360));
         assert_eq!(upscaler_size((3440, 1440), third, DLSS), (1147, 480));
@@ -3607,6 +4385,10 @@ pub(super) mod tests {
         // render size holds it.
         assert_eq!(upscaler_size((5120, 1440), 1.0, DLSS), (4096, 1152));
         assert_eq!(upscaler_size((3840, 2160), 1.0, DLSS), (3840, 2160));
+        assert_eq!(upscaler_size((2560, 1440), third, FSR), (848, 480));
+        assert_eq!(upscaler_size((2560, 1440), third, XESS), (864, 480));
+        assert_eq!(upscaler_size((1920, 1080), 0.5, XESS), (960, 544));
+        assert_eq!(upscaler_size((5120, 1440), 1.0, XESS), (4096, 1152));
     }
 
     // The input store initializes once per process. Run the named test again
@@ -3739,7 +4521,7 @@ pub(super) mod tests {
         assert_eq!(section_of("look.tab.display", "look.section.hdr"), ["hdr", "hdr_paper_white", "hdr_peak_nits"]);
         assert_eq!(
             section_of("look.tab.graphics", "look.section.effects"),
-            ["motion_blur", "vignette", "screen_gradient", "film_grain", "lens_flares", "+heat_haze", "+depth_of_field"]
+            ["motion_blur", "vignette", "screen_gradient", "film_grain", "lens_flares", "color_filter", "+heat_haze", "+depth_of_field"]
         );
         assert_eq!(section_of("look.tab.graphics", "look.section.weather"), ["weather_fix", "weather_rain_sky"]);
     }
@@ -3804,7 +4586,7 @@ pub(super) mod tests {
         ListLayout::new(lines, picked, previous, HEIGHT)
     }
 
-    const HEIGHT: f32 = 844.0;
+    const HEIGHT: f32 = 826.0;
 
     fn sample(ask: bool) -> View {
         let lines = vec![
@@ -3833,16 +4615,17 @@ pub(super) mod tests {
             choosing: None,
             foot_note: Some("pending".into()),
             pad: false,
-            ask: ask.then(|| ("Reset?".into(), "text".into())),
+            ask: ask.then(|| Question { title: "Reset?".into(), text: "text".into(), answers: vec![("Yes".into(), 'A'), ("No".into(), 'B')] }),
+            foot: [("Apply (3)", 'P', true), ("Discard", 'D', true), ("Reset tab", 'Y', false)].map(|(w, key, on)| FootButton { word: w.into(), key, on }),
+            foot_at: None,
             see: 20,
             size: 100,
             words: Words {
                 options: "Options".into(),
                 impact: "Estimates".into(),
                 restart: "RESTART".into(),
-                buttons: [('Y', "Reset tab"), ('X', "Reset row"), ('T', "Tab"), ('A', "Select"), ('B', "Back")].map(|(k, w)| (w.to_owned(), k)),
-                yes: "Yes".into(),
-                no: "No".into(),
+                buttons: [('Y', "Reset tab"), ('X', "Reset row"), ('T', "Tab"), ('A', "Select"), ('B', "Back")].map(|(k, w)| (w.to_owned(), k)).to_vec(),
+                waiting: "NOT APPLIED".into(),
             },
         }
     }
@@ -3873,6 +4656,8 @@ pub(super) mod tests {
                 )
             },
             choosing: None,
+            foot: [("Применить (3)", 'P'), ("Отменить", 'D'), ("Сбросить вкладку", 'Y')].map(|(w, key)| FootButton { word: w.into(), key, on: true }),
+            foot_at: None,
             foot_note: None,
             pad: false,
             ask: None,
@@ -3889,9 +4674,8 @@ pub(super) mod tests {
                     ("Выбрать", 'A'),
                     ("Назад", 'B'),
                 ]
-                .map(|(w, k)| (w.to_owned(), k)),
-                yes: "Да".into(),
-                no: "Нет".into(),
+                .map(|(w, k)| (w.to_owned(), k)).to_vec(),
+                waiting: "НЕ ПРИМЕНЕНО".into(),
             },
         }
     }
@@ -4162,7 +4946,8 @@ pub(super) mod tests {
             live: false,
             applied: false,
         };
-        // Up on the first Display option wraps to the last one.
+        // Up from the first Display option is the foot, and up again the last option.
+        act_on(&mut state, UP);
         act_on(&mut state, UP);
         let last = view(&mut state);
         assert_eq!(last.layout.bounds[last.picked].1 - last.layout.scroll, HEIGHT);
@@ -4216,6 +5001,65 @@ pub(super) mod tests {
         assert!(shown, "the profile's value, greyed");
         assert!(v.help.options.iter().any(|(text, chosen)| *chosen && *text == two_down));
         assert!(v.help.notes.iter().any(|n| n.contains(t("menu.note.fixed_by_small_card"))), "{:?}", v.help.notes);
+    }
+
+    /// The panel is hidden behind the menu, except while a row changes what it looks like.
+    /// The test starts itself again: whether it shows is the process's, and every other test
+    /// that draws or closes a menu says it anew.
+    #[test]
+    fn the_performance_panel_shows_over_the_menu_only_on_its_own_rows() {
+        use larp_gpu::overlay::panel_over_menu;
+        const ALONE: &str = "F10_PANEL_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().expect("named test"), "--nocapture"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&result.stdout) + String::from_utf8_lossy(&result.stderr);
+            assert!(result.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let mut s = state_in(std::path::Path::new(""));
+        s.menu.open = true;
+        let all = tabs(&s);
+        s.menu.look.row = vec![0; all.len()];
+        let mut own = Vec::new();
+        for (tab, rows) in all.iter().map(rows).enumerate() {
+            s.menu.look.tab = tab;
+            for (row, item) in rows.into_iter().enumerate() {
+                s.menu.look.row[tab] = row;
+                menu::refresh(&mut s);
+                if panel_over_menu() {
+                    let Item::Start(i) = item else { panic!("tab {tab}, row {row}") };
+                    own.push((tab, row, super::super::extra::STARTS[i].key));
+                }
+            }
+        }
+        let keys: Vec<_> = own.iter().map(|o| o.2).collect();
+        let section = ["panel_shown", "perf_overlay", "panel_small_detail", "panel_corner", "panel_scale", "panel_opacity", "panel_color"];
+        assert_eq!(keys, section);
+
+        let (tab, row, _) = own[3];
+        let mut at = |tab: usize, row: usize| {
+            s.menu.look.tab = tab;
+            s.menu.look.row[tab] = row;
+            menu::refresh(&mut s);
+            panel_over_menu()
+        };
+        assert!(at(tab, row));
+        assert!(!at(tab, 0), "another row");
+        assert!(at(tab, row));
+        assert!(!at(tab + 1, 0), "another tab");
+        assert!(at(tab, row));
+        s.menu.look.ask = Some(Ask::Reset(Reset::Tab));
+        menu::refresh(&mut s);
+        assert!(!panel_over_menu(), "the question is read");
+        s.menu.look.ask = None;
+        menu::refresh(&mut s);
+        assert!(panel_over_menu());
+        menu::close(&mut s);
+        assert!(!panel_over_menu(), "the next time F10 opens it starts hidden");
     }
 
     /// The test starts itself again, as a confirmed quit ends the process: only the hooks
@@ -4363,6 +5207,68 @@ pub(super) mod tests {
         let marked = |px: &[[u8; 4]], plain: &[[u8; 4]]| (0..1080).filter(|y| px[y * 1920 + marker] != plain[y * 1920 + marker]).count();
         let (one, two) = (marked(&one, &painted("a", None)), marked(&two, &painted(long, None)));
         assert!(one >= 25 && two >= 2 * one - 2, "{one} rows for one line, {two} for two");
+    }
+
+    /// How a row stands in this run is said between its description and its
+    /// values: a list of them that fills the help leaves a note no room.
+    #[test]
+    fn a_rows_status_stands_above_its_options() {
+        let (left, _, right, _) = Frame::new(100, 1920, 1080).help;
+        let painted = |status: &str, default: &str, options: &str, note: &str, values: usize| {
+            let mut v = sample(false);
+            v.help.status = Some(status.into());
+            v.help.default = Some(default.into());
+            v.help.options = (0..values).map(|i| (format!("value {i}"), i == 0)).collect();
+            v.help.notes = vec![format!("\t{note}")];
+            v.words.options = options.into();
+            paint(&v, 1920, 1080).expect("painted").2
+        };
+        // The rows of the help in which two pictures differ.
+        let rows = |a: &[[u8; 4]], b: &[[u8; 4]]| -> Vec<usize> {
+            let help = left as usize..right as usize;
+            (0..1080).filter(|y| a[y * 1920..][help.clone()] != b[y * 1920..][help.clone()]).collect()
+        };
+        let base = painted("status", "default", "options", "note", 7);
+        let parts = [
+            ("status", rows(&base, &painted("STATUS", "default", "options", "note", 7))),
+            ("default", rows(&base, &painted("status", "DEFAULT", "options", "note", 7))),
+            ("heading", rows(&base, &painted("status", "default", "OPTIONS", "note", 7))),
+            ("note", rows(&base, &painted("status", "default", "options", "NOTE", 7))),
+        ];
+        for (what, at) in &parts {
+            assert!(!at.is_empty(), "the {what} is painted");
+        }
+        for pair in parts.windows(2) {
+            assert!(pair[0].1.last() < pair[1].1.first(), "{pair:?}");
+        }
+        let full = painted("status", "default", "options", "note", 60);
+        assert!(!rows(&full, &painted("STATUS", "default", "options", "note", 60)).is_empty());
+        assert!(rows(&full, &painted("status", "default", "options", "NOTE", 60)).is_empty());
+    }
+
+    #[test]
+    fn a_short_card_keeps_the_status_and_the_choice_under_the_cursor() {
+        let painted = |status: &str, choice: &str| {
+            let mut v = sample(false);
+            v.size = 200;
+            v.help.text = "A long description that fills the card. ".repeat(12);
+            v.help.status = Some(status.into());
+            v.help.options.push((choice.into(), false));
+            v.choosing = Some(2);
+            paint(&v, 1920, 1080).expect("painted").2
+        };
+        let base = painted("status", "choice");
+        assert!(base != painted("STATUS", "choice"));
+        assert!(base != painted("status", "CHOICE"));
+    }
+
+    /// The console's row says what runs now where the status is.
+    #[test]
+    fn the_console_row_has_its_status_and_no_note_of_it() {
+        let s = state_in(std::path::Path::new(""));
+        let help = help_of(&s, Item::Console, &[]);
+        assert!(help.status.is_some_and(|status| status.contains("Xbox Series")));
+        assert!(help.notes.iter().all(|note| !note.contains("Xbox Series")), "{:?}", help.notes);
     }
 
     #[test]
@@ -4586,6 +5492,33 @@ pub(super) mod tests {
                 v.help.notes.retain(|n| n != t("menu.status.no_hooks"));
                 save_picture(&v, (w, h), dir.join(name));
             }
+        }
+        // Changes that wait, the cursor on the foot, and the questions.
+        set_to(&mut s, Item::Advanced, 0);
+        for pad in [false, true] {
+            draft::discard(&mut s);
+            let hdr = item(&s, "vignette");
+            let detail = item(&s, "texture_detail");
+            go_to(&mut s, detail);
+            draft::edit(&mut s, |s| {
+                set_to(s, hdr, 1);
+                for key in ["texture_detail", "global_illumination_quality"] {
+                    let it = item(s, key);
+                    let (to, _) = others(s, &it);
+                    set_to(s, it, to);
+                }
+            });
+            s.menu.look.pad = pad;
+            let kind = if pad { "pad" } else { "keys" };
+            save_picture(&view(&mut s), (w, h), dir.join(format!("foot-{kind}-waiting.ppm")));
+            s.menu.look.foot = Some(FOOT_APPLY);
+            save_picture(&view(&mut s), (w, h), dir.join(format!("foot-{kind}-picked.ppm")));
+            s.menu.look.foot = None;
+            for (name, ask) in [("unsaved", Ask::Unsaved(After::Close)), ("discard", Ask::Discard), ("restart", Ask::Restart(None))] {
+                s.menu.look.ask = Some(ask);
+                save_picture(&view(&mut s), (w, h), dir.join(format!("ask-{kind}-{name}.ppm")));
+            }
+            s.menu.look.ask = None;
         }
         let _ = std::fs::remove_dir_all(own);
     }

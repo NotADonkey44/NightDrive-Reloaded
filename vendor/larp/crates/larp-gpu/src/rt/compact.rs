@@ -698,6 +698,7 @@ mod tests {
                 top: false,
                 updatable: false,
                 build_flags: 0,
+                card_flags: 0,
                 geom_sig: 0,
                 holds: None,
                 range: None,

@@ -50,6 +50,8 @@ pub struct Job {
     pub backups: PathBuf,
     /// The game's program, to see whether it is open.
     pub larp_exe: PathBuf,
+    /// Where Linux lists the running processes.
+    pub processes: PathBuf,
     pub when: When,
     pub now: u64,
 }
@@ -208,7 +210,7 @@ fn run_with(
     packed: &dyn Fn(),
 ) -> Result<Outcome, String> {
     let stopped = || cancel.load(Ordering::SeqCst);
-    let open = || savesync::game_open(&job.larp_exe);
+    let open = || savesync::game_open(&job.larp_exe, &job.processes);
     let limit = match job.when {
         When::BeforePlay => Duration::ZERO,
         When::AfterPlay => CLOSING,
@@ -376,6 +378,7 @@ mod tests {
             profile: "GAME".into(),
             backups: root.join("own/save-backups"),
             larp_exe: root.join("bin/larp.exe"),
+            processes: root.join("proc"),
             when,
             now: 1_766_700_000,
         }
@@ -606,7 +609,7 @@ mod tests {
         assert_eq!(zips(&dir).len(), 2);
         let j = job(&dir, When::BeforePlay);
         assert!(work_folders(&j).is_empty());
-        saves::restore(&first, &j.data, &j.backups, j.now).unwrap();
+        saves::restore(&first, &j.data, &j.backups, j.now, &|| Ok(())).unwrap();
         assert_eq!(fs::read_to_string(slot(&dir)).unwrap(), "first");
         assert_eq!(fs::read_to_string(dir.join("data/GAME/storage/user.cfg")).unwrap(), "storage");
         fs::remove_dir_all(dir).unwrap();
@@ -674,7 +677,7 @@ mod tests {
                 fs::write(slot(&dir), "after").unwrap();
             }
         });
-        saves::restore(&made(once), &j.data, &j.backups, j.now).unwrap();
+        saves::restore(&made(once), &j.data, &j.backups, j.now, &|| Ok(())).unwrap();
         assert_eq!(fs::read_to_string(slot(&dir)).unwrap(), "after");
         fs::remove_dir_all(dir).unwrap();
     }

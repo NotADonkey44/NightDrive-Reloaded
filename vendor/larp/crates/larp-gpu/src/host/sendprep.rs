@@ -472,18 +472,19 @@ fn execute_locked(
     queue: usize,
 ) -> super::LateSend {
     let n = lists.len();
-    if n < 2
-        || repeated(lists)
-        || !worth_planning(super::in_flight_lists())
-    {
+    let Some(distinct) = crate::list::DistinctLists::checked(lists) else {
         let (taken, order) = crate::list::detach(lists);
+        return host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
+    };
+    if n < 2 || !worth_planning(super::in_flight_lists()) {
+        let (taken, order) = distinct.detach(0..n);
         return host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
     }
     // Collect each title list's host views once: the weight pre-check and
     // summary pass share them, while the in-flight fast path above allocates none.
     // They are dropped before any group is detached.
     let Some(bounds) = bounds_of(GroupViews::collect(lists.iter().map(|&l| crate::list::host_list_views(l)))) else {
-        let (taken, order) = crate::list::detach(lists);
+        let (taken, order) = distinct.detach(0..n);
         return host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
     };
     execute_groups(
@@ -492,7 +493,7 @@ fn execute_locked(
         super::SubmissionPrep::next_group,
         super::SubmissionPrep::end_empty,
         |submitted, range| {
-            let (taken, order) = crate::list::detach(&lists[range]);
+            let (taken, order) = distinct.detach(range);
             host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2])
         },
     )

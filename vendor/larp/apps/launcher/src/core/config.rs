@@ -108,6 +108,8 @@ pub struct Config {
     pub sync_pc_name: String,
     /// What the recommended settings replaced, for putting it back.
     pub recommended_undo: Vec<super::replaced::Record>,
+    /// The player's own switches that are older than the version in use.
+    pub old_switches: Vec<super::old_switches::Seen>,
 }
 
 impl Default for Config {
@@ -148,6 +150,7 @@ impl Default for Config {
             sync_folder: String::new(),
             sync_pc_name: String::new(),
             recommended_undo: Vec::new(),
+            old_switches: Vec::new(),
         }
     }
 }

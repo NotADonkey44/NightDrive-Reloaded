@@ -1,5 +1,8 @@
 //! In-process display language. Protocol text and saved option values are kept in English.
 
+#[cfg(test)]
+mod placeholders;
+
 use std::borrow::Cow;
 use std::fmt::Display;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -520,6 +523,59 @@ mod tests {
     }
 
     #[test]
+    fn the_notice_of_too_few_real_frames_says_it_and_the_rate_in_its_first_words() {
+        // The menu's box cuts a long status off at its end: what is wrong, and the rate, stand before the
+        // first bracket closes, within little more than a line of the box.
+        for locale in CATALOGS {
+            // (A language without it fails the test of the catalogs below.)
+            let Some(said) = locale.message("status.fg_low_rate") else { continue };
+            let head = said.split_inclusive([')', '）']).next().expect("a first part");
+            assert!(head.len() < said.len(), "{}: no bracket closes in {said:?}", locale.tag);
+            assert!(head.contains("{0}"), "{}: the rate is not in {head:?}", locale.tag);
+            assert!(display_width(head) <= 60, "{}: {head:?} is {} wide", locale.tag, display_width(head));
+            assert!(display_width(said) <= 180, "{}: {} wide in all", locale.tag, display_width(said));
+        }
+    }
+
+    #[test]
+    fn each_generator_menu_points_to_the_full_package_for_both_xess_files() {
+        for locale in CATALOGS {
+            let about = locale.message("setting.frame_generator.about").expect("generator help");
+            assert!(about.contains("XeSS"), "{}", locale.tag);
+            for (key, file) in [
+                ("status.fg_xefg_bridge", "dlssg_to_xefg_intel_is_better.dll"),
+                ("status.fg_xefg_intel", "libxess_fg.dll"),
+            ] {
+                let message = locale.message(key).expect("XeSS file help");
+                for part in [file, "{0}", "FULL"] {
+                    assert!(message.contains(part), "{}: {key} omits {part}", locale.tag);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn upscaler_lists_in_the_menu_include_each_provider() {
+        for locale in CATALOGS {
+            for key in [
+                "look.res.needs_upscaler",
+                "look.res.unused_upscaler",
+                "setting.scaling_mode.about",
+                "setting.start_reason.no_upscaler_or_reset",
+                "status.fg_needs_upscaler",
+            ] {
+                let text = locale.message(key).expect("upscaler message");
+                // A translation can also refer to the upscaler generically.
+                if text.contains("DLSS") {
+                    for name in ["FSR", "XeSS", "DittoSR"] {
+                        assert!(text.contains(name), "{}: {key} omits {name}", locale.tag);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_catalog_is_sorted_unique_complete_and_keeps_english_placeholders() {
         let english = &CATALOGS[ENGLISH];
         assert_eq!(CATALOGS.len(), 11, "expected 11 bundled languages");
@@ -564,7 +620,7 @@ mod tests {
     }
 
     /// Manual baseline/comparison benchmark for the per-frame overlay width helper:
-    /// `cargo test --release -p larp-core --lib display_width_ascii_throughput -- --ignored --nocapture`.
+    /// `cargo test --release -p larp-i18n --lib display_width_ascii_throughput -- --ignored --nocapture`.
     #[test]
     #[ignore = "benchmark"]
     fn display_width_ascii_throughput() {

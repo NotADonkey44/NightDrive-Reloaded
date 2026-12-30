@@ -71,7 +71,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -199,6 +199,9 @@ pub enum Mode {
 /// NVAPI's calls, or why there are none; looked for when the mode is first
 /// asked to be on.
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
+/// The driver refused a mode for its minimum queue time alone, which is not
+/// asked for again.
+static MIN_QUEUE_REFUSED: AtomicBool = AtomicBool::new(false);
 /// The mode asked for, the one last given to the driver (`NONE` before the
 /// first).
 static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
@@ -307,15 +310,38 @@ fn forced_on(value: Option<&str>) -> bool {
 
 fn sleep_mode(wanted: u8, streamline: bool, min_queue: bool) -> SleepMode {
     let markers_only = wanted == MARKERS_ONLY && !streamline;
+    let low_latency = wanted != Mode::Off as u8 && !markers_only;
     SleepMode {
         version: version::<SleepMode>(),
-        low_latency: u8::from(wanted != Mode::Off as u8 && !markers_only),
+        low_latency: u8::from(low_latency),
         boost: u8::from(wanted == Mode::Boost as u8),
         minimum_interval_us: 0,
         use_markers: 1,
-        use_min_queue_time: u8::from(min_queue && !markers_only),
+        // A part of the low latency mode: turning that off turns off both.
+        use_min_queue_time: u8::from(min_queue && low_latency),
         reserved: [0; 30],
     }
+}
+
+/// Gives `mode` to the driver. One refused with the minimum queue time in it
+/// is given again without: a driver that does not know the flag keeps the low
+/// latency mode, and `refused` says not to ask again.
+fn give_sleep_mode(api: &Api, mode: &mut SleepMode, refused: &AtomicBool) -> i32 {
+    if refused.load(Relaxed) {
+        mode.use_min_queue_time = 0;
+    }
+    // SAFETY: the host device and a structure of the version it names.
+    let status = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, mode) };
+    if status == 0 || mode.use_min_queue_time == 0 {
+        return status;
+    }
+    mode.use_min_queue_time = 0;
+    // SAFETY: as above.
+    let without = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, mode) };
+    if without == 0 && !refused.swap(true, Relaxed) {
+        tracing::info!(status, "Reflex: the driver takes the low latency mode only without the minimum queue time");
+    }
+    without
 }
 
 fn apply_mode() {
@@ -352,13 +378,11 @@ fn give() {
         Some(Ok(api)) => {
             let boost = wanted == Mode::Boost as u8;
             let mut mode = sleep_mode(wanted, api.streamline, min_queue_enabled());
-            // SAFETY: the host device and a structure of the version it
-            // names. The mode is the device's: a swap chain made later
-            // takes it.
+            // The mode is the device's: a swap chain made later takes it.
             let status = if api.streamline {
                 crate::slfg::reflex_set(u32::from(on) + u32::from(boost))
             } else {
-                unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
+                give_sleep_mode(api, &mut mode, &MIN_QUEUE_REFUSED)
             };
             if status != 0 {
                 if on && mode.low_latency == 0 {
@@ -373,7 +397,7 @@ fn give() {
             } else if on {
                 tracing::info!(
                     boost,
-                    min_queue = !api.streamline && min_queue_enabled(),
+                    min_queue = !api.streamline && mode.use_min_queue_time != 0,
                     pre_tick_sleep = sleeps(),
                     "Reflex: low latency mode on"
                 );
@@ -713,7 +737,7 @@ fn mark(frame: u64, kind: Kind) {
 }
 
 fn min_queue_requested(read: impl FnOnce(&str) -> Option<bool>) -> bool {
-    read("LARP_REFLEX_MIN_QUEUE").unwrap_or(false)
+    read("LARP_REFLEX_MIN_QUEUE").unwrap_or(true)
 }
 
 fn min_queue_enabled() -> bool {
@@ -2490,16 +2514,57 @@ mod tests {
     }
 
     #[test]
-    fn reflex_min_queue_defaults_off_and_honors_switch_words() {
+    fn reflex_min_queue_defaults_on_and_honors_switch_words() {
         let enabled = |value: Option<&str>| {
             min_queue_requested(|name| larp_core::switch::asked_in(name, value.map(std::ffi::OsStr::new)))
         };
-        assert!(!enabled(None));
-        for value in ["", "0", "off", " false ", "NO", "invalid"] {
+        assert!(enabled(None));
+        for value in ["0", "off", " false ", "NO"] {
             assert!(!enabled(Some(value)), "{value:?}");
         }
-        for value in ["1", "on", " TRUE ", "yes"] {
+        for value in ["1", "on", " TRUE ", "yes", "", "invalid"] {
             assert!(enabled(Some(value)), "{value:?}");
+        }
+    }
+
+    thread_local! {
+        /// What [`driver`] was given on this thread, as (low latency, minimum queue time).
+        static GIVEN_HERE: std::cell::RefCell<Vec<(u8, u8)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// What it answers with and without the minimum queue time.
+        static ANSWERS: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((0, 0)) };
+    }
+
+    unsafe extern "C" fn driver(_: *mut c_void, mode: *mut SleepMode) -> i32 {
+        // SAFETY: `give_sleep_mode` passes its live structure.
+        let mode = unsafe { &*mode };
+        GIVEN_HERE.with_borrow_mut(|given| given.push((mode.low_latency, mode.use_min_queue_time)));
+        let (with, without) = ANSWERS.get();
+        if mode.use_min_queue_time != 0 { with } else { without }
+    }
+
+    #[test]
+    fn a_driver_that_refuses_the_minimum_queue_time_keeps_the_low_latency_mode() {
+        unsafe extern "C" fn sleep(_: *mut c_void) -> i32 { 0 }
+        unsafe extern "C" fn marker(_: *mut c_void, _: *mut Marker) -> i32 { 0 }
+        let api = Api { streamline: false, device: 0, set_sleep_mode: driver, sleep, marker, get_latency: None };
+        let give = |refused: &AtomicBool, wanted: u8| {
+            let mut mode = sleep_mode(wanted, false, true);
+            let status = give_sleep_mode(&api, &mut mode, refused);
+            (status, mode.use_min_queue_time, GIVEN_HERE.take())
+        };
+        let on = Mode::On as u8;
+        let refused = AtomicBool::new(false);
+        assert_eq!(give(&refused, on), (0, 1, vec![(1, 1)]));
+        ANSWERS.set((-5, 0));
+        assert_eq!(give(&refused, on), (0, 0, vec![(1, 1), (1, 0)]));
+        assert_eq!(give(&refused, on), (0, 0, vec![(1, 0)]), "asked once");
+        // A driver without the low latency mode says nothing about the flag.
+        let refused = AtomicBool::new(false);
+        ANSWERS.set((-3, -3));
+        assert_eq!(give(&refused, on), (-3, 0, vec![(1, 1), (1, 0)]));
+        assert!(!refused.load(Relaxed));
+        for other in [Mode::Off as u8, MARKERS_ONLY] {
+            assert_eq!(give(&refused, other).2, [(0, 0)], "no low latency mode, no minimum queue time");
         }
     }
 

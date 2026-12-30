@@ -30,6 +30,9 @@ pub fn show(ctx: &egui::Context, app: &mut App, art: &mut Art, p: &Palette) {
             let steps = app.setup_steps();
             let at = app.onboarding_step.min(steps.len() - 1);
             let step = steps[at];
+            if step != SetupStep::Pc {
+                app.left_pc_step();
+            }
             // The step and the buttons under it, as high as they were drawn last.
             let measured = egui::Id::new(("setup-heights", at));
             let (content, buttons) = ui.data(|d| d.get_temp(measured)).unwrap_or((0.0, 0.0));

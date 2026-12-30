@@ -1335,6 +1335,27 @@ impl DumpGate {
         // Release: pairs with the Acquire of a later `try_begin`.
         self.0.store(if ok { Self::WRITTEN } else { Self::FAILED }, Ordering::Release);
     }
+
+    /// Waits, at most `most`, until no attempt is under way.
+    fn wait_ended(&self, most: std::time::Duration) -> bool {
+        let since = std::time::Instant::now();
+        while self.0.load(Ordering::Acquire) == Self::ATTEMPTING {
+            if since.elapsed() >= most {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        true
+    }
+}
+
+/// This process's one dump.
+static GATE: DumpGate = DumpGate::new();
+
+/// For a thread about to end the process: leaves a dump under way, of
+/// whichever thread, at most `most` to be done.
+pub(crate) fn wait_ended(most: std::time::Duration) {
+    GATE.wait_ended(most);
 }
 
 /// The dump thread, or why there is none.
@@ -1358,7 +1379,6 @@ pub(crate) fn prepare(folder: &Path) {
 /// `info` is null or comes from the system, for an exception being
 /// dispatched on this thread.
 pub(crate) unsafe fn write(info: *const EXCEPTION_POINTERS) -> Result<(PathBuf, u64), String> {
-    static GATE: DumpGate = DumpGate::new();
     let worker = match WORKER.get() {
         Some(Ok(worker)) => *worker,
         Some(Err(why)) => return Err(why.clone()),
@@ -1484,7 +1504,7 @@ fn prune(folder: &Path, keep: usize) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// An owned handle is closed with its owner. In its own process: a
@@ -1729,6 +1749,17 @@ mod tests {
         assert_eq!(gate.try_begin(), Err("one already written by this process"));
         // Asked again, still written: the state does not move.
         assert_eq!(gate.try_begin(), Err("one already written by this process"));
+    }
+
+    #[test]
+    fn a_dump_under_way_is_waited_for_but_not_without_end() {
+        let moment = std::time::Duration::from_millis(1);
+        let gate = DumpGate::new();
+        assert!(gate.wait_ended(moment), "none was begun");
+        assert_eq!(gate.try_begin(), Ok(()));
+        assert!(!gate.wait_ended(moment));
+        gate.finish(true);
+        assert!(gate.wait_ended(moment));
     }
 
     #[test]
@@ -2347,7 +2378,7 @@ mod tests {
     }
 
     /// The thread and code of a minidump's exception stream.
-    fn exception_in(bytes: &[u8]) -> Option<(u32, u32)> {
+    pub(crate) fn exception_in(bytes: &[u8]) -> Option<(u32, u32)> {
         let at = |i: usize| bytes.get(i..i + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
         let (streams, directory) = (at(8)? as usize, at(12)? as usize);
         (0..streams).find_map(|i| {

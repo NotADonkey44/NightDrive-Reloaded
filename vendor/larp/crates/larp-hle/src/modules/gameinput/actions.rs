@@ -4286,6 +4286,45 @@ mod tests {
         }
     }
 
+    /// The mod loads while W is held: the title sees W let go once, and from then on nothing of ours.
+    #[test]
+    fn a_native_controls_mod_that_loads_late_finds_no_key_held() {
+        use super::super as input;
+        if !in_direct_mode("a_native_controls_mod_that_loads_late_finds_no_key_held", "input_jump = Z\n") { return; }
+        struct IdleSource;
+        impl input::Source for IdleSource {
+            fn pad(&mut self, _: usize) -> Option<PadState> { None }
+            fn keys(&mut self) -> Vec<KeyState> { Vec::new() }
+            fn rumbler(&self) -> input::Rumbler { Box::new(|_, _| {}) }
+        }
+        let hub = input::Hub::new(Box::new(IdleSource));
+        let title = controls::tests::Title::new(&[(1, 0, 0)]);
+        let mut scratch = FrameScratch { controls: controls::tests::controls(&title), ..FrameScratch::default() };
+        let jump = name_hash("input_jump");
+        // One input poll with `held` down, then one input tick of the title: what it is told of the jump.
+        let mut tick = |held: &[u8]| {
+            let keys = held.iter().map(|&key| KeyState { virtual_key: key, ..KeyState::default() }).collect();
+            hub.state().poll(&hub.devices, [None; input::PADS], keys, false);
+            scratch.controls.tick(controls::tests::BASE);
+            assert!(act(&mut scratch, &[name_hash("OnFoot")]));
+            scratch.writes.iter().find(|&&(hash, _)| hash == jump).map(|&(_, value)| value)
+        };
+        let of_the_title = || match &hub.state().slots[input::KEYBOARD].history.back().unwrap().value {
+            input::Value::Keys(keys) => keys.iter().map(|key| key.virtual_key).collect::<Vec<_>>(),
+            _ => panic!("the keyboard's reading"),
+        };
+        assert_eq!(tick(b"Z"), Some(1.0));
+        assert_eq!(tick(b"Z"), Some(1.0));
+        assert!(of_the_title().is_empty(), "the direct mode keeps the keys from the title");
+        input::native_kbm::CLAIMED_HERE.set(true);
+        assert_eq!(tick(b"Z"), Some(0.0), "let go, though the key is still down");
+        assert_eq!(of_the_title(), b"Z");
+        assert!(HOST.lock().unwrap().held.is_empty());
+        for held in [&b"Z"[..], b"", b"Z"] {
+            assert_eq!(tick(held), None);
+        }
+    }
+
     #[test]
     fn a_control_of_the_title_turns_its_key_on() {
         if !in_direct_mode("a_control_of_the_title_turns_its_key_on", "") { return; }

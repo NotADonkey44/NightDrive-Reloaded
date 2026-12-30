@@ -915,6 +915,124 @@ fn upload_snapshot_under_a_landing_is_sent_again_at_the_next_close() {
     assert!(!rb.resend.load(Relaxed));
 }
 
+/// An upload by way of kept bytes sends, and publishes as the object's hash,
+/// what one by way of bytes made for it does: also where the kept bytes hold
+/// an earlier, larger upload.
+#[test]
+fn an_upload_through_kept_bytes_sends_what_one_through_its_own_bytes_sends() {
+    let mut kept = Vec::new();
+    for (round, len) in [8000usize, 16, 4096, 8000, 1].into_iter().enumerate() {
+        let title: Vec<u8> = (0..len).map(|n| (n * 7 + round) as u8).collect();
+        let (own, through) = (test_readback(&title), test_readback(&title));
+        let mut beside = vec![0u8; len];
+        upload_snapshot(&own, &mut beside);
+        kept.fill(0xEE);
+        let mut into = vec![0x55u8; len];
+        upload_snapshot_through(&through, &mut kept, &mut into);
+        assert!(into == title, "round {round}: not the title's {len} bytes");
+        assert!(into == beside, "round {round}: not what its own bytes got");
+        assert_eq!(*through.hash.lock().unwrap(), Some(*blake3::hash(&title).as_bytes()));
+        assert_eq!(*through.hash.lock().unwrap(), *own.hash.lock().unwrap());
+        assert_eq!(through.seq.load(Relaxed), own.seq.load(Relaxed));
+    }
+    assert_eq!(kept.len(), 8000, "the largest upload's bytes, and no more");
+}
+
+/// Title memory that cannot be read goes up as zeros, whatever the kept bytes held.
+#[test]
+fn an_unreadable_object_goes_up_as_zeros_through_kept_bytes() {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+
+    const LEN: usize = 4096;
+    // SAFETY: address space of one page that nothing else is told of; released below.
+    let reserved = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE, PAGE_NOACCESS) };
+    assert!(!reserved.is_null());
+    let mut rb = test_readback(&[0u8; LEN]);
+    Arc::get_mut(&mut rb).unwrap().start = reserved as usize;
+    let mut kept = vec![0xEEu8; LEN * 2];
+    let mut into = vec![0x55u8; LEN];
+    upload_snapshot_through(&rb, &mut kept, &mut into);
+    assert!(into.iter().all(|&b| b == 0));
+    assert_eq!(*rb.hash.lock().unwrap(), Some(*blake3::hash(&[0u8; LEN]).as_bytes()));
+    assert_eq!(kept.len(), LEN * 2);
+    // SAFETY: the reservation made above, which nothing holds.
+    assert_ne!(unsafe { VirtualFree(reserved, 0, MEM_RELEASE) }, 0);
+}
+
+/// An object above what is kept gets bytes of its own, and the kept ones stay as they were.
+#[test]
+fn an_upload_above_the_kept_size_keeps_nothing() {
+    let title: Vec<u8> = (0..UPLOAD_KEEP + 64).map(|n| (n % 251) as u8).collect();
+    let rb = test_readback(&title);
+    let mut kept = vec![0xEEu8; 32];
+    let mut into = vec![0x55u8; title.len()];
+    upload_snapshot_through(&rb, &mut kept, &mut into);
+    assert!(into == title);
+    assert!(kept == [0xEEu8; 32]);
+    // At the line itself the bytes are kept.
+    let rb = test_readback(&title[..UPLOAD_KEEP]);
+    upload_snapshot_through(&rb, &mut kept, &mut into[..UPLOAD_KEEP]);
+    assert_eq!(kept.len(), UPLOAD_KEEP);
+    assert!(kept == title[..UPLOAD_KEEP]);
+}
+
+/// The kept bytes hold no more than the limit, whatever sizes came before: they grow to what an
+/// upload asks, not by doubling.
+#[test]
+fn the_kept_bytes_hold_no_more_than_the_limit() {
+    let mut kept = Vec::new();
+    for len in [600 << 10, 700 << 10, UPLOAD_KEEP - 1, UPLOAD_KEEP, 8000] {
+        let mut into = vec![0u8; len];
+        through_kept(&mut kept, &mut into, |beside| beside.fill(7));
+        assert!(into.iter().all(|&b| b == 7));
+        assert!(kept.capacity() <= UPLOAD_KEEP, "{len} bytes asked, room for {} kept", kept.capacity());
+    }
+    assert_eq!(kept.len(), UPLOAD_KEEP);
+}
+
+/// A readback object's upload of the size the title writes (2000 records of four bytes), by way
+/// of kept bytes against bytes made for each upload. Both take the snapshot the same way: title
+/// memory copied where it lies, as the game's is read, and hashed.
+/// `cargo test --release -p larp-gpu --lib readback_upload_cost -- --ignored --nocapture`
+#[test]
+#[ignore = "benchmark"]
+fn readback_upload_cost() {
+    use std::hint::black_box;
+
+    for len in [8000usize, 64 << 10] {
+        let title: Vec<u8> = (0..len).map(|n| (n * 31) as u8).collect();
+        let rb = test_readback(&title);
+        let mut into = vec![0u8; len];
+        let mut kept = Vec::new();
+        let rounds = 20_000u32;
+        let (mut own, mut through) = (Vec::new(), Vec::new());
+        for _ in 0..15 {
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                let mut beside = vec![0u8; len];
+                black_box(&rb).snapshot_upload(&mut beside, |out| out.copy_from_slice(&title));
+                into.copy_from_slice(&beside);
+                black_box(&mut into);
+            }
+            own.push(started.elapsed().as_nanos() as f64 / f64::from(rounds));
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                through_kept(&mut kept, &mut into, |beside| {
+                    black_box(&rb).snapshot_upload(beside, |out| out.copy_from_slice(&title));
+                });
+                black_box(&mut into);
+            }
+            through.push(started.elapsed().as_nanos() as f64 / f64::from(rounds));
+        }
+        own.sort_by(f64::total_cmp);
+        through.sort_by(f64::total_cmp);
+        eprintln!(
+            "readback upload of {len} bytes: bytes made for it {:.0} ns, kept bytes {:.0} ns (medians of 15, least {:.0} and {:.0})",
+            own[7], through[7], own[0], through[0]
+        );
+    }
+}
+
 /// Deterministic multi-threaded race: a GPU readback landing on another
 /// thread runs both (a) between the uploader's read and publish (stale
 /// pre-landing bytes) and (b) mid-read (torn half-landed bytes). Neither

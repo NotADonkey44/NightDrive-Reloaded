@@ -1030,6 +1030,23 @@ pub(crate) struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// The pair it is the half-size program of ([`full_shadows`]).
+    half_shadows: Option<usize>,
+}
+
+impl Pipeline {
+    fn new(shaders: Vec<Arc<Shader>>, host: Arc<make::Pending>, builder: bool) -> Self {
+        Pipeline {
+            object: Object::new(&FUNCTIONS),
+            packet: [0; 8],
+            half_shadows: full_shadows::half(&shaders),
+            shaders,
+            bound: std::sync::atomic::AtomicBool::new(false),
+            host,
+            quad: OnceLock::new(),
+            builder,
+        }
+    }
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -1090,15 +1107,8 @@ pub(crate) fn test_compute(native: &larp_shader::NativeProgram, reads: TestReads
             Shader::for_test("compute", "test-root-views", promoted, Some(plain()))
         }
     };
-    let pipeline = Pipeline {
-        object: Object::new(&FUNCTIONS),
-        packet: [0; 8],
-        host: Arc::new(make::Pending::new(vec![shader.clone()], None)),
-        quad: OnceLock::new(),
-        builder: false,
-        shaders: vec![shader],
-        bound: std::sync::atomic::AtomicBool::new(false),
-    };
+    let host = Arc::new(make::Pending::new(vec![shader.clone()], None));
+    let pipeline = Pipeline::new(vec![shader], host, false);
     Box::into_raw(Box::new(pipeline)) as This
 }
 
@@ -1345,14 +1355,52 @@ fn writes_buffers(shaders: &[Arc<Shader>]) -> bool {
 /// A dispatch of `this` is left out because its program is not there: what it
 /// writes stays old memory (`crate::unwritten`). Nothing set writes nothing.
 #[cold]
-pub(crate) fn note_unwritten(this: This) {
+pub(crate) fn note_unwritten(this: This, lost: Lost) {
     if this.is_null() {
         return;
     }
-    let shaders = &pipeline(this).shaders;
-    if writes_buffers(shaders) {
-        crate::unwritten::left_out(shaders.first().map_or("?", |shader| shader.hash.as_str()));
+    let p = pipeline(this);
+    // An image-only dispatch never reaches the warning about indirect arguments.
+    // Report the first actual loss, not unused entries in the startup catalog.
+    if let Some(program) = p.host.refused_image_writer(lost) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                program,
+                pipeline = %p.host.key(),
+                frame = crate::frame::current(),
+                "dispatch: this compute pipeline is unavailable for the rest of this run. Textures it writes may stay \
+                 blank or out of date. Check earlier messages for this program (said once)"
+            );
+        });
     }
+    if writes_buffers(&p.shaders) {
+        crate::unwritten::left_out(p.shaders.first().map_or("?", |shader| shader.hash.as_str()));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_refused_compute_image_writer_reports_a_missing_texture_update() {
+    let hash = "0123456789abcdef";
+    let ready = test_ready_pipeline_with_stores_images(true, hash, 0, true);
+    assert!(!writes_buffers(&ready.shaders), "no indirect arguments at risk");
+    assert_eq!(ready.host.refused_image_writer(Lost::Refused), None);
+
+    let pending = make::Pending::new(ready.shaders.clone(), None);
+    assert_eq!(pending.refused_image_writer(Lost::Refused), None, "still waiting for the worker");
+    let refused = make::Pending::ready_for_test(ready.shaders.clone(), None);
+    // A worker can publish the refusal between the lookup and the warning.
+    for why in [Lost::Late, Lost::Skipped, Lost::Arguments] {
+        assert_eq!(refused.refused_image_writer(why), None, "{why:?}");
+    }
+    assert_eq!(refused.refused_image_writer(Lost::Refused), Some(hash));
+
+    let graphics = test_ready_pipeline_with_stores_images(false, hash, 0, true);
+    assert_eq!(make::Pending::ready_for_test(graphics.shaders.clone(), None).refused_image_writer(Lost::Refused), None);
+    let buffers = test_refused_pipeline("fedcba9876543210", true);
+    assert!(writes_buffers(&buffers.shaders));
+    assert_eq!(buffers.host.refused_image_writer(Lost::Refused), None);
 }
 
 /// Why a draw was left out, noted where it is.
@@ -1540,16 +1588,8 @@ fn hand_out(
         }
         make::created(host)
     };
-    let quad = OnceLock::new();
-    let pipeline = Box::new(Pipeline {
-        object: Object::new(&FUNCTIONS),
-        packet: [0; 8],
-        host,
-        quad,
-        builder,
-        shaders,
-        bound: std::sync::atomic::AtomicBool::new(false),
-    });
+    let pipeline = Box::new(Pipeline::new(shaders, host, builder));
+    full_shadows::created(&pipeline);
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
 
@@ -1747,10 +1787,12 @@ mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 pub(crate) use make::{CardWaitFeed, SinceReport, card_wait_feed, parse_program_hashes, since_report, wake_workers};
 pub(crate) use make::blocked_us;
+pub(crate) use make::{starved_busy, starved_raise, starved_raised};
 #[cfg(test)]
 pub(crate) use make::testing as make_testing;
 mod catalog;
 mod created;
+pub(crate) mod full_shadows;
 mod grace;
 pub(crate) mod host;
 mod known;
@@ -1759,6 +1801,7 @@ pub(crate) use make::commit_pressure_changed;
 mod manifest;
 pub(crate) use manifest::PIPELINE_SOURCES;
 mod refill;
+mod variants;
 
 /// Whether a start with the variable `name` changed keeps the warm manifest
 /// of the starts before it: true for a variable that reaches no title
@@ -1767,6 +1810,7 @@ pub fn keeps_warm_manifest(name: &str) -> bool {
     !manifest::affects_blobs(std::ffi::OsStr::new(name))
 }
 pub(crate) mod samplers;
+mod stuck;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -2020,7 +2064,7 @@ fn a_translation_panic_is_cached_as_a_failed_shader_once() {
 
 // Process-wide counters and cached switches need a fresh test process.
 #[cfg(test)]
-fn isolated_pipeline_test(env: &[(&str, &str)], check: impl FnOnce()) {
+pub(crate) fn isolated_pipeline_test(env: &[(&str, &str)], check: impl FnOnce()) {
     const CHILD: &str = "TEST_LARP_PIPELINE";
     let thread = std::thread::current();
     let name = thread.name().expect("named libtest thread");
@@ -2335,15 +2379,7 @@ pub(crate) fn test_refused_pipeline(hash: &str, stores: bool) -> Box<Pipeline> {
 
 #[cfg(test)]
 fn test_pipeline_of(shaders: Vec<Arc<Shader>>, host: Arc<make::Pending>) -> Box<Pipeline> {
-    let boxed = Box::new(Pipeline {
-        object: Object::new(&FUNCTIONS),
-        packet: [0; 8],
-        shaders,
-        bound: std::sync::atomic::AtomicBool::new(false),
-        host,
-        quad: OnceLock::new(),
-        builder: false,
-    });
+    let boxed = Box::new(Pipeline::new(shaders, host, false));
     object::add_ref(std::ptr::from_ref(&*boxed).cast());
     boxed
 }

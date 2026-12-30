@@ -56,6 +56,7 @@
 // program that reads the records does with the cap's geometry 0x3ff.
 
 #include "view_heap_layout.hlsli"
+#include "sound_rays.hlsli"
 
 static uint _203;
 
@@ -596,7 +597,7 @@ void comp_main()
                                 bool _5158 = false;
                                 if (ray_valid(_ray1))
                                 {
-                                    _q1.TraceRayInline(_scene0, 17u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 192u, _ray1);
+                                    _q1.TraceRayInline(_scene0, 17u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, sound_mask(192u, _ray1), sound_ray(_ray1));
                                     while (_q1.Proceed())
                                     {
                                     }

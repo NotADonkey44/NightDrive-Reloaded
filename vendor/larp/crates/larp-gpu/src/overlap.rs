@@ -258,17 +258,17 @@ impl<'a> OwnPass<'a> {
         Self { list, cursor: ScratchCursor::default(), signature }
     }
 
-    /// Records a dispatch of `x` groups; the list has everything set.
-    pub(crate) fn dispatch(&mut self, x: u32) {
-        if self.signature.is_some() && x != 0 {
-            let done = indirect(self.list, &mut self.cursor, self.signature.as_ref(), [x, 1, 1]);
+    /// Records the same group counts through either path. The list has everything set.
+    pub(crate) fn dispatch(&mut self, groups: [u32; 3]) {
+        if self.signature.is_some() && !groups.contains(&0) {
+            let done = indirect(self.list, &mut self.cursor, self.signature.as_ref(), groups);
             count(if done { OWN } else { PLAIN });
             if done {
                 return;
             }
         }
         // SAFETY: an open list with everything set.
-        unsafe { self.list.list.Dispatch(x, 1, 1) }
+        unsafe { self.list.list.Dispatch(groups[0], groups[1], groups[2]) }
     }
 }
 
@@ -413,14 +413,14 @@ mod tests {
         let f = fixture();
         {
             let mut pass = OwnPass::with(&f.0, Some(no_signature()));
-            pass.dispatch(9);
-            pass.dispatch(4);
-            pass.dispatch(0);
+            pass.dispatch([9, 1, 1]);
+            pass.dispatch([4, 2, 1]);
+            pass.dispatch([0, 1, 1]);
         }
-        assert_eq!(f.1[..6], [9, 1, 1, 4, 1, 1]);
+        assert_eq!(f.1[..6], [9, 1, 1, 4, 2, 1]);
         // (The next bytes asked for are in the same chunk, behind the two records.)
         assert_eq!(f.0.scratch(1).unwrap().0, 0x1100);
-        OwnPass::with(&f.0, None).dispatch(3);
+        OwnPass::with(&f.0, None).dispatch([3, 2, 1]);
         let buffer = f.first_buffer();
         assert_eq!(
             *f.2.ops.lock().unwrap(),
@@ -428,7 +428,7 @@ mod tests {
                 MockListPixOp::ExecuteIndirect(1, buffer, 0, false),
                 MockListPixOp::ExecuteIndirect(1, buffer, 12, false),
                 MockListPixOp::Dispatch([0, 1, 1]),
-                MockListPixOp::Dispatch([3, 1, 1]),
+                MockListPixOp::Dispatch([3, 2, 1]),
             ]
         );
         f.2.assert_no_failures();

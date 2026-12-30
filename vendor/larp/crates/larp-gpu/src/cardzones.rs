@@ -1511,6 +1511,7 @@ mod name_tests {
             crate::dlss::CARD_UPSCALING,
             crate::fsr::card_name(Library::Amd),
             crate::fsr::card_name(Library::Ditto),
+            crate::xess::CARD_UPSCALING,
             crate::dlssfg::CARD_INPUTS,
             AFTER_UPSCALER,
             crate::hudless::CARD_COPY,
@@ -1520,6 +1521,7 @@ mod name_tests {
             "layer: DLSS upscaling",
             "layer: FSR upscaling",
             "layer: DittoSR upscaling",
+            "layer: XeSS upscaling",
             "layer: frame generation's copies of depth and motion vectors",
             "the title's work behind its upscaler dispatch",
             "layer: frame generation's copy of the colour without the interface",
@@ -1631,7 +1633,7 @@ mod owner_landed_tests {
         let run = |value: u64| {
             // SAFETY: an open list, closed before it runs; our fence.
             unsafe { list.Close().unwrap() };
-            host.run_own(&list, &fence, value, None).unwrap();
+            host.run_own(&list, &fence, value, &[], None).unwrap();
             let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
             // SAFETY: our fence.
             while unsafe { fence.GetCompletedValue() } < value {

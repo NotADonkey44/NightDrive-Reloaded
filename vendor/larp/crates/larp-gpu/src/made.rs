@@ -58,7 +58,6 @@ pub(crate) fn log(frames: f64) {
             arenas_there,
             waits,
             timeouts,
-            priority_failures,
         ],
         held,
     ) = crate::ahead::counts();
@@ -67,7 +66,7 @@ pub(crate) fn log(frames: f64) {
          {placed} ({given} given back, {lost} whose piece is lost), in {heaps} heaps ({released} released since the start); \
          upload memory since the start (LARP_UPLOAD_AHEAD / LARP_UPLOAD_SINGLEFLIGHT): heaps made ahead {heaps_ahead}, where they ran out \
          {heaps_there}, arenas made ahead {arenas_ahead}, where they ran out {arenas_there}, waits for another's \
-         making {waits}, timed out {timeouts}, worker priority failures {priority_failures}, {} MB held ahead",
+         making {waits}, timed out {timeouts}, {} MB held ahead",
         all as f64 / frames,
         bytes as f64 / frames / 1e6,
         sites.len(),

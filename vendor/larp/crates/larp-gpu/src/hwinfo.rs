@@ -68,6 +68,12 @@ fn os() -> Os {
     if crate::host::on_wine() {
         return if std::env::var("SteamDeck").is_ok_and(|v| v.trim() == "1") { Os::SteamDeck } else { Os::Proton };
     }
+    windows_build().map_or(Os::Windows10, windows_of)
+}
+
+/// The build of this Windows, as it is whatever a program is told for older ones' sake.
+#[cfg(windows)]
+pub(crate) fn windows_build() -> Option<u32> {
     #[repr(C)]
     struct VersionInfo {
         size: u32,
@@ -83,10 +89,7 @@ fn os() -> Os {
     }
     let mut v = VersionInfo { size: size_of::<VersionInfo>() as u32, major: 0, minor: 0, build: 0, platform: 0, csd: [0; 128] };
     // SAFETY: an OSVERSIONINFOW with its size set; the call only fills it.
-    if unsafe { RtlGetVersion(&mut v) } != 0 {
-        return Os::Windows10;
-    }
-    windows_of(v.build)
+    (unsafe { RtlGetVersion(&mut v) } == 0).then_some(v.build)
 }
 
 #[cfg(windows)]

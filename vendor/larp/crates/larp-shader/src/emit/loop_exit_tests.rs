@@ -21,8 +21,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
-use super::buffer_tests::gpu::{ONE_AT_A_TIME, buffer, device, execute_and_wait, transition};
-use super::host::Host;
+use super::buffer_tests::gpu::{buffer, device, execute_and_wait, takes_waves_of, transition};
+use super::host::{GPU_TEST_LOCK, Host};
 use super::{HostShader, lower, validator};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -434,7 +434,7 @@ fn a_lane_stopped_in_one_loop_runs_the_next_loop_whole() {
         let mut copy = shader.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
     }
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
     for (label, warp) in [("hardware", false), ("warp", true)] {
         let host = match device(warp) {
@@ -531,7 +531,7 @@ fn run_nested(words: Vec<u32>, inner_of_stuck: std::ops::RangeInclusive<u32>, ou
         let mut copy = shader.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
     }
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
     for (label, warp) in [("hardware", false), ("warp", true)] {
         let host = match device(warp) {
@@ -657,13 +657,17 @@ fn a_loop_before_a_barrier_meets_its_limit_where_it_leaves() {
 
 #[test]
 fn loops_are_folded_as_asked() {
-    use super::LoopFold::{self, All, Barriers, Off};
-    for v in [None, Some(""), Some("junk"), Some(" 0 ")] {
-        assert_eq!(LoopFold::read(v), Off, "{v:?}");
+    use super::LoopFold::{self, All, Barriers, Named, Off};
+    for v in [None, Some(""), Some("junk")] {
+        assert_eq!(LoopFold::read(v), Named, "{v:?}");
+    }
+    for v in [" 0 ", "off", "\"0\"", " \" Off \" "] {
+        assert_eq!(LoopFold::read(Some(v)), Off, "{v}");
     }
     assert_eq!(LoopFold::read(Some("Barriers")), Barriers);
     assert_eq!(LoopFold::read(Some("1")), Barriers);
     assert_eq!(LoopFold::read(Some("ALL")), All);
+    assert_eq!(LoopFold::read(Some("\"all\"")), All);
 }
 
 /// Every lane passes the barrier and stores: those the limit stopped too. `cargo test -p
@@ -676,7 +680,7 @@ fn every_lane_passes_the_barrier_behind_a_folded_loop() {
         return;
     }
     let shader = folding(super::LoopFold::Barriers, || translate_words(two_ways_back(true)));
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (label, warp) in [("hardware", false), ("warp", true)] {
         let Ok(host) = device(warp) else {
             eprintln!("no SM 6.6 {label} device; skipped");
@@ -774,4 +778,106 @@ fn a_folded_loop_in_an_unfolded_one_sets_and_reads_the_flag() {
     let _switch = LoopExit::on();
     let on = lower_words(nested_program_with(true));
     assert_eq!(on.private_globals, [(2, 1)], "loop I loads it to leave, and loads and stores it to set it");
+}
+
+/// Each lane leaves a loop closed by a jump in its own round (`tid & 15`). Behind the loop the lanes
+/// of a wave count themselves together, and each stores `rounds << 8 | lanes counted`. `parts`: the
+/// loop's body has a branch and a loop of its own.
+fn count_behind_a_loop(parts: bool) -> Vec<u32> {
+    const V_CMP_NE_U32: u32 = 0xC5;
+    let mut w = vec![
+        s_mov_b32(21, 5), // s21 = group id
+        s_mov_b32(5, inline(0)),
+    ];
+    // s_load_dwordx4 s[8:11], s[4:5], 0
+    w.extend([0x3D << 26 | 0x02 << 18 | 8 << 6 | 4 >> 1, 125 << 25]);
+    w.extend([
+        vop1_mov(1, inline(0)),
+        vop1_mov(7, inline(0)),
+        vop2(V_AND_B32, 6, inline(15), V), // v6 = tid & 15
+        s_mov_b32(20, EXEC_LO),
+    ]);
+    let header = w.len();
+    w.push(vop2(V_ADD_NC_U32, 1, inline(1), V + 1));
+    if parts {
+        w.extend([
+            s_mov_b32(24, EXEC_LO),
+            vop2(V_AND_B32, 2, inline(1), V + 1),
+            vopc(V_CMP_EQ_U32, inline(1), V + 2), // in odd rounds only
+            s_and_b32(EXEC_LO, EXEC_LO, VCC_LO),
+            sopp(S_CBRANCH_EXECZ, 7),
+            vop1_mov(2, inline(0)),
+            // the inner loop, v6 rounds
+            vop2(V_ADD_NC_U32, 2, inline(1), V + 2),
+            vop2(V_ADD_NC_U32, 7, V + 2, V + 7),
+            vopc(V_CMP_GT_U32, V + 6, V + 2),
+            s_and_b32(EXEC_LO, EXEC_LO, VCC_LO),
+            sopp(S_CBRANCH_EXECZ, 1),
+            sopp(S_BRANCH, -6),
+            s_mov_b32(EXEC_LO, 24),
+        ]);
+    }
+    w.extend([
+        vopc(V_CMP_GT_U32, V + 6, V + 1), // vcc = v6 > rounds so far
+        s_and_b32(EXEC_LO, EXEC_LO, VCC_LO),
+        sopp(S_CBRANCH_EXECZ, 1),
+    ]);
+    let next = w.len() + 1;
+    w.extend([
+        sopp(S_BRANCH, header as i16 - next as i16),
+        s_mov_b32(EXEC_LO, 20),
+        vopc(V_CMP_NE_U32, 255, V + 7), // true for every lane
+        0x1234_5678,
+        0xBE80_0000 | 27 << 16 | 0x0F << 8 | VCC_LO, // s_bcnt1_i32_b32 s27, vcc
+        vop2(V_LSHLREV_B32, 4, inline(8), V + 1),
+        vop2(V_OR_B32, 4, 27, V + 4),
+        vop1_mov(5, 21),
+        vop2(V_LSHLREV_B32, 5, inline(6), V + 5),
+        vop2(V_ADD_NC_U32, 5, V + 5, V),
+        vop2(V_LSHLREV_B32, 5, inline(2), V + 5), // v5 = (group * 64 + tid) * 4
+        // buffer_store_dword v4, v5, s[8:11], 0 offen
+        0xE000_0000 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | (8 >> 2) << 16 | 4 << 8 | 5,
+        sopp(0x01, 0), // s_endpgm
+    ]);
+    w
+}
+
+/// Lowered as CS_DepthProcessingHBO is (`by_hash::STOP_LEAVES_LOOP`), the 32 lanes of a wave meet
+/// behind a loop they leave in different rounds, as on the console. With the limit ending the
+/// program, an RTX 3070 Ti brings two or four of them together there.
+#[test]
+fn the_lanes_of_a_wave_meet_behind_a_loop_they_leave_in_different_rounds() {
+    if larp_core::agility::tests_lack_shader_model_6_6() {
+        eprintln!("SM 6.6 runtime unavailable; not run");
+        return;
+    }
+    let shaders = [false, true].map(|parts| {
+        folding(super::LoopFold::Named, || {
+            let _named = super::by_hash::enter_lowering(super::by_hash::lowering_of(0x2f03_a2df_1050_3cef));
+            translate_words(count_behind_a_loop(parts))
+        })
+    });
+    let _one = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let host = match device(warp) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                continue;
+            }
+        };
+        if !takes_waves_of(&host, 32) {
+            eprintln!("{label}: no waves of 32 lanes; not run");
+            continue;
+        }
+        for (parts, shader) in shaders.iter().enumerate() {
+            let got = dispatch(&host, shader).unwrap_or_else(|e| panic!("{label}: {e}"));
+            for (i, &w) in got.iter().enumerate() {
+                let rounds = (i as u32 & 15).max(1);
+                assert_eq!((w >> 8, w & 0xFF), (rounds, 32), "{label}, loop {parts}, thread {i}: (rounds, lanes met)");
+            }
+        }
+        eprintln!("{label}: all 32 lanes meet");
+    }
 }

@@ -23,7 +23,7 @@
 //! transparency masks, left as its mask pass wrote them,
 //! `gctx_ffx_dispatch_pass_q`) is moved for the
 //! dispatch and back by a transition of the title's kind
-//! ([`crate::barriers::title_transition`]), once however many places name it
+//! ([`crate::barriers::pinned_transition`]), once however many places name it
 //! ([`moves`]). A view the title placed in another texture's memory is
 //! brought up to date before any of those ([`Placed`]). Not known, the SDK having no
 //! backend source: whether the runtime records barriers of its own on what
@@ -37,6 +37,7 @@ use windows::core::Interface;
 
 use crate::ffx::{self, Header};
 use crate::object::This;
+use crate::resource::Pinned;
 
 /// `ffxCreateContextDescUpscale`.
 #[repr(C)]
@@ -64,25 +65,25 @@ type Message = unsafe extern "C" fn(kind: u32, text: *const u16);
 /// them).
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct DispatchUpscale {
-    header: Header,
-    command_list: *mut c_void,
+pub(crate) struct DispatchUpscale {
+    pub(crate) header: Header,
+    pub(crate) command_list: *mut c_void,
     /// Colour, depth, motion vectors, exposure, reactive, transparency and
     /// composition, output.
-    resources: [ffx::Resource; RESOURCE_COUNT],
-    jitter: [f32; 2],
-    vectors_scale: [f32; 2],
-    render: [u32; 2],
-    upscale: [u32; 2],
-    sharpen: u8,
-    sharpness: f32,
-    frame_ms: f32,
-    pre_exposure: f32,
-    reset: u8,
-    planes: [f32; 2],
-    fov: f32,
-    meters: f32,
-    flags: u32,
+    pub(crate) resources: [ffx::Resource; RESOURCE_COUNT],
+    pub(crate) jitter: [f32; 2],
+    pub(crate) vectors_scale: [f32; 2],
+    pub(crate) render: [u32; 2],
+    pub(crate) upscale: [u32; 2],
+    pub(crate) sharpen: u8,
+    pub(crate) sharpness: f32,
+    pub(crate) frame_ms: f32,
+    pub(crate) pre_exposure: f32,
+    pub(crate) reset: u8,
+    pub(crate) planes: [f32; 2],
+    pub(crate) fov: f32,
+    pub(crate) meters: f32,
+    pub(crate) flags: u32,
 }
 
 const _: () = {
@@ -94,12 +95,13 @@ const _: () = {
     assert!(std::mem::size_of::<DispatchUpscale>() == 0x1B0);
 };
 
-const RESOURCE_COUNT: usize = 7;
-const DEPTH: usize = 1;
-const MOTION_VECTORS: usize = 2;
-const OUTPUT: usize = 6;
+pub(crate) const RESOURCE_COUNT: usize = 7;
+const COLOUR: usize = 0;
+pub(crate) const DEPTH: usize = 1;
+pub(crate) const MOTION_VECTORS: usize = 2;
+pub(crate) const OUTPUT: usize = 6;
 /// Colour, depth, motion vectors and output must all have host resources.
-const REQUIRED: [usize; 4] = [0, DEPTH, MOTION_VECTORS, OUTPUT];
+pub(crate) const REQUIRED: [usize; 4] = [0, DEPTH, MOTION_VECTORS, OUTPUT];
 
 /// What the runtime reads the resource at place `i` as.
 fn slot(i: usize) -> ffx::Slot {
@@ -110,7 +112,7 @@ fn slot(i: usize) -> ffx::Slot {
     }
 }
 
-fn missing_slots<'a, T>(
+pub(crate) fn missing_slots<'a, T>(
     host: &[Option<T>; RESOURCE_COUNT],
     slots: &'a mut [usize; REQUIRED.len()],
 ) -> &'a [usize] {
@@ -136,7 +138,7 @@ const OPTIONAL: [usize; 3] = [3, 4, 5];
 /// the common layout, which holds both that copy's write and a shader's read,
 /// and the title's barriers do not name it: it is never moved for a dispatch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Placed {
+pub(crate) enum Placed {
     No,
     /// Holds what the host wrote to the texture it is placed in.
     Current,
@@ -146,7 +148,7 @@ enum Placed {
 
 /// Brings input `resource` up to date if it is a placed view. The copy is
 /// recorded here, so this comes before any input is moved.
-fn place(list: &crate::host::HostList, resource: This) -> Placed {
+pub(crate) fn place(list: &crate::host::HostList, resource: This) -> Placed {
     match crate::resource::alias_of(resource) {
         None => Placed::No,
         Some(source) if crate::texture::alias(list, resource, source) => Placed::Current,
@@ -161,7 +163,7 @@ fn place(list: &crate::host::HostList, resource: This) -> Placed {
 /// resets history), and without any optional mask that names the output
 /// resource (which cannot be both a compute-read input and an unordered-access
 /// output at once).
-fn readable(named: &[This; RESOURCE_COUNT], placed: &[Placed; RESOURCE_COUNT]) -> [This; RESOURCE_COUNT] {
+pub(crate) fn readable(named: &[This; RESOURCE_COUNT], placed: &[Placed; RESOURCE_COUNT]) -> [This; RESOURCE_COUNT] {
     let out = named[OUTPUT];
     std::array::from_fn(|i| {
         if i != OUTPUT && placed[i] == Placed::Stale {
@@ -174,10 +176,28 @@ fn readable(named: &[This; RESOURCE_COUNT], placed: &[Placed; RESOURCE_COUNT]) -
     })
 }
 
+/// The reactive and the transparency mask, by their place.
+const MASKS: [usize; 2] = [4, 5];
+
+/// `read` without the masks whose host texture is not one that can be read
+/// as a mask ([`crate::dlss::fits_as_mask`]), as DLSS leaves them out. Before
+/// any move, so what is left out is not moved either.
+fn with_masks_that_fit(
+    mut read: [This; RESOURCE_COUNT],
+    mut fits: impl FnMut(This) -> bool,
+) -> [This; RESOURCE_COUNT] {
+    for i in MASKS {
+        if !read[i].is_null() && !fits(read[i]) {
+            read[i] = std::ptr::null();
+        }
+    }
+    read
+}
+
 /// Phase-two host resource lookup over already-prepared inputs: consumes only
 /// resources whose alias copies ran in phase one (`place`) and never retries a
 /// failed copy ([`Placed::Stale`]).
-fn resolve_prepared<T>(
+pub(crate) fn resolve_prepared<T>(
     read: &[This; RESOURCE_COUNT],
     placed: &[Placed; RESOURCE_COUNT],
     mut output: impl FnMut(This) -> Option<T>,
@@ -202,7 +222,7 @@ fn resolve_prepared<T>(
 /// retains its identity when matched against the title's camera
 /// (`crate::dlssfg::View::of_dispatch`), while `d` carries any finite surrogate
 /// required by a non-infinite FSR context.
-fn frame_gen_dispatch(
+pub(crate) fn frame_gen_dispatch(
     title: &DispatchUpscale,
     d: &DispatchUpscale,
     ctx_flags: u32,
@@ -230,11 +250,11 @@ fn needs(i: usize) -> u32 {
 
 /// A title texture moved for a dispatch, and back after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Move {
-    resource: This,
+pub(crate) struct Move {
+    pub(crate) resource: This,
     /// `FfxApiResourceState`s.
-    from: u32,
-    to: u32,
+    pub(crate) from: u32,
+    pub(crate) to: u32,
 }
 
 /// The moves a dispatch needs: one for each texture whose state as the title
@@ -242,7 +262,7 @@ struct Move {
 /// name it, so that it is moved once and put back once. The first place that
 /// needs the move says from which state. A placed view is not moved
 /// ([`Placed`]), nor a resource with no host copy (`has_host`).
-fn moves(
+pub(crate) fn moves(
     named: &[This; RESOURCE_COUNT],
     stated: &[u32; RESOURCE_COUNT],
     placed: &[Placed; RESOURCE_COUNT],
@@ -262,6 +282,75 @@ fn moves(
         moves[i] = Some(Move { resource, from: stated[i], to: needs(i) });
     }
     moves
+}
+
+/// The host copies of the resources a dispatch reads and writes, each looked
+/// up once: the moves there, the evaluation and the moves back name the same
+/// copy at every place that names the resource.
+pub(crate) struct Held([Option<Pinned>; RESOURCE_COUNT]);
+
+impl Held {
+    /// Pin each distinct resource with any twin its transitions require.
+    pub(crate) fn of(read: &[This; RESOURCE_COUNT], stated: &[u32; RESOURCE_COUNT]) -> Held {
+        let mut held = Held([const { None }; RESOURCE_COUNT]);
+        for (i, &resource) in read.iter().enumerate() {
+            if resource.is_null() || held.get(resource).is_some() {
+                continue;
+            }
+            let unordered = |j: usize| read[j] == resource && (stated[j] | needs(j)) & ffx::STATE_UNORDERED_ACCESS != 0;
+            held.0[i] = Pinned::of(resource, (0..RESOURCE_COUNT).any(unordered));
+        }
+        held
+    }
+
+    /// The same host copy throughout this dispatch.
+    pub(crate) fn get(&self, resource: This) -> Option<&Pinned> {
+        self.0.iter().flatten().find(|held| held.resource() == resource)
+    }
+
+    /// Moves each of `moved` for the runtime.
+    pub(crate) fn move_there(&self, list: &crate::host::HostList, moved: &[Option<Move>; RESOURCE_COUNT]) {
+        for (m, held) in moved.iter().flatten().filter_map(|m| Some((m, self.get(m.resource)?))) {
+            list.note_bracket(held.copy());
+            crate::barriers::pinned_transition(list, held, ffx::legacy_state(m.from), ffx::legacy_state(m.to));
+        }
+    }
+
+    /// Moves them back to where the title left them.
+    pub(crate) fn move_back(&self, list: &crate::host::HostList, moved: &[Option<Move>; RESOURCE_COUNT]) {
+        for (m, held) in moved.iter().flatten().filter_map(|m| Some((m, self.get(m.resource)?))) {
+            crate::barriers::pinned_transition(list, held, ffx::legacy_state(m.to), ffx::legacy_state(m.from));
+        }
+    }
+
+    /// What the runtime is given at each place, its use noted on `list`.
+    pub(crate) fn given(
+        &self,
+        list: &crate::host::HostList,
+        read: &[This; RESOURCE_COUNT],
+        placed: &[Placed; RESOURCE_COUNT],
+    ) -> [Option<&Pinned>; RESOURCE_COUNT] {
+        resolve_prepared(
+            read,
+            placed,
+            |r| {
+                let held = self.get(r)?;
+                list.uses(r, held.copy(), ffx::legacy_state(ffx::STATE_UNORDERED_ACCESS));
+                Some(held)
+            },
+            |r, was_placed| {
+                let held = self.get(r)?;
+                #[cfg(feature = "diagnostics")]
+                if !was_placed && crate::texture::title_written(held) {
+                    crate::texture::used(r);
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                let _ = was_placed;
+                list.uses(r, held.copy(), ffx::legacy_state(ffx::STATE_COMPUTE_READ));
+                Some(held)
+            },
+        )
+    }
 }
 
 /// The state the resource at place `i` is in for the runtime: the one it was
@@ -686,6 +775,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     };
     let mut code = ffx::ERROR;
     let mut ran = false;
+    // Ask for the card's room before taking the title's list.
+    let clean_side = crate::upscaler_clean::before(title_list);
     crate::list::with_state_for_upscaler(title_list, |list, state| {
         ran = true;
         // Time the dispatch as its own zone in the `LARP_CARD_TIMES` sums.
@@ -696,41 +787,19 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         // common layout, and reads its source as the title left it.
         let placed = std::array::from_fn(|i| if i == OUTPUT { Placed::No } else { place(list, named[i]) });
         let read = readable(&named, &placed);
+        let held = Held::of(&read, &stated);
+        let read = with_masks_that_fit(read, |mask| {
+            held.get(mask)
+                // SAFETY: a description by value.
+                .is_some_and(|host| crate::dlss::fits_as_mask(&unsafe { host.GetDesc() }, title.render))
+        });
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
-        let moved = moves(&read, &stated, &placed, |r| crate::resource::host_side(r).is_some());
-        for m in moved.iter().flatten() {
-            if let Some(copy) = crate::resource::host_copy(m.resource) {
-                list.note_bracket(&copy);
-            }
-            crate::barriers::title_transition(
-                list,
-                m.resource as usize,
-                u32::MAX,
-                ffx::legacy_state(m.from),
-                ffx::legacy_state(m.to),
-            );
-        }
+        let moved = moves(&read, &stated, &placed, |r| held.get(r).is_some());
+        held.move_there(list, &moved);
         // Phase two consumes only already-prepared resources: never retry
         // `place` after transitions have begun, and never pass a stale alias.
-        let host = resolve_prepared(
-            &read,
-            &placed,
-            |r| crate::dlss::output_resource(list, r),
-            |r, was_placed| {
-                #[cfg(feature = "diagnostics")]
-                if !was_placed
-                    && let Some(t) = crate::resource::host_resource(r)
-                    && crate::texture::title_written(t)
-                {
-                    crate::texture::used(r);
-                }
-                #[cfg(not(feature = "diagnostics"))]
-                let _ = was_placed;
-                crate::list::uses(list, r, ffx::legacy_state(ffx::STATE_COMPUTE_READ));
-                crate::resource::host_resource(r)
-            },
-        );
+        let host = held.given(list, &read, &placed);
         let mut slots = [0; REQUIRED.len()];
         let missing = missing_slots(&host, &mut slots);
         let mut result = None;
@@ -746,7 +815,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     tracing::warn!(
                         reactive = missing_optional[1],
                         transparency = missing_optional[2],
-                        "upscaler (FidelityFX): an optional mask the title named has no host copy, or an out of date one, and was dropped (said once)"
+                        "upscaler (FidelityFX): an optional mask the title named has no host copy, one that is no mask of the frame, or an out of date one, and was dropped (said once)"
                     );
                 }
             }
@@ -759,6 +828,24 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     Some(h) => ffx::resource_with_format(h, state, title.resources[i].description.format, slot(i)),
                     None => ffx::Resource::NONE,
                 };
+            }
+            if let (Some(side), Some(colour), Some(vectors)) = (clean_side, host[COLOUR], host[MOTION_VECTORS]) {
+                let vectors_area = if ctx_flags & DISPLAY_RESOLUTION_MV != 0 { title.upscale } else { title.render };
+                let input = |i: usize, texture, area| {
+                    crate::upscaler_clean::Input::new(texture, area, title.resources[i].description.format, slot(i))
+                };
+                let clean = crate::upscaler_clean::record(
+                    list,
+                    side,
+                    state,
+                    input(COLOUR, colour, title.render),
+                    input(MOTION_VECTORS, vectors, vectors_area),
+                );
+                for (i, copy) in [COLOUR, MOTION_VECTORS].into_iter().zip(&clean) {
+                    if let Some(copy) = copy {
+                        d.resources[i] = ffx::resource(copy, ffx::STATE_COMPUTE_READ);
+                    }
+                }
             }
             crate::cardzones::own(list, card_name(runtime.library));
             let sharpness = crate::sharpen::strength();
@@ -810,15 +897,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
             }
         }
-        for m in moved.iter().flatten() {
-            crate::barriers::title_transition(
-                list,
-                m.resource as usize,
-                u32::MAX,
-                ffx::legacy_state(m.to),
-                ffx::legacy_state(m.from),
-            );
-        }
+        held.move_back(list, &moved);
         let Some((result, d)) = result else { return };
         // The runtime left the list in a state of its own.
         state.after_foreign(list);
@@ -871,8 +950,8 @@ pub(crate) fn report(frames: f64) -> String {
 mod tests {
     use super::{
         create_flags, far_plane, frame_gen_dispatch, missing_optional_slots, missing_slots, moves, parse_pre_exposure,
-        parse_without_auto_exposure, readable, resolve_prepared, sanitize_dispatch_scalars, slot, state_at, DispatchUpscale, Move,
-        Placed, DEPTH_INFINITE, DEPTH_INVERTED, OUTPUT, REQUIRED, RESOURCE_COUNT,
+        parse_without_auto_exposure, readable, resolve_prepared, sanitize_dispatch_scalars, slot, state_at,
+        with_masks_that_fit, DispatchUpscale, Move, Placed, DEPTH_INFINITE, DEPTH_INVERTED, OUTPUT, REQUIRED, RESOURCE_COUNT,
     };
     use crate::ffx::FarPlane::{Finite, Infinite};
     use crate::ffx::{self, Header};
@@ -1271,6 +1350,28 @@ mod tests {
     fn each_place_is_read_as_what_it_holds() {
         use crate::ffx::Slot::{Color, Depth, MotionVectors};
         assert_eq!(std::array::from_fn(slot), [Color, Depth, MotionVectors, Color, Color, Color, Color]);
+    }
+
+    #[test]
+    fn a_mask_that_does_not_fit_is_left_out_and_nothing_else_is_asked() {
+        let null = std::ptr::null();
+        for (unfit, want) in [
+            (vec![], each()),
+            (vec![5], with(each(), &[(4, null)])),
+            (vec![6], with(each(), &[(5, null)])),
+            (vec![5, 6], with(each(), &[(4, null), (5, null)])),
+        ] {
+            let mut asked = Vec::new();
+            let read = with_masks_that_fit(each(), |r| {
+                asked.push(r);
+                !unfit.iter().any(|&n| title(n) == r)
+            });
+            assert_eq!(read, want, "{unfit:?}");
+            assert_eq!(asked, [title(5), title(6)]);
+        }
+        // None named: none asked about.
+        let named = with(each(), &[(4, null), (5, null)]);
+        assert_eq!(with_masks_that_fit(named, |_| unreachable!()), named);
     }
 
     #[test]

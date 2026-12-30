@@ -299,3 +299,18 @@ A/B/B/A blocks contribute to the means or paired deltas. Each delta subtracts
 the mean of the two baseline runs from the mean of the two candidate runs.
 The report gives the minimum, maximum and count of available block deltas per
 metric. Window p95 and p99 medians summarize the logged windows.
+
+## Stream pressure and present intervals
+
+Build with `linux/build.sh --diag` and set `LARP_STREAM_SAMPLES=1` for one run only. The switch is off by default. After the pager and present meter have a baseline, each sample reports one game present interval in microseconds and the pressure level observed at its end. Samples are kept in memory and written about once a second by the thread that writes the frame report, so a crash can lose the last second. Taking and formatting them can still perturb timing. Check a matching run with the switch off before drawing conclusions.
+
+```sh
+python3 tools/frame-report/stream_pressure.py /outside/play.log --csv /outside/samples.csv \
+    --from 2026-12-27T07:00:00Z --to 2026-12-27T07:10:00Z
+```
+
+`--from` and `--to` (UTC, as in `play.log`) leave out loads and menus, which the samples do not mark. The CSV keeps log order and gives each sample's own time, not that of the batch it was written with.
+
+The JSON compares refusals per millisecond in slow presents (`--slow-ms`, 50), in the `--near` (3) presents before and after them, and in all others. A present close to two slow ones can count both as before and after. It does not group by whether a present had a refusal: a longer present has more time to collect one, so that grouping shows a link even where there is none. A higher rate in or after slow presents can also be the title retrying during a stall that something else caused. Nothing here establishes which request caused a slow frame. `seq` counts present intervals after the first baseline, starting at 1. An unavailable arena, a fresh baseline or a counter reset consumes an interval without writing a sample. `missing_samples` counts these gaps and lost lines between samples, and presents either side of a gap are not taken as neighbours.
+
+Pool use and budget are independent snapshots from the last pager unlock, both zero until the first unlock after opening. Budget and other refusal counts include retries. The streak is the highest thread-local count reached for one refusal kind and progress epoch during the interval and can span presents. Maps count successful hand-outs. Released bytes count the reduction in the title's pool charge on map release, not physical GPU memory. Partial pages have both occupied and reusable slots. Outstanding storage writes count as occupied. A busy allocator gives -1 for both space fields (blank CSV cells). Samples are independent observations near the present boundary, so concurrent increments can appear on adjoining lines.

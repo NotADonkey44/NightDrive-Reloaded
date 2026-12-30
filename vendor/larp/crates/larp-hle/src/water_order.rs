@@ -1,6 +1,6 @@
 //! The order of the title's render-side water disturbers against their
 //! per-frame rotation, build 1.0.2.1 only: `LARP_WATER_DISTURBER_ORDER`
-//! (off by default, read once at start). With it on, foam and ripples on
+//! (on by default, read once at start). With it, foam and ripples on
 //! small water bodies stop dropping out and doubling from frame to frame.
 //! Any other build, or any checked byte that differs, places nothing.
 //!
@@ -62,9 +62,7 @@
 //!
 //! Host-side ordering of the title's own code: no GDK counterpart.
 //!
-//! The switch stays opt-in until matched off/on runs show it on Windows
-//! NVIDIA, Windows AMD and Linux/Proton, on the Series X and the Series S
-//! profiles; then it becomes the default and the switch is removed.
+//! `LARP_WATER_DISTURBER_ORDER=0` leaves the title's own order.
 
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -261,13 +259,13 @@ enum Mode {
     Probe = 2,
 }
 
-/// The mode a switch word names: an on word is [`Mode::On`], `probe` is
-/// [`Mode::Probe`], anything else (unset, an off word) is [`Mode::Off`].
+/// The mode a switch word names: an off word is [`Mode::Off`], `probe` is
+/// [`Mode::Probe`], anything else (unset, an on word) is [`Mode::On`].
 fn mode_of(word: Option<&str>) -> Mode {
     match word {
         Some(w) if w.eq_ignore_ascii_case("probe") => Mode::Probe,
-        Some(w) if larp_core::switch::on_off(w) == Some(true) => Mode::On,
-        _ => Mode::Off,
+        Some(w) if larp_core::switch::on_off(w) == Some(false) => Mode::Off,
+        _ => Mode::On,
     }
 }
 
@@ -1693,9 +1691,9 @@ unsafe fn place(base: usize) -> Result<(), larp_loader::DetourError> {
 }
 
 /// Hooks the water disturbers' writers and readers of the image (BLAKE3
-/// `blake3_hex`, `size` bytes at `base`) when `LARP_WATER_DISTURBER_ORDER`
-/// asks (`1` or `probe`) and the image is build 1.0.2.1 with every checked
-/// byte as expected. One line in the log either way; on another build
+/// `blake3_hex`, `size` bytes at `base`) unless `LARP_WATER_DISTURBER_ORDER`
+/// is off, when the image is build 1.0.2.1 with every checked byte as
+/// expected. One line in the log either way; on another build
 /// nothing is read or written.
 ///
 /// # Safety
@@ -1704,11 +1702,11 @@ unsafe fn place(base: usize) -> Result<(), larp_loader::DetourError> {
 pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
     let mode = asked_mode();
     if mode == Mode::Off {
-        tracing::debug!("water order: off ({SWITCH}=1 or =probe turns it on), nothing placed");
+        tracing::info!("water order: off ({SWITCH}=0), nothing placed");
         return;
     }
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
-        tracing::info!("water order: not for this game build (1.0.2.1 only), {SWITCH} ignored");
+        tracing::info!("water order: not for this game build (1.0.2.1 only), nothing placed");
         return;
     }
     // SAFETY: the caller's image.
@@ -1731,12 +1729,12 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
                     "water order: probe for build 1.0.2.1 ({SWITCH}=probe): measures how the water pass falls around its rotation, changes nothing"
                 ),
                 _ => tracing::info!(
-                    "water order: on for build 1.0.2.1 ({SWITCH}=1): water disturbers kept in the frame they were made for, the water pass's count reads held steady; {SWITCH}=0 turns it off"
+                    "water order: on for build 1.0.2.1: water disturbers kept in the frame they were made for, the water pass's count reads held steady; {SWITCH}=0 turns it off"
                 ),
             }
         }
         Err(e) => tracing::warn!(
-            "water order: a hook could not be placed ({e}); those placed pass straight through, {SWITCH} ignored"
+            "water order: a hook could not be placed ({e}); those placed pass straight through"
         ),
     }
 }
@@ -1751,7 +1749,7 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_reads_off_on_and_probe() {
+    fn the_order_is_on_unless_switched_off_or_probed() {
         for off in ["0", "off", "false", "no", " OFF "] {
             assert_eq!(mode_said(off), Mode::Off, "{off:?}");
         }
@@ -1761,11 +1759,11 @@ mod tests {
         for probe in ["probe", " PROBE ", "Probe"] {
             assert_eq!(mode_said(probe), Mode::Probe, "{probe:?}");
         }
-        assert_eq!(mode_of(None), Mode::Off, "unset");
-        assert_eq!(mode_said(""), Mode::Off, "empty");
-        // Decoys: near misses of the words are no word at all.
-        assert_eq!(mode_said("probes"), Mode::Off);
-        assert_eq!(mode_said("2"), Mode::Off);
+        assert_eq!(mode_of(None), Mode::On, "unset");
+        assert_eq!(mode_said(""), Mode::On, "empty");
+        // Near misses of the words are no word at all: the default, with a warning.
+        assert_eq!(mode_said("probes"), Mode::On);
+        assert_eq!(mode_said("2"), Mode::On);
     }
 
     #[test]

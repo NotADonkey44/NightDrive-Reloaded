@@ -3,7 +3,7 @@
 
 use super::{App, Confirm, NoticeKind};
 use crate::core::own_folder::{self, Declined, Offer};
-use crate::core::{larp, saves};
+use crate::core::{Os, install, larp, saves};
 use std::path::{Path, PathBuf};
 
 /// How many answers are remembered.
@@ -105,6 +105,11 @@ impl App {
         };
 
         self.cfg = cfg;
+        if let Some((old, _)) = carry_from
+            && brought.iter().any(|name| name == "user.env")
+        {
+            self.switches_came_along(own_folder::version(old));
+        }
         if let Some(g) = &self.game {
             let _ = larp::write_game_dir(path, &g.dir);
         }
@@ -129,7 +134,13 @@ impl App {
         let Some(offer) = self.own_folder.offer.clone() else {
             return;
         };
-        if self.task.is_some() || self.game_open() {
+        // A game started elsewhere matters only where its files would be copied.
+        // A Linux install can lack its launch script but still hold settings.
+        // On Windows a missing executable was never offered as a source.
+        let has_source = offer.used_build.is_some()
+            || (self.os == Os::Linux && install::has_installation(&offer.used, self.os));
+        let under_game = self.game_open() || (has_source && self.game_among_processes());
+        if self.task.is_some() || under_game {
             self.notify(
                 NoticeKind::Error,
                 "Close the game and wait for other jobs before changing the Larp folder.",
@@ -142,7 +153,7 @@ impl App {
         let unplayed =
             own_folder::unplayed(&from, &larp::places(&new, self.os, &self.user));
         let carry_from =
-            (offer.used_build.is_some() && unplayed).then_some((old.as_path(), profile.as_deref()));
+            (has_source && unplayed).then_some((old.as_path(), profile.as_deref()));
         let brought = match self.use_larp_root_path(&new, carry_from) {
             Ok(brought) => brought,
             Err(e) => {
@@ -150,7 +161,7 @@ impl App {
                 return;
             }
         };
-        if offer.used_build.is_none() {
+        if !has_source {
             return;
         }
         if !unplayed {

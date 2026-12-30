@@ -38,6 +38,9 @@ cbuffer Constants : register(b0)
 #define F_NOCORE 64u
 #define F_NOBOTH 128u
 #define F_MVFLIP 256u  // the title's vectors point the other way
+#define F_NOBESIDE 1024u // the fringe rule as it was: the four sides, and only where both frames have a sample
+#define F_BESIDEANY 2048u // [beside] takes any place that is not nearer, of whatever surface
+#define F_BESIDESKY 4096u // [beside] takes a sample again for the sky only
 #define F_NOFRINGE 0x80000000u
 
 Texture2D<float4> frameA : register(t0);
@@ -311,13 +314,56 @@ float4 out_of(float3 c, float a)
 // carries its color: soft edges)
 bool near_edge(bool inA_, int2 q, float zP)
 {
-    for (int k = 0; k < 4; ++k)
+    // The corners too: with the four sides alone each step of a slanted outline left one texel out, a dotted line
+    // (found and repaired by the Lokes fork, GPL-3.0-or-later).
+    static const int2 AROUND[8] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1) };
+    const int around = (flags & F_NOBESIDE) != 0u ? 4 : 8;
+    for (int k = 0; k < around; ++k)
     {
-        const int2 n = q + (k == 0 ? int2(1, 0) : k == 1 ? int2(-1, 0) : k == 2 ? int2(0, 1) : int2(0, -1));
+        const int2 n = q + AROUND[k];
         if (meters(inA_ ? rzA(n) : rzB(n)) < zP * 0.8 - 0.1)
             return true;
     }
     return false;
+}
+// A background sample right beside something nearer, taken again two or three depth texels off, at the first place
+// that is clear of it (after the Lokes fork). The depth is coarser than the picture: on that thing's outline it says
+// background where the picture already has the thing's color, so a tree's outline in A or in B was drawn as dots in
+// the sky beside it. `k` is the picture's pixels to a depth texel of that frame. Where no place is clear (between
+// leaves) the sample stays as it `was`.
+// The place must be of the surface the sample is of: about as far as it (`zP`), and moving as it moves (`mP`, by
+// the margin A's own motion is given below). Else a wall's sample beside something near was taken from a much
+// farther wall behind it, with that wall's color.
+float4 beside(bool inA_, Texture2D<float4> s, float2 q, float2 k, float zP, float2 mP, float4 was)
+{
+    static const float2 WAYS[8] = { float2(1, 0), float2(0, 1), float2(-1, 0), float2(0, -1), float2(1, 1), float2(-1, 1), float2(-1, -1), float2(1, -1) };
+    const float far_m = zP * 1.3 + 1.0;
+    const float lim_m = max(4.0, 0.6 * length(mP));
+    const bool loose = (flags & F_BESIDEANY) != 0u;
+    float4 got = was;
+    bool done = (flags & F_BESIDESKY) != 0u && zP < 1e5;
+    // (What costs least is asked first: a place that is refused is refused after one or two reads, not ten.)
+    for (int i = 0; i < 16 && !done; ++i)
+    {
+        const float2 at = q + WAYS[i & 7] * (i < 8 ? 2.0 : 3.0) * k;
+        if (all(at >= float2(0.0, 0.0)) && all(at < float2(osz)))
+        {
+            const int2 n = int2(at / k);
+            const float zN = meters(inA_ ? rzA(n) : rzB(n));
+            if (zN >= zP * 0.8 - 0.1 && (loose || zN <= far_m))
+            {
+                if (loose || length((inA_ ? mA(n) : mB(n)) - mP) <= lim_m)
+                {
+                    if (!near_edge(inA_, n, zP))
+                    {
+                        got = bilinear(s, at);
+                        done = true;
+                    }
+                }
+            }
+        }
+    }
+    return got;
 }
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
@@ -414,8 +460,8 @@ bool near_edge(bool inA_, int2 q, float zP)
     const float2 c = float2(p) + 0.5;
     const float2 qA = c + t * m;
     const float2 qB = c - (1.0 - t) * m;
-    const float4 cA = bilinear(frameA, qA);
-    const float4 cB = bilinear(frameB, qB);
+    float4 cA = bilinear(frameA, qA);
+    float4 cB = bilinear(frameB, qB);
     const float2 lim = float2(osz);
     const bool inA = all(qA >= float2(0.0, 0.0)) && all(qA < lim);
     const bool inB = all(qB >= float2(0.0, 0.0)) && all(qB < lim);
@@ -443,15 +489,26 @@ bool near_edge(bool inA_, int2 q, float zP)
     bool visB = visB0;
     // the character's outline as a hairline in the sky on both sides on camera turns: one sample lands right beside
     // the character in its frame and carries the soft edge; the other frame has a clean sample: use that one alone
-    if (visA && visB && (flags & F_NOFRINGE) == 0u)
+    // Where both samples are beside something nearer, or the one that is is all there is, it is taken again clear of
+    // it ([beside]).
+    // (The rule as it was looks only where both frames have a sample.)
+    const bool looks = (flags & F_NOBESIDE) != 0u ? visA && visB : visA || visB;
+    if (looks && (flags & F_NOFRINGE) == 0u)
     {
         const float zE = meters(v.z);
-        const bool eA = near_edge(true, int2(qA / scA), zE);
-        const bool eB = near_edge(false, int2(qB / sc), zE);
-        if (eA && !eB)
+        const bool eA = visA && near_edge(true, int2(qA / scA), zE);
+        const bool eB = visB && near_edge(false, int2(qB / sc), zE);
+        if (visB && eA && !eB)
             visA = false;
-        else if (eB && !eA)
+        else if (visA && eB && !eA)
             visB = false;
+        else if ((flags & F_NOBESIDE) == 0u)
+        {
+            if (eA)
+                cA = beside(true, frameA, qA, scA, zE, v.xy, cA);
+            if (eB)
+                cB = beside(false, frameB, qB, sc, zE, v.xy, cB);
+        }
     }
     // near the edge of the frame a sample fades out, so the line where one frame stops having the scene does not show
     const float few = (flags & F_NOCORE) == 0u ? 200.0 : 48.0;

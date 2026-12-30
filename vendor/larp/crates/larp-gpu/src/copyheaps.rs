@@ -75,13 +75,13 @@ fn packed(size: u64) -> bool {
     size <= MOST
 }
 
-/// Whether `size` should be packed in a 256 KiB copy heap instead of a 16 MiB
+/// Whether `size` should be packed in a 256 KiB copy heap instead of an
 /// owned-copy slab when `pack_copies` is enabled.
 fn wants_for(size: u64, pack_copies: bool) -> bool {
     pack_copies && packed(size)
 }
 
-/// Whether `size` should be packed in a 256 KiB copy heap instead of a 16 MiB
+/// Whether `size` should be packed in a 256 KiB copy heap instead of an
 /// owned-copy slab (`crate::cardmem::pack_copies`).
 pub(crate) fn wants(size: u64) -> bool {
     wants_for(size, crate::cardmem::pack_copies())

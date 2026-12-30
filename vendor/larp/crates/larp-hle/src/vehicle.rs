@@ -258,6 +258,8 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     // playing: the seat is read only where a feature that needs it is on.)
     BASE.store(base, Ordering::Release);
     BUILD_OK.store(true, Ordering::Release);
+    // SAFETY: the build was checked above; the caller promises the rest.
+    unsafe { crate::modules::gameinput::prompted::install(base) };
     AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
     if driving {
         tracing::info!(

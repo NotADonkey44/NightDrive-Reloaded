@@ -522,9 +522,9 @@ fn check_walk(hash: &str, helpers: &str, row: &str) {
     let (flags, trace) = match scene {
         "near" => (
             "",
-            "scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u",
+            "scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, sound_mask(0xE5u, rq_ray)",
         ),
-        "far" => ("uint flags, ", "scene1, flags, 0xA0u"),
+        "far" => ("uint flags, ", "scene1, flags, sound_mask(0xA0u, rq_ray)"),
         _ => panic!("unknown scene {scene}"),
     };
     let args = params
@@ -544,7 +544,7 @@ bool trace_{name}(float ox, float oy, float oz, float tmin, float dx, float dy, 
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline({trace}, rq_ray);
+    rq.TraceRayInline({trace}, sound_ray(rq_ray));
     while (rq.Proceed())
     {{
         if (!(65535u > count))
@@ -581,6 +581,47 @@ bool trace_{name}(float ox, float oy, float oz, float tmin, float dx, float dy, 
         helpers.contains(&normalized(&expected)),
         "{hash} trace_{name} walk changed"
     );
+}
+
+/// Every trace of every replacement takes its mask and its ray through `sound_rays.hlsli`, both of the
+/// same ray. Even a query with a zero mask needs a valid interval.
+#[test]
+fn every_replacement_gives_the_card_sound_rays_alone() {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    let header = normalized(&std::fs::read_to_string(folder.join("sound_rays.hlsli")).unwrap());
+    for check in [
+        "uint lo = ray_endpoint(ray.TMin);",
+        "uint hi = ray_endpoint(ray.TMax);",
+        "&& lo <= hi && hi <= 0x7f800000u;",
+        "return ray_is_sound(ray) ? mask : 0u;",
+        "bool sound = ray_is_sound(ray);",
+        "ray.TMin = sound ? ray.TMin : 0.0f;",
+        "ray.TMax = sound ? ray.TMax : 1.0f;",
+    ] {
+        assert!(header.contains(check), "missing ray guard: {check}");
+    }
+    let mut traces = 0;
+    for file in std::fs::read_dir(folder).unwrap().map(|f| f.unwrap().path()) {
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        if !(name.ends_with(".hlsl") || name.ends_with(".hlsli")) || name == "sound_rays.hlsli" {
+            continue;
+        }
+        let source = normalized(&std::fs::read_to_string(&file).unwrap());
+        for call in source.split(".TraceRayInline(").skip(1) {
+            let call = call.split_once(';').unwrap().0;
+            let (front, ray) = call.rsplit_once(", sound_ray(").unwrap_or_else(|| panic!("{name}: {call}"));
+            let ray = ray.strip_suffix("))").unwrap_or_else(|| panic!("{name}: {call}"));
+            assert!(
+                front.contains(", sound_mask(") && front.ends_with(&format!(", {ray})")),
+                "{name}: {call}"
+            );
+            traces += 1;
+        }
+        if source.contains(".TraceRayInline(") {
+            assert!(source.contains("#include \"sound_rays.hlsli\""), "{name}");
+        }
+    }
+    assert!(traces > 0);
 }
 
 #[test]

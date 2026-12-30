@@ -8,7 +8,7 @@ larp can look at your PC and propose the settings that players with the same kin
   - *Apply* writes the lines, exactly as if you had set each row in F10.
   - *Not now* changes nothing and asks again at the next start.
   - *Never ask* changes nothing and is remembered (`recommend_prompt = never` in `menu_style.ini` beside `settings.ini`). Writing that line yourself before the first start turns the question off; there is no environment variable for it.
-- **Any time:** F10 > **Recommend settings for my PC** (LARP Config tab of the new look, end of the Picture page of the classic panel). It shows the same review with **Apply** and **Cancel**.
+- **Any time:** F10 > **Recommend settings for my PC** (LARP Config tab of the new look, Picture page of the classic panel just above **Restart game**). It shows the same review with **Apply** and **Cancel**.
 - **Command line:** `larp.exe recommend [<game exe or folder>]` prints the proposal with the source of each line and changes nothing; `larp.exe recommend --apply` writes it.
 - **In the launcher:** Settings > **Use recommended settings** shows the same lines for your card. You can untick any of them before you choose **Set these**, and **Put my settings back** undoes it. See [the launcher](launcher.md#recommended-settings).
 
@@ -48,7 +48,7 @@ Rows that are the same for every class:
 | Frame-rate cap | none | reports split between 30 (3) and 60 (pinned preset, 5) |
 | Motion blur | none | preference; 5 shared configs turn it off |
 | Reflex | none (default on) | disputed |
-| Card memory limit (`card_budget`) | default, if set above the card's memory | v1.3.0 release notes |
+| Total VRAM budget (`card_budget`) | default, if set above the card's memory | v1.3.0 release notes |
 | Global illumination | high, only if set to *ultra* on an RX 9000 | v1.3.0 release notes (triangle artifacts on cars) — *low*, 1 source |
 | Frame generator | none (the default picks DLSS where the card has it, else FSR) | — |
 | RTX 20 / 30 | no frame generation proposed | no DLSS frame generation of their own; reports of the built-in 2x at a base under 25 are poor |
@@ -67,7 +67,7 @@ Rows that are the same for every class:
 | Draw distance | 80% |
 | Cars | about half |
 | Frame generation, Ray Reconstruction | off |
-| Memory for textures, card memory limit | larp's own, sized to the card (one set in F10 or `options.ini` is left out) |
+| Texture and model streaming, total VRAM budget | larp's own, sized to the card (one set in F10 or `options.ini` is left out) |
 
 It is off until you switch it on, and it takes effect at the next start. Your own settings are not overwritten: F10 shows these rows as set by the profile, and when you switch it off everything is as you left it. A variable you set yourself, for example `LARP_RESOLUTION`, still goes first. A positive texture level bias is also kept because it already requests coarser mips.
 

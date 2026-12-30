@@ -234,6 +234,7 @@ impl App {
             profile,
             backups: self.dirs.save_backups(),
             larp_exe: self.larp_root().join("bin").join("larp.exe"),
+            processes: self.processes.clone(),
             pc_name: self.sync_pc_name(),
             phase,
             now: timefmt::now_unix(),

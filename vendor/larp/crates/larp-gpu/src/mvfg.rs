@@ -144,11 +144,15 @@ pub(crate) fn pick(in_use: u32, outputs: usize, bare_ready: bool) -> Pick {
 /// never rewritten while a list that reads it can still run. Rewriting a
 /// descriptor a pending list reads redirects that list's reads and writes;
 /// keeping the resource alive does not protect the descriptor.
-pub(crate) struct Ledger {
+pub(crate) type Ledger = Held<TABLES>;
+
+/// [`Ledger`], for a ring of `TABLES` tables ([`crate::fsrfg::earlier`] has
+/// one of its own).
+pub(crate) struct Held<const TABLES: u32> {
     held: std::collections::VecDeque<(u64, u32)>,
 }
 
-impl Default for Ledger {
+impl<const TABLES: u32> Default for Held<TABLES> {
     fn default() -> Self {
         // A held entry always reserves at least one table, so at most TABLES
         // entries can be outstanding. Allocate once, not while presenting.
@@ -158,7 +162,7 @@ impl Default for Ledger {
     }
 }
 
-impl Ledger {
+impl<const TABLES: u32> Held<TABLES> {
     /// The tables still held once lists up to `finished` have run.
     pub(crate) fn in_use(&mut self, finished: u64) -> u32 {
         self.held.retain(|&(value, _)| value > finished);
@@ -345,7 +349,8 @@ const F_HDR: u32 = 2;
 const F_SHOW_B: u32 = 4;
 
 /// The rules turned off for comparing, as the shader's flag bits: `LARP_MVFG_OFF`, names separated by commas
-/// (nogap, noedge, noshade, nocore, noboth, nofringe), and `mvflip` for vectors that point the other way.
+/// (nogap, noedge, noshade, nocore, noboth, nofringe, nobeside), `besideany` and `besidesky` for the outline rule
+/// without its check of the surface and for the sky only, and `mvflip` for vectors that point the other way.
 fn switches() -> u32 {
     static FLAGS: OnceLock<u32> = OnceLock::new();
     *FLAGS.get_or_init(|| {
@@ -359,6 +364,9 @@ fn switches() -> u32 {
                 "nocore" => 64,
                 "noboth" => 128,
                 "mvflip" => 256,
+                "nobeside" => 1024,
+                "besideany" => 2048,
+                "besidesky" => 4096,
                 "nofringe" => 0x8000_0000,
                 _ => 0,
             };
@@ -1392,6 +1400,8 @@ pub(crate) struct Context {
     base_memory: u64,
     /// [`fewer_passes_on`].
     fewer: bool,
+    /// The rules turned off ([`switches`]).
+    off: u32,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the history is behind its lock.
@@ -1512,6 +1522,7 @@ impl Context {
             }),
             base_memory: memory,
             fewer: fewer_passes_on(),
+            off: switches(),
         })
     }
 
@@ -1588,7 +1599,7 @@ impl Context {
         let Some([depth_a, vectors_a]) = history.inputs.as_ref() else {
             return Err("no copies of the frame before".to_owned());
         };
-        let mut flags = switches();
+        let mut flags = self.off;
         if f.depth_inverted {
             flags |= F_DEPTH_INVERTED;
         }
@@ -1976,7 +1987,7 @@ fn benchmark_descriptor_table_storage() {
 #[cfg(test)]
 mod fewer_passes_tests {
     use super::*;
-    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use std::time::{Duration, Instant};
     use windows::core::Interface;
 
     #[test]
@@ -2017,8 +2028,140 @@ mod fewer_passes_tests {
         }
     }
 
+    // host::alone_in_process waits in Command::output. Here the parent must
+    // still be able to stop a child blocked inside a driver call.
+    fn isolated_host(name: &str) -> Option<&'static crate::host::Host> {
+        use std::process::{Command, Stdio};
+
+        const CHILD: &str = "TEST_MVFG_CHILD";
+        // The clock test alone warms the card for 70 half-second intervals.
+        const LIMIT: Duration = Duration::from_secs(300);
+        let exact = format!("mvfg::fewer_passes_tests::{name}");
+        let args = ["--exact", exact.as_str(), "--ignored", "--nocapture"];
+        if let Ok(marker) = std::env::var(CHILD) {
+            assert_eq!(marker, exact);
+            assert!(std::env::args().skip(1).eq(args), "expected an isolated MVFG test");
+            let host = crate::host::host();
+            if host.is_none() {
+                eprintln!("SKIPPED: no D3D12 host");
+            }
+            return host;
+        }
+
+        let mut child = Command::new(std::env::current_exe().expect("this test binary"))
+            .args(args)
+            .env(CHILD, &exact)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start isolated MVFG test");
+        let deadline = Instant::now() + LIMIT;
+        let pipe = child.stdout.take().expect("piped child stdout");
+        let output = std::thread::Builder::new().spawn(move || std::io::read_to_string(pipe))
+            .unwrap_or_else(|error| {
+                let _ = child.kill();
+                panic!("MVFG test could not read child output: {error}");
+            });
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) if output.is_finished() => break status,
+                Ok(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+                result => {
+                    let killed = child.kill();
+                    panic!("MVFG test {name} failed to finish within {LIMIT:?} ({result:?}, kill {killed:?})");
+                }
+            }
+        };
+        let said = output.join().unwrap().expect("read MVFG test output");
+        print!("{said}");
+        assert!(status.success() && said.contains("test result: ok. 1 passed;"), "{name} exited with {status}");
+        None
+    }
+
+    // Signal retries and fence polling draw on the same time left since submission.
+    fn wait_for_list(
+        mut left: impl FnMut() -> Duration,
+        mut signal: impl FnMut() -> bool,
+        mut completed: impl FnMut() -> u64,
+        mut removed: impl FnMut() -> bool,
+        mut pause: impl FnMut(Duration),
+    ) -> Result<(), &'static str> {
+        let mut sent = false;
+        while !left().is_zero() {
+            if removed() {
+                return Err("device removed");
+            }
+            if !sent {
+                sent = signal();
+            }
+            if sent {
+                match completed() {
+                    1 => return Ok(()),
+                    0 => {}
+                    _ => return Err("unexpected fence value or device removal"),
+                }
+            }
+            pause(left().min(Duration::from_millis(1)));
+        }
+        Err(if sent { "fence timed out" } else { "Signal timed out" })
+    }
+
+    #[test]
+    fn signal_and_completion_share_one_deadline() {
+        use std::cell::Cell;
+
+        let run = |failures: u32, end: u64| {
+            let left = Cell::new(Duration::from_millis(3));
+            let mut attempts = 0;
+            let mut reads = 0;
+            let mut checks = 0;
+            let result = wait_for_list(
+                || left.get(),
+                || { attempts += 1; attempts > failures },
+                || { reads += 1; if reads == 1 { 0 } else { end } },
+                || { checks += 1; assert!(checks <= 3); false },
+                |slice| left.set(left.get() - slice),
+            );
+            assert_eq!(checks, 3);
+            assert_eq!(attempts, failures.saturating_add(1).min(3));
+            result
+        };
+        assert_eq!(run(0, 0), Err("fence timed out"));
+        assert_eq!(run(u32::MAX, 1), Err("Signal timed out"));
+        assert_eq!(run(2, 1), Err("fence timed out"));
+        assert_eq!(run(1, 1), Ok(()));
+        assert!(run(1, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn removal_ends_a_wait_even_with_a_zero_fence() {
+        for sent in [false, true] {
+            let mut checks = [false, true].into_iter();
+            let mut budget = [3, 2, 1, 0].into_iter();
+            let result = wait_for_list(
+                || Duration::from_millis(budget.next().expect("wait exceeded budget")),
+                || sent,
+                || 0,
+                || checks.next().expect("one check too many"),
+                |_| {},
+            );
+            assert_eq!(result, Err("device removed"));
+        }
+    }
+
+    // Declared last, before Execute. Even a panic must end the isolated child
+    // before unwinding past the list, its allocator, queue and fence or the
+    // caller's frame, context, replaced textures, query heap and buffers.
+    // The shared descriptor heap, root signatures and PSOs are process globals.
+    struct InFlight;
+
+    impl Drop for InFlight {
+        fn drop(&mut self) {
+            std::process::exit(1);
+        }
+    }
+
     /// Runs what `record` puts on a direct list and waits for it.
-    fn run(device: &ID3D12Device, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+    fn run(device: &ID3D12Device, mut record: impl FnMut(&ID3D12GraphicsCommandList)) -> ID3D12CommandQueue {
         let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
         // SAFETY: the queue, list and allocator live until the fence is reached; `record`'s resources outlive the call.
         unsafe {
@@ -2028,15 +2171,24 @@ mod fewer_passes_tests {
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).unwrap();
             record(&list);
             list.Close().unwrap();
-            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let lists = [Some(list.cast().unwrap())];
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-            queue.Signal(&fence, 1).unwrap();
-            let event = CreateEventW(None, false, false, None).unwrap();
-            fence.SetEventOnCompletion(1, event).unwrap();
-            WaitForSingleObject(event, 30_000);
-            windows::Win32::Foundation::CloseHandle(event).unwrap();
-            assert_eq!(fence.GetCompletedValue(), 1, "the card finished the list");
-            device.GetDeviceRemovedReason().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let in_flight = InFlight;
+            queue.ExecuteCommandLists(&lists);
+            let result = wait_for_list(
+                || deadline.saturating_duration_since(Instant::now()),
+                || queue.Signal(&fence, 1).is_ok(),
+                || fence.GetCompletedValue(),
+                || device.GetDeviceRemovedReason().is_err(),
+                std::thread::sleep,
+            );
+            if let Err(reason) = result {
+                eprintln!("MVFG test: direct list failed after submission ({reason})");
+                std::process::exit(1);
+            }
+            std::mem::forget(in_flight);
+            queue
         }
     }
 
@@ -2140,10 +2292,7 @@ mod fewer_passes_tests {
     #[test]
     #[ignore = "requires a D3D12 device"]
     fn a_shrunk_render_ignores_poisoned_level_zero_tail() {
-        let Some(host) = crate::host::host() else {
-            eprintln!("SKIPPED: no D3D12 host");
-            return;
-        };
+        let Some(host) = isolated_host("a_shrunk_render_ignores_poisoned_level_zero_tail") else { return };
         let device = &host.device;
         const LARGEST: [u32; 2] = [203, 137];
         const SMALL: [u32; 2] = [119, 89];
@@ -2228,10 +2377,7 @@ mod fewer_passes_tests {
     #[test]
     #[ignore = "requires a D3D12 device"]
     fn six_passes_give_the_picture_of_the_sixteen() {
-        let Some(host) = crate::host::host() else {
-            eprintln!("SKIPPED: no D3D12 host");
-            return;
-        };
+        let Some(host) = isolated_host("six_passes_give_the_picture_of_the_sixteen") else { return };
         let device = &host.device;
         const SIZE: [u32; 2] = [301, 203];
         const LARGEST: [u32; 2] = [203, 137];
@@ -2278,7 +2424,9 @@ mod fewer_passes_tests {
                     reset: false,
                     bare: false,
                 };
-                run(device, |list| assert!(context.generate(list, &frame).unwrap().is_none() || n == 0));
+                let mut replaced = None;
+                run(device, |list| replaced = context.generate(list, &frame).unwrap());
+                assert!(replaced.is_none() || n == 0);
                 outputs.each_ref().map(|o| read(device, o, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, SIZE))
             });
             for (k, (old, new)) in shown[0].iter().zip(&shown[1]).enumerate() {
@@ -2300,10 +2448,7 @@ mod fewer_passes_tests {
     #[test]
     #[ignore = "requires a D3D12 device"]
     fn a_larger_frames_motion_does_not_show_in_a_smaller_one() {
-        let Some(host) = crate::host::host() else {
-            eprintln!("SKIPPED: no D3D12 host");
-            return;
-        };
+        let Some(host) = isolated_host("a_larger_frames_motion_does_not_show_in_a_smaller_one") else { return };
         let device = &host.device;
         const SIZE: [u32; 2] = [301, 203];
         const LARGEST: [u32; 2] = [203, 137];
@@ -2351,7 +2496,9 @@ mod fewer_passes_tests {
                         reset: false,
                         bare: false,
                     };
-                    run(device, |list| drop(context.generate(list, &frame).unwrap()));
+                    let mut replaced = None;
+                    run(device, |list| replaced = context.generate(list, &frame).unwrap());
+                    drop(replaced);
                 }
                 let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                 let motion = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -2368,6 +2515,407 @@ mod fewer_passes_tests {
             let differ = shown_a.iter().zip(shown_b).filter(|(a, b)| a != b).count();
             assert_eq!(differ, 0, "fewer passes {fewer}: {differ} of {} pixels differ", own.len());
             assert_ne!(*shown_a, own, "the frame was generated");
+        }
+    }
+
+    /// A camera turn: what is near the camera stands still on the screen, and the sky behind it moves `TURN` to the
+    /// right each frame. The depth and the vectors are two thirds of the picture's size, as under an upscaler, and
+    /// the picture's outlines are soft. `many` adds thin trunks all over the picture. With `walls` there is no sky:
+    /// a wall 10 m off, in bands, moves as the sky did, and behind it a wall 60 m off moves a third as far. With
+    /// `shrunk` the last frame's depth and vectors are three quarters as large each way as the others'.
+    struct Turn {
+        size: [u32; 2],
+        render: [u32; 2],
+        many: bool,
+        walls: bool,
+        shrunk: bool,
+    }
+
+    /// How far a generated picture of a [`Turn`] is from the true one ([`Turn::wrong`]).
+    struct Off {
+        /// Places of clear sky that are off by more than 20 of 255, and how many places of clear sky there are.
+        dots: usize,
+        clear: usize,
+        /// The same for those of them whose sample in the frame before or in the frame after lies within three
+        /// pixels of something near: the places an outline can be carried to.
+        by_outline: usize,
+        outline_places: usize,
+        /// `by_outline` by tenth of the picture's width, left to right.
+        across: [usize; 10],
+        /// The mean difference of all places.
+        mean: f64,
+        /// With walls: places of the nearer wall, two pixels inside a band, that an outline can be carried to;
+        /// those of them that are off by more than 20 of 255; and the sum of their differences.
+        wall: usize,
+        wall_off: usize,
+        wall_sum: u64,
+    }
+
+    impl Turn {
+        /// The sky's way in a frame, for a picture 270 high, as all lengths here.
+        const TURN: f32 = 36.0;
+
+        /// The width of a band of the nearer wall, and of the gap to the next.
+        const BAND: f32 = 11.0;
+
+        fn unit(&self) -> f32 {
+            self.size[1] as f32 / 270.0
+        }
+
+        /// With walls: is the nearer wall at `x` of the picture (in its pixels) at `frame`?
+        fn wall(&self, x: f32, frame: f32) -> bool {
+            self.walls && ((x / self.unit() - frame * Self::TURN) / Self::BAND).floor().rem_euclid(2.0) == 0.0
+        }
+
+        /// The size of the depth and the vectors of frame `n` of `0..=last`.
+        fn render_of(&self, n: u32, last: u32) -> [u32; 2] {
+            if self.shrunk && n == last {
+                self.render.map(|side| side * 3 / 4)
+            } else {
+                self.render
+            }
+        }
+
+        /// Is something near at this place of the picture (in its pixels)?
+        fn near(&self, x: f32, y: f32) -> bool {
+            let (x, y) = (x / self.unit(), y / self.unit());
+            let lean = |slope: f32| slope * (y - 135.0);
+            let trunk = |at: f32, slope: f32, half: f32| (x - at - lean(slope)).abs() < half && (40.0..250.0).contains(&y);
+            // One alone; two whose facing sides are one turn apart, so a place of the sky between them has both of
+            // its samples beside one; one half a turn from the right side, where the later frame has no sample.
+            trunk(110.0, 0.35, 7.0)
+                || trunk(230.0, 0.35, 5.0)
+                || trunk(240.0 + Self::TURN, 0.35, 5.0)
+                || trunk(452.0, 0.1, 5.0)
+                || (x - 160.0).powi(2) + (y - 70.0).powi(2) < 22.0 * 22.0
+                || (self.many && y > 20.0 && {
+                    let across = x - lean(0.2);
+                    (across - 19.0 * (across / 19.0).round()).abs() < 1.5
+                })
+        }
+
+        /// How much of a pixel of the picture is covered by something near.
+        fn cover(&self, x: u32, y: u32) -> f32 {
+            let at = |dx: f32, dy: f32| self.near(x as f32 + dx, y as f32 + dy);
+            let corners = [at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0), at(1.0, 1.0)];
+            if corners.iter().all(|c| *c == corners[0]) {
+                return f32::from(u8::from(corners[0]));
+            }
+            let inside = (0..16).filter(|k| at((0.5 + (k % 4) as f32) / 4.0, (0.5 + (k / 4) as f32) / 4.0)).count();
+            inside as f32 / 16.0
+        }
+
+        fn pixel(&self, x: u32, y: u32, frame: f32) -> [u8; 4] {
+            let (sx, sy) = ((x as f32 + 0.5) / self.unit() - frame * Self::TURN, (y as f32 + 0.5) / self.unit());
+            let pattern = |sx: f32| 0.62 + 0.2 * (sx / 41.0).sin() * (sy / 29.0).cos();
+            let c = if !self.walls {
+                pattern(sx)
+            } else if self.wall(x as f32 + 0.5, frame) {
+                // The nearer wall is light and finely patterned; the farther one is the sky's pattern at half its light.
+                0.75 + 0.1 * (sx / 2.0).sin() * (sy / 3.0).cos()
+            } else {
+                0.5 * pattern((x as f32 + 0.5) / self.unit() - frame * Self::TURN / 3.0)
+            };
+            let k = self.cover(x, y);
+            let mix = |sky: f32, thing: f32| ((sky * (1.0 - k) + thing * k) * 255.0).round() as u8;
+            [mix(c * 0.85, 0.10), mix(c * 0.93, 0.11), mix(c, 0.09), 255]
+        }
+
+        /// The middle of a texel of the depth and the vectors of the size `render`, in the picture's pixels.
+        fn middle(&self, render: [u32; 2], x: u32, y: u32) -> (f32, f32) {
+            ((x as f32 + 0.5) * self.size[0] as f32 / render[0] as f32, (y as f32 + 0.5) * self.size[1] as f32 / render[1] as f32)
+        }
+
+        /// Generates the frame between each two of the title's frames `0..=last`, with the rules `off` (the shader's
+        /// flags); the last one generated, and with `clock` what each generation but the first took the card, in ms,
+        /// with the card's clock right after it ([`clock_now`]).
+        fn generated(&self, device: &ID3D12Device, off: u32, last: u32, clock: bool) -> (Vec<[u8; 4]>, Vec<(f64, Option<u32>)>) {
+            const VECTORS: f32 = 256.0;
+            let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            let mut context = Context::make(self.size, format, self.render).unwrap();
+            context.off = off;
+            // A card left idle between two measures lowers its clock, which a title never lets it do: a second
+            // context keeps it busy for half a second before each measure, sixteen generations to a list.
+            let warm = clock.then(|| Context::make(self.size, format, self.render).unwrap());
+            let output = make_resource(&texture_desc(self.size, format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), uav, "a test output").unwrap();
+            let mut took = Vec::new();
+            for n in 0..=last {
+                // (A smaller frame uses the upper left part of its textures.)
+                let render = self.render_of(n, last);
+                let near = |x: u32, y: u32| {
+                    let (x, y) = self.middle(render, x, y);
+                    self.near(x, y)
+                };
+                let wall = |x: u32, y: u32| self.wall(self.middle(render, x, y).0, n as f32);
+                // 3 m in front of the camera, and the sky; or the walls, 10 m and 60 m off.
+                let behind = |x: u32, y: u32| if !self.walls {
+                    0.0f32
+                } else if wall(x, y) {
+                    0.01
+                } else {
+                    0.1 / 60.0
+                };
+                let depth = texture(device, self.render, DXGI_FORMAT_R32_FLOAT, |x, y| (if near(x, y) { 0.0333f32 } else { behind(x, y) }).to_le_bytes());
+                // Where the sky was a frame earlier, in texels; the farther wall a third of it.
+                let back = -Self::TURN * self.unit() * render[0] as f32 / self.size[0] as f32;
+                let [lo, hi] = ((back / VECTORS * 32767.0).round() as i16).to_le_bytes();
+                let [lo3, hi3] = ((back / 3.0 / VECTORS * 32767.0).round() as i16).to_le_bytes();
+                let vectors = texture(device, self.render, DXGI_FORMAT_R16G16_SNORM, |x, y| {
+                    if near(x, y) {
+                        [0; 4]
+                    } else if self.walls && !wall(x, y) {
+                        [lo3, hi3, 0, 0]
+                    } else {
+                        [lo, hi, 0, 0]
+                    }
+                });
+                let picture = texture(device, self.size, format, |x, y| self.pixel(x, y, n as f32));
+                let frame = Frame {
+                    depth: &depth,
+                    vectors: &vectors,
+                    picture: &picture,
+                    outputs: std::slice::from_ref(&output),
+                    size: self.size,
+                    format,
+                    render,
+                    depth_size: render,
+                    vectors_scale: [VECTORS; 2],
+                    planes: [0.1, 10_000.0],
+                    depth_inverted: true,
+                    reset: n == 0,
+                    bare: false,
+                };
+                if let Some(warm) = &warm {
+                    let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                    while std::time::Instant::now() < until {
+                        let mut left = Vec::new();
+                        run(device, |list| {
+                            for _ in 0..16 {
+                                left.extend(warm.generate(list, &frame).unwrap());
+                            }
+                        });
+                        drop(left);
+                    }
+                }
+                // (What the context no longer needs lives until the card is done.)
+                let mut left = None;
+                let ms = timed(device, clock, |list| left = context.generate(list, &frame).unwrap());
+                drop(left);
+                if n > 0 {
+                    took.extend(ms.map(|ms| (ms, clock_now())));
+                }
+            }
+            (read(device, &output, uav, self.size), took)
+        }
+
+        /// `got` against the true picture at `frame`. Clear sky is sky with nothing near within two pixels.
+        fn wrong(&self, got: &[[u8; 4]], frame: f32) -> Off {
+            let [w, h] = self.size;
+            let places = || (0..h).flat_map(move |y| (0..w).map(move |x| (x, y)));
+            let cover: Vec<bool> = places().map(|(x, y)| self.cover(x, y) > 0.0).collect();
+            // Is something near within `by` pixels of each place?
+            let spread = |by: u32| -> Vec<bool> {
+                let row: Vec<bool> =
+                    places().map(|(x, y)| (x.saturating_sub(by)..=(x + by).min(w - 1)).any(|u| cover[(y * w + u) as usize])).collect();
+                places().map(|(x, y)| (y.saturating_sub(by)..=(y + by).min(h - 1)).any(|v| row[(v * w + x) as usize])).collect()
+            };
+            let (close, beside) = (spread(2), spread(3));
+            // The sky's way from the frame before to this picture and from it to the frame after, in pixels.
+            let way = Self::TURN * self.unit();
+            let (from, to) = ((way * frame.fract()).round() as i64, (way * (1.0 - frame.fract())).round() as i64);
+            let near_at = |x: i64, y: u32| (0..i64::from(w)).contains(&x) && beside[(i64::from(y) * i64::from(w) + x) as usize];
+            let mut off = Off { dots: 0, clear: 0, by_outline: 0, outline_places: 0, across: [0; 10], mean: 0.0, wall: 0, wall_off: 0, wall_sum: 0 };
+            let mut sum = 0u64;
+            for (x, y) in places() {
+                let at = (y * w + x) as usize;
+                let want = self.pixel(x, y, frame);
+                let by = (0..3).map(|k| got[at][k].abs_diff(want[k])).max().unwrap_or(0);
+                sum += u64::from(by);
+                if close[at] {
+                    continue;
+                }
+                let dot = usize::from(by > 20);
+                off.clear += 1;
+                off.dots += dot;
+                if near_at(i64::from(x) - from, y) || near_at(i64::from(x) + to, y) {
+                    off.outline_places += 1;
+                    off.by_outline += dot;
+                    off.across[(x * 10 / w) as usize] += dot;
+                    let on_wall = |dx: f32| self.wall(x as f32 + 0.5 + dx, frame);
+                    if on_wall(0.0) && on_wall(-2.0) && on_wall(2.0) {
+                        off.wall += 1;
+                        off.wall_off += dot;
+                        off.wall_sum += u64::from(by);
+                    }
+                }
+            }
+            off.mean = sum as f64 / f64::from(w * h);
+            off
+        }
+    }
+
+    /// As [`run`]; with `clock`, what the list took on the card's clock, in ms.
+    fn timed(device: &ID3D12Device, clock: bool, mut record: impl FnMut(&ID3D12GraphicsCommandList)) -> Option<f64> {
+        if !clock {
+            run(device, record);
+            return None;
+        }
+        let (back, _) = staging(device, D3D12_HEAP_TYPE_READBACK, [4, 1], DXGI_FORMAT_R8G8B8A8_UNORM, 4);
+        // SAFETY: as in `run`; the two stamps are written before the buffer that holds them is read.
+        unsafe {
+            let mut heap: Option<ID3D12QueryHeap> = None;
+            let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 };
+            device.CreateQueryHeap(&desc, &mut heap).unwrap();
+            let heap = heap.unwrap();
+            let queue = run(device, |list| {
+                list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                record(list);
+                list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &back, 0);
+            });
+            let mut at = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut at)).unwrap();
+            let [from, to] = at.cast::<[u64; 2]>().read();
+            back.Unmap(0, None);
+            Some((to - from) as f64 * 1000.0 / queue.GetTimestampFrequency().unwrap() as f64)
+        }
+    }
+
+    /// The card's clock now, in MHz, where NVIDIA's tool is there to ask.
+    fn clock_now() -> Option<u32> {
+        let asked = ["--query-gpu=clocks.current.graphics", "--format=csv,noheader,nounits"];
+        let said = std::process::Command::new("nvidia-smi").args(asked).output().ok()?;
+        String::from_utf8_lossy(&said.stdout).lines().next()?.trim().parse().ok()
+    }
+
+    /// The measures of [`Turn::generated`] that count, least first, and the clocks seen with all of them. A measure
+    /// taken at a clock under half of the highest seen is left out.
+    fn counted(took: &[(f64, Option<u32>)]) -> (Vec<f64>, String) {
+        let clocks = || took.iter().filter_map(|t| t.1);
+        let highest = clocks().max();
+        let mut ms: Vec<f64> = took.iter().filter(|t| t.1.zip(highest).is_none_or(|(mhz, top)| mhz * 2 >= top)).map(|t| t.0).collect();
+        ms.sort_by(f64::total_cmp);
+        let seen = match (clocks().min(), highest) {
+            (Some(low), Some(high)) => format!("{low} to {high} MHz"),
+            _ => "not known".to_owned(),
+        };
+        (ms, seen)
+    }
+
+    const NOFRINGE: u32 = 0x8000_0000;
+    /// The rule as it was before the corners and the second sample ([`switches`]).
+    const NOBESIDE: u32 = 1024;
+    /// The rule without its check that the place taken is of the sample's surface.
+    const BESIDEANY: u32 = 2048;
+    /// The rule taking a sample again for the sky only.
+    const BESIDESKY: u32 = 4096;
+
+    /// On a camera turn a sample of the sky taken right beside something near carries that thing's soft outline
+    /// into the sky: a line of dots half a turn away from it. Counted where an outline can be carried to, the rule
+    /// as it was must leave fewer than no rule, and the rule fewer again; elsewhere it changes nothing.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn a_camera_turn_leaves_fewer_outlines_in_the_sky() {
+        let Some(host) = isolated_host("a_camera_turn_leaves_fewer_outlines_in_the_sky") else { return };
+        let scene = Turn { size: [960, 540], render: [640, 360], many: false, walls: false, shrunk: false };
+        let [with, before, without] =
+            [0, NOBESIDE, NOFRINGE].map(|off| scene.wrong(&scene.generated(&host.device, off, 3, false).0, 2.5));
+        println!(
+            "sky off by more than 20 of 255 where an outline can be carried to, of {} places: {} with the rule, {} with the rule as it was, {} without; by tenth of the width {:?}, {:?}, {:?}",
+            with.outline_places, with.by_outline, before.by_outline, without.by_outline, with.across, before.across, without.across
+        );
+        println!(
+            "in the rest of the clear sky, of {} places: {}, {}, {}; mean difference of the whole picture {:.3}, {:.3}, {:.3}",
+            with.clear - with.outline_places,
+            with.dots - with.by_outline,
+            before.dots - before.by_outline,
+            without.dots - without.by_outline,
+            with.mean,
+            before.mean,
+            without.mean
+        );
+        assert!(with.clear > 300_000 && with.outline_places > 10_000, "the scene has its sky: {} {}", with.clear, with.outline_places);
+        assert!(before.by_outline < without.by_outline, "the rule as it was took some away: {} of {}", before.by_outline, without.by_outline);
+        assert!(
+            with.by_outline * 10 < before.by_outline * 9,
+            "the corners and the second sample take more: {} of {}",
+            with.by_outline,
+            before.by_outline
+        );
+        assert!(with.mean <= before.mean, "and the picture as a whole is no further from the true one: {} {}", with.mean, before.mean);
+        let rest = |off: &Off| off.dots - off.by_outline;
+        assert!(rest(&with) <= rest(&before), "nor the rest of the clear sky: {} {}", rest(&with), rest(&before));
+    }
+
+    /// No sky: a nearer wall in bands before a farther one that moves otherwise. A sample of the nearer wall
+    /// beside something near must not be taken again from the farther wall behind it, which has another color;
+    /// nor where the later frame's depth and vectors are smaller than the earlier one's.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn a_walls_sample_beside_something_near_is_not_taken_from_a_farther_wall() {
+        let Some(host) = isolated_host("a_walls_sample_beside_something_near_is_not_taken_from_a_farther_wall") else { return };
+        let of = |scene: &Turn, off: u32| scene.wrong(&scene.generated(&host.device, off, 3, false).0, 2.5);
+        let show = |name: &str, off: &Off| {
+            println!(
+                "{name}: the nearer wall off by more than 20 of 255 where an outline can be carried to, {} of {} places, mean difference there {:.3}; all such places, {} of {}; mean difference of the whole picture {:.3}",
+                off.wall_off,
+                off.wall,
+                off.wall_sum as f64 / off.wall.max(1) as f64,
+                off.by_outline,
+                off.outline_places,
+                off.mean
+            );
+        };
+        let scene = Turn { size: [960, 540], render: [640, 360], many: false, walls: true, shrunk: false };
+        let [with, sky, any, before, without] = [0, BESIDESKY, BESIDEANY, NOBESIDE, NOFRINGE].map(|off| of(&scene, off));
+        show("with the rule", &with);
+        show("with it for the sky only", &sky);
+        show("where it takes any place that is not nearer", &any);
+        show("with the rule as it was", &before);
+        show("without", &without);
+        assert!(with.wall > 1_000, "the scene has its nearer wall: {}", with.wall);
+        assert!(with.wall_off < any.wall_off, "the farther wall is taken for the nearer one less: {} of {}", with.wall_off, any.wall_off);
+        assert!(with.wall_off <= before.wall_off, "and the nearer wall is no worse than by the rule as it was: {} of {}", with.wall_off, before.wall_off);
+        let smaller = Turn { size: [960, 540], render: [640, 360], many: false, walls: true, shrunk: true };
+        let [with, any] = [0, BESIDEANY].map(|off| of(&smaller, off));
+        show("the later frame smaller, with the rule", &with);
+        show("the later frame smaller, where it takes any place that is not nearer", &any);
+        assert!(with.wall > 1_000, "the scene has its nearer wall: {}", with.wall);
+        assert!(with.wall_off <= any.wall_off, "nor with a smaller later frame: {} of {}", with.wall_off, any.wall_off);
+    }
+
+    /// What the rule costs the card at 2560x1440 from 1707x960, with few outlines in the picture and with many, and
+    /// with walls in place of the sky.
+    #[test]
+    #[ignore = "requires a hardware D3D12 device; run alone"]
+    fn what_the_outline_rule_costs_on_this_card() {
+        let Some(host) = isolated_host("what_the_outline_rule_costs_on_this_card") else { return };
+        for (many, walls) in [(false, false), (true, false), (false, true)] {
+            let scene = Turn { size: [2560, 1440], render: [1707, 960], many, walls, shrunk: false };
+            let rules: &[(&str, u32)] = if walls {
+                &[("with the rule", 0), ("with it for the sky only", BESIDESKY), ("with the rule as it was", NOBESIDE), ("without", NOFRINGE)]
+            } else {
+                &[("with the rule", 0), ("with the rule as it was", NOBESIDE), ("without", NOFRINGE)]
+            };
+            for &(name, off) in rules {
+                let (got, took) = scene.generated(&host.device, off, 6, true);
+                let (ms, clocks) = counted(&took);
+                let off = scene.wrong(&got, 5.5);
+                println!(
+                    "many outlines {many}, walls {walls}, {name}: a generated frame takes the card {:.3} ms at the least (of {} counted, {} left out at a low clock; median {:.3}, most {:.3}; the card's clock {clocks}); sky off {} of {}, where an outline can be carried to {} of {}, mean difference {:.3}",
+                    ms[0],
+                    ms.len(),
+                    took.len() - ms.len(),
+                    ms[ms.len() / 2],
+                    ms[ms.len() - 1],
+                    off.dots,
+                    off.clear,
+                    off.by_outline,
+                    off.outline_places,
+                    off.mean
+                );
+            }
         }
     }
 }

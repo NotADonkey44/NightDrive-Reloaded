@@ -23,6 +23,8 @@ pub fn home(ui: &mut Ui, app: &mut App, art: &mut Art, p: &Palette) {
         play_row(ui, app, p, wide);
         if let Some(gb) = app.small_card_offer() {
             small_card_offer(ui, app, p, gb);
+        } else if let Some(why) = app.console_held() {
+            console_held(ui, app, p, &why);
         } else if let Some(advice) = app.gpu.console_advice(app.console_profile()) {
             ui.label(RichText::new(advice).color(p.text_muted));
         }
@@ -52,6 +54,7 @@ pub fn home(ui: &mut Ui, app: &mut App, art: &mut Art, p: &Palette) {
         }
 
         super::pc_checks::note(ui, app, p);
+        super::old_switches::note(ui, app, p);
         if app.game.is_none() {
             ui.label(
                 RichText::new(
@@ -253,6 +256,19 @@ fn small_card_offer(ui: &mut Ui, app: &mut App, p: &Palette, gb: u64) {
     });
 }
 
+/// Series X is chosen and the game starts as Series S: why, and the way back. The choice
+/// itself stays as it is until the player presses the button.
+fn console_held(ui: &mut Ui, app: &mut App, p: &Palette, why: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(why).color(p.text));
+        if let Some(elsewhere) = app.small_card_overruled() {
+            ui.label(RichText::new(elsewhere).color(p.text_muted));
+        } else if w::text_button(ui, "Switch the profile off").clicked() {
+            app.switch_small_card_off();
+        }
+    });
+}
+
 /// The console the game is told it runs on. Its label is tied to it by the caller.
 fn console_choice(ui: &mut Ui, app: &mut App) -> egui::Response {
     if app.small_card_on() {
@@ -432,9 +448,9 @@ fn completed_result_card(
     });
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        w::stat(ui, p, "FPS", &format!("{:.2}", res.fps));
+        w::stat(ui, p, "Average FPS", &format!("{:.2}", res.fps));
         ui.add_space(12.0);
-        w::stat(ui, p, "1% Low", &format!("{:.2}", res.low1_fps));
+        w::stat(ui, p, "1% low FPS", &format!("{:.2}", res.low1_fps));
         ui.add_space(12.0);
         w::stat(ui, p, "p99 ms", &format!("{:.2}", res.p99_ms));
         ui.add_space(12.0);
@@ -465,6 +481,7 @@ fn completed_result_card(
         meta.push_str(&format!(" · Route update gap {gap:.1} s"));
     }
     w::muted(ui, p, meta);
+    w::muted(ui, p, benchmark::low_note(res));
     w::muted(ui, p, res.fg_shown.note());
     ui.horizontal_wrapped(|ui| {
         if w::text_button(ui, "Copy result")

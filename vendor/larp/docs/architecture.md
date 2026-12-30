@@ -9,7 +9,8 @@ The root [Cargo.toml](../Cargo.toml) defines a Rust workspace containing `apps/*
 | Component | Responsibility |
 | --- | --- |
 | [`apps/larp`](../apps/larp/src/main.rs) | Command-line front end: dispatch, inspection, translation, runtime startup and diagnostic reports. |
-| [`larp-core`](../crates/larp-core/src/lib.rs) | Shared configuration, filesystem policy, logging, localization and switches. |
+| [`larp-core`](../crates/larp-core/src/lib.rs) | Shared configuration, filesystem policy, logging and switches. |
+| [`larp-i18n`](../crates/larp-i18n/src/lib.rs) | The texts of [`locales/`](../locales) in the player's language, without dependencies. Its [`build.rs`](../crates/larp-i18n/build.rs) checks every file. The other crates reach it as `larp_core::i18n`. |
 | [`larp-pe`](../crates/larp-pe/src/lib.rs) | Read-only PE32+ analysis in [`image.rs`](../crates/larp-pe/src/image.rs) and COFF import-library analysis in [`implib.rs`](../crates/larp-pe/src/implib.rs); not the place for executable patching. |
 | [`larp-loader`](../crates/larp-loader/src/lib.rs) | Image preparation, native module loading, import resolution and TLS/thread lifecycle. |
 | [`larp-hle`](../crates/larp-hle/src/lib.rs) | Console system API implementations, import registry and host pass-through policy. |

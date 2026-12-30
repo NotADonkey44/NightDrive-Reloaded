@@ -10,6 +10,7 @@
 mod carry;
 mod disk;
 mod home;
+mod old_switches;
 mod onboarding;
 mod overlays;
 mod own_folder;

@@ -11,8 +11,9 @@
 //! The start after a crash ([`Part::Shaders`]) leaves out the options that
 //! change how the work is sent to the card and keeps those that change the
 //! shaders: without them every shader would be translated again, and once
-//! more at the start after that. If that start crashes too, the next one
-//! leaves out all of them, so that the shaders are ruled out as well.
+//! more at the start after that. A second crash alone cannot identify a bad
+//! shader option. Keep the same shader settings until the player asks for
+//! Safe Mode or turns off the set.
 //!
 //! Not in the set, though ExzoTikStyle's list has them:
 //! - `LARP_HOST_FLOAT` above the card's default. Bit 4 relaxes
@@ -77,6 +78,8 @@ const RUNTIME: &[(&str, &str)] = &[
     ("LARP_NATIVE_COMPUTE_QUEUE", "1"),
     ("LARP_OPT_DRAW_BIND", "1"),
     ("LARP_SCOPED_RT_BARRIERS", "1"),
+    // Makes nothing ahead where the PC is short of memory.
+    ("LARP_UPLOAD_AHEAD", "1"),
     ("LARP_UPLOAD_SINGLEFLIGHT", "1"),
 ];
 
@@ -115,7 +118,7 @@ fn changes(part: Part, read: impl Fn(&str) -> Option<OsString>) -> Changes {
     let given = read(GIVEN).map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
     let on = larp_core::switch::asked_in(SWITCH, read(SWITCH).as_deref()).unwrap_or(true);
     let mut out = Changes::default();
-    for (options, wanted) in [(SHADERS, matches!(part, Part::All | Part::Shaders)), (RUNTIME, part == Part::All)] {
+    for (options, wanted) in [(SHADERS, part != Part::Nothing), (RUNTIME, part == Part::All)] {
         for &(name, value) in options {
             let now = read(name);
             let ours = given.split(',').any(|n| n == name) && now.as_deref() == Some(OsStr::new(value));
@@ -152,36 +155,19 @@ pub fn apply(part: Part) {
     if part == Part::Nothing {
         return;
     }
-    if part == Part::AfterCrashes {
-        if let Some(line) = after_crashes(|name| std::env::var_os(name)) {
-            println!("{line}");
-            tracing::warn!("{line}");
-        }
-        return;
-    }
     let list: Vec<String> = set.iter().map(|(name, value)| format!("{name}={value}")).collect();
     let what = match (set.is_empty(), part) {
         (true, _) => "none".to_owned(),
         (false, Part::Shaders) => format!("those of the shaders only, after a crash: {}", list.join(" ")),
+        (false, Part::AfterCrashes) => format!(
+            "the last two starts crashed. Keeping shader options for cache reuse. Try --safe if it happens again. {}",
+            list.join(" ")
+        ),
         (false, _) => list.join(" "),
     };
     let line = format!("performance    {what} ({SWITCH}=0 turns them off)");
     println!("{line}");
     tracing::info!("{line}");
-}
-
-/// What a start after two crashes says: without the options of [`SHADERS`]
-/// the shaders have other keys in the cache, and a player who sees all of them
-/// made again takes the cache for lost. `None` where that is not so: the set
-/// is off, or each of these options has the player's own value.
-fn after_crashes(read: impl Fn(&str) -> Option<OsString>) -> Option<String> {
-    let on = larp_core::switch::asked_in(SWITCH, read(SWITCH).as_deref()).unwrap_or(true);
-    (on && SHADERS.iter().any(|(name, _)| read(name).is_none())).then(|| {
-        "performance    all left out: the last two starts ended in a crash. Shaders are made without these options \
-         for now, which can take a while once; those made before are kept and used again after a run that ends \
-         normally"
-            .to_owned()
-    })
 }
 
 #[cfg(test)]
@@ -241,6 +227,15 @@ mod tests {
         assert!(all().contains(&("LARP_DEFER_LISTS", "auto")));
     }
 
+    #[test]
+    fn automatic_priority_changes_require_an_explicit_request() {
+        let defaults = with(&[], Part::All).set;
+        assert!(defaults.contains(&("LARP_DEFER_LISTS", "auto")));
+        for name in ["LARP_WORLD_LOADER_PRIORITY", "LARP_OPT_RECORD_PRIORITY"] {
+            assert!(defaults.iter().all(|&(key, _)| key != name), "{name}");
+        }
+    }
+
     /// The set leaves LARP_HOST_FLOAT to the card's default: the forms above it
     /// are not exact. One of the player's counts on every card, and with
     /// `nvidia:` in front on NVIDIA cards only.
@@ -267,27 +262,26 @@ mod tests {
     fn a_start_after_a_crash_keeps_the_shaders_and_safe_mode_nothing() {
         assert_eq!(with(&[], Part::Shaders).set, SHADERS);
         assert_eq!(with(&[], Part::Nothing), Changes::default());
-        assert_eq!(with(&[], Part::AfterCrashes), Changes::default());
+        assert_eq!(with(&[], Part::AfterCrashes).set, SHADERS);
         assert_eq!(Part::of(LastRun::Ended, false), Part::All);
         assert_eq!(Part::of(LastRun::Crashed, false), Part::Shaders);
-        // The shader options can be the cause: the second crash in a row takes them out too.
         assert_eq!(Part::of(LastRun::CrashedAgain, false), Part::AfterCrashes);
         for last in [LastRun::Ended, LastRun::Crashed, LastRun::CrashedAgain] {
             assert_eq!(Part::of(last, true), Part::Nothing);
         }
     }
 
-    /// Said only where the shaders do get other keys.
     #[test]
-    fn a_start_after_two_crashes_says_why_shaders_are_made_again() {
-        let said = |env: &[(&str, &str)]| {
-            let env: HashMap<String, OsString> = env.iter().map(|(k, v)| (k.to_string(), OsString::from(v))).collect();
-            after_crashes(|name| env.get(name).cloned()).is_some()
-        };
-        assert!(said(&[]));
-        assert!(said(&[("LARP_SHADER_OPT", "1279")]), "the others are still left out");
-        assert!(!said(SHADERS), "all of them are the player's own");
-        assert!(!said(&[(SWITCH, "0")]), "none is given at any start");
+    fn repeated_crashes_keep_the_shader_inputs_but_never_restore_runtime_options() {
+        let last = LastRun::CrashedAgain;
+        let recovery = Part::of(last, false);
+        let custom = [("LARP_SHADER_OPT", "1023")];
+        let kept = with(&custom, recovery);
+        assert_eq!(kept, with(&custom, Part::Shaders));
+        assert_eq!(kept.set.len(), SHADERS.len() - 1);
+        assert!(!kept.set.iter().any(|&(name, _)| name == "LARP_SHADER_OPT"));
+        assert_eq!(with(&[(SWITCH, "0")], recovery), Changes::default());
+        assert_eq!(with(&[], Part::of(last, true)), Changes::default());
     }
 
     /// A relaunched larp finds what the one before it set.
@@ -300,11 +294,10 @@ mod tests {
         let c = with(&env, Part::Shaders);
         assert_eq!(c.set, SHADERS);
         assert_eq!(c.remove, RUNTIME.iter().map(|o| o.0).collect::<Vec<_>>());
-        for part in [Part::AfterCrashes, Part::Nothing] {
-            let c = with(&env, part);
-            assert!(c.set.is_empty());
-            assert_eq!(c.remove.len(), all().len());
-        }
+        assert_eq!(with(&env, Part::AfterCrashes), c);
+        let off = with(&env, Part::Nothing);
+        assert!(off.set.is_empty());
+        assert_eq!(off.remove.len(), all().len());
         // One the player changed since is the player's, though its name is still there.
         for changed in ["0", "", "1023"] {
             env.iter_mut().find(|v| v.0 == "LARP_SHADER_OPT").expect("in the set").1 = changed;

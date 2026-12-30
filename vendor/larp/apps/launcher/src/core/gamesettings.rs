@@ -89,6 +89,7 @@ pub const HELD_BY_SMALL_CARD: &[&str] = &[
     "LARP_UPSCALER_SCALE",
     "LARP_FRAME_GENERATION",
     "stream_budget",
+    "card_budget",
 ];
 
 /// Not here: the frame rate (LARP's start script always sets `LARP_FRAME_RATE`, from
@@ -96,6 +97,10 @@ pub const HELD_BY_SMALL_CARD: &[&str] = &[
 pub const SHARED: &[Shared] = &[
     shared("LARP_RESOLUTION", Store::Settings, "resolution", &[]),
     shared("LARP_DISPLAY_MODE", Store::Menu, "display_mode", &[]),
+    Shared {
+        since: (1, 4, 1, 0),
+        ..shared("LARP_TEARING", Store::Menu, "tearing", SWITCH)
+    },
     shared("LARP_HDR", Store::Settings, "hdr", SWITCH),
     Shared {
         since: (1, 3, 1, 0),
@@ -114,7 +119,13 @@ pub const SHARED: &[Shared] = &[
         "LARP_UPSCALER",
         Store::Settings,
         "upscaler",
-        &[("0", "off"), ("1", "dlss"), ("2", "fsr"), ("3", "dittosr")],
+        &[
+            ("0", "off"),
+            ("1", "dlss"),
+            ("2", "fsr"),
+            ("3", "dittosr"),
+            ("4", "xess"),
+        ],
     ),
     shared("LARP_UPSCALER_SCALE", Store::Settings, "upscaler_mode", &[]),
     shared(
@@ -135,7 +146,7 @@ pub const SHARED: &[Shared] = &[
         "LARP_FRAME_GENERATOR",
         Store::Settings,
         "frame_generator",
-        &[("1", "dlss"), ("2", "fsr"), ("3", "mvfg"), ("4", "ditto")],
+        &[("1", "dlss"), ("2", "fsr"), ("3", "mvfg"), ("4", "ditto"), ("5", "xess")],
     ),
     shared(
         "LARP_FG_BACKEND",
@@ -147,6 +158,15 @@ pub const SHARED: &[Shared] = &[
     Shared {
         since: (1, 4, 0, 4),
         ..shared(SMALL_CARD, Store::Settings, "small_card", SWITCH)
+    },
+    Shared {
+        since: (1, 4, 1, 0),
+        ..shared(
+            "LARP_LAMP_SHADOW_REACH",
+            Store::Menu,
+            "lamp_shadow_reach",
+            &[],
+        )
     },
     shared("LARP_MFG_UNLOCKER", Store::Menu, "mfg_unlocker", SWITCH),
     shared(
@@ -361,12 +381,15 @@ impl GameFile {
     /// The last applicable value for the key or its old spelling,
     /// whatever its section. An explicit default chooses nothing. For renamed
     /// settings the title ignores an empty invalid value, so do not let an empty
-    /// alias hide an earlier explicit choice. Texture bias uses the title's
-    /// exact accepted choices and tolerance. Unrenamed keys behave as before.
+    /// alias hide an earlier explicit choice. Texture detail and bias use
+    /// the same numeric choices and tolerance as F10.
     pub fn get(&self, key: &str) -> Option<&str> {
         let renamed = self.store == Store::Settings && aliases::RENAMED_KEYS.iter().any(|&(old, new)| key == old || key == new);
-        let bias = self.store == Store::Settings
-            && aliases::renamed_key(key).unwrap_or(key) == "texture_level_bias";
+        let choices = match (self.store, aliases::renamed_key(key).unwrap_or(key)) {
+            (Store::Settings, "texture_level_bias") => Some(values::TEXTURE_LEVEL_BIAS_CHOICES),
+            (Store::Settings, "texture_detail") => Some(values::TEXTURE_DETAIL_CHOICES),
+            _ => None,
+        };
         for line in self.lines.iter().rev() {
             let Some((k, at)) = self.entry(line) else { continue };
             if !self.matches_key(k, key) {
@@ -377,13 +400,27 @@ impl GameFile {
                 .strip_prefix('"')
                 .and_then(|r| r.strip_suffix('"'))
                 .unwrap_or(raw);
-            if bias {
+            if self.store == Store::Settings && key == "small_card" {
+                // F10 skips invalid lines. Yes/no and true/false are only
+                // variable spellings, while the file accepts numeric choices.
                 if value.eq_ignore_ascii_case("default") {
                     return None;
                 }
-                if let Some(i) = values::choice_index(values::TEXTURE_LEVEL_BIAS_CHOICES, value, value)
-                {
-                    return Some(values::TEXTURE_LEVEL_BIAS_CHOICES[i].text);
+                const CHOICES: &[values::Choice] = &[
+                    values::Choice { text: "off", value: 0.0 },
+                    values::Choice { text: "on", value: 1.0 },
+                ];
+                if let Some(i) = values::choice_index(CHOICES, value, value) {
+                    return Some(CHOICES[i].text);
+                }
+                continue;
+            }
+            if let Some(choices) = choices {
+                if value.eq_ignore_ascii_case("default") {
+                    return None;
+                }
+                if let Some(i) = values::choice_index(choices, value, value) {
+                    return Some(choices[i].text);
                 }
                 // F10 ignores invalid entries and leaves the prior choice alone.
                 continue;
@@ -740,6 +777,39 @@ mod tests {
         }
         assert_eq!(GameFile::parse("manual_mip_bias = 0.5\n", Store::Menu).get(key), None);
         assert_eq!(GameFile::parse("Manual_mip_bias = 0.5\n", Store::Settings).get(key), None);
+    }
+
+    #[test]
+    fn eight_gb_recommendations_keep_numeric_texture_cuts() {
+        use larp_recommend::{Hardware, Os, Vendor, changes, propose};
+
+        for (gpu, vendor) in [("AMD Radeon RX 6600", Vendor::Amd), ("GeForce RTX 3070", Vendor::Nvidia)] {
+            let hw = Hardware {
+                gpu: gpu.to_owned(),
+                vendor,
+                vram_mb: 8192,
+                ram_gb: 32,
+                threads: 12,
+                os: Os::Windows11,
+                display: None,
+            };
+            let proposal = propose(&hw, None);
+            for (raw, expected) in [
+                ("2", None),
+                ("2.00001", None),
+                ("2\ntexture_detail = invalid", None),
+                ("1", None),
+                ("0", Some("1 level down")),
+                ("2\ntexture_detail = default", Some("1 level down")),
+            ] {
+                let text = format!("texture_detail = {raw}\n");
+                let file = GameFile::parse(&text, Store::Settings);
+                let list = changes(&proposal, &|_, key| file.get(key).unwrap_or_default().to_owned());
+                let detail = list.iter().find(|c| c.line.key == "texture_detail");
+                assert_eq!(detail.map(|c| c.line.value), expected, "{gpu} {raw}");
+                assert_eq!(file.to_string(), text);
+            }
+        }
     }
 
     #[test]

@@ -85,7 +85,7 @@ pub(super) const PROMPT_KEY: &str = "recommend_prompt";
 pub fn current_in_files(settings: &Path) -> impl Fn(Place, &str) -> String {
     let text = super::read_text(settings).unwrap_or_default();
     let file = file::File::parse(&text);
-    let kept: std::collections::BTreeMap<String, String> = file.entries().map(|e| (e.key.to_owned(), e.value.to_owned())).collect();
+    let kept = file_choices(&file);
     let menu = super::menu_values(settings);
     let small_card = super::small_card::asked(settings);
     move |place, key| match place {
@@ -95,6 +95,21 @@ pub fn current_in_files(settings: &Path) -> impl Fn(Place, &str) -> String {
         Place::Menu if key == "console" => menu.get(key).cloned().unwrap_or_else(|| "series-x".to_owned()),
         Place::Menu => menu.get(key).cloned().unwrap_or_default(),
     }
+}
+
+// The recommendation guards compare menu names. Read numeric texture levels
+// and short output sizes as F10 does, including the last valid choice.
+fn file_choices(file: &file::File) -> std::collections::BTreeMap<String, String> {
+    file.entries().filter_map(|e| {
+        let value = match e.key {
+            "texture_detail" | "resolution" => {
+                let def = SETTINGS.iter().find(|s| s.key == e.key)?;
+                super::parse(def, e.value)?.map_or("default", |i| def.choices[i].text)
+            }
+            _ => e.value,
+        };
+        Some((e.key.to_owned(), value.to_owned()))
+    }).collect()
 }
 
 /// Changes for the command line, including overrides that prevent a file
@@ -224,7 +239,7 @@ fn shown(place: Place, key: &str, value: &str) -> String {
             "series-s" => "Xbox Series S".to_owned(),
             "series-x" => "Xbox Series X".to_owned(),
             "default" => default(),
-            mb => format!("{mb} MB"),
+            mb => format!("{mb} MiB"),
         },
         Place::Settings if value == "default" => default(),
         Place::Settings => SETTINGS.iter().find(|s| s.key == key).map_or_else(|| value.to_owned(), |def| super::display_choice(def.target, value)),
@@ -487,6 +502,27 @@ mod tests {
             threads: 16,
             os: Os::Windows11,
             display: Some(Display { width: 2560, height: 1440, refresh_hz: 144, hdr: false }),
+        }
+    }
+
+    #[test]
+    fn file_recommendations_recognize_short_sizes_and_numeric_texture_cuts() {
+        for (gpu, mb, expected) in [
+            ("AMD Radeon RX 6600", 8192, Some("1920x1080")),
+            ("AMD Radeon RX 6700 XT", 12288, Some("2560x1440")),
+            ("AMD Radeon RX 6800", 16384, None),
+        ] {
+            let mut hw = pc(gpu, Vendor::Amd, mb);
+            hw.display = Some(Display { width: 3840, height: 2160, ..Display::default() });
+            let proposal = propose(&hw, None);
+            for size in ["4K", "2160p", "3840x2160"] {
+                let text = format!("resolution = {size}\ntexture_detail = 2\ntexture_detail = invalid\n");
+                let kept = file_choices(&file::File::parse(&text));
+                let list = changes(&proposal, &|_, key| kept.get(key).cloned().unwrap_or_default());
+                let value = |key: &str| list.iter().find(|c| c.line.key == key).map(|c| c.line.value);
+                assert_eq!(value("resolution"), expected, "{gpu} {size}");
+                assert_eq!(value("texture_detail"), None, "{gpu} {size}");
+            }
         }
     }
 

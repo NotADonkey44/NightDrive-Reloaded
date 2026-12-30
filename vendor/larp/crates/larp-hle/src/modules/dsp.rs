@@ -16,20 +16,24 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
+use std::time::Duration;
 
 mod convolution;
 mod fft;
 
 use convolution::ConvolutionState;
 
+use super::apu::workers::{Pool, Workers};
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 
@@ -71,7 +75,7 @@ pub struct Dsp {
     active: Arc<AtomicU32>,
     /// Handle shells stay allocated until disconnect so a stale stream pointer
     /// cannot be recycled into a different live stream.
-    handles: Mutex<Vec<Box<StreamHandle>>>,
+    handles: Mutex<Vec<Arc<StreamHandle>>>,
 }
 
 /// Opaque title-owned handle. The title passes this pointer back to the DSP
@@ -79,54 +83,210 @@ pub struct Dsp {
 pub struct StreamHandle {
     active: Arc<AtomicU32>,
     live: AtomicBool,
-    stream: Mutex<Option<Box<Stream>>>,
+    stream: Mutex<Option<Arc<Stream>>>,
 }
 
 struct Stream {
     frames: u32,
     channels: u32,
-    status: Status,
-    convolution: Option<ConvolutionState>,
+    status: Box<UnsafeCell<Status>>,
+    id: u32,
+    asynchronous: bool,
+    blocks: Blocks,
+    convolution: Mutex<Option<ConvolutionState>>,
+}
+
+// SAFETY: `status` submissions serialize under the handle slot (`submitted`)
+// and sequentially per stream worker (`result`/`completed` before `fence(Release)`).
+// `Stream` outlives all queued jobs via `Arc<Stream>` and `blocks.drain()`.
+unsafe impl Sync for Stream {}
+
+const MAX_IN_FLIGHT: u32 = 2;
+static LATE: AtomicU64 = AtomicU64::new(0);
+static FULL: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct Blocks {
+    state: Mutex<BlockState>,
+    completed: Condvar,
+}
+
+#[derive(Default)]
+struct BlockState {
+    in_flight: u32,
+    waiters: u32,
+    spare: Option<Vec<f32>>,
+}
+
+impl Blocks {
+    fn reserve(&self, copy: bool, ticket: u32) -> Option<Vec<f32>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let full = state.in_flight >= MAX_IN_FLIGHT;
+        if full {
+            state.waiters += 1;
+            state = self
+                .completed
+                .wait_while(state, |s| s.in_flight >= MAX_IN_FLIGHT)
+                .unwrap_or_else(|e| e.into_inner());
+            state.waiters -= 1;
+        }
+        let late = state.in_flight != 0;
+        state.in_flight += 1;
+        let input = copy.then(|| state.spare.take().unwrap_or_default());
+        drop(state);
+        if full && FULL.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(
+                "audio DSP: a block waited for room, {MAX_IN_FLIGHT} of its stream's blocks still in flight (said once)"
+            );
+        }
+        if late && LATE.fetch_add(1, Ordering::Relaxed) < 5 {
+            tracing::debug!(
+                ticket,
+                "audio DSP: block reserved while previous block still running"
+            );
+        }
+        input
+    }
+
+    fn complete(&self, input: Option<Vec<f32>>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.spare.is_none() {
+            state.spare = input;
+        }
+        state.in_flight -= 1;
+        if state.waiters != 0 {
+            self.completed.notify_all();
+        }
+    }
+
+    fn drain(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.in_flight == 0 {
+            return;
+        }
+        state.waiters += 1;
+        let (mut state, timeout) = self
+            .completed
+            .wait_timeout_while(state, Duration::from_secs(5), |s| s.in_flight != 0)
+            .unwrap_or_else(|e| e.into_inner());
+        if timeout.timed_out() {
+            let left = state.in_flight;
+            drop(state);
+            tracing::error!(
+                left,
+                "audio DSP: deactivate still waiting after 5 s for worker threads to drain"
+            );
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state = self
+                .completed
+                .wait_while(guard, |s| s.in_flight != 0)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        state.waiters -= 1;
+    }
+}
+
+pub(crate) fn wait_until_none(
+    count: &AtomicU32, what: &str,
+    #[cfg(test)] mut on_wait: impl FnMut(),
+) {
+    let since = std::time::Instant::now();
+    let mut said = false;
+    while count.load(Ordering::Acquire) != 0 {
+        #[cfg(test)]
+        on_wait();
+        if !said && since.elapsed() > Duration::from_secs(5) {
+            said = true;
+            tracing::error!(
+                what,
+                left = count.load(Ordering::Relaxed),
+                "audio: still waiting after 5 s for worker threads to drain"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+struct Job {
+    stream: Arc<Stream>,
+    input: Option<Vec<f32>>,
+    title_input: *const f32,
+    gains: [f32; 2],
+    output: *mut f32,
+    ticket: u32,
+}
+
+// SAFETY: `Arc<Stream>` keeps the stream and `Status` alive until all jobs finish,
+// and `output` is the title's block buffer for this job.
+unsafe impl Send for Job {}
+
+fn workers() -> &'static Workers<Job> {
+    static WORKERS: OnceLock<Workers<Job>> = OnceLock::new();
+    WORKERS.get_or_init(|| Workers::new(Pool::Dsp, run_dsp))
 }
 
 /// Only live handles are registered. Retired shells stay in their owning Dsp's
 /// handle vector, while this table stays bounded by the number of live streams.
 #[derive(Default)]
 struct Registry {
-    active: HashMap<usize, usize>,
+    active: HashMap<usize, LiveHandle>,
+}
+
+struct LiveHandle {
+    owner: usize,
+    shell: Arc<StreamHandle>,
 }
 
 static LIVE: LazyLock<Mutex<Registry>> = LazyLock::new(Default::default);
 
-fn register(dsp: &Dsp, raw: *mut StreamHandle) -> bool {
-    let address = raw as usize;
+fn register(dsp: &Dsp, shell: &Arc<StreamHandle>) -> bool {
+    let address = Arc::as_ptr(shell) as usize;
     let owner = dsp as *const Dsp as usize;
     let mut registry = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    if registry.active.contains_key(&address) {
-        return false;
+    if let std::collections::hash_map::Entry::Vacant(entry) = registry.active.entry(address) {
+        entry.insert(LiveHandle { owner, shell: Arc::clone(shell) });
+        true
+    } else {
+        false
     }
-    registry.active.insert(address, owner);
-    true
 }
 
-/// Removes one live handle before touching its shell. Disconnect removes all
-/// of its handles from LIVE before freeing any shell, so a stale or unknown
-/// pointer is rejected without being dereferenced.
-fn retire(raw: *mut StreamHandle) -> Option<Box<Stream>> {
-    let mut registry = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    registry.active.remove(&(raw as usize))?;
-    // SAFETY: this address was registered by XDspActivate and its Box remains
-    // in the owning Dsp's handles vector until disconnect. LIVE is held, so
-    // disconnect cannot free the shell between the lookup and this access.
-    let handle = unsafe { &*raw };
-    handle.live.store(false, Ordering::Release);
-    let stream = handle.stream.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if stream.is_some() {
-        handle.active.fetch_sub(1, Ordering::AcqRel);
-    } else {
-        tracing::error!("audio DSP: registered handle had no live stream");
-    }
-    stream
+/// A call can be suspended between entering the export and acquiring its
+/// admission lock. Pin the actual registered shell, then drop LIVE before
+/// any wait, including backpressure or a concurrent drain.
+fn live_handle(raw: *mut StreamHandle) -> Option<Arc<StreamHandle>> {
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).active
+        .get(&(raw as usize)).map(|entry| Arc::clone(&entry.shell))
+}
+
+/// Removes one live handle before touching its slot. Disconnect may win the
+/// slot lock after registration is removed; in that case its drain is already
+/// complete when this call finds the slot empty. An Arc retains the shell
+/// independently of the connection and registry until this export returns.
+fn retire(raw: *mut StreamHandle) -> bool {
+    retire_with(raw, || {})
+}
+
+fn retire_with(raw: *mut StreamHandle, pinned: impl FnOnce()) -> bool {
+    let handle = {
+        let mut registry = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = registry.active.remove(&(raw as usize)) else { return false; };
+        entry.shell.live.store(false, Ordering::Release);
+        entry.shell
+    };
+    pinned();
+    let stream = {
+        let mut slot = handle.stream.lock().unwrap_or_else(|e| e.into_inner());
+        let stream = slot.take();
+        if let Some(stream) = &stream {
+            stream.blocks.drain();
+            handle.active.fetch_sub(1, Ordering::AcqRel);
+        }
+        stream
+    };
+    // Heavy buffers are dropped after releasing the slot.
+    drop(stream);
+    true
 }
 
 /// What activation describes.
@@ -195,6 +355,10 @@ pub extern "system" fn XDspConnectWithMaximumStreamLimit(
 }
 
 pub extern "system" fn XDspDisconnect(dsp: *mut Dsp) -> HRESULT {
+    disconnect_with(dsp, || {})
+}
+
+fn disconnect_with(dsp: *mut Dsp, mut before_slot: impl FnMut()) -> HRESULT {
     if dsp.is_null() {
         return E_INVALIDARG;
     }
@@ -204,13 +368,20 @@ pub extern "system" fn XDspDisconnect(dsp: *mut Dsp) -> HRESULT {
         let dsp_ref = unsafe { &*dsp };
         {
             let mut registry = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-            registry.active.retain(|_, owner| *owner != dsp_key);
+            registry.active.retain(|_, entry| {
+                if entry.owner == dsp_key {
+                    entry.shell.live.store(false, Ordering::Release);
+                    false
+                } else { true }
+            });
         }
         let handles = dsp_ref.handles.lock().unwrap_or_else(|e| e.into_inner());
         for handle in handles.iter() {
             handle.live.store(false, Ordering::Release);
-            let stream = handle.stream.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(stream) = stream {
+            before_slot();
+            let mut slot = handle.stream.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(stream) = slot.take() {
+                stream.blocks.drain();
                 handle.active.fetch_sub(1, Ordering::AcqRel);
                 drop(stream);
             }
@@ -265,31 +436,37 @@ pub extern "system" fn XDspActivate(
         return E_OUTOFMEMORY;
     }
 
-    let new = Box::new(Stream {
+    static IDS: AtomicU32 = AtomicU32::new(0);
+    let conv = ConvolutionState::from_desc(desc);
+    let async_mode = conv.is_some() && super::apu::asynchronous();
+    let new = Arc::new(Stream {
         frames: desc.frames,
         channels: desc.channels,
-        status: Status {
+        status: Box::new(UnsafeCell::new(Status {
             submitted: 0,
             completed: 0,
             reserved: 0,
             result: S_OK,
-        },
-        convolution: ConvolutionState::from_desc(desc),
+        })),
+        id: IDS.fetch_add(1, Ordering::Relaxed),
+        asynchronous: async_mode,
+        blocks: Blocks::default(),
+        convolution: Mutex::new(conv),
     });
-    let status_ptr = &new.status as *const Status;
-    let handle = Box::new(StreamHandle {
+    let status_ptr = new.status.get().cast_const();
+    let handle = Arc::new(StreamHandle {
         active: Arc::clone(&dsp.active),
         live: AtomicBool::new(true),
         stream: Mutex::new(Some(new)),
     });
-    let raw = (&*handle) as *const StreamHandle as *mut StreamHandle;
-    if !register(dsp, raw) {
+    let raw = Arc::as_ptr(&handle).cast_mut();
+    if !register(dsp, &handle) {
         dsp.active.fetch_sub(1, Ordering::AcqRel);
         return E_OUTOFMEMORY;
     }
     dsp.handles.lock().unwrap_or_else(|e| e.into_inner()).push(handle);
     // SAFETY: both out pointers were checked; the status allocation and handle
-    // shell are stable in their Boxes until stream deactivation / disconnect.
+    // shell are stable while registered/owned (or pinned by an admitted call).
     unsafe {
         status.write(status_ptr);
         stream.write(raw);
@@ -301,87 +478,157 @@ pub extern "system" fn XDspDeactivate(stream: *mut StreamHandle) -> HRESULT {
     if stream.is_null() {
         return E_INVALIDARG;
     }
-    let Some(stream) = retire(stream) else {
+    if !retire(stream) {
         return E_INVALIDARG;
-    };
-    // Heavy convolution buffers are dropped after releasing LIVE and the handle lock.
-    drop(stream);
+    }
     S_OK
 }
 
-/// Processes one block and publishes completion: mono 1024-sample convolution
-/// runs on the CPU; unsupported modes write silence.
+/// Submits one block: mono 1024-sample convolution runs asynchronously on
+/// high-priority DSP workers (`LARP_AUDIO_ASYNC`, default off) off the title's
+/// mixer thread; other modes write silence cleanly.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut StreamHandle,
     command: *const Command,
     ticket: *mut u32,
 ) -> HRESULT {
+    submit_command(stream, command, ticket, || {}, |id, job| workers().send(id, job))
+}
+
+fn submit_command(
+    stream: *mut StreamHandle,
+    command: *const Command,
+    ticket: *mut u32,
+    admitted: impl FnOnce(),
+    dispatch: impl FnOnce(usize, Job) -> Result<(), Job>,
+) -> HRESULT {
+    submit_pinned_command(stream, command, ticket, || {}, admitted, dispatch)
+}
+
+fn submit_pinned_command(
+    stream: *mut StreamHandle,
+    command: *const Command,
+    ticket: *mut u32,
+    pinned: impl FnOnce(),
+    admitted: impl FnOnce(),
+    dispatch: impl FnOnce(usize, Job) -> Result<(), Job>,
+) -> HRESULT {
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: the title passes a handle returned by XDspActivate. Its small
-    // shell remains allocated until XDspDisconnect, including after deactivate.
-    let handle = unsafe { &*stream };
+    // Never dereference a raw shell received from the title. Pin it while
+    // it is registered, even if Disconnect removes it before admission.
+    let Some(handle) = live_handle(stream) else { return E_INVALIDARG; };
+    pinned();
+    // Admission, ticket numbering, and FIFO send share the same lock as
+    // close. A full stream waits here; workers never take the handle lock.
+    let slot = handle.stream.lock().unwrap_or_else(|e| e.into_inner());
     if !handle.live.load(Ordering::Acquire) {
         return E_INVALIDARG;
     }
-    let mut slot = handle.stream.lock().unwrap_or_else(|e| e.into_inner());
-    if !handle.live.load(Ordering::Acquire) {
-        return E_INVALIDARG;
-    }
-    let Some(stream) = slot.as_deref_mut() else {
+    let Some(s) = slot.as_ref().cloned() else {
         return E_INVALIDARG;
     };
+    admitted();
     // SAFETY: the title provides one command for this stream.
     let command = unsafe { &*command };
-    if !command.output.is_null() {
-        if let Some(conv) = stream.convolution.as_mut()
-            && !command.input.is_null()
-        {
-            if reverb_enabled() {
-                // Consume the entire input before creating a mutable output
-                // reference. The title may use the same buffer or partially
-                // overlapping buffers; no input borrow survives prepare.
-                let prepared = {
-                    // SAFETY: the title supplies one aligned BLOCK_SIZE input
-                    // block, readable throughout this synchronous command.
-                    let input = unsafe { &*command.input.cast::<[f32; BLOCK_SIZE]>() };
-                    conv.prepare(input)
-                };
-                // SAFETY: the title supplies one aligned writable output block;
-                // prepare retained only the convolution state, not the input.
-                let output = unsafe { &mut *command.output.cast::<[f32; BLOCK_SIZE]>() };
-                prepared.write(output, command.gains);
-            } else {
-                // Dry passthrough interleaves reading and writing, so keep its
-                // snapshot even when the title's input and output overlap.
-                // SAFETY: one aligned BLOCK_SIZE input block from the title.
-                let input = unsafe { command.input.cast::<[f32; BLOCK_SIZE]>().read() };
-                // SAFETY: the title's output buffer holds one block of the stream.
-                let output = unsafe { std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE) };
-                dry_passthrough(&input, output, command.gains);
-            }
-        } else {
-            let samples = (stream.frames * stream.channels) as usize;
-            // SAFETY: the title's output buffer holds one block of the stream.
-            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
-        }
-    }
-    let status = &mut stream.status;
-    // SAFETY: the title polls the status block on other threads.
-    let next = unsafe { std::ptr::read_volatile(&raw const status.submitted) }.wrapping_add(1);
-    // SAFETY: output samples are visible before completed is published.
-    unsafe {
-        std::ptr::write_volatile(&mut status.submitted, next);
-        std::ptr::write_volatile(&mut status.result, S_OK);
-        fence(Ordering::Release);
-        std::ptr::write_volatile(&mut status.completed, next);
-    }
+    let status = s.status.get();
+    // SAFETY: submissions are serialized by the retained slot guard.
+    let next = unsafe { std::ptr::read_volatile(&raw const (*status).submitted) }.wrapping_add(1);
+    let input = if s.asynchronous {
+        let copy = !command.output.is_null() && !command.input.is_null();
+        s.blocks.reserve(copy, next).map(|mut block| {
+            // SAFETY: mono 1024-frame convolution input block.
+            let raw = unsafe { std::slice::from_raw_parts(command.input, BLOCK_SIZE) };
+            block.clear();
+            block.extend_from_slice(raw);
+            block
+        })
+    } else {
+        None
+    };
+    let async_dispatch = s.asynchronous;
+    let stream_id = s.id as usize;
+    let job = Job {
+        stream: s,
+        input,
+        title_input: command.input,
+        gains: command.gains,
+        output: command.output,
+        ticket: next,
+    };
+    // SAFETY: the status block is polled by title code on other threads.
+    unsafe { std::ptr::write_volatile(&raw mut (*status).submitted, next) };
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };
     }
+    if async_dispatch {
+        if let Err(job) = dispatch(stream_id, job) {
+            run_dsp(job);
+        }
+    } else {
+        run_dsp(job);
+    }
+    // A close must observe the reservation/send or the completed inline write.
+    drop(slot);
     S_OK
+}
+
+fn run_dsp(job: Job) {
+    let Job { stream: s, input, title_input, gains, output, ticket } = job;
+    let mut result = S_OK;
+    if !output.is_null() {
+        let mut conv_guard = s.convolution.lock().unwrap_or_else(|e| e.into_inner());
+        let inline;
+        let given: Option<&[f32; BLOCK_SIZE]> = match input.as_deref() {
+            Some(copied) => copied.try_into().ok(),
+            None if !title_input.is_null() && conv_guard.is_some() => {
+                // SAFETY: synchronous submission keeps the full input block live;
+                // reading into a private local preserves overlapping buffer safety.
+                inline = unsafe { title_input.cast::<[f32; BLOCK_SIZE]>().read_unaligned() };
+                Some(&inline)
+            }
+            None => None,
+        };
+        match (conv_guard.as_mut(), given) {
+            (Some(conv), Some(in_arr)) => {
+                // SAFETY: output holds one block and `in_arr` is private.
+                let out_slice = unsafe { std::slice::from_raw_parts_mut(output, BLOCK_SIZE) };
+                if reverb_enabled() {
+                    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let out_arr: &mut [f32; BLOCK_SIZE] = out_slice
+                            .try_into()
+                            .expect("BLOCK_SIZE slice converts to array");
+                        conv.prepare(in_arr).write(out_arr, gains);
+                    }));
+                    if ran.is_err() {
+                        tracing::error!("audio DSP: convolution panicked; outputting silence and disabling stream reverb");
+                        out_slice.fill(0.0);
+                        *conv_guard = None;
+                        result = E_FAIL;
+                    }
+                } else {
+                    dry_passthrough(in_arr, out_slice, gains);
+                }
+            }
+            _ => {
+                let samples = (s.frames * s.channels) as usize;
+                // SAFETY: the title's output buffer holds one block of the stream.
+                unsafe { std::ptr::write_bytes(output, 0, samples) };
+            }
+        }
+    }
+    let status = s.status.get();
+    // SAFETY: release fence ensures output samples are visible before `completed`.
+    unsafe {
+        std::ptr::write_volatile(&raw mut (*status).result, result);
+        fence(Ordering::Release);
+        std::ptr::write_volatile(&raw mut (*status).completed, ticket);
+    }
+    if s.asynchronous {
+        s.blocks.complete(input);
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -596,8 +843,261 @@ mod tests {
             if !self.stream.is_null() {
                 XDspDeactivate(self.stream);
             }
-            XDspDisconnect(self.dsp);
+            if !self.dsp.is_null() {
+                XDspDisconnect(self.dsp);
+            }
         }
+    }
+
+    // Tests normally run inline; inject a FIFO sink for an actual submit
+    // without starting time-critical Windows workers.
+    fn force_async(probe: &WetStreamProbe) -> Arc<Stream> {
+        let handle = live_handle(probe.stream).unwrap();
+        let mut slot = handle.stream.lock().unwrap();
+        let stream = slot.as_mut().unwrap();
+        Arc::get_mut(stream).unwrap().asynchronous = true;
+        Arc::clone(stream)
+    }
+
+    #[test]
+    fn dsp_close_waits_for_an_admitted_submit_and_disconnect_for_retired_drain() {
+        use std::sync::mpsc;
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let mut ir = vec![0.0; FFT_SIZE];
+        ir[8] = 1.0;
+        let mut probe = WetStreamProbe::new(&ir);
+        let held = force_async(&probe);
+        let stream = probe.stream as usize;
+        let dsp = probe.dsp as usize;
+        let mut input = vec![0.0f32; BLOCK_SIZE];
+        input[0] = 1.0;
+        let mut output = vec![f32::NAN; BLOCK_SIZE];
+        let input_at = input.as_ptr() as usize;
+        let output_at = output.as_mut_ptr() as usize;
+        let shell = live_handle(probe.stream).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let (queued_tx, queued_rx) = mpsc::channel();
+        let (worker_tx, worker_rx) = mpsc::channel();
+        let (run_tx, run_rx) = mpsc::channel();
+        // All threads are scoped to the title buffers. The fake worker always
+        // completes accepted work, including on an expired or dropped gate.
+        let observations = std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                if let Ok(job) = queued_rx.recv() {
+                    let _ = worker_tx.send(());
+                    let _ = run_rx.recv_timeout(Duration::from_secs(30));
+                    run_dsp(job);
+                    true
+                } else { false }
+            });
+            let submitter = scope.spawn(move || {
+                let cmd = Command { gains: [0.25, 0.75], input: input_at as *const f32, output: output_at as *mut f32, reserved: 0 };
+                let mut ticket = 0;
+                let hr = submit_command(stream as *mut StreamHandle, &cmd, &mut ticket, || {
+                    let _ = entered_tx.send(());
+                    let _ = resume_rx.recv_timeout(TIMEOUT);
+                }, |_, job| queued_tx.send(job).map_err(|e| e.0));
+                (hr, ticket)
+            });
+            let entered = entered_rx.recv_timeout(TIMEOUT).is_ok();
+            let admission_locked = shell.stream.try_lock().is_err();
+            let deactivator = scope.spawn(move || XDspDeactivate(stream as *mut StreamHandle));
+            let since = std::time::Instant::now();
+            while shell.live.load(Ordering::Acquire) && since.elapsed() < TIMEOUT {
+                std::thread::yield_now();
+            }
+            let close_started = !shell.live.load(Ordering::Acquire);
+            let _ = resume_tx.send(());
+            let submitted = submitter.join();
+            let queued = worker_rx.recv_timeout(TIMEOUT).is_ok();
+            let since = std::time::Instant::now();
+            while held.blocks.state.lock().unwrap().waiters == 0
+                && !deactivator.is_finished() && since.elapsed() < TIMEOUT {
+                std::thread::yield_now();
+            }
+            let draining = held.blocks.state.lock().unwrap().waiters != 0;
+            let drain_locked = shell.stream.try_lock().is_err();
+            let (disconnect_tx, disconnect_rx) = mpsc::channel();
+            // The disconnector now owns connection retirement. On a failure
+            // the probe must not attempt a second disconnect.
+            probe.stream = std::ptr::null_mut();
+            probe.dsp = std::ptr::null_mut();
+            let disconnector = scope.spawn(move || {
+                disconnect_with(dsp as *mut Dsp, || { let _ = disconnect_tx.send(()); })
+            });
+            let disconnect_started = disconnect_rx.recv_timeout(TIMEOUT).is_ok();
+            let _ = run_tx.send(());
+            let worked = worker.join();
+            let deactivated = deactivator.join();
+            let disconnected = disconnector.join();
+            (entered, admission_locked, close_started, queued, draining, drain_locked,
+                disconnect_started, submitted, worked, deactivated, disconnected)
+        });
+        let (entered, admission_locked, close_started, queued, draining, drain_locked,
+            disconnect_started, submitted, worked, deactivated, disconnected) = observations;
+        let submitted = submitted.unwrap();
+        let deactivated = deactivated.unwrap();
+        let disconnected = disconnected.unwrap();
+        assert!(entered && queued && worked.unwrap(), "the controlled worker received the admitted job");
+        assert_eq!(submitted, (S_OK, 1));
+        assert!(admission_locked && close_started, "accepted submission is serialized with close");
+        assert!(draining && drain_locked && disconnect_started, "retired drain keeps the connection waiting");
+        assert_eq!((deactivated, disconnected), (S_OK, S_OK));
+        assert_eq!(held.blocks.state.lock().unwrap().in_flight, 0);
+        // SAFETY: held owns the status after both close paths; no writer remains.
+        let status = unsafe { &*held.status.get() };
+        assert_eq!((status.submitted, status.completed, status.result), (1, 1, S_OK));
+        assert!(output.iter().all(|v| v.is_finite()));
+    }
+    #[test]
+    fn dsp_submit_pin_survives_disconnect_before_slot_admission() {
+        use std::sync::mpsc;
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let mut ir = vec![0.0; FFT_SIZE];
+        ir[8] = 1.0;
+        let mut probe = WetStreamProbe::new(&ir);
+        let stream = probe.stream as usize;
+        let dsp = probe.dsp as usize;
+        let weak = Arc::downgrade(&live_handle(probe.stream).unwrap());
+        let input = vec![0.0f32; BLOCK_SIZE];
+        let mut output = vec![42.0f32; BLOCK_SIZE];
+        let input_at = input.as_ptr() as usize;
+        let output_at = output.as_mut_ptr() as usize;
+        let (pinned_tx, pinned_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let observations = std::thread::scope(|scope| {
+            let submitter = scope.spawn(move || {
+                let cmd = Command { gains: [1.0; 2], input: input_at as *const f32, output: output_at as *mut f32, reserved: 0 };
+                let mut ticket = 0xff;
+                let hr = submit_pinned_command(stream as *mut StreamHandle, &cmd, &mut ticket, || {
+                    let _ = pinned_tx.send(());
+                    let _ = resume_rx.recv_timeout(TIMEOUT);
+                }, || {}, |_, job| Err(job));
+                (hr, ticket)
+            });
+            let pinned = pinned_rx.recv_timeout(TIMEOUT).is_ok();
+            // The input/output stay alive through the scoped join. There is
+            // no admitted job here, so Disconnect can return before resume.
+            probe.stream = std::ptr::null_mut();
+            probe.dsp = std::ptr::null_mut();
+            let disconnected = XDspDisconnect(dsp as *mut Dsp);
+            let held_after_disconnect = weak.upgrade().is_some();
+            let _ = resume_tx.send(());
+            let submitted = submitter.join();
+            (pinned, disconnected, held_after_disconnect, submitted)
+        });
+        let (pinned, disconnected, held_after_disconnect, submitted) = observations;
+        assert!(pinned && held_after_disconnect, "the paused entry pins its shell");
+        assert_eq!(disconnected, S_OK);
+        assert_eq!(submitted.unwrap(), (E_INVALIDARG, 0xff));
+        assert!(weak.upgrade().is_none(), "entry releases its final pin on return");
+        assert!(output.iter().all(|v| *v == 42.0));
+    }
+
+    #[test]
+    fn dsp_retire_pin_survives_disconnect_winning_the_slot() {
+        use std::sync::mpsc;
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let mut ir = vec![0.0; FFT_SIZE];
+        ir[8] = 1.0;
+        let mut probe = WetStreamProbe::new(&ir);
+        let stream = probe.stream as usize;
+        let dsp = probe.dsp as usize;
+        let shell = live_handle(probe.stream).unwrap();
+        let weak = Arc::downgrade(&shell);
+        let active = Arc::clone(&shell.active);
+        drop(shell);
+        let (pinned_tx, pinned_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let observations = std::thread::scope(|scope| {
+            let deactivator = scope.spawn(move || {
+                retire_with(stream as *mut StreamHandle, || {
+                    let _ = pinned_tx.send(());
+                    let _ = resume_rx.recv_timeout(TIMEOUT);
+                })
+            });
+            let pinned = pinned_rx.recv_timeout(TIMEOUT).is_ok();
+            let removed = live_handle(stream as *mut StreamHandle).is_none();
+            probe.stream = std::ptr::null_mut();
+            probe.dsp = std::ptr::null_mut();
+            let disconnected = XDspDisconnect(dsp as *mut Dsp);
+            let held_after_disconnect = weak.upgrade().is_some();
+            let _ = resume_tx.send(());
+            let retired = deactivator.join();
+            (pinned, removed, disconnected, held_after_disconnect, retired)
+        });
+        let (pinned, removed, disconnected, held_after_disconnect, retired) = observations;
+        assert!(pinned && removed && held_after_disconnect, "retire keeps its removed shell alive");
+        assert_eq!(disconnected, S_OK);
+        assert!(retired.unwrap(), "the unique registry removal succeeds even if Disconnect got the slot");
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn dsp_concurrent_submits_publish_fifo_tickets_and_refused_send_runs_inline() {
+        use std::sync::mpsc;
+        let mut ir = vec![0.0; FFT_SIZE];
+        ir[8] = 1.0;
+        let probe = WetStreamProbe::new(&ir);
+        let held = force_async(&probe);
+        let stream = probe.stream as usize;
+        let input = vec![0.0f32; BLOCK_SIZE];
+        let input_at = input.as_ptr() as usize;
+        let mut out = [vec![f32::NAN; BLOCK_SIZE], vec![f32::NAN; BLOCK_SIZE]];
+        let (queued_tx, queued_rx) = mpsc::channel::<Job>();
+        let start = (Mutex::new(false), Condvar::new());
+        let (results, observed) = std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                let mut observed = Vec::new();
+                for job in queued_rx {
+                    observed.push(job.ticket);
+                    run_dsp(job);
+                }
+                observed
+            });
+            let jobs = out.each_mut().map(|output| {
+                let output_at = output.as_mut_ptr() as usize;
+                let tx = queued_tx.clone();
+                let start = &start;
+                scope.spawn(move || {
+                    let cmd = Command { gains: [1.0; 2], input: input_at as *const f32, output: output_at as *mut f32, reserved: 0 };
+                    let mut ticket = 0;
+                    let guard = start.0.lock().unwrap_or_else(|e| e.into_inner());
+                    let gate = start.1.wait_timeout_while(guard, Duration::from_secs(5), |go| !*go)
+                        .unwrap_or_else(|e| e.into_inner());
+                    drop(gate);
+                    let hr = submit_command(stream as *mut StreamHandle, &cmd, &mut ticket, || {}, |_, job| tx.send(job).map_err(|e| e.0));
+                    (hr, ticket)
+                })
+            });
+            // No thread may be stranded on an unbounded barrier during a
+            // failing assertion. The worker consumes all jobs before joins
+            // are unwrapped or the title backing memory leaves this scope.
+            drop(queued_tx);
+            *start.0.lock().unwrap() = true;
+            start.1.notify_all();
+            let results = jobs.map(|job| job.join());
+            (results, worker.join())
+        });
+        let observed = observed.unwrap();
+        let results = results.map(|result| result.unwrap());
+        let mut tickets = results.map(|(hr, ticket)| { assert_eq!(hr, S_OK); ticket });
+        tickets.sort_unstable();
+        assert_eq!(tickets, [1, 2]);
+        assert_eq!(observed, [1, 2], "ticket publication follows queue order");
+        assert!(out.iter().flatten().all(|v| v.is_finite()));
+        let mut fallback = vec![f32::NAN; BLOCK_SIZE];
+        let cmd = Command { gains: [1.0; 2], input: input.as_ptr(), output: fallback.as_mut_ptr(), reserved: 0 };
+        let mut ticket = 0;
+        assert_eq!(submit_command(stream as *mut StreamHandle, &cmd, &mut ticket, || {}, |_, job| Err(job)), S_OK);
+        assert_eq!(ticket, 3);
+        assert!(fallback.iter().all(|v| v.is_finite()));
+        assert_eq!(held.blocks.state.lock().unwrap().in_flight, 0);
+        // SAFETY: all jobs have completed and the probe still owns the live stream.
+        let status = unsafe { &*held.status.get() };
+        assert_eq!((status.submitted, status.completed, status.result), (3, 3, S_OK));
     }
 
     fn probe_ir(partitions: usize) -> Vec<f32> {
@@ -1125,7 +1625,7 @@ mod tests {
             let live_for_owner = registry
                 .active
                 .values()
-                .filter(|&&owner| owner == dsp_key)
+                .filter(|entry| entry.owner == dsp_key)
                 .count();
             let live_flags = handles
                 .iter()
@@ -1210,7 +1710,7 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .active
             .values()
-            .filter(|&&owner| owner == dsp_key)
+            .filter(|entry| entry.owner == dsp_key)
             .count();
         assert_eq!(remaining, 0, "XDspDisconnect must release all live handles");
     }
@@ -1244,4 +1744,61 @@ mod abi {
             reserved: 24,
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn full_stream_parks_until_one_completion_and_drains_after_the_last() {
+    use std::sync::mpsc;
+    use std::time::Instant;
+    const TIMEOUT: Duration = Duration::from_secs(2);
+    let blocks = Arc::new(Blocks::default());
+    let wait_for_park = |expected| {
+        let start = Instant::now();
+        loop {
+            let state = blocks.state.lock().unwrap();
+            if state.waiters == expected {
+                return;
+            }
+            assert!(start.elapsed() < TIMEOUT);
+            drop(state);
+            std::thread::yield_now();
+        }
+    };
+    let a = blocks.reserve(true, 1).unwrap();
+    let b = blocks.reserve(true, 2).unwrap();
+    assert_eq!(blocks.state.lock().unwrap().in_flight, 2);
+
+    let (park_tx, park_rx) = mpsc::channel();
+    let producer = std::thread::spawn({
+        let blocks = Arc::clone(&blocks);
+        move || {
+            let block = blocks.reserve(true, 3).unwrap();
+            park_tx.send(()).unwrap();
+            block
+        }
+    });
+    wait_for_park(1);
+
+    let (drain_tx, drain_rx) = mpsc::channel();
+    let drainer = std::thread::spawn({
+        let blocks = Arc::clone(&blocks);
+        move || {
+            blocks.drain();
+            drain_tx.send(()).unwrap();
+        }
+    });
+    wait_for_park(2);
+
+    blocks.complete(Some(a));
+    park_rx.recv_timeout(TIMEOUT).unwrap();
+    let c = producer.join().unwrap();
+    assert!(drain_rx.try_recv().is_err());
+
+    blocks.complete(Some(b));
+    assert!(drain_rx.try_recv().is_err());
+    blocks.complete(Some(c));
+    drain_rx.recv_timeout(TIMEOUT).unwrap();
+    drainer.join().unwrap();
+    assert!(blocks.state.lock().unwrap().spare.is_some());
 }

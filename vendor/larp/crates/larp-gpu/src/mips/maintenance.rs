@@ -1,4 +1,5 @@
-//! Once a second while above the actual budget, try to empty whole heaps.
+//! Empty whole cache-only heaps, one at an early sweep or up to
+//! the full deficit once above the actual budget.
 //! The store lock freezes eligibility. Only unused cache entries can go,
 //! and no driver calls or GPU waits are needed to identify their heaps.
 
@@ -178,6 +179,11 @@ impl Sweep {
     }
 }
 
+fn drain_need(debt: u64, draining: u64, early: bool, block: u64) -> u64 {
+    let left = debt.saturating_sub(draining);
+    if early { left.min(block) } else { left }
+}
+
 impl<T: StoreTexture> Store<T> {
     /// Drop complete cache-only heaps up to the device deficit.
     pub(super) fn compact(&mut self, frame: u64, card: Figures) -> u64 {
@@ -187,17 +193,28 @@ impl<T: StoreTexture> Store<T> {
         let Some(over) = self.sweep.due(card, crate::host::now_ms) else {
             return 0;
         };
+        self.drain_kept(frame, over, false).0
+    }
+
+    /// The host sweep asks for one block at most. Count blocks already
+    /// draining against the full debt before limiting this step.
+    /// Return bytes dropped and whether pending or new returns cover
+    /// the step, so copies need not be shed for the same bytes.
+    pub(super) fn drain_kept(&mut self, frame: u64, over: u64, early: bool) -> (u64, bool) {
+        if over == 0 {
+            return (0, true);
+        }
         let Some((draining, changed)) = self.sweep.last_sparse.refresh(WHOLE_HEAP_MILLI) else {
-            return 0;
+            return (0, false);
         };
-        let need = over.saturating_sub(draining);
+        let need = drain_need(over, draining, early, texheap::block());
         // A newly kept texture can complete a heap even with no pool mutation.
         if need == 0 {
             self.sweep.checked_tick = None;
-            return 0;
+            return (0, true);
         }
         if !changed && self.sweep.checked_tick == Some(self.tick) {
-            return 0;
+            return (0, false);
         }
         self.sweep.checked_tick = Some(self.tick);
         let kept = self.kept.iter().filter_map(|(&since, name)| {
@@ -222,10 +239,11 @@ impl<T: StoreTexture> Store<T> {
         if rejected != 0 {
             crate::cardmem::Refusal::Rejected.record(rejected);
         }
-        selected
+        let dropped = selected
             .into_iter()
             .filter_map(|since| self.drop_kept(frame, since, crate::cardmem::KeptDrop::Target))
-            .sum()
+            .sum();
+        (dropped, dropped != 0)
     }
 
     /// Evaluates soft cold-heap residency under `MIPS` without calling D3D12:
@@ -334,6 +352,21 @@ fn select(
 mod tests {
     use super::*;
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn early_trim_credits_pending_heaps_and_stops_after_one_cache_only_block() {
+        let size = 64 * MIB;
+        assert_eq!(drain_need(2 * size, 2 * size, true, size), 0);
+        assert_eq!(drain_need(5 * size, size, false, size), 4 * size);
+        let blocks = [1, 2, 3].map(|heap| Block { heap, pool: 0, taken: 8 * MIB });
+        let kept = [1, 2, 3].map(|heap| KeptPiece {
+            since: heap, heap, bytes: if heap == 1 { MIB } else { 8 * MIB },
+        });
+        let mut dropped = Vec::new();
+        let need = drain_need(5 * size, size, true, size);
+        assert_eq!(select(blocks, kept, size, need, |_| true, |id| dropped.push(id)), 0);
+        assert_eq!(dropped, [2], "leave the partly live heap and the newer block alone");
+    }
 
     #[test]
     fn block_evict_ignores_the_reserve_and_checks_at_most_once_a_second() {

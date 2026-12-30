@@ -1,33 +1,33 @@
 # Releases — which one do I download?
 
-**LarpCity** releases are on [GitHub](https://github.com/larpcity/larp/releases) and mirrored (same files) on the [LarpCity mirror on Codeberg](https://codeberg.org/gamingwithhomie/larp/releases). Current LarpCity builds show `LarpCity vX.Y.Z` after the game's title in the window's title bar (LarpCity releases before v1.2.4 showed `larp NN fps` with no version; a build you compile yourself shows `LarpCity dev`). Builds of CNF's original `larp` and of other forks (`larp-amd`, `VIda-LARP`, `larp-amd-linux`, Darner, ...) are published by their own projects, not here.
+Find [LarpCity releases on GitHub](https://github.com/larpcitybackup/larp/releases) or [the mirror](https://git.larpcity.xyz/larpcity/larp/releases). The window title shows your installed version.
 
 ## Channels
 
-| Channel | Release title looks like | Who it's for |
-|---|---|---|
-| **Stable** | `vX.Y.Z - Windows (NVIDIA) + Linux/Proton [Stable]` (marked **Latest**) | NVIDIA on Windows, and Linux/Proton (both NVIDIA and Linux zips are attached to this same release) |
-| **AMD test** | `vX.Y.Z-amd - Windows (AMD Radeon) [Pre-release Test]` (marked **Pre-release**) | AMD Radeon on Windows — includes AMD-specific shader/heap/compiler fixes (`LARP_NO_LIVE_QUADS`, `LARP_HEAP_FIRST_LANE`, `LARP_COMPILER_GUARD`, `LARP_ANTILAG2`, `LARP_LOOP_EXIT`, `LARP_EVEN_PACING`). **AMD users should use this one, not the NVIDIA Stable `larp.exe`.** |
-| **Linux test** | `vX.Y.Z - Linux/Proton [Test]` (marked **Pre-release**, when shipped ahead of Stable) | Linux / SteamOS / Proton + `vkd3d-proton` users testing early Linux/RADV fixes |
-| **Previous** | the two releases below the current pair | Rollback/bisecting only. **Don't use these for playing.** |
-| **Archive** | *(not on the Releases page)* | Older builds (`v1.0.6`–`v1.0.11`, the date-based `Enhanced` builds, the DualSense test build, stock `1c2a608`) were removed from the Releases page to keep it readable. Their **git tags and source remain** in the repo (e.g. tag `v1c2a608-stock-original`, branch `stock-original`) — build from the tag if you ever need one. |
-
-Version numbers are `MAJOR.MINOR.PATCH`: patch = fixes, minor = new features, major = breaking changes.
+Choose the stable release for your system and graphics card. Choose a pre-release only if you want to test it. On Linux, use the Linux build for every card.
 
 ## Files in each release
 
-| File | Use it when |
-|---|---|
-| `larp-vX.Y.Z-windows-nvidia-FULL.zip` | NVIDIA, first install — complete ready-to-run `Larp\` folder |
-| `larp-vX.Y.Z-windows-nvidia-UPDATE.zip` | NVIDIA, updating an existing `Larp\` folder (replaces `bin\larp.exe`) |
-| `larp-vX.Y.Z-linux-proton-FULL.zip` / `-UPDATE.zip` | Same, for Linux/Proton |
-| `larp-vX.Y.Z-windows-amd-FULL.zip` / `-UPDATE.zip` | Same, in the **AMD** release |
+From **v1.4.2**, the same FULL zip works for a first install and an update. Match the end of the filename.
 
-The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). **It is LarpCity's own complete package: no CNF base package or files from another fork are needed, and no game files are included** — you supply your own game folder.
+| Filename ends in | Platform |
+|---|---|
+| `-windows-FULL.zip` | Windows NVIDIA |
+| `-windows-amd-FULL.zip` | Windows AMD Radeon |
+| `-windows-arc-FULL.zip` | Windows Intel Arc |
+| `-linux-FULL.zip` | Linux / Proton |
+| `SHA256SUMS.txt` | SHA-256 checksums for the four zips |
+
+For a first install, extract the zip to an empty folder outside the game folder. Open `Larp` and follow the [Windows](setup-and-quickstart.md) or [Linux](linux.md#playing-a-release-package) instructions. The package includes the runtimes and replacement shaders. You supply your own game files.
 
 ## Updating without recompiling shaders
 
-Extract a new FULL zip to a *new* folder, then copy `cache\`, `data\` and `game-dir.txt` from the old folder — or simply extract the **UPDATE** zip over your existing folder. Starting from an empty `cache\` forces a full shader recompile. The launcher can copy the old cache for you: see [Copying the shader cache of an older version](launcher.md#copying-the-shader-cache-of-an-older-version).
+- **Launcher** — Close the game. In **Versions**, press **Switch to** for the new version. Use **Repair** to reinstall the current one. If the launcher installed your copy, update through it to keep its version and rollback records current.
+- **By hand** — Close the game and launcher. Extract the matching FULL zip into the folder **containing** `Larp`. For `D:\Games\Larp`, choose `D:\Games`. Merge the folders and replace program files. If you renamed your folder, copy the contents of the zip's `Larp` folder into it. Avoid `Larp/Larp`.
+
+Your saves, settings, controls, mods and cache stay in place. The first start creates `options.ini` from `options.example.ini` only if missing. Linux also keeps `linux/launch.ini`. Edit your own files, since updates replace the examples, scripts, DLLs and shipped shaders. Keep your cache even when the release notes say some shaders will rebuild.
+
+**Older downloads** may contain live settings. For a version before v1.4.2, follow that release's instructions instead of unpacking its FULL zip over a working folder.
 
 Since **v1.1.7 (PR #376)**, native Windows pipeline blobs are stored per adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`), so driver updates automatically start a clean cache folder without colliding with older driver blobs. You can also relocate `cache\pipelines` to another drive with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `settings.ini` (**#512**).
 
@@ -65,7 +65,11 @@ Re-translating is not the same as rebuilding pipelines: a pipeline is only rebui
 
 ## Verifying a download
 
-Every release lists the SHA-256 of its zips and of `bin\larp.exe` in its notes. In PowerShell: `Get-FileHash .\the-file.zip -Algorithm SHA256`.
+Compare the entry for your zip in `SHA256SUMS.txt` with `Get-FileHash .\the-file.zip -Algorithm SHA256` in PowerShell or `sha256sum the-file.zip` on Linux.
+
+### Preparing the four downloads (maintainers)
+
+Stage only the four FULL builds with the existing platform filenames, bundled templates and Linux executable permissions. Run `python tools/release/full_only.py STAGED NEW_OUTPUT` with Python 3.11 or later. The command reads the staged FULL zips recursively and writes a new directory. Publish only the four finished zips and `SHA256SUMS.txt` from that directory together. The staging copies still contain live settings paths.
 
 ### Release integrity check (maintainers)
 

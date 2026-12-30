@@ -7,7 +7,8 @@ use super::{App, NoticeKind};
 use crate::core::pccheck::{Check, State};
 use crate::core::recommend::{self, Review};
 
-/// The step with the PC. Looked at once, when the step is first shown.
+/// The step with the PC. Looked at once, when the step is first shown, and again after a
+/// game that was open.
 #[derive(Default)]
 pub struct SetupPc {
     looked: bool,
@@ -34,7 +35,7 @@ impl App {
     }
 
     pub fn run_setup_again(&mut self) {
-        if self.game_open() {
+        if self.game_runs() {
             self.notify(NoticeKind::Error, "Close the game before going through the setup.");
             return;
         }
@@ -70,6 +71,13 @@ impl App {
                 self.setup_pc.none = recommend::text("recommend.none").to_owned();
             }
             Ok(review) => self.setup_pc.review = Some(review),
+        }
+    }
+
+    /// Another step is shown: the one with the PC looks again if a game was open then.
+    pub fn left_pc_step(&mut self) {
+        if self.setup_pc.none == Self::GAME_OPEN {
+            self.setup_pc = SetupPc::default();
         }
     }
 

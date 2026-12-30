@@ -232,16 +232,18 @@ case "$warnings" in
   *) fail "a path variable warns and names linux.env"; printf '  stderr: %s\n' "$warnings" >&2 ;;
 esac
 
-# The allowlist in common.sh and the shipped launch.ini must name the same
+# Check the packaged example even if the player already has a launch.ini.
+package_ini="$TESTS_DIR/../launch.example.ini"
+[[ -f "$package_ini" ]] || package_ini="$TESTS_DIR/../launch.ini" # source checkout
+# The allowlist in common.sh and the shipped example must name the same
 # switches, so a switch explained in the file is never silently refused.
-file_keys="$(grep -oE '^;? ?LARP_[A-Z0-9_]+ *= *[^;]*$' "$TESTS_DIR/../launch.ini" \
+file_keys="$(grep -oE '^;? ?LARP_[A-Z0-9_]+ *= *[^;]*$' "$package_ini" \
   | sed -E 's/^;? ?//; s/ *=.*$//' | sort -u)"
 allow_keys="$(printf '%s\n' "${LARP_LAUNCH_INI_KEYS[@]}" | sort -u)"
 assert_eq "launch.ini names exactly the switches the allowlist sets" "$allow_keys" "$file_keys"
 
 # The package's launch.ini must stay a file of commented-out defaults: an
 # untouched copy changes nothing, for every switch the allowlist can set.
-package_ini="$TESTS_DIR/../launch.ini"
 if [[ -f "$package_ini" ]]; then
   left=""
   for key in "${LARP_LAUNCH_INI_KEYS[@]}"; do
@@ -263,7 +265,7 @@ PKG="$WORK/package"
 mkdir -p "$PKG/linux" "$PKG/bin" "$PKG/proton"
 cp "$TESTS_DIR/../run.sh" "$PKG/linux/run.sh"
 cp "$COMMON_SH" "$PKG/linux/common.sh"
-cp "$TESTS_DIR/../launch.ini" "$PKG/linux/launch.ini"
+cp "$package_ini" "$PKG/linux/launch.ini"
 printf 'binary fixture\n' > "$PKG/bin/larp.exe"
 touch "$PKG/proton/proton" "$PKG/game.exe"
 : > "$PKG/linux.env"

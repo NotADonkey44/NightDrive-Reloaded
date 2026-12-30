@@ -1141,6 +1141,12 @@ impl Shader {
         if super::legacy_mul_one_compare() {
             self.join_zero_tests();
         }
+        // (`super::with_kills_by_depth`) Behind the clean-up, and ahead of the exits being
+        // joined, which then finds no discard to move. The declaration of the discard goes
+        // with its last call: the validator refuses one that nothing calls.
+        if super::depth_kill::here() && self.program_kind().1 == 0 && self.kill_by_depth() {
+            self.m.drop_unused_functions();
+        }
         if super::by_hash::current_lowering().fenced_meetings
             && let (Some(threads), Some(lanes)) = (self.host_threads(), self.wave_size)
             && lanes < 64

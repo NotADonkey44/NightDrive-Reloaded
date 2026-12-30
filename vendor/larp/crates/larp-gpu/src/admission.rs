@@ -57,6 +57,50 @@ struct State {
     sample_gen: u64,
 }
 
+/// Why a card reservation is not let in.
+enum Refused {
+    OverBudget,
+    StaleLook,
+}
+
+impl State {
+    /// The card's in-flight bytes with `bytes` more, where a reservation of
+    /// them is let in: checked against `figures`, `placed_bytes`, and the live
+    /// `in_flight` + `committed_since_sample` bytes by `allow(figures,
+    /// used_before, pending_pc, bytes)`. The one sum that a reservation
+    /// ([`Tracker::try_reserve_card_with`]) and a question about one
+    /// ([`Tracker::card_admits_with`]) go by.
+    fn card_in_flight_with(
+        &self,
+        expected_sample_gen: u64,
+        figures: Option<crate::cardmem::Snapshot>,
+        placed_bytes: u64,
+        bytes: u64,
+        allow: impl FnOnce(crate::cardmem::Snapshot, u64, u64, u64) -> bool,
+    ) -> Result<u64, Refused> {
+        if self.sample_gen != expected_sample_gen {
+            return Err(Refused::StaleLook);
+        }
+        let card = self.segments[segment_index(Place::Card)];
+        let pc = self.segments[segment_index(Place::Pc)];
+        let new_in_flight = card.in_flight.checked_add(bytes).ok_or(Refused::OverBudget)?;
+        if let Some(f) = figures {
+            let pending_card = card.in_flight.checked_add(card.committed_since_sample).ok_or(Refused::OverBudget)?;
+            let pending_pc = pc.in_flight.saturating_add(pc.committed_since_sample);
+            let used_before = f
+                .local
+                .used
+                .checked_add(pending_card)
+                .and_then(|u| u.checked_add(placed_bytes))
+                .ok_or(Refused::OverBudget)?;
+            if !allow(f, used_before, pending_pc, bytes) {
+                return Err(Refused::OverBudget);
+            }
+        }
+        Ok(new_in_flight)
+    }
+}
+
 /// Outcome of a budget-checked card reservation attempt.
 #[must_use]
 #[derive(Debug)]
@@ -277,38 +321,39 @@ impl Tracker {
         allow: impl FnOnce(crate::cardmem::Snapshot, u64, u64, u64) -> bool,
     ) -> ReserveAttempt<'_> {
         self.with_state(|state| {
-            if state.sample_gen != expected_sample_gen {
-                return ReserveAttempt::StaleLook;
-            }
-            let card = state.segments[segment_index(Place::Card)];
-            let pc = state.segments[segment_index(Place::Pc)];
-            let Some(new_in_flight) = card.in_flight.checked_add(bytes) else {
-                return ReserveAttempt::OverBudget;
-            };
-            if let Some(f) = figures {
-                let Some(pending_card) = card.in_flight.checked_add(card.committed_since_sample) else {
-                    return ReserveAttempt::OverBudget;
-                };
-                let pending_pc = pc.in_flight.saturating_add(pc.committed_since_sample);
-                let Some(used_before) = f
-                    .local
-                    .used
-                    .checked_add(pending_card)
-                    .and_then(|u| u.checked_add(placed_bytes))
-                else {
-                    return ReserveAttempt::OverBudget;
-                };
-                if !allow(f, used_before, pending_pc, bytes) {
-                    return ReserveAttempt::OverBudget;
+            match state.card_in_flight_with(expected_sample_gen, figures, placed_bytes, bytes, allow) {
+                Ok(new_in_flight) => {
+                    state.segments[segment_index(Place::Card)].in_flight = new_in_flight;
+                    ReserveAttempt::Reserved(Reservation {
+                        tracker: self,
+                        place: Place::Card,
+                        bytes,
+                        committed: false,
+                    })
                 }
+                Err(Refused::OverBudget) => ReserveAttempt::OverBudget,
+                Err(Refused::StaleLook) => ReserveAttempt::StaleLook,
             }
-            state.segments[segment_index(Place::Card)].in_flight = new_in_flight;
-            ReserveAttempt::Reserved(Reservation {
-                tracker: self,
-                place: Place::Card,
-                bytes,
-                committed: false,
-            })
+        })
+    }
+
+    /// What [`Self::try_reserve_card_with`] would answer now, by the same sum
+    /// and with no room taken: whether the bytes would be reserved. `None`:
+    /// the look is stale.
+    pub(crate) fn card_admits_with(
+        &self,
+        expected_sample_gen: u64,
+        figures: Option<crate::cardmem::Snapshot>,
+        placed_bytes: u64,
+        bytes: u64,
+        allow: impl FnOnce(crate::cardmem::Snapshot, u64, u64, u64) -> bool,
+    ) -> Option<bool> {
+        self.with_state(|state| {
+            match state.card_in_flight_with(expected_sample_gen, figures, placed_bytes, bytes, allow) {
+                Ok(_) => Some(true),
+                Err(Refused::OverBudget) => Some(false),
+                Err(Refused::StaleLook) => None,
+            }
         })
     }
 

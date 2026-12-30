@@ -516,7 +516,7 @@ pub(crate) fn apply(
         && !list
             .rr
             .prelude()
-            .is_some_and(|pass| submitted_pass == Some(pass.picked))
+            .is_some_and(|pass| pass.picked().is_some_and(|picked| submitted_pass == Some(*picked)))
     {
         return None;
     }

@@ -121,6 +121,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "sound_rays.hlsli"
 
 static uint _354;
 static bool _180960;
@@ -667,7 +668,7 @@ bool trace_near_0(float ox, float oy, float oz, float tmin, float dx, float dy, 
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
+    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, sound_mask(0xE5u, rq_ray), sound_ray(rq_ray));
     while (rq.Proceed())
     {
         // Bound candidate passes as in the original walk.
@@ -712,7 +713,7 @@ bool trace_near_1(float ox, float oy, float oz, float tmin, float dx, float dy, 
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
+    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, sound_mask(0xE5u, rq_ray), sound_ray(rq_ray));
     while (rq.Proceed())
     {
         // Bound candidate passes as in the original walk.
@@ -757,7 +758,7 @@ bool trace_far_0(float ox, float oy, float oz, float tmin, float dx, float dy, f
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene1, flags, 0xA0u, rq_ray);
+    rq.TraceRayInline(scene1, flags, sound_mask(0xA0u, rq_ray), sound_ray(rq_ray));
     while (rq.Proceed())
     {
         // Bound candidate passes as in the original walk.
@@ -802,7 +803,7 @@ bool trace_near_6(float ox, float oy, float oz, float tmin, float dx, float dy, 
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
+    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, sound_mask(0xE5u, rq_ray), sound_ray(rq_ray));
     while (rq.Proceed())
     {
         // Bound candidate passes as in the original walk.
@@ -847,7 +848,7 @@ bool trace_near_7(float ox, float oy, float oz, float tmin, float dx, float dy, 
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
+    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, sound_mask(0xE5u, rq_ray), sound_ray(rq_ray));
     while (rq.Proceed())
     {
         // Bound candidate passes as in the original walk.
@@ -892,7 +893,7 @@ bool trace_far_8(float ox, float oy, float oz, float tmin, float dx, float dy, f
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene1, flags, 0xA0u, rq_ray);
+    rq.TraceRayInline(scene1, flags, sound_mask(0xA0u, rq_ray), sound_ray(rq_ray));
     while (rq.Proceed())
     {
         // Bound candidate passes as in the original walk.
@@ -937,7 +938,7 @@ bool trace_near_8(float ox, float oy, float oz, float tmin, float dx, float dy, 
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
+    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, sound_mask(0xE5u, rq_ray), sound_ray(rq_ray));
     while (rq.Proceed())
     {
         // Bound candidate passes as in the original walk.

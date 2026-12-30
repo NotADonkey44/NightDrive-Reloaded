@@ -240,7 +240,7 @@ fn on_not_zero(a: &mut Asm, form: usize) {
 mod gpu {
     use windows::Win32::Graphics::Direct3D12::*;
 
-    use super::super::buffer_tests::gpu::{ONE_AT_A_TIME, device, run_and_read, wave_hosts};
+    use super::super::buffer_tests::gpu::{device, run_and_read, wave_hosts};
     use super::super::host::{GPU_TEST_LOCK, Host};
     use super::super::partial_wave_tests::wave_size_range;
     use super::super::validator::Validator;
@@ -267,7 +267,6 @@ mod gpu {
             eprintln!("skipped: no shader model 6.6");
             return;
         }
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let hosts = [true, false].map(|host_wave32| wave_hosts(if host_wave32 { 32 } else { 64 }));
         let software = device(true).map(|h| ("the software device".to_owned(), h)).ok();

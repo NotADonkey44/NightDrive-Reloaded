@@ -35,7 +35,7 @@ impl App {
         let Some(game) = self.game.as_ref().map(|g| g.exe.clone()) else {
             return Err(error("Choose your game folder first (Settings)."));
         };
-        if self.game_open() {
+        if self.game_runs() {
             return Err(error(Self::GAME_OPEN));
         }
         self.reload_files();
@@ -156,6 +156,9 @@ impl App {
                 }
                 .to_owned(),
             ),
+            // An invalid package limit leaves the F10 value in force at startup.
+            Slot::Row(setting) if setting.key == "card_budget" => self.setting_value(setting)
+                .filter(|v| v.trim() != "default" && setting.accepts(v)),
             Slot::Row(setting) => self.setting_value(setting),
             Slot::Line(store, key) => self.game_settings.as_ref()?.line(*store, key),
         }
@@ -304,7 +307,7 @@ impl App {
             self.cfg.recommended_undo.pop();
             return Err(format!("{e} Nothing was changed."));
         }
-        let written = if self.game_open() {
+        let written = if self.game_runs() {
             Err((false, Self::GAME_OPEN.to_owned()))
         } else {
             files.save()
@@ -335,7 +338,14 @@ impl App {
 
     /// Saves the launcher's own settings and reads them back: what is to be put back is
     /// in there, so nothing else may change when this fails.
-    fn save_cfg_checked(&self, step: &str) -> Result<(), String> {
+    pub(super) fn save_cfg_checked(&self, step: &str) -> Result<(), String> {
+        self.write_cfg_for_undo(step)?;
+        self.check_saved_undo()
+    }
+
+    /// Writes the undo notes. Once this succeeds the file can refer to new backups,
+    /// even if the following read fails.
+    pub(super) fn write_cfg_for_undo(&self, step: &str) -> Result<(), String> {
         let path = self.dirs.config_file();
         if self.settings_frozen {
             return Err(format!(
@@ -345,11 +355,17 @@ impl App {
         }
         failpoint::check("save", step)
             .and_then(|_| self.cfg.save(&self.dirs))
-            .map_err(|e| format!("Could not write {}: {e}.", path.display()))?;
+            .map_err(|e| format!("Could not write {}: {e}.", path.display()))
+    }
+
+    /// Checks the saved notes before changing any of the player's files.
+    pub(super) fn check_saved_undo(&self) -> Result<(), String> {
+        let path = self.dirs.config_file();
         match config::read_json_strict::<config::Config>(&path) {
             Ok(Some(saved))
                 if saved.profile == self.cfg.profile
-                    && saved.recommended_undo == self.cfg.recommended_undo =>
+                    && saved.recommended_undo == self.cfg.recommended_undo
+                    && saved.old_switches == self.cfg.old_switches =>
             {
                 Ok(())
             }
@@ -505,7 +521,7 @@ impl App {
             self.cfg = before;
             return Err(format!("{e} Nothing was changed."));
         }
-        let written = if self.game_open() {
+        let written = if self.game_runs() {
             Err((false, Self::GAME_OPEN.to_owned()))
         } else {
             files.save()
@@ -612,6 +628,23 @@ mod tests {
         let mut review = app.recommended.take().expect("there is something to change");
         review.items.iter_mut().for_each(|i| i.on = true);
         review
+    }
+
+    #[test]
+    fn ignored_card_limits_cannot_replace_the_menu_budget_in_a_review() {
+        let mut f = fixture("rec-card-limit");
+        let [_, menu, options, _] = files(&f.demo.larp_root);
+        fs::write(&menu, "card_budget = 6144\n").unwrap();
+        for raw in ["bad", "0", "1048577", "' default '", ""] {
+            fs::write(&options, format!("card_budget = {raw}\n")).unwrap();
+            f.app.reload_files();
+            assert_eq!(f.app.value_now("card_budget"), "6144", "{raw}");
+            assert!(reviewed(&mut f.app).items.iter().all(|item| item.change.line.key != "card_budget"));
+        }
+        fs::write(&options, "card_budget = 12288\n").unwrap();
+        f.app.reload_files();
+        assert_eq!(f.app.value_now("card_budget"), "12288");
+        assert!(reviewed(&mut f.app).items.iter().any(|item| item.change.line.key == "card_budget"));
     }
 
     fn set_all(app: &mut App) {
@@ -1250,6 +1283,39 @@ mod tests {
         f.app.review_recommended();
         assert!(f.app.recommended.is_none());
         assert!(said(&f.app).contains("F10"), "{}", said(&f.app));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_game_started_elsewhere_keeps_the_files_as_they_are() {
+        let mut f = fixture("rec-elsewhere");
+        let review = reviewed(&mut f.app);
+        let game = f.app.processes.join("4242");
+        let start = || {
+            fs::create_dir_all(&game).unwrap();
+            fs::write(game.join("cmdline"), "Z:\\Larp\\bin\\larp.exe\0run\0").unwrap();
+        };
+        start();
+        f.app.review_recommended();
+        assert!(f.app.recommended.is_none());
+        assert_eq!(said(&f.app), App::GAME_OPEN);
+        // The game can also start after the last look at the settings.
+        assert_eq!(f.app.set_lines(&review), Err(App::GAME_OPEN.to_owned()));
+        assert_eq!(texts(&f.demo.larp_root), originals());
+        assert!(!f.app.undo_offered());
+
+        fs::remove_dir_all(&game).unwrap();
+        f.app.apply_recommended(&review);
+        assert!(f.app.undo_offered());
+        let set = texts(&f.demo.larp_root);
+        start();
+        f.app.put_settings_back();
+        assert_eq!(said(&f.app), App::GAME_OPEN);
+        assert_eq!(texts(&f.demo.larp_root), set);
+        assert!(f.app.undo_offered());
+        fs::remove_dir_all(&game).unwrap();
+        f.app.put_settings_back();
+        assert_eq!(texts(&f.demo.larp_root), originals());
     }
 
     /// Windows does not let a running program's file be opened for writing.

@@ -20,13 +20,15 @@
 // ends the walk it ends the query (Abort()) with the committed state as it stands and leaves. The code after X gets
 // what the console's walk leaves it, where the translation gave it 0 (emit/sites.rs, Meaning::Zero): the cap flag,
 // all ones at the cap and else 0, and the count. A pass of the console's walk is a node visit and a pass of the
-// loop a candidate, and a ray has at most as many candidates as node visits: the host's stop never ends a ray the
-// console would not have ended, and it may let one go on that the console would have ended. Per site:
+// loop a candidate, and a ray has at most as many candidates as node visits: but for site 3, the host's stop never ends
+// a ray the console would not have ended, and it may let one go on that the console would have ended. Per site:
 // - Sites 1 and 2: the count past 0xfffe, a constant of the code, ends the walk (0xb64-0xb6c, 0x1bbc-0x1bc4) with
 //   the cap flag (v43, v50; site1_cap, site2_cap) all ones. The code after X takes the flag as a hit and gives the
 //   ray the nearest back face's result (0x14cc-0x1530, 0x252c-0x2588).
-// - Site 3: the count reaching 0xffffffff, a constant of the code, ends the walk (0x422c-0x4234) with the cap flag
-//   v45 (site3_cap) all ones, which the code after X takes as a hit (0x47f8-0x481c).
+// - Site 3: the console ends the walk when the count reaches 0xffffffff, a constant of the code (0x422c-0x4234), which
+//   no ray reaches in the time a PC's driver allows. Here the count past 0xfffe ends it, as at sites 1 and 2, so a
+//   ray with more candidates than that ends sooner than the console's. The cap flag v45 (site3_cap) is all ones as
+//   the console leaves it, which the code after X takes as a hit (0x47f8-0x481c).
 //
 // The reading of the sites:
 //
@@ -109,6 +111,7 @@
 // - Site 3: whether a triangle was committed, its t and the front-face t the body kept.
 
 #include "view_heap_layout.hlsli"
+#include "sound_rays.hlsli"
 
 static uint _564;
 
@@ -640,7 +643,7 @@ void comp_main()
                     {
                         RayDesc _6ident = {float3(_476, _478, _481), 0.0f, float3(_759, _769, _726), _1082};
                         // Site 1 (console entry 0x9a8): structure view 0, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x58; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                        _1085.TraceRayInline(_48, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 88u, _6ident);
+                        _1085.TraceRayInline(_48, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, sound_mask(88u, _6ident), sound_ray(_6ident));
                     }
                     uint _1122;
                     uint _1124;
@@ -1613,7 +1616,7 @@ void comp_main()
                             {
                                 RayDesc _7ident = {float3(_1518, _1520, _1522), 0.0f, float3(_759, _769, _726), _1695};
                                 // Site 2 (console entry 0x1a00): structure view 0, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x58; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                _1696.TraceRayInline(_48, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 88u, _7ident);
+                                _1696.TraceRayInline(_48, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, sound_mask(88u, _7ident), sound_ray(_7ident));
                             }
                             uint _1732;
                             uint _1734;
@@ -3833,7 +3836,7 @@ void comp_main()
                     {
                         RayDesc _8ident = {float3(_476, _478, _481), 0.0f, float3(_759, _769, _726), 10000.0f};
                         // Site 3 (console entry 0x4070): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop.
-                        _4389.TraceRayInline(_53, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _8ident);
+                        _4389.TraceRayInline(_53, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, sound_mask(255u, _8ident), sound_ray(_8ident));
                     }
                     uint _4423;
                     _4423 = 1176256512u;
@@ -3856,10 +3859,10 @@ void comp_main()
                         {
                             break;
                         }
-                        // The title's stop (console 0x422c-0x4234): the count reaching 0xffffffff ends the walk with
-                        // the cap flag all ones.
+                        // The title's stop (console 0x422c-0x4234) is a count of 0xffffffff, no end in practice:
+                        // the other sites' end instead, with the title's cap flag, all ones.
                         site3_count = site3_count + 1u;
-                        if (site3_count == 4294967295u)
+                        if (site3_count > 65534u)
                         {
                             _4389.Abort();
                             site3_cap = 4294967295u;

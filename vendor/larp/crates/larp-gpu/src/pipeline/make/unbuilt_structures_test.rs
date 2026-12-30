@@ -100,15 +100,7 @@ fn title_pipeline(traces: Option<&str>, pso: ID3D12PipelineState, root: ID3D12Ro
     };
     let pending = Pending::new(vec![shader.clone()], None);
     assert!(pending.made.set(Some(Box::new(made))).is_ok());
-    Box::new(super::super::Pipeline {
-        object: crate::object::Object::new(&super::super::FUNCTIONS),
-        packet: [0; 8],
-        shaders: vec![shader],
-        bound: AtomicBool::new(false),
-        host: Arc::new(pending),
-        quad: OnceLock::new(),
-        builder: false,
-    })
+    Box::new(super::super::Pipeline::new(vec![shader], Arc::new(pending), false))
 }
 
 /// Records dispatches of 1, 2, 3 .. groups in x on one list, with what the title does between

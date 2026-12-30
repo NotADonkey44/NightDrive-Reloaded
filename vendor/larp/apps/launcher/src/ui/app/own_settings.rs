@@ -4,7 +4,7 @@
 //! launcher writes the file itself.
 
 use super::{App, NoticeKind};
-use crate::core::inifile::KeyValueFile;
+use crate::core::inifile::{Dialect, KeyValueFile};
 use crate::core::settings_schema::Target;
 use crate::core::{Os, larp, links};
 use std::io::Write;
@@ -65,23 +65,40 @@ impl App {
     /// read last, so without this a line added by hand meanwhile would be lost.
     pub(super) fn reread_variables(&mut self) {
         let at = self.places();
-        let read = KeyValueFile::load(&at.env_file, larp::env_dialect(self.os));
-        self.unreadable.retain(|(target, _)| *target != Target::Env);
+        if self.read_again(Target::Env, &at.env_file, larp::env_dialect(self.os)) {
+            self.refresh_folder_display(at.wine_prefix.as_deref());
+        }
+    }
+
+    /// The same for controls.ini, where F10 puts the key bindings.
+    pub(super) fn reread_controls(&mut self) {
+        let path = self.larp_root().join("controls.ini");
+        self.read_again(Target::Controls, &path, Dialect::Ini);
+        self.controls_exists = path.is_file();
+    }
+
+    /// Whether the file says something else now. One that cannot be read is noted.
+    fn read_again(&mut self, target: Target, path: &Path, dialect: Dialect) -> bool {
+        let read = KeyValueFile::load(path, dialect);
+        self.unreadable.retain(|(t, _)| *t != target);
         match read {
-            Ok(file) if file != self.env => {
-                self.env = file;
-                self.refresh_folder_display(at.wine_prefix.as_deref());
+            Ok(file) if file != *self.file(target) => {
+                *self.file_mut(target) = file;
                 // The text fields show what is in the file.
                 self.edits.clear();
+                true
             }
-            Ok(_) => {}
-            Err(e) => self.unreadable.push((
-                Target::Env,
-                format!(
-                    "{} could not be read ({e}), so the launcher will not change it.",
-                    at.env_file.display()
-                ),
-            )),
+            Ok(_) => false,
+            Err(e) => {
+                self.unreadable.push((
+                    target,
+                    format!(
+                        "{} could not be read ({e}), so the launcher will not change it.",
+                        path.display()
+                    ),
+                ));
+                false
+            }
         }
     }
 }

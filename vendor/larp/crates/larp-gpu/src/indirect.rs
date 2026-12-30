@@ -657,7 +657,7 @@ pub(crate) enum Bound {
     /// The writer adds once per 16x16 tile of the screen.
     Screen = 2,
     /// No bound is read for it, and nothing read says its record can pass
-    /// the limit (it is not one of [`OVER`], or it is one whose grid's most
+    /// the limit (it has no grid in [`grid_for`], or it is one whose grid's most
     /// groups fit the picture, [`Grid::fits`]); a diagnostics build checks
     /// every such record ([`record_check`]).
     Unread = 3,
@@ -877,7 +877,24 @@ impl FirstStageFacts {
 }
 
 fn grid_for(hash: &str) -> Option<Grid> {
-    OVER.binary_search_by_key(&hash, |&(h, _)| h).ok().map(|i| OVER[i].1)
+    static LAMPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    grid_with_lamps(hash, || {
+        *LAMPS.get_or_init(|| larp_core::switch::asked("LARP_LAMP_DISPATCH_PARTS") != Some(false))
+    })
+}
+
+/// Like the checkerboard trace in [`OVER`], these lists grow with the
+/// lights in a tile. The picture size alone cannot bound the group count.
+/// The draw still requires a group-base binding before it can split.
+fn grid_with_lamps(hash: &str, lamps: impl FnOnce() -> bool) -> Option<Grid> {
+    if let Ok(i) = OVER.binary_search_by_key(&hash, |&(h, _)| h) {
+        return Some(OVER[i].1);
+    }
+    match hash {
+        "002e93a6cc2aa355" | "07c93bfb77fecebb" | "0e64f14fae060d04" | "4e816e1ef600ddcf"
+        | "96ccb14ef981fd85" | "dbdbf36298727135" => lamps().then_some(Grid::Content),
+        _ => None,
+    }
 }
 
 impl SplitMode {
@@ -1759,6 +1776,26 @@ mod tests {
             assert!(mode.plan("3b471c122be79b3e", (1920, 1080)).is_none());
             assert!(mode.plan("unknown", (1920, 1080)).is_none());
         }
+    }
+
+    #[test]
+    fn lamp_traces_keep_the_group_after_65535_even_at_a_small_size() {
+        let size = (1280, 720);
+        for hash in [
+            "002e93a6cc2aa355", "07c93bfb77fecebb", "0e64f14fae060d04",
+            "4e816e1ef600ddcf", "96ccb14ef981fd85", "dbdbf36298727135",
+        ] {
+            assert!(grid_with_lamps(hash, || false).is_none(), "{hash}");
+            for mode in [SplitMode::Native, SplitMode::Extended, SplitMode::Wine] {
+                let grid = grid_with_lamps(hash, || true).expect("lamp trace has a grid");
+                let plan = mode.plan_grid(grid, size, Some(size)).expect("lamps can exceed the screen grid");
+                let second = split_records(0, plan).nth(1).expect("a second record");
+                assert_eq!((second.base, second.at, second.count_at), (65_535, 12, None));
+                assert_eq!(parts(mode, 65_536)[1], 1);
+            }
+        }
+        assert!(grid_with_lamps("96ccb14ef981fd86", || true).is_none());
+        assert!(grid_with_lamps("559d9f0184e15fe3", || false).is_some());
     }
 
     #[test]

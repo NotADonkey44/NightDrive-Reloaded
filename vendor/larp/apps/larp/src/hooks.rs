@@ -2275,6 +2275,15 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
     }
 }
 
+// Without an explicit opt-in the pager receives no request addresses.
+fn save_buffers<const N: usize>(base: usize, offsets: [usize; N], value: Option<&std::ffi::OsStr>) -> [usize; N] {
+    if larp_core::switch::asked_in("LARP_SAVE_LOAN", value) == Some(true) {
+        offsets.map(|at| base.checked_add(at).unwrap_or(0))
+    } else {
+        [0; N]
+    }
+}
+
 /// Replaces the streaming pager's entry points in the image at `base` with
 /// the layer's allocator (`larp_gpu::pager`). All or none: every entry
 /// is compared before the first is written. The layer serves streamed
@@ -2328,6 +2337,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
             peak: base + p.peak,
             categories: base + p.categories,
             pause: base + p.pause,
+            save_buffers: save_buffers(base, p.save_buffers, std::env::var_os("LARP_SAVE_LOAN").as_deref()),
         },
         larp_hle::modules::dstorage::destination_in_flight,
         budget,
@@ -2505,14 +2515,18 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 /// (`larp_gpu::reflex`), a change of upscaler not yet taken asks for the
 /// title's frame reset (`larp_gpu::dlss` `render_frame_begins`), the
 /// reflections' upscale byte is held with the GI tier
-/// (`larp_hle::reflection_size`), then the function, which posts the item
-/// the submit thread runs.
+/// (`larp_hle::reflection_size`), how far textures may sharpen at driving
+/// speed is chosen (`larp_hle::stream_speed`), then the function, which posts
+/// the item the submit thread runs.
 extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
     larp_hle::reflection_size::frame();
+    // The world loading thread, where its round under way is late.
+    larp_hle::worldloader::frame();
+    larp_hle::stream_speed::frame();
     crate::hud_virtual::frame_begins();
     original(token)
 }
@@ -3342,6 +3356,7 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     // function as it was.
     let original: Original = unsafe { std::mem::transmute(FSR_RENDER_SIZE.load(Ordering::Acquire)) };
     original(fsr, width, height, out_width, out_height);
+    larp_hle::dlss::title_masks().seen(fsr);
     let (w, h) = larp_hle::dlss::render_size(out_width, out_height);
     // SAFETY: the two results the title's function has just written.
     unsafe {
@@ -3585,6 +3600,72 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
     }
 }
 
+/// Has the title make its reactive and transparency masks for an upscaler that
+/// reads them (`UpscalerMode::masks`, `larp_gpu::dlss` `TitleMasks`). A stencil
+/// class and a G-buffer flag select the same pixels at different strengths.
+/// Neither mask covers rain, smoke or glass. On unless `LARP_UPSCALER_MASKS` is
+/// an off word. All three places are compared before one is changed. Call
+/// before the title runs, with the FidelityFX path taken ([`upscaler_mode`]).
+pub fn upscaler_masks(base: usize, mode: &larp_game::hooks::UpscalerMode) {
+    if larp_core::switch::asked("LARP_UPSCALER_MASKS") == Some(false) {
+        tracing::info!("upscaler: the title's stencil and G-buffer mask pass is off (LARP_UPSCALER_MASKS)");
+        return;
+    }
+    let masks = &mode.masks;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`.
+    let at = |rva: usize, len: usize| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) };
+    if let Some(rva) = masks_differ(masks, at) {
+        tracing::warn!("upscaler: without the title's masks: title+{rva:#x} is not the code the table names");
+        return;
+    }
+    let l = &masks.textures;
+    // SAFETY: as above, and no title code runs yet; one instruction becomes
+    // another of its length.
+    match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => {
+            larp_hle::dlss::title_masks().placed(base + masks.object, masks.asked);
+            tracing::debug!("hook: the title's upscaler masks at title+{:#x} (LARP_UPSCALER_MASKS)", l.rva);
+        }
+        Err(e) => tracing::warn!("upscaler: without the title's masks: title+{:#x} not changed: {e}", l.rva),
+    }
+}
+
+/// The first of the masks' three places that is not the code the table names,
+/// `at` giving so many bytes of the image.
+fn masks_differ<'a>(m: &larp_game::hooks::UpscalerMasks, at: impl Fn(usize, usize) -> &'a [u8]) -> Option<usize> {
+    [(m.textures.rva, m.textures.old), (m.filled.rva, m.filled.bytes), (m.given.rva, m.given.bytes)]
+        .into_iter()
+        .find(|(rva, bytes)| at(*rva, bytes.len()) != *bytes)
+        .map(|(rva, _)| rva)
+}
+
+#[cfg(test)]
+mod upscaler_masks_tests {
+    use super::masks_differ;
+
+    #[test]
+    fn one_changed_byte_at_any_of_the_three_places_leaves_the_masks_out() {
+        let mode = larp_game::hooks::hooks(larp_game::KNOWN_BUILDS[0].blake3).and_then(|h| h.upscaler_mode);
+        let m = mode.expect("the upscaler's table").masks;
+        let places = [(m.textures.rva, m.textures.old), (m.filled.rva, m.filled.bytes), (m.given.rva, m.given.bytes)];
+        let first = places.iter().map(|p| p.0).min().unwrap();
+        let end = places.iter().map(|p| p.0 + p.1.len()).max().unwrap();
+        let mut image = vec![0u8; end - first];
+        for (rva, bytes) in places {
+            image[rva - first..][..bytes.len()].copy_from_slice(bytes);
+        }
+        let differs = |image: &[u8]| masks_differ(&m, |rva, len| &image[rva - first..][..len]);
+        assert_eq!(differs(&image), None);
+        for (rva, bytes) in places {
+            for i in 0..bytes.len() {
+                let mut other = image.clone();
+                other[rva - first + i] ^= 1;
+                assert_eq!(differs(&other), Some(rva), "byte {i} of title+{rva:#x}");
+            }
+        }
+    }
+}
+
 /// `xmem_alloc_wc_256_or_break` and `xmem_free_bvh` as they were.
 static BVH_ALLOC: AtomicUsize = AtomicUsize::new(0);
 static BVH_FREE: AtomicUsize = AtomicUsize::new(0);
@@ -3730,6 +3811,59 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
     band.saturating_sub(larp_hle::cardmem::band_drop(band))
 }
 
+/// The address of the nearest textures' level in the title's code, 0 without.
+static NEAREST_LEVEL: AtomicUsize = AtomicUsize::new(0);
+
+/// The nearest textures go from `from` levels below the finest (3) to `to`:
+/// the number in the title's own instruction. False where it stays as it was.
+fn nearest_levels(from: u32, to: u32) -> bool {
+    let level = |drop: u32| 3u8.saturating_sub(drop as u8);
+    // SAFETY: the number of a `mov al`, compared as the hook was placed; every level from 0 to 3
+    // is one the function answers with elsewhere.
+    match unsafe { larp_loader::change_byte(NEAREST_LEVEL.load(Ordering::Acquire), level(from), level(to)) } {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("hook: the nearest textures stay {from} levels below the title's choice: {e}");
+            false
+        }
+    }
+}
+
+/// The levels the nearest textures stay finer than the rest, by
+/// `LARP_NEAREST_DETAIL`; `None`: they are left alone.
+fn nearest_finer(asked: Option<u32>) -> Option<u32> {
+    match asked {
+        Some(0) => None,
+        None | Some(1) => Some(1),
+        Some(_) => Some(0),
+    }
+}
+
+/// Lets the texture detail reach the nearest textures too. The title answers
+/// for an entity with a part nearer than the first threshold without asking
+/// [`stream_band`], by a number in its code (`larp_game::hooks`
+/// `Hooks::stream_nearest`): that number is changed as the detail changes
+/// (`larp_hle::cardmem::nearest_placed`), and with the full detail nothing is
+/// written, so the title runs its own code, no instruction more.
+/// `LARP_NEAREST_DETAIL`: 1, one level finer than the rest (the default); 2, as
+/// the rest; 0, at the title's choice always.
+fn nearest_band(at: larp_game::hooks::Function, base: usize) {
+    const SWITCH: &str = "LARP_NEAREST_DETAIL";
+    let Some(finer) = nearest_finer(larp_core::switch::number(SWITCH)) else {
+        tracing::info!("hook: the nearest textures keep the title's detail ({SWITCH})");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`.
+    let there = unsafe { std::slice::from_raw_parts((base + at.rva) as *const u8, at.entry.len()) };
+    if there != at.entry {
+        tracing::warn!("hook: the nearest textures' level at title+{:#x} is other code: they keep the title's detail", at.rva);
+        return;
+    }
+    NEAREST_LEVEL.store(base + at.rva + 1, Ordering::Release);
+    larp_hle::cardmem::nearest_placed(nearest_levels, finer);
+    tracing::debug!("hook: the nearest textures' level at title+{:#x} follows the texture detail", at.rva);
+}
+
 /// Replaces the title's band choice of streamed textures in the image at
 /// `base` ([`stream_band`]), if it is a build we have it for: the texture
 /// detail of the menu then takes effect. Call before the title runs.
@@ -3744,6 +3878,9 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     match unsafe { larp_loader::replace(base + f.rva, f.entry, stream_band as *const () as usize) } {
         Ok(()) => {
             larp_hle::cardmem::texture_drop_placed();
+            if let Some(at) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_nearest) {
+                nearest_band(at, base);
+            }
             tracing::debug!("hook: tex_stream_band_from_thresholds at title+{:#x} replaced (texture detail)", f.rva);
         }
         Err(e) => tracing::warn!("hook: tex_stream_band_from_thresholds at title+{:#x} not replaced: {e}; {WITHOUT}", f.rva),
@@ -3956,6 +4093,15 @@ pub fn lod_scale(blake3_hex: &str, base: usize) {
 }
 
 #[cfg(test)]
+mod nearest_tests {
+    #[test]
+    fn the_nearest_stay_a_level_finer_unless_asked_otherwise() {
+        let finer = [None, Some(0), Some(1), Some(2), Some(9)].map(super::nearest_finer);
+        assert_eq!(finer, [Some(1), None, Some(1), Some(0), Some(0)]);
+    }
+}
+
+#[cfg(test)]
 mod lod_scale_tests {
     use super::RETAIL_BUILD;
 
@@ -4072,16 +4218,19 @@ extern "system" fn mip_add_entry(job: u64, texinfo: u64, target: u64, prio: u64)
 extern "system" fn mip_eligible(class: u64, slot: u64, job: u64, target: u64, force: u64) -> u64 {
     // SAFETY: the function as it was (`mip_counts`).
     let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = unsafe { mip_original(1) };
-    let result = original(class, slot, job, target, force);
-    larp_hle::texevents::mips::eligible(
-        class as u32,
-        slot as u16,
-        job as usize,
-        target as u8,
-        force as u8 != 0,
-        result as u8 != 0,
-    );
-    result
+    crate::level_hold::asked(class, slot, target, force, || {
+        // Only the title can refuse a request for its job limits.
+        let result = original(class, slot, job, target, force);
+        larp_hle::texevents::mips::eligible(
+            class as u32,
+            slot as u16,
+            job as usize,
+            target as u8,
+            force as u8 != 0,
+            result as u8 != 0,
+        );
+        result
+    })
 }
 
 /// In place of `tex_stream_budget_lower_caps(&saved, shortfall, lo, hi)`.
@@ -4478,6 +4627,15 @@ mod tests {
         should_report_audio_change,
     };
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn only_explicit_save_loans_publish_request_addresses() {
+        let slots = [8, 48, 88, 128, 168];
+        for word in [None, Some("0"), Some("off"), Some(""), Some("bad")] {
+            assert_eq!(super::save_buffers(1024, slots, word.map(std::ffi::OsStr::new)), [0; 5]);
+        }
+        assert_eq!(super::save_buffers(1024, slots, Some(" 1 ".as_ref())), [1032, 1072, 1112, 1152, 1192]);
+    }
 
     #[test]
     fn deferred_lists_keep_the_one_table_lock() {

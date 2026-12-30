@@ -70,6 +70,23 @@ pub(super) struct PollResult {
 }
 
 impl Takeover {
+    fn forget(&mut self, slot: usize) {
+        self.seen[slot] = false;
+        self.prev_buttons[slot] = 0;
+        self.prev_axes[slot] = 0;
+        self.rests.gone(slot);
+    }
+
+    /// A replacement starts at rest even if the menu owns its first poll.
+    /// Keep the logical device connected throughout.
+    pub(super) fn reset_replaced(&mut self, replaced: [bool; PADS]) {
+        for (slot, changed) in replaced.into_iter().enumerate() {
+            if changed {
+                self.forget(slot);
+            }
+        }
+    }
+
     /// The host slot whose pad currently backs the logical device `device_index`.
     pub(super) fn rumble_slot(&self, device_index: usize) -> Option<usize> {
         if self.device == Some(device_index) {
@@ -131,10 +148,7 @@ impl Takeover {
                     self.prev_axes[i] = axes;
                 }
             } else {
-                self.seen[i] = false;
-                self.prev_buttons[i] = 0;
-                self.prev_axes[i] = 0;
-                self.rests.gone(i);
+                self.forget(i);
             }
         }
 

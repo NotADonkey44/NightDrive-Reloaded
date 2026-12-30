@@ -72,7 +72,7 @@ impl Fields {
         } else {
             finite_lod(self.max_lod, min_lod).max(min_lod)
         };
-        // Filtered mipped samplers under active DLSS receive
+        // Filtered mipped samplers under active DLSS or XeSS receive
         // `log2(render / output) - 1.0` in the console's secondary bias word,
         // which overshoots Nyquist by a full mip even at 1.0x (DLAA) because
         // host descriptors cannot apply RDNA2 per-view `PERF_MOD` scaling.
@@ -80,7 +80,7 @@ impl Fields {
         // stop distant water / grazing-angle specular aliasing while keeping
         // primary material bias and non-filtered samplers untouched.
         // Note: existing descriptors are only rewritten when recreated, so
-        // switching to or from DLSS at the same scale is complete only after
+        // switching to or from DLSS or XeSS at the same scale is complete only after
         // a restart (or descriptor recreation).
         // Above 4K, `dlss_scale()` is the requested scale; `lit_scale` may
         // clamp the actual render size slightly lower.
@@ -137,8 +137,11 @@ fn nyquist_secondary_floor(upscaler_scale: Option<f32>) -> Option<f32> {
     Some(scale.log2().min(0.0))
 }
 
+/// The render scale of the upscaler that answers, where it asks for a bias
+/// of `log2(render / output)`: DLSS, and XeSS (Intel's XeSS-SR developer
+/// guide, "Mip Bias").
 fn active_upscaler_scale() -> Option<f32> {
-    crate::dlss::dlss_scale()
+    crate::dlss::dlss_scale().or_else(crate::dlss::xess_scale)
 }
 
 /// Queries `device` directly for `D3D12_OPTIONS19::AnisoFilterWithPointMipSupported`.

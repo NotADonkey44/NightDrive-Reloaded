@@ -23,6 +23,7 @@
 
 use super::gamesettings::{GameFile, Store, in_use};
 use super::inifile::{KeyValueFile, shell_assignments};
+use super::savesync::runs_in as larp_in_proc;
 use super::userenv::UserEnv;
 use super::{Os, download::CANCELLED, failpoint, install, larp, timefmt};
 use std::collections::HashSet;
@@ -801,25 +802,51 @@ fn fill(
 }
 
 /// Whether the game is running from one of these programs. On Linux a file does not
-/// tell, so there any running `larp.exe` counts.
-pub fn game_runs(programs: &[PathBuf]) -> bool {
-    programs.iter().any(|p| in_use(p))
-        || (cfg!(target_os = "linux") && larp_in_proc(Path::new("/proc")))
+/// tell, so there any running `larp.exe` counts, from the list in `processes`.
+pub fn game_runs(programs: &[PathBuf], processes: &Path) -> bool {
+    programs.iter().any(|p| in_use(p)) || (cfg!(target_os = "linux") && larp_in_proc(processes))
 }
 
-fn larp_in_proc(proc_dir: &Path) -> bool {
-    fs::read_dir(proc_dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().parse::<u32>().is_ok())
-        .filter_map(|e| fs::read(e.path().join("cmdline")).ok())
-        .any(|line| {
-            line.split(|&b| b == 0).any(|word| {
-                let word = String::from_utf8_lossy(word).to_ascii_lowercase();
-                word.rsplit(['/', '\\']).next() == Some("larp.exe")
-            })
-        })
+/// Whether a `larp.exe` runs, from whatever folder: [`game_runs`] knows only those of the
+/// launcher. An error if Windows does not say. `processes`: where Linux lists them.
+#[cfg_attr(windows, allow(unused_variables))] // Windows is asked itself.
+pub fn any_game_runs(processes: &Path) -> io::Result<bool> {
+    #[cfg(windows)]
+    return program_runs("larp.exe");
+    #[cfg(not(windows))]
+    Ok(larp_in_proc(processes))
+}
+
+/// Whether a program with this file name runs.
+#[cfg(windows)]
+fn program_runs(name: &str) -> io::Result<bool> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    // SAFETY: takes no pointers.
+    let list = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if list == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: it was opened just now, and nothing else closes it.
+    let list = unsafe { OwnedHandle::from_raw_handle(list) };
+    // SAFETY: numbers only, for which all zeros are fine.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    // SAFETY: the list is open, and `entry` says its size, here and in the loop.
+    let mut more = unsafe { Process32FirstW(list.as_raw_handle(), &mut entry) };
+    while more != 0 {
+        let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+        if String::from_utf16_lossy(&entry.szExeFile[..end]).eq_ignore_ascii_case(name) {
+            return Ok(true);
+        }
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(list.as_raw_handle(), &mut entry) };
+    }
+    let end = io::Error::last_os_error();
+    if end.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) { Ok(false) } else { Err(end) }
 }
 
 impl Plan {

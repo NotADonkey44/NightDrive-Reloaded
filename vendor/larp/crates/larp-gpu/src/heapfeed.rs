@@ -61,7 +61,7 @@
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -505,6 +505,59 @@ fn assemble_block(
     }
 }
 
+// Only the used prefix belongs to this batch. Keep that cursor with its
+// storage when a detached drain trades batches with the producers.
+struct Snapshots {
+    bytes: Vec<u8>,
+    used: usize,
+    #[cfg(feature = "diagnostics")]
+    reused: usize,
+}
+
+impl Snapshots {
+    const EMPTY: Self = Self {
+        bytes: Vec::new(),
+        used: 0,
+        #[cfg(feature = "diagnostics")]
+        reused: 0,
+    };
+
+    // pending_over_cap bounds the sum by SCRATCH_CAP. The caller replaces
+    // every byte with take(), including on a failed title read.
+    fn append(&mut self, len: usize) -> &mut [u8] {
+        let at = self.used;
+        let end = at.checked_add(len).expect("snapshot fits the scratch cap");
+        #[cfg(feature = "diagnostics")]
+        {
+            self.reused += end.min(self.bytes.len()) - at;
+        }
+        if end > self.bytes.len() {
+            self.bytes.resize(end, 0);
+        }
+        self.used = end;
+        &mut self.bytes[at..end]
+    }
+
+    fn compact(&mut self, pending: &mut [SmallWrite]) {
+        compact_pending_writes(pending, &mut self.bytes);
+        self.used = self.bytes.len();
+    }
+
+    fn reset(&mut self, reuse: bool) {
+        self.used = 0;
+        if !reuse {
+            self.bytes.clear();
+        }
+        if self.bytes.capacity() > SCRATCH_CAP {
+            self.bytes.truncate(SCRATCH_CAP / 2);
+            self.bytes.shrink_to(SCRATCH_CAP / 2);
+        }
+    }
+}
+
+static REUSE_SNAPSHOTS: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| larp_core::switch::asked("LARP_HEAPFEED_REUSE").unwrap_or(true));
+
 /// Compacts `scratch` in-place to retain only the bytes referenced by `pending`,
 /// preserving chronological `scratch_off` ordering.
 fn compact_pending_writes(pending: &mut [SmallWrite], scratch: &mut Vec<u8>) {
@@ -569,7 +622,7 @@ struct Feed {
     pending_min_at: u64,
     pending_max_end: u64,
     coalesced_blocks: Vec<CoalescedBlock>,
-    scratch: Vec<u8>,
+    scratch: Snapshots,
     block_buf: Vec<u8>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
@@ -599,7 +652,7 @@ const EMPTY_FEED: Feed = Feed {
     pending_min_at: u64::MAX,
     pending_max_end: 0,
     coalesced_blocks: Vec::new(),
-    scratch: Vec::new(),
+    scratch: Snapshots::EMPTY,
     block_buf: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", RingHeap::CardMappedOnWine, uploads_made),
     cards_own: Vec::new(),
@@ -796,6 +849,8 @@ const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
 #[cfg(feature = "diagnostics")]
 const HELD_US: usize = 2 * EVENTS + 5;
+#[cfg(feature = "diagnostics")]
+static REUSED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
@@ -841,8 +896,8 @@ fn take(src: usize, dst: *mut u8, len: usize) {
         return;
     }
     count(FAULTED, 1);
-    // SAFETY: `dst` is mapped memory of `len` bytes that only this thread
-    // writes now: upload memory, under the feed's lock, or the range's place
+    // SAFETY: `dst` is initialized scratch or mapped memory of `len` bytes
+    // exclusive to this thread, in the feed or its detached batch, or
     // in the mapped card buffer, under its region's lock ([`feeder`]) or
     // under the feed's lock before the direct feed begins ([`fill_direct`]).
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
@@ -906,7 +961,7 @@ impl Feed {
         let Some(heap) = &self.heap else {
             self.pending_small.clear();
             self.reset_pending_bounds();
-            self.scratch.clear();
+            self.scratch.reset(false);
             return Ok(());
         };
         let heap_start = heap.start;
@@ -970,12 +1025,12 @@ impl Feed {
                     // SAFETY: `data` is mapped upload memory of `block_len` bytes,
                     // written sequentially left-to-right.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(self.scratch.as_ptr().add(w.scratch_off as usize), data.add(dst_off), len);
+                        std::ptr::copy_nonoverlapping(self.scratch.bytes.as_ptr().add(w.scratch_off as usize), data.add(dst_off), len);
                     }
                     cursor = w.at + u64::from(w.len);
                 }
             } else {
-                assemble_block(block.start, block.end, group, &self.scratch, &mut self.block_buf, |gap_at, dst| {
+                assemble_block(block.start, block.end, group, &self.scratch.bytes[..self.scratch.used], &mut self.block_buf, |gap_at, dst| {
                     take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
                 });
                 // SAFETY: `data` is mapped upload memory of `block_len` bytes,
@@ -997,10 +1052,9 @@ impl Feed {
             blocks.shrink_to(65536);
         }
         self.coalesced_blocks = blocks;
-        self.scratch.clear();
-        if self.scratch.capacity() > SCRATCH_CAP {
-            self.scratch.shrink_to(SCRATCH_CAP / 2);
-        }
+        #[cfg(feature = "diagnostics")]
+        REUSED_BYTES.fetch_add(std::mem::take(&mut self.scratch.reused) as u64, Ordering::Relaxed);
+        self.scratch.reset(*REUSE_SNAPSHOTS);
         if self.block_buf.capacity() > MAX_SPAN_BYTES as usize {
             self.block_buf.clear();
             self.block_buf.shrink_to(65536);
@@ -1041,16 +1095,15 @@ impl Feed {
         let rel_from = (from - start) as u64;
         let rel_to = (to - start) as u64;
         if coalesce_on() && pack_pending(rel_from, rel_to, self.pending_min_at, self.pending_max_end) {
-            if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
+            if pending_over_cap(self.pending_small.len(), self.scratch.used, byte_len) {
                 self.flush_pending(made)?;
             }
-            let scratch_off = self.scratch.len();
-            self.scratch.resize(scratch_off + byte_len, 0);
-            // SAFETY: `scratch` is normal cached RAM of length `scratch_off + byte_len`.
-            take(from, unsafe { self.scratch.as_mut_ptr().add(scratch_off) }, byte_len);
+            let scratch_off = self.scratch.used;
+            let snapshot = self.scratch.append(byte_len);
+            take(from, snapshot.as_mut_ptr(), byte_len);
             #[cfg(feature = "diagnostics")]
             if let Some(model) = &mut self.model {
-                model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
+                model[from - start..to - start].copy_from_slice(snapshot);
             }
             let at = (from - start) as u64;
             self.pending_min_at = self.pending_min_at.min(at);
@@ -1101,10 +1154,89 @@ impl Feed {
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
-/// up (said once).
+/// up (said once). A range announced is kept for a later try ([`missed`]),
+/// small writes stay queued for the next submission, and without its first
+/// fill the heap is not fed.
 fn no_upload_memory() {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::warn!("the fed graphics heap: no upload memory; a range did not go up (said once)"));
+}
+
+/// Announced ranges `[from, to)` there was no upload memory for, until they
+/// are announced again ([`announce_missed`]).
+static MISSED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// Whether [`MISSED`] has any: asked with no lock.
+static ANY_MISSED: AtomicBool = AtomicBool::new(false);
+
+/// Keeps `ranges`, whose bytes did not go up. The title announces most of the
+/// heap once (a material's constants, an object's records), so the card would
+/// hold the old bytes until the title loads the object anew.
+fn missed(ranges: impl IntoIterator<Item = (usize, usize)>) {
+    let mut kept = MISSED.lock().unwrap_or_else(|e| e.into_inner());
+    kept.extend(ranges);
+    // With no flip for long, the same ranges are not kept over and over.
+    if kept.len() >= 4096 && kept.len().is_power_of_two() {
+        *kept = crate::shadow::joined(std::mem::take(&mut *kept));
+    }
+    ANY_MISSED.store(!kept.is_empty(), Ordering::Release);
+}
+
+/// How many tries that find no upload memory a flip makes, here and for the
+/// streamed buffers (`crate::pieces::fill_late`). Each may ask the host for new
+/// memory, so not everything is tried while there is none; and what fits the
+/// memory already there is not kept back by one thing that does not.
+pub(crate) const FAILS_A_FLIP: usize = 2;
+
+/// Where in the heap the next flip begins with [`MISSED`]: behind the last
+/// range tried that found no upload memory.
+static MISSED_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// Announces the ranges of [`MISSED`] again, up to the [`FAILS_A_FLIP`]th there
+/// is no upload memory for. Their bytes are taken as they are now, which are
+/// never older than those missed; what the title is writing there now it
+/// announces itself afterwards.
+fn announce_missed() {
+    if !ANY_MISSED.load(Ordering::Acquire) {
+        return;
+    }
+    let ranges = {
+        let mut kept = MISSED.lock().unwrap_or_else(|e| e.into_inner());
+        ANY_MISSED.store(false, Ordering::Release);
+        crate::shadow::joined(std::mem::take(&mut *kept))
+    };
+    let mut next = MISSED_NEXT.load(Ordering::Relaxed);
+    // (One that finds none again is kept there.)
+    let rest = tried_again(ranges, &mut next, |from, to| queue_or_miss(from, to - from, Event::Flip).is_some());
+    MISSED_NEXT.store(next, Ordering::Relaxed);
+    if !rest.is_empty() {
+        missed(rest);
+    }
+}
+
+/// Has `goes` try `ranges`, in the order of their addresses and none meeting
+/// another, from the first at or past `next` on and round to it, until
+/// [`FAILS_A_FLIP`] of them found no upload memory (false). `next` is then
+/// behind the last of these, so none is tried twice before each of the others
+/// was. Returns those not tried.
+fn tried_again(
+    mut ranges: Vec<(usize, usize)>,
+    next: &mut usize,
+    mut goes: impl FnMut(usize, usize) -> bool,
+) -> Vec<(usize, usize)> {
+    let first = ranges.partition_point(|&(from, _)| from < *next);
+    ranges.rotate_left(first);
+    let (mut tried, mut fails) = (0, 0);
+    for &(from, to) in &ranges {
+        if fails == FAILS_A_FLIP {
+            break;
+        }
+        tried += 1;
+        if !goes(from, to) {
+            fails += 1;
+            *next = to;
+        }
+    }
+    ranges.split_off(tried)
 }
 
 /// The fed heap `shadow` (`Shadow::fed`) is made: it is registered, and its
@@ -1117,6 +1249,7 @@ fn no_upload_memory() {
 /// first.
 pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let limits = BridgeLimits::configured();
+    std::sync::LazyLock::force(&REUSE_SNAPSHOTS);
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
     let mut made: Option<Made> = None;
@@ -1640,18 +1773,24 @@ fn release_len(memory: usize, page: usize, mark: usize, retired: bool, enabled: 
 }
 
 fn queue_written(address: usize, len: usize, event: Event) -> bool {
+    queue_or_miss(address, len, event).unwrap_or(false)
+}
+
+/// [`queue_written`]; `None` if there was no upload memory for a part of the
+/// range, which is kept then ([`missed`]).
+fn queue_or_miss(address: usize, len: usize, event: Event) -> Option<bool> {
     if len == 0 || !on() {
-        return false;
+        return Some(false);
     }
     let end = address.saturating_add(len);
     // Outside the heap, once its range is known: no lock.
     let (start, stop) = watch_range();
     let (start, stop) = (start as usize, stop as usize);
     if stop != 0 && (address >= stop || end <= start) {
-        return false;
+        return Some(false);
     }
     if let Some(feeder) = feeder::get() {
-        return announced(feeder, address, end, event);
+        return Some(announced(feeder, address, end, event));
     }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
@@ -1668,7 +1807,7 @@ fn queue_written(address: usize, len: usize, event: Event) -> bool {
         if let Some(feeder) = feeder::get() {
             drop(feed);
             drop(made);
-            return announced(feeder, at, end, event);
+            return Some(announced(feeder, at, end, event));
         }
         let held = HeldTimer::start();
         let Some(heap) = &feed.heap else {
@@ -1676,7 +1815,7 @@ fn queue_written(address: usize, len: usize, event: Event) -> bool {
             drop(made);
             count(DROPPED, 1);
             count(DROPPED + 1, len as u64);
-            return false;
+            return Some(false);
         };
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
@@ -1719,13 +1858,14 @@ fn queue_written(address: usize, len: usize, event: Event) -> bool {
         let Some((want, a)) = wanted else {
             let bytes = QUEUED_BYTES.load(Ordering::Relaxed);
             try_early(bytes, || crate::host::heap_early(bytes));
-            return !refused && address >= start && end <= to && address.checked_add(len).is_some();
+            return Some(!refused && address >= start && end <= to && address.checked_add(len).is_some());
         };
         match want.make() {
             Some(m) => made = Some(m),
             None => {
                 no_upload_memory();
-                return false;
+                missed([(a, end)]);
+                return None;
             }
         }
         at = a;
@@ -1834,10 +1974,14 @@ pub fn regions(named: &[Region]) {
 }
 
 /// The title's frame heaps flipped (after the flip's own [`written`]
-/// calls): with the check, title memory is compared with what went up, the
+/// calls): what found no upload memory since the last one is tried again,
+/// here and for the streamed buffers (`crate::pieces::fill_late`).
+/// With the check, title memory is compared with what went up, the
 /// flip is counted ([`FLIPS`]), and the differing ranges of lists' reads
 /// that are followed far enough are settled ([`Follow::flipped`]).
 pub fn flipped() {
+    announce_missed();
+    crate::pieces::fill_late();
     #[cfg(feature = "diagnostics")]
     crate::passrec::flip();
     #[cfg(feature = "diagnostics")]
@@ -2760,8 +2904,9 @@ pub(crate) fn line(frames: f64) {
     );
     #[cfg(feature = "diagnostics")]
     tracing::debug!(
-        "the fed graphics heap per frame: the feed's lock held {:.0} microseconds",
-        n(c[HELD_US])
+        "the fed graphics heap per frame: the feed's lock held {:.0} microseconds, {:.3} MB of snapshots reused without clearing",
+        n(c[HELD_US]),
+        mb(REUSED_BYTES.swap(0, Ordering::Relaxed))
     );
     if let Some(feeder) = direct {
         feeder.line(frames);
@@ -2842,18 +2987,17 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Invokes `on_taken(arena)` once per original staging cut represented by
-/// `queued` (accounting for coalesced [`Queued::pieces`]).
+/// Invokes `on_taken(arena, pieces)` once per entry of `queued`, with the
+/// number of original staging cuts it stands for (coalesced
+/// [`Queued::pieces`]): the arena is told all of them at once.
 fn take_queued_pieces<T>(
     queued: &[T],
     mut arena_and_pieces: impl FnMut(&T) -> (Option<usize>, u32),
-    mut on_taken: impl FnMut(Option<usize>),
+    mut on_taken: impl FnMut(Option<usize>, u32),
 ) {
     for q in queued {
         let (arena, pieces) = arena_and_pieces(q);
-        for _ in 0..pieces {
-            on_taken(arena);
-        }
+        on_taken(arena, pieces);
     }
 }
 
@@ -2895,7 +3039,7 @@ fn flush_detached(batch: &mut Feed, make: &mut impl FnMut(Want) -> Option<Made>)
         }
     });
     if result.is_err() {
-        compact_pending_writes(&mut batch.pending_small, &mut batch.scratch);
+        batch.scratch.compact(&mut batch.pending_small);
     }
     result.is_ok()
 }
@@ -2929,7 +3073,7 @@ fn drain_for_send(number: u64, live: &[(u64, u64)]) -> Option<(Vec<Queued>, ID3D
         let held = HeldTimer::start();
         if !guard.pending_small.is_empty() {
             let Feed { pending_small, scratch, .. } = &mut *guard;
-            compact_pending_writes(pending_small, scratch);
+            scratch.compact(pending_small);
         }
         break (guard, held);
     };
@@ -2948,7 +3092,7 @@ fn drain_for_send(number: u64, live: &[(u64, u64)]) -> Option<(Vec<Queued>, ID3D
     } else {
         let queued = std::mem::take(&mut guard.queued);
         if guard.heap.is_none() || !crate::staging::copy_retire() {
-            take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
+            take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena, pieces| guard.staging.taken(arena, number, pieces));
         }
         guard.heap.as_ref().map(|h| (queued, h.shadow.buffer.clone()))
     };
@@ -3013,7 +3157,7 @@ fn drain_with(number: u64, live: &[(u64, u64)], mut make: impl FnMut(Want) -> Op
     let mut guard = feed();
     let held = HeldTimer::start();
     if buffer.is_none() || !crate::staging::copy_retire() {
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
+        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena, pieces| guard.staging.taken(arena, number, pieces));
     }
     guard.drain = Some(batch);
     QUEUED_BYTES.fetch_sub(bytes, Ordering::Relaxed);
@@ -3077,7 +3221,7 @@ pub(crate) fn take_disjoint(number: u64, live: &[(u64, u64)]) -> Option<(Vec<Que
 pub(crate) fn dispatched(queued: &[Queued], inline: Option<u64>) {
     if crate::staging::copy_retire() && !queued.is_empty() {
         let mut guard = feed();
-        take_queued_pieces(queued, |q| (q.arena, q.pieces), |arena| guard.staging.dispatched(arena, inline));
+        take_queued_pieces(queued, |q| (q.arena, q.pieces), |arena, pieces| guard.staging.dispatched(arena, inline, pieces));
     }
 }
 
@@ -3648,6 +3792,59 @@ mod coalesce_tests {
     }
 
     #[test]
+    fn snapshot_reuse_keeps_only_the_live_prefix_across_a_retry() {
+        let mut s = Snapshots::EMPTY;
+        s.append(16).fill(99);
+        s.reset(true);
+        assert_eq!(&*s.append(6), &[99; 6], "the next capture needs no clear");
+        s.bytes[..6].fill(3);
+        s.append(4).fill(7);
+        let mut pending = [SmallWrite { at: 8, scratch_off: 6, len: 4 }];
+        s.compact(&mut pending);
+        assert_eq!(pending[0].scratch_off, 0);
+        assert_eq!(s.used, 4);
+        let mut other = Snapshots::EMPTY;
+        std::mem::swap(&mut other, &mut s);
+        s.append(2).fill(21);
+        other.append(3).fill(9);
+        assert_eq!(&other.bytes[..other.used], &[7, 7, 7, 7, 9, 9, 9]);
+        other.reset(true);
+        let dst = other.append(7);
+        let source = [11u8; 7];
+        take(source.as_ptr() as usize, dst.as_mut_ptr(), dst.len());
+        assert_eq!(&*dst, &source);
+        other.reset(true);
+        let dst = other.append(7);
+        take(0, dst.as_mut_ptr(), dst.len());
+        assert_eq!(&*dst, &[0; 7], "a failed read must not publish old bytes");
+        dst.fill(55);
+        other.reset(false);
+        assert_eq!(&*other.append(3), &[0; 3]);
+    }
+
+    /// cargo test -p larp-gpu --release --lib heap_snapshot_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "CPU microbenchmark"]
+    fn heap_snapshot_cost() {
+        let source = [17u8; 92];
+        for reuse in [false, true] {
+            let mut s = Snapshots::EMPTY;
+            s.append(2048 * source.len()).fill(1);
+            s.reset(reuse);
+            let start = std::time::Instant::now();
+            for _ in 0..512 {
+                for _ in 0..2048 {
+                    let dst = s.append(source.len());
+                    take(source.as_ptr() as usize, dst.as_mut_ptr(), dst.len());
+                }
+                std::hint::black_box(&s.bytes[..s.used]);
+                s.reset(reuse);
+            }
+            eprintln!("heap snapshots, reuse={reuse}, 512 batches {:?}", start.elapsed());
+        }
+    }
+
+    #[test]
     fn compact_pending_reclaims_flushed_scratch_and_preserves_order() {
         let mut scratch = Vec::new();
         scratch.extend_from_slice(&[0xFF; 100]); // dead flushed bytes [0..100)
@@ -3860,6 +4057,164 @@ mod tests {
         });
     }
 
+    /// Upload memory runs out, and is there again: what was announced meanwhile
+    /// goes up at the next flip, with the bytes title memory holds then.
+    #[test]
+    fn what_found_no_upload_memory_goes_up_at_a_later_flip() {
+        const NAME: &str = "what_found_no_upload_memory_goes_up_at_a_later_flip";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[], || {
+            use std::sync::atomic::AtomicU8;
+            if crate::host::host().is_none() {
+                eprintln!("skipped: no compatible D3D12 device");
+                return;
+            }
+            // (The first fill has a buffer of its own, so the ring is empty.)
+            const LEN: usize = 8 << 20;
+            const PART: usize = 8 << 10;
+            let title: &'static [AtomicU8] = (0..LEN).map(|_| AtomicU8::new(1)).collect::<Vec<_>>().leak();
+            let start = title.as_ptr() as usize;
+            let store = |value: u8| title.iter().for_each(|b| b.store(value, Ordering::Relaxed));
+            // SAFETY: bytes that live for the run, given as the address and length of the heap alone.
+            let shadow = Shadow::test_fed(unsafe { std::slice::from_raw_parts(start as *const u8, LEN) });
+            // The copies queued: where they go and the byte they hold.
+            let sent = |number: u64| -> Vec<(u64, u64, u8)> {
+                let queued = take_for_send(number).map(|(queued, _)| queued).unwrap_or_default();
+                let of = |q: &Queued| {
+                    let mut mapped = std::ptr::null_mut();
+                    // SAFETY: live upload memory with the copy's bytes at its offset.
+                    let bytes = unsafe {
+                        q.buffer.Map(0, None, Some(&mut mapped)).expect("upload memory is mapped");
+                        std::slice::from_raw_parts(mapped.cast::<u8>().add(q.offset as usize), q.len as usize).to_vec()
+                    };
+                    assert!(bytes.iter().all(|b| *b == bytes[0]), "bytes of two times");
+                    (q.at, q.len, bytes[0])
+                };
+                queued.iter().map(of).collect()
+            };
+            let none_left = |none| crate::staging::NONE_LEFT.store(none, Ordering::Relaxed);
+            hooked();
+            assert!(fill(&shadow));
+            assert_eq!(sent(1), [(0, LEN as u64, 1)]);
+
+            none_left(true);
+            store(2);
+            for at in [PART, 5 * PART, 2 * PART, 9 * PART] {
+                written(start + at, PART, Event::Material);
+            }
+            assert!(sent(2).is_empty());
+            flipped();
+            assert!(sent(3).is_empty(), "there is none yet");
+            store(3);
+            none_left(false);
+            flipped();
+            let part = PART as u64;
+            let mut all = sent(4);
+            all.sort_unstable();
+            assert_eq!(all, [(part, 2 * part, 3), (5 * part, part, 3), (9 * part, part, 3)]);
+            flipped();
+            assert!(sent(5).is_empty(), "once");
+        });
+    }
+
+    /// One range keeps finding no upload memory, and a later one fits what is there.
+    #[test]
+    fn a_range_that_finds_no_upload_memory_keeps_no_other_back() {
+        const NAME: &str = "a_range_that_finds_no_upload_memory_keeps_no_other_back";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[], || {
+            if crate::host::host().is_none() {
+                eprintln!("skipped: no compatible D3D12 device");
+                return;
+            }
+            const LEN: usize = 16 << 20;
+            const PART: usize = 8 << 10;
+            // More than a shared buffer takes: each wants one of its own.
+            const BIG: usize = (4 << 20) + PART;
+            let title: &'static mut [u8] = vec![1u8; LEN].leak();
+            let start = title.as_ptr() as usize;
+            let shadow = Shadow::test_fed(title);
+            let sent = |number: u64| -> Vec<(u64, u64)> {
+                let queued = take_for_send(number).map(|(queued, _)| queued).unwrap_or_default();
+                queued.iter().map(|q| (q.at, q.len)).collect()
+            };
+            let none_left = |none| crate::staging::NONE_LEFT.store(none, Ordering::Relaxed);
+            hooked();
+            assert!(fill(&shadow));
+            assert_eq!(sent(1), [(0, LEN as u64)]);
+            // A shared buffer is made, with room left.
+            written(start, PART, Event::Material);
+            assert_eq!(sent(2), [(0, PART as u64)]);
+
+            none_left(true);
+            let big = [0, 1, 2].map(|i| 2 * PART + i * (BIG + 3 * PART));
+            let small = [0, 2].map(|i| big[i] + BIG + PART);
+            for at in big {
+                written(start + at, BIG, Event::Material);
+            }
+            assert!(sent(3).is_empty());
+            // (As after a time in which the shared buffer had no room either.)
+            missed(small.map(|at| (start + at, start + at + PART)));
+            let part = PART as u64;
+            // Two find none, with the first small one between them; then the
+            // last two ranges get their turn.
+            flipped();
+            assert_eq!(sent(4), [(small[0] as u64, part)], "behind the first big one");
+            flipped();
+            assert_eq!(sent(5), [(small[1] as u64, part)], "behind all three");
+            for number in 6..10 {
+                flipped();
+                assert!(sent(number).is_empty(), "there is none yet");
+            }
+            let kept = crate::shadow::joined(MISSED.lock().unwrap().clone());
+            assert_eq!(kept, big.map(|at| (start + at, start + at + BIG)), "the big ones wait on, none is lost");
+        });
+    }
+
+    /// As long as nothing goes, each range is tried once before any is tried
+    /// again; and a small one among big ones goes in as many flips at most.
+    #[test]
+    fn every_missed_range_gets_its_turn() {
+        for n in 1..12usize {
+            let turns = n.div_ceil(FAILS_A_FLIP);
+            let ranges: Vec<_> = (0..n).map(|i| (10 * i, 10 * i + 5)).collect();
+            for next in 0..10 * n + 1 {
+                let (mut at, mut tried) = (next, Vec::new());
+                for flip in 1..=turns {
+                    let before = tried.len();
+                    let rest = tried_again(ranges.clone(), &mut at, |from, _| {
+                        tried.push(from);
+                        false
+                    });
+                    let now = tried.len() - before;
+                    assert_eq!((now, rest.len()), (n.min(FAILS_A_FLIP), n - now), "flip {flip}: bounded, and none is lost");
+                }
+                let mut once = tried[..n].to_vec();
+                once.sort_unstable();
+                assert_eq!(once, ranges.iter().map(|r| r.0).collect::<Vec<_>>(), "{n} ranges from {next}: {tried:?}");
+            }
+            for small in 0..n {
+                let (mut at, mut left, mut flips) = (0, ranges.clone(), 0);
+                while left.contains(&ranges[small]) {
+                    let mut kept = Vec::new();
+                    let rest = tried_again(left, &mut at, |from, to| {
+                        let goes = from == ranges[small].0;
+                        if !goes {
+                            kept.push((from, to));
+                        }
+                        goes
+                    });
+                    kept.extend(rest);
+                    left = crate::shadow::joined(kept);
+                    flips += 1;
+                    assert!(flips <= turns, "{small} of {n} waits past flip {flips}");
+                }
+                assert_eq!(left.len(), n - 1);
+            }
+        }
+        // With upload memory there is no limit.
+        let rest = tried_again((0..99).map(|i| (10 * i, 10 * i + 5)).collect(), &mut 0, |_, _| true);
+        assert!(rest.is_empty());
+    }
+
     /// An announcement that found no direct feed, and gets the feed's lock only
     /// when the first fill has begun one, goes to the direct feed: a copy
     /// queued then would run beside the feed's own writes of the same bytes,
@@ -4000,7 +4355,7 @@ mod tests {
             let feed = feed();
             let after: Vec<(u64, u32)> = feed.pending_small.iter().map(|w| (w.at, w.len)).collect();
             assert_eq!(after, [(0, 512)], "the bytes written behind the fill's read");
-            assert_eq!(feed.scratch[..512], [2; 512]);
+            assert_eq!(feed.scratch.bytes[..512], [2; 512]);
         });
     }
 
@@ -4272,7 +4627,7 @@ mod tests {
     #[test]
     fn staging_taken_decremented_once_per_coalesced_cut() {
         // Mirrors `Staging::cut_current` (+1 waiting per cut) and `Staging::taken`
-        // (-1 waiting per call) across 2 arenas plus standalone (`arena: None`) cuts,
+        // (-1 waiting per cut of the entry) across 2 arenas plus standalone (`arena: None`) cuts,
         // exercising the exact `take_queued_pieces` drain helper used by `take_for_send` and `send`.
         struct Entry {
             arena: Option<usize>,
@@ -4337,21 +4692,26 @@ mod tests {
 
         let mut taken_per_arena = [0u32; 2];
         let mut taken_none = 0u32;
+        let mut calls = 0u32;
         take_queued_pieces(
             &queued,
             |e| (e.arena, e.pieces),
-            |arena| match arena {
-                Some(i) => {
-                    assert!(waiting[i] > 0, "Staging::taken underflow on arena {i}");
-                    waiting[i] -= 1;
-                    taken_per_arena[i] += 1;
+            |arena, pieces| {
+                calls += 1;
+                match arena {
+                    Some(i) => {
+                        assert!(waiting[i] >= pieces, "Staging::taken underflow on arena {i}");
+                        waiting[i] -= pieces;
+                        taken_per_arena[i] += pieces;
+                    }
+                    None => taken_none += pieces,
                 }
-                None => taken_none += 1,
             },
         );
         assert_eq!(waiting, [0, 0]);
         assert_eq!(taken_per_arena, cuts_per_arena);
         assert_eq!(taken_none, standalone_cuts);
+        assert_eq!(calls, 4, "one call for each queued entry, not for each of the twelve cuts");
     }
 
     #[test]

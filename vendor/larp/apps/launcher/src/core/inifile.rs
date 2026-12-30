@@ -300,6 +300,49 @@ impl KeyValueFile {
         before != self.lines.len()
     }
 
+    /// Whether the lines for `keys` can go, or come back, and the rest means what it did.
+    /// A shell file is a program: there only if it does nothing but set one name on each
+    /// line, and no line that stays uses one of `keys`.
+    pub(crate) fn can_lose(&self, keys: &[String]) -> bool {
+        self.dialect != Dialect::Shell
+            || self.lines.iter().all(|line| {
+                let body = split_ending(line).0;
+                let text = body.trim();
+                if text.is_empty() || text.starts_with('#') {
+                    return true;
+                }
+                // Bash arithmetic can read a name without a dollar sign.
+                // The word reader sees the older $[name+1] syntax as text.
+                if body.contains("$[") {
+                    return false;
+                }
+                let Some((key, raw, range)) = self.split_line(body) else {
+                    return false;
+                };
+                let Some((_, pieces)) = shell::word(raw) else {
+                    return false;
+                };
+                let after = body[range.end..].trim_start();
+                (after.is_empty() || after.starts_with('#'))
+                    && (keys.iter().any(|k| k == key) || !shell::uses(&pieces, keys))
+            })
+    }
+
+    /// An old line number in an edited shell file may now precede a variable
+    /// the line expands. Only literal assignments can move there safely.
+    pub(crate) fn can_reinsert(&self, keys: &[String]) -> bool {
+        self.dialect != Dialect::Shell
+            || self.lines.iter().all(|line| {
+                let Some((key, raw, _)) = self.split_line(split_ending(line).0) else {
+                    return true;
+                };
+                !keys.iter().any(|k| k == key)
+                    || (!raw.contains("$[") && shell::word(raw).is_some_and(|(_, pieces)| {
+                        pieces.iter().all(|p| matches!(p, shell::Piece::Text(_)))
+                    }))
+            })
+    }
+
     /// `Some(value)` sets, `None` removes: the editor's "back to LARP's default".
     pub fn set_or_remove(&mut self, key: &str, value: Option<&str>) {
         match value {
@@ -539,6 +582,15 @@ mod shell {
                 Piece::VarOr(name, other) => format!("${{{name}:-{}}}", shown(other)),
             })
             .collect()
+    }
+
+    /// Whether the word is made with one of the variables `names`.
+    pub fn uses(pieces: &[Piece], names: &[String]) -> bool {
+        pieces.iter().any(|piece| match piece {
+            Piece::Text(_) => false,
+            Piece::Var(name) => names.contains(name),
+            Piece::VarOr(name, other) => names.contains(name) || uses(other, names),
+        })
     }
 
     /// The word with each variable looked up; one that is not set is empty, as in a shell.

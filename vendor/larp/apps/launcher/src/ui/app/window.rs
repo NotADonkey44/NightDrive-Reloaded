@@ -5,7 +5,7 @@
 //! The launcher itself stays. The game would go on without it, and LARP keeps its own
 //! log and play time, but nobody would record the run with its frame rate or say that
 //! it crashed. STOP would be gone, and a launcher opened again does not know of the
-//! game: it would start a second one, or install over the one that runs.
+//! game: it would start a second one, or on Windows install over the one that runs.
 
 /// What the window has been asked to do for the run that is on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -96,7 +96,7 @@ fn take_in(
         let shot = Shot::new(file, part, path, move |how| match how {
             Ok(()) => {
                 tracing::info!(file = shown, "photo: saved");
-                note(text("overlay.photo.saved"), &shown, Some(text(said)));
+                saved(note, text(said), &shown);
             }
             Err(why) => {
                 tracing::warn!(file = shown, ?why, "photo: not saved");
@@ -113,6 +113,11 @@ fn take_in(
     }
     note(text("overlay.photo.failed"), text(reason(why == Refusal::DiskFull)), None);
     Err(why)
+}
+
+// Show the folder and name together. A help string adds a second row.
+fn saved(note: impl FnOnce(&str, &str, Option<&str>), folder: &str, file: &str) {
+    note(text("overlay.photo.saved"), &format!("{folder}/{file}"), None);
 }
 
 fn reason(disk_full: bool) -> &'static str {
@@ -311,6 +316,22 @@ mod tests {
         let codes: std::collections::BTreeSet<_> = all.iter().map(|r| r.hresult()).collect();
         assert_eq!(codes.len(), all.len());
         assert!(codes.iter().all(|&hr| hr < 0), "a failure each: {codes:x?}");
+    }
+
+    #[test]
+    fn a_saved_photo_names_its_folder_and_file_on_one_line() {
+        let mut shown = false;
+        saved(
+            |what, value, help| {
+                shown = true;
+                assert_eq!(what, text("overlay.photo.saved"));
+                assert_eq!(value, "Pictures/LarpCity/a (2).png");
+                assert!(help.is_none());
+            },
+            "Pictures/LarpCity",
+            "a (2).png",
+        );
+        assert!(shown);
     }
 
     #[test]

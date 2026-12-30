@@ -13,7 +13,7 @@ use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use crate::modules::gameinput::mouse;
 
-use super::{Pick, QUEUED, State, file, save, share, state};
+use super::{Pick, QUEUED, State, draft, file, save, share, state};
 use crate::modules::xgamesave::conflicts::{self, Choice, Chosen, Conflict};
 
 /// The menu's actions, as bits of what is held.
@@ -32,6 +32,10 @@ pub const FIRST_PERSON: u32 = 0x200;
 pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
 pub const RESET_ALL: u32 = 0x800;
+/// Applies the changes that wait (the right trigger, C; `super::draft`).
+pub const APPLY: u32 = 0x1000;
+/// Discards them, asked first (the left trigger, Z).
+pub const DISCARD: u32 = 0x2000;
 
 static OPEN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -178,6 +182,8 @@ pub(super) struct Menu {
     /// Earliest instant a debounced `When::Reset` block change may be handed
     /// over while F10 remains open (`None` when idle or flushed on menu close).
     pub(super) reset_hold_until: Option<Instant>,
+    /// The last flare hand-over before the first settings apply.
+    pub(super) early_flare: Option<super::EarlyFlare>,
     playtime: Option<crate::playtime::Minutes>,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
@@ -208,6 +214,8 @@ pub(super) struct Menu {
     repeat: Option<(u32, Instant)>,
     /// Closed, and the title ignores everything held at close until released (bounded by `SWALLOW_MAX`).
     swallow: Option<Swallow>,
+    /// A second press must be on the same action, regardless of the language.
+    armed: Option<GameAction>,
     /// A line for the next panel (a confirmation or refused change).
     pub(super) note: Option<String>,
     /// Why the last change of `controls.ini` that failed was not saved.
@@ -215,6 +223,8 @@ pub(super) struct Menu {
     /// The menu's own file (style, console, see-through and the start
     /// options), as key and value; `None` until read.
     values: Option<std::collections::BTreeMap<String, String>>,
+    /// The new look's changes that are not applied yet.
+    pub(super) draft: draft::Draft,
     /// Where the cursor is in the new look.
     pub(super) look: super::look::Place,
     /// The recommended settings for this PC, asked about (`super::recommend`):
@@ -248,8 +258,29 @@ fn edited_menu_values<'a>(
             None => v.remove(key),
         };
     }
-    let text = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
-    (v, text)
+    (v.clone(), file_text(v, s))
+}
+
+/// The menu's own file for the values `v`, what waits to be applied left as
+/// the file has it.
+fn file_text(mut v: std::collections::BTreeMap<String, String>, s: &State) -> String {
+    for (key, file) in &s.menu.draft.values {
+        match file {
+            Some(file) => v.insert(key.clone(), file.clone()),
+            None => v.remove(key),
+        };
+    }
+    v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect()
+}
+
+/// A value of the menu's own file as shown, the file left alone.
+pub(super) fn put_value(s: &mut State, key: &str, to: Option<String>) {
+    let mut v = values(s);
+    match to {
+        Some(to) => v.insert(key.to_owned(), to),
+        None => v.remove(key),
+    };
+    s.menu.values = Some(v);
 }
 
 /// Writes preset backup edits before publishing them in the menu.
@@ -265,6 +296,14 @@ pub(super) fn set_values<'a>(
 
 /// A value of the menu's own file set (`None`: taken out) and the file written.
 pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
+    if s.menu.draft.on {
+        let was = value(s, key);
+        draft::note_value(s, key, was, to);
+        put_value(s, key, to.map(str::to_owned));
+        return;
+    }
+    // Set for good by something else (Alt+Enter): it no longer waits.
+    s.menu.draft.values.remove(key);
     let (v, text) = edited_menu_values(s, [(key, to)]);
     s.menu.values = Some(v);
     if let Err(e) = save(&super::menu_path(&s.path), &text) {
@@ -311,12 +350,20 @@ pub(super) fn see(s: &State) -> u8 {
 
 /// The see-through set to `to` and kept in the menu's file.
 pub(super) fn set_see(s: &mut State, to: u8) {
-    set_value(s, "see", Some(&to.to_string()));
+    let text = to.to_string();
+    set_value(s, "see", (to != SEE_DEFAULT).then_some(text.as_str()));
 }
 
 /// The other console for the next start.
 pub(super) fn switch_console(s: &mut State) {
     let to = !series_s(s);
+    // Back to the one the file has, said there or not.
+    if s.menu.draft.on
+        && let Some(file) = s.menu.draft.values.get("console").cloned()
+    {
+        set_value(s, "console", file.as_deref());
+        return;
+    }
     set_value(s, "console", Some(if to { "series-s" } else { "series-x" }));
     println!("settings       menu: console at the next start -> {}", if to { "Series S" } else { "Series X" });
 }
@@ -337,10 +384,8 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     let mut list: Vec<usize> = (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == target)
         .collect();
-    // The first page ends with the menu's style (the way to the new look) and
-    // the export and import of the settings.
     if page == TAB_PICTURE {
-        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW, RECOMMEND_ROW]);
+        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW, RECOMMEND_ROW, RESTART_ROW, QUIT_ROW]);
     }
     list
 }
@@ -352,10 +397,69 @@ const EXPORT_ROW: usize = usize::MAX - 1;
 const IMPORT_ROW: usize = usize::MAX - 2;
 /// The recommended settings for this PC, reviewed before anything changes.
 const RECOMMEND_ROW: usize = usize::MAX - 3;
+const RESTART_ROW: usize = usize::MAX - 4;
+const QUIT_ROW: usize = usize::MAX - 5;
 
 /// Whether a row of a page is one of these and no option.
 fn special(o: usize) -> bool {
-    o >= RECOMMEND_ROW
+    o >= QUIT_ROW
+}
+
+/// Both styles ask before ending the game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GameAction {
+    Restart,
+    Quit,
+}
+
+impl GameAction {
+    fn on_row(o: usize) -> Option<Self> {
+        match o {
+            RESTART_ROW => Some(Self::Restart),
+            QUIT_ROW => Some(Self::Quit),
+            _ => None,
+        }
+    }
+
+    fn again(self) -> &'static str {
+        larp_core::i18n::text(match self {
+            Self::Restart => "look.restart.again",
+            Self::Quit => "look.quit.again",
+        })
+    }
+
+    /// Asks on the first press. Quit must release the menu before shutdown.
+    pub(super) fn press(self, s: &mut State, armed: Option<Self>, run: impl FnOnce(Self) -> bool) {
+        if armed != Some(self) {
+            s.menu.armed = Some(self);
+            s.menu.note = Some(self.again().to_owned());
+            return;
+        }
+        if self == Self::Quit {
+            close(s);
+        }
+        if !run(self) {
+            s.menu.note = Some(larp_core::i18n::text("look.restart.failed").to_owned());
+        }
+    }
+
+    /// Starts the successor or ends the game. Only a restart can fail.
+    pub(super) fn run(self) -> bool {
+        match self {
+            Self::Restart => super::extra::restart(),
+            Self::Quit => {
+                super::extra::quit();
+                true
+            }
+        }
+    }
+}
+
+impl Menu {
+    /// Any other press or a message replacing the warning cancels confirmation.
+    pub(super) fn take_armed(&mut self) -> Option<GameAction> {
+        self.armed.take().filter(|action| self.note.as_deref() == Some(action.again()))
+    }
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -442,7 +546,9 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     };
     persist_first_person_start(s);
     let now = Instant::now();
+    let new_buttons = pad_buttons & !s.menu.last_pad_buttons;
     s.menu.last_pad_buttons = pad_buttons;
+    let pointer = s.menu.open.then(mouse::take_menu_mouse).flatten();
     // What was not down at the last poll, for a number typed in the new look.
     let new_keys: Vec<u8> = raw_vks.iter().copied().filter(|vk| !s.menu.last_vks.contains(vk)).collect();
     s.menu.last_vks.clear();
@@ -622,6 +728,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let open_requested = OPEN_REQUESTED.swap(false, Ordering::AcqRel);
     if open_requested || pressed & TOGGLE != 0 {
         if !s.menu.open {
+            let _ = mouse::take_menu_mouse();
             s.menu.open = true;
             super::set_menu_open(true);
             crate::menuhover::on_settings_opened();
@@ -630,7 +737,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             s.menu.swallow = None;
             show(s);
         } else if !open_requested {
-            close(s);
+            leave(s);
         }
         return true;
     }
@@ -660,18 +767,74 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
         _ => {}
     }
-    if act != 0 {
-        act_on(s, act);
-    }
+    // A key with no menu binding must also take the warning away.
+    let other = new_keys.iter().any(|&vk| vk != 0x0d) || new_buttons & !crate::modules::gameinput::A != 0;
+    let changed = dispatch(s, act, other, pointer, GameAction::run);
     let typed = s.menu.open && !classic(s) && s.menu.review.is_none() && super::look::typed(s, &new_keys);
-    if s.menu.open && (act != 0 || typed || s.menu.playtime != crate::playtime::minutes(now)) {
+    if s.menu.open && (changed || typed || s.menu.playtime != crate::playtime::minutes(now)) {
         show(s);
     }
     true
 }
 
+/// Give a poll to the menu once. Even an unbound key can change the panel
+/// by cancelling a warning. Never take a mixed press as confirmation.
+fn dispatch(
+    s: &mut State, mut act: u32, other: bool, pointer: Option<u32>, run: impl FnOnce(GameAction) -> bool,
+) -> bool {
+    let picture = || s.menu.page == TAB_PICTURE && s.menu.edit.is_none()
+        && s.menu.review.is_none() && classic(s) && !super::look::asking(s);
+    let game_row = || on_page(s, TAB_PICTURE).get(s.menu.cursor[TAB_PICTURE])
+        .is_some_and(|&o| GameAction::on_row(o).is_some());
+    // A held direction need not repeat on this poll. A and Enter also
+    // share a bit, so check the physical sources before accepting either.
+    let buttons = s.menu.last_pad_buttons;
+    let keys = s.menu.last_vks.as_slice();
+    let mixed = if pointer == Some(CONFIRM) {
+        s.menu.held != 0 || buttons != 0 || !keys.is_empty()
+    } else if act & CONFIRM != 0 {
+        (act | s.menu.held) != CONFIRM
+            || buttons & !crate::modules::gameinput::A != 0
+            || (!keys.is_empty() && (buttons != 0 || keys != [0x0d]))
+    } else {
+        false
+    };
+    let cancel = other || mixed || pointer == Some(0)
+        || (pointer.is_some() && (act != 0 || !picture()));
+    if cancel {
+        act &= !CONFIRM;
+        if s.menu.take_armed().is_some() {
+            s.menu.note = None;
+            if act == 0 {
+                return true;
+            }
+        }
+    } else if let Some(button) = pointer && (button != CONFIRM || game_row()) {
+        // Only the classic picture page reaches here. Clicks only press game actions.
+        act = button;
+    }
+    if act != 0 {
+        act_on_with(s, act, run);
+    }
+    act != 0
+}
+
+/// The player closes the menu: asked about first while changes wait.
+pub(super) fn leave(s: &mut State) {
+    s.menu.armed = None;
+    if s.menu.review.is_none() && draft::count(s) > 0 {
+        super::look::ask_to_leave(s);
+        show(s);
+    } else {
+        close(s);
+    }
+}
+
 pub(super) fn close(s: &mut State) {
+    // Closed by something else than the player's yes: nothing waits unseen.
+    draft::discard(s);
     s.menu.open = false;
+    s.menu.armed = None;
     s.menu.reset_hold_until = None;
     s.menu.review = None;
     s.menu.look.leave();
@@ -733,15 +896,21 @@ fn keep_cursor_in_view(s: &mut State) {
     }
 }
 
-fn act_on(s: &mut State, act: u32) {
+/// Dispatches a press, including one resumed after answering a draft question.
+pub(super) fn act_on_with(s: &mut State, act: u32, run: impl FnOnce(GameAction) -> bool) {
     if s.menu.review.is_some() {
         super::recommend::act_on(s, act);
         return;
     }
-    if !classic(s) {
-        super::look::act_on(s, act);
+    if !classic(s) || super::look::asking(s) {
+        super::look::act_on_with(s, act, run);
         return;
     }
+    act_on_classic(s, act, run);
+}
+
+fn act_on_classic(s: &mut State, act: u32, run: impl FnOnce(GameAction) -> bool) {
+    let armed = s.menu.take_armed();
     let page = s.menu.page;
     if page == TAB_CONTROLS {
         act_on_controls(s, act);
@@ -755,6 +924,14 @@ fn act_on(s: &mut State, act: u32) {
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
     s.menu.note = None;
+    if act == CONFIRM && let Some(action) = GameAction::on_row(o) {
+        if draft::count(s) > 0 {
+            super::look::ask_before_press(s);
+        } else {
+            action.press(s, armed, run);
+        }
+        return;
+    }
     if o == STYLE_ROW && act & CONFIRM != 0 {
         switch_style(s);
         return;
@@ -1013,6 +1190,10 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
 
 /// Changes keyboard driving from either menu style. It applies at once.
 pub(super) fn set_keyboard_driving(s: &mut State, on: bool) {
+    if s.menu.draft.on {
+        draft::set_control(s, "keyboard_driving", if on { "1" } else { "0" });
+        return;
+    }
     apply_control_edit(s, ControlRow::KeyboardDriving, usize::from(on));
 }
 
@@ -1179,27 +1360,33 @@ fn stage_opt_change(
     }
 }
 
-fn follow_legacy_screen_gradient(s: &mut State) {
+/// Option `o` becomes `to` in the menu and in the title, and in no file.
+pub(super) fn stage_without_file(s: &mut State, o: usize, to: Pick) {
+    let mut file = s.file.clone();
+    let _ = stage_opt_change(&mut s.opts[o], &mut file, s.live, s.menu.open, &mut s.menu.reset_hold_until, to);
+}
+
+/// The upscaler was changed: the title needs its anti-aliasing for it.
+pub(super) fn queue_taa(s: &mut State) {
+    if s.live && super::queue_for_switch(&mut s.opts) {
+        QUEUED.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub(super) fn follow_legacy_screen_gradient(s: &mut State) {
     let Some(to) = super::legacy_screen_gradient_pick(&s.file, &s.opts) else {
         return;
     };
     let Some(i) = s.opts.iter().position(|o| o.def.key == "screen_gradient") else {
         return;
     };
-    if s.opts[i].wanted == to {
+    // One chosen that waits to be applied does not follow any more.
+    if s.opts[i].wanted == to || draft::has_opt(s, i) {
         return;
     }
     // Apply the inherited value without writing a new screen_gradient key.
     // Its absence is what keeps the setting linked to vignette.
-    let mut file = s.file.clone();
-    let _ = stage_opt_change(
-        &mut s.opts[i],
-        &mut file,
-        s.live,
-        s.menu.open,
-        &mut s.menu.reset_hold_until,
-        to,
-    );
+    stage_without_file(s, i, to);
 }
 
 /// Writes a preset's settings once, then applies its live/startup changes.
@@ -1242,6 +1429,12 @@ pub(super) fn change_many(
             opt.text(to), s.path.display()
         );
     }
+    if s.live
+        && changed.iter().any(|&(o, _)| s.opts[o].def.target == Target::Upscaler)
+        && super::queue_for_switch(&mut s.opts)
+    {
+        super::QUEUED.store(true, std::sync::atomic::Ordering::Release);
+    }
     if changed.iter().any(|&(o, to)| {
         s.opts[o].def.key == "vignette"
             || (s.opts[o].def.key == "screen_gradient" && to.is_none())
@@ -1254,6 +1447,10 @@ pub(super) fn change_many(
 /// The file's value of option `o` becomes `to`: written once and applied
 /// to the title now or at its next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+    if s.menu.draft.on {
+        draft::set_opt(s, o, to);
+        return;
+    }
     let opt = &s.opts[o];
     let same_inherited_gradient = opt.def.key == "screen_gradient"
         && super::legacy_screen_gradient_pick(&s.file, &s.opts).is_some();
@@ -1272,8 +1469,8 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         &mut s.menu.reset_hold_until,
         to,
     );
-    if s.opts[o].def.target == Target::Upscaler && live && super::queue_taa_for_switch(&mut s.opts) {
-        super::QUEUED.store(true, std::sync::atomic::Ordering::Release);
+    if s.opts[o].def.target == Target::Upscaler {
+        queue_taa(s);
     }
     let saved = match save(&s.path, &s.file.text()) {
         Ok(()) => format!("written to {}", s.path.display()),
@@ -1507,7 +1704,8 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
     }
 }
 
-fn fit_control_text(text: &str, width: usize) -> String {
+/// Keep the beginning of one line within the given display width.
+pub(crate) fn fit_control_text(text: &str, width: usize) -> String {
     use larp_core::i18n::{char_width, display_width};
 
     if display_width(text) <= width {
@@ -1700,6 +1898,8 @@ fn show(s: &mut State) {
     #[cfg(test)]
     SHOW_COUNT.set(SHOW_COUNT.get() + 1);
     s.menu.playtime = crate::playtime::minutes(Instant::now());
+    let new_look = s.menu.review.is_none() && !classic(s);
+    overlay::set_panel_over_menu(new_look && super::look::on_panel_row(s));
     if s.menu.review.is_some() {
         super::recommend::show(s);
         return;
@@ -1722,6 +1922,13 @@ fn option_window(top: usize, at: usize, about: &mut Vec<String>) -> std::ops::Ra
 
 /// The classic panel for the menu as it stands.
 fn show_classic(s: &State) {
+    if let Some(question) = super::look::classic_question(s) {
+        let rows = question.iter().flat_map(|line| wrap(line, (COLUMNS - 2) as usize))
+            .map(|line| row(Band::Plain, vec![span(1, line, Tone::Text)]))
+            .collect();
+        show_rows(rows, s);
+        return;
+    }
     let page = s.menu.page;
     if page == TAB_CONTROLS {
         show_controls(s);
@@ -1731,6 +1938,25 @@ fn show_classic(s: &State) {
         show_saves(s);
         return;
     }
+    show_rows(option_rows(s), s);
+}
+
+/// A long label can borrow space from the value column, and a long
+/// value can take the place of the timing tag. Keep one cell between them.
+fn option_row(selected: bool, label: &str, mut value: Span, when: Span) -> Row {
+    let tone = if selected { Tone::Heading } else { Tone::Text };
+    let width = larp_core::i18n::display_width(label).min(usize::from(COLUMNS));
+    value.column = value.column.max(LABEL_AT + width as u16 + 1);
+    let end = usize::from(value.column) + larp_core::i18n::display_width(&value.text);
+    let mut spans = vec![span(LABEL_AT, label, tone), value];
+    if end < usize::from(when.column) {
+        spans.push(when);
+    }
+    row(if selected { Band::Selected } else { Band::Plain }, spans)
+}
+
+fn option_rows(s: &State) -> Vec<Row> {
+    let page = s.menu.page;
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
@@ -1754,6 +1980,8 @@ fn show_classic(s: &State) {
         (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
         (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
         (None, Some(EXPORT_ROW)) => wrap(&larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
+        (None, Some(RESTART_ROW)) => wrap(larp_core::i18n::text("look.restart.about"), (COLUMNS - 2) as usize),
+        (None, Some(QUIT_ROW)) => wrap(larp_core::i18n::text("look.quit.about"), (COLUMNS - 2) as usize),
         (None, Some(RECOMMEND_ROW)) => wrap(larp_core::i18n::text("recommend.row.about"), (COLUMNS - 2) as usize),
         (None, Some(_)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
         (None, None) => Vec::new(),
@@ -1765,59 +1993,38 @@ fn show_classic(s: &State) {
         };
         let selected = index == at;
         if special(o) {
-            let tone = if selected { Tone::Heading } else { Tone::Text };
             let (label, value, when) = match o {
                 STYLE_ROW => ("look.menu_style.label", "look.menu_style.classic", "menu.when.now"),
                 EXPORT_ROW => ("look.share.export.label", "look.share.export.value", "menu.when.now"),
                 RECOMMEND_ROW => ("recommend.row.label", "recommend.row.value", "menu.when.now"),
+                RESTART_ROW => ("look.restart.label", "look.restart.value", "menu.when.now"),
+                QUIT_ROW => ("look.quit.label", "look.quit.value", "menu.when.now"),
                 _ => ("look.share.import.label", "look.share.import.value", "menu.when.now"),
             };
-            rows.push(row(
-                if selected { Band::Selected } else { Band::Plain },
-                vec![
-                    span(LABEL_AT, larp_core::i18n::text(label), tone),
-                    span(VALUE_AT, larp_core::i18n::text(value), Tone::Value),
-                    span(WHEN_AT, larp_core::i18n::text(when), Tone::Now),
-                ],
+            rows.push(option_row(
+                selected,
+                larp_core::i18n::text(label),
+                span(VALUE_AT, larp_core::i18n::text(value), Tone::Value),
+                span(WHEN_AT, larp_core::i18n::text(when), Tone::Now),
             ));
             continue;
         }
         let opt = &s.opts[o];
-        let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
-        match (opt.fixed(), s.menu.edit.filter(|_| selected)) {
-            (Some(fixed), _) => {
+        let (value, when) = match opt.fixed() {
+            Some(fixed) => {
                 let tag = fixed.tag();
-                spans.push(span(VALUE_AT, fixed.text, Tone::Fixed));
-                spans.push(span(WHEN_AT, tag, Tone::Fixed));
+                (span(VALUE_AT, fixed.text, Tone::Fixed), span(WHEN_AT, tag, Tone::Fixed))
             }
-            (None, Some(e)) => {
-                spans.push(span(
-                    VALUE_AT,
-                    format!("< {} >", opt.display_text(pick(e))),
-                    Tone::Value,
-                ));
+            None => {
+                let value = match s.menu.edit.filter(|_| selected) {
+                    Some(e) => format!("< {} >", opt.display_text(pick(e))),
+                    None => opt.display_text(opt.wanted),
+                };
                 let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
+                (span(VALUE_AT, value, Tone::Value), span(WHEN_AT, w, t))
             }
-            (None, None) => {
-                spans.push(span(VALUE_AT, opt.display_text(opt.wanted), Tone::Value));
-                let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
-            }
-        }
-        // A value longer than its column: the when-column gives way to it.
-        if spans.iter().any(|sp| sp.column == VALUE_AT && larp_core::i18n::display_width(&sp.text) as u16 >= WHEN_AT - VALUE_AT) {
-            spans.retain(|sp| sp.column != WHEN_AT);
-        }
-        rows.push(row(
-            if selected {
-                Band::Selected
-            } else {
-                Band::Plain
-            },
-            spans,
-        ));
+        };
+        rows.push(option_row(selected, setting_label(opt.def), value, when));
     }
     rows.push(rule());
     for line in about {
@@ -1843,13 +2050,20 @@ fn show_classic(s: &State) {
         },
         None => (String::new(), Tone::Dim, String::new()),
     };
-    let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
-    effect.resize(EFFECT_ROWS, String::new());
-    for line in effect.into_iter().take(EFFECT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
-    }
     let line = s.menu.note.clone().unwrap_or(state_line);
-    rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
+    if special_row.and_then(GameAction::on_row).is_some() {
+        // No effect text here. Give those rows to the longer warnings.
+        for line in game_warning(&line) {
+            rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
+        }
+    } else {
+        let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
+        effect.resize(EFFECT_ROWS, String::new());
+        for line in effect {
+            rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
+        }
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
+    }
     if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
         let last = rows.len() - 1;
         rows[last] = row(
@@ -1868,12 +2082,277 @@ fn show_classic(s: &State) {
         larp_core::i18n::text("menu.hints.browse")
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    show_rows(rows, s);
+    rows
+}
+
+fn game_warning(text: &str) -> Vec<String> {
+    let mut lines = wrap(text, (COLUMNS - 2) as usize);
+    lines.resize(EFFECT_ROWS + 1, String::new());
+    lines
 }
 
 #[cfg(test)]
 mod classic_page_tests {
     use super::*;
+
+    fn act_on(s: &mut State, act: u32) {
+        act_on_with(s, act, |action| panic!("unexpected {action:?}"));
+    }
+
+    fn picture() -> State {
+        let mut s = super::super::look::tests::state_for_input(std::path::Path::new(""));
+        s.menu.values = Some(Default::default());
+        put_value(&mut s, "style", Some("classic".into()));
+        s.menu.open = true;
+        s
+    }
+
+    #[test]
+    fn game_actions_end_only_picture_and_scroll_into_view() {
+        let _held = super::super::test_globals();
+        let mut s = picture();
+        let list = on_page(&s, TAB_PICTURE);
+        assert!(list.len() > VISIBLE);
+        assert!(list.ends_with(&[STYLE_ROW, EXPORT_ROW, IMPORT_ROW, RECOMMEND_ROW, RESTART_ROW, QUIT_ROW]));
+        assert_eq!(list.iter().filter(|&&o| special(o)).count(), 6);
+        assert!(!special(QUIT_ROW - 1));
+        for page in [TAB_CONTROLS, TAB_UNTESTED, SAVES] {
+            assert!(!on_page(&s, page).iter().any(|&o| special(o)));
+        }
+        for _ in 1..list.len() {
+            act_on(&mut s, DOWN);
+        }
+        for key in ["look.quit.label", "look.restart.label"] {
+            assert!(s.menu.top[TAB_PICTURE] > 0);
+            let rows = option_rows(&s);
+            let row = rows.iter().find(|r| r.band == Band::Selected).expect("selection visible");
+            assert_eq!(row.spans[0].text, larp_core::i18n::text(key));
+            assert_eq!(rows.len(), 25, "the 720p budget before play time");
+            act_on(&mut s, UP);
+        }
+        act_on(&mut s, DOWN);
+        act_on(&mut s, DOWN);
+        act_on(&mut s, DOWN);
+        assert_eq!((s.menu.cursor[0], s.menu.top[0]), (0, 0));
+    }
+
+    #[test]
+    fn game_actions_ask_then_quit_or_report_restart_failure() {
+        let _mouse = mouse::test_lock();
+        let _held = super::super::test_globals();
+        for (action, key) in [(GameAction::Quit, "look.quit.again"), (GameAction::Restart, "look.restart.again")] {
+            let mut s = picture();
+            act_on(&mut s, UP);
+            if action == GameAction::Restart {
+                act_on(&mut s, UP);
+            }
+            act_on_classic(&mut s, CONFIRM, |_| panic!("first press"));
+            assert_eq!(s.menu.note.as_deref(), Some(larp_core::i18n::text(key)));
+            assert!(s.menu.open);
+            let mut ran = None;
+            act_on_classic(&mut s, CONFIRM, |got| {
+                ran = Some(got);
+                got == GameAction::Quit
+            });
+            assert_eq!(ran, Some(action));
+            assert_eq!(s.menu.armed, None);
+            assert_eq!(s.menu.open, action == GameAction::Restart);
+            if s.menu.open {
+                assert_eq!(s.menu.note.as_deref(), Some(larp_core::i18n::text("look.restart.failed")));
+            }
+        }
+    }
+
+    #[test]
+    fn other_presses_and_leaving_cancel_game_actions() {
+        let _mouse = mouse::test_lock();
+        let _held = super::super::test_globals();
+        for other in [UP, DOWN, LEFT, RIGHT, PREV_PAGE, NEXT_PAGE, BACK, RESET, RESET_ALL, APPLY, DISCARD, FIRST_PERSON, DOWN | CONFIRM] {
+            let mut s = picture();
+            act_on(&mut s, UP);
+            act_on(&mut s, CONFIRM);
+            assert_eq!(s.menu.armed, Some(GameAction::Quit));
+            act_on_classic(&mut s, other, |_| panic!("confirmed by {other:#x}"));
+            assert_eq!((s.menu.armed, s.menu.note), (None, None), "{other:#x}");
+        }
+        let mut s = picture();
+        act_on(&mut s, UP);
+        act_on(&mut s, CONFIRM);
+        s.menu.cursor[0] -= 1;
+        act_on_classic(&mut s, CONFIRM, |_| panic!("different row"));
+        assert_eq!(s.menu.armed, Some(GameAction::Restart));
+        leave(&mut s);
+        assert!(!s.menu.open && s.menu.armed.is_none());
+        s.menu.open = true;
+        act_on_classic(&mut s, CONFIRM, |_| panic!("reopened"));
+        assert_eq!(s.menu.armed, Some(GameAction::Restart));
+    }
+
+    #[test]
+    fn wheel_reaches_both_actions_and_mixed_presses_cancel() {
+        let dispatch = |s: &mut State, act, other, pointer| {
+            dispatch(s, act, other, pointer, |action| panic!("unexpected {action:?}"))
+        };
+        let _held = super::super::test_globals();
+        let mut s = picture();
+        assert!(!dispatch(&mut s, 0, false, Some(CONFIRM)), "no wheel click on an option");
+        for action in [GameAction::Quit, GameAction::Restart] {
+            assert!(dispatch(&mut s, 0, false, Some(UP)));
+            assert!(dispatch(&mut s, 0, false, Some(CONFIRM)));
+            assert_eq!(s.menu.armed, Some(action));
+            assert!(dispatch(&mut s, CONFIRM, false, Some(CONFIRM)));
+            assert_eq!((s.menu.armed, s.menu.note.as_deref()), (None, None));
+            assert!(!dispatch(&mut s, CONFIRM, true, None), "mixed press cannot arm");
+        }
+        assert!(dispatch(&mut s, 0, false, Some(DOWN)));
+        assert!(dispatch(&mut s, 0, false, Some(CONFIRM)));
+        assert_eq!(s.menu.armed, Some(GameAction::Quit));
+        assert!(dispatch(&mut s, 0, false, Some(0)));
+        assert_eq!(s.menu.armed, None);
+
+        // A held stick between repeats, and two sources of the same action.
+        s.menu.held = LEFT | CONFIRM;
+        assert!(!dispatch(&mut s, CONFIRM, false, None));
+        assert!(!dispatch(&mut s, 0, false, Some(CONFIRM)));
+        s.menu.held = CONFIRM;
+        s.menu.last_pad_buttons = crate::modules::gameinput::A;
+        s.menu.last_vks.push(0x0d);
+        assert!(!dispatch(&mut s, CONFIRM, false, None));
+        assert_eq!(s.menu.armed, None);
+    }
+
+    #[test]
+    fn stick_and_a_cannot_confirm_game_actions_in_either_style() {
+        use crate::modules::gameinput::{A, menu_pad_for_test};
+        use crate::settings::look::{Item, tests::go_to};
+
+        let _mouse = mouse::test_lock();
+        let _held = super::super::test_globals();
+        for use_classic in [false, true] {
+            for (action, item) in [(GameAction::Quit, Item::Quit), (GameAction::Restart, Item::Restart)] {
+                for (x, direction) in [(-1.0, LEFT), (1.0, RIGHT)] {
+                    let mut s = picture();
+                    if use_classic {
+                        act_on(&mut s, UP);
+                        if action == GameAction::Restart {
+                            act_on(&mut s, UP);
+                        }
+                    } else {
+                        put_value(&mut s, "style", None);
+                        go_to(&mut s, item);
+                    }
+                    let press = |s: &mut State, x: f32, expected: u32| {
+                        let (held, buttons, keys) = menu_pad_for_test(A, x);
+                        assert_eq!((held, buttons), (expected, A));
+                        assert!(keys.is_empty());
+                        // Each press follows a release, so every held action is new.
+                        s.menu.held = held;
+                        s.menu.last_pad_buttons = buttons;
+                        let mut ran = None;
+                        dispatch(s, held, false, None, |got| {
+                            ran = Some(got);
+                            true
+                        });
+                        ran
+                    };
+                    assert_eq!(press(&mut s, 0.0, CONFIRM), None);
+                    assert_eq!(s.menu.armed, Some(action));
+                    assert_eq!(press(&mut s, x, CONFIRM | direction), None);
+                    assert!(s.menu.open);
+                    assert_eq!((s.menu.armed, s.menu.note.as_deref()), (None, None));
+                    // Classic takes the direction as a page change.
+                    s.menu.page = TAB_PICTURE;
+                    assert_eq!(press(&mut s, 0.0, CONFIRM), None);
+                    assert_eq!(s.menu.armed, Some(action));
+                    assert_eq!(press(&mut s, 0.0, CONFIRM), Some(action));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn held_confirm_does_not_repeat_and_unbound_input_disarms() {
+        let _mouse = mouse::test_lock();
+        let _held = super::super::test_globals();
+        let _ = mouse::take_menu_mouse();
+        let before = state().replace(picture());
+        let armed = || state().as_ref().expect("open menu").menu.armed;
+        input_with_state(UP, 0, &[0x26]);
+        input_with_state(0, 0, &[]);
+        for (pads, keys) in [(0, &[b'K'][..]), (0x1000, &[][..])] {
+            input_with_state(CONFIRM, 0, &[0x0d]);
+            input_with_state(CONFIRM, 0, &[0x0d]);
+            assert_eq!(armed(), Some(GameAction::Quit));
+            input_with_state(0, pads, keys);
+            assert_eq!(armed(), None);
+            input_with_state(0, 0, &[]);
+        }
+        input_with_state(CONFIRM, crate::modules::gameinput::A, &[]);
+        assert_eq!(armed(), Some(GameAction::Quit));
+        input_with_state(TOGGLE, 0, &[0x79]);
+        assert_eq!(armed(), None);
+        *state() = before;
+    }
+
+    #[test]
+    fn game_actions_resolve_drafts_and_leave_fixed_options_alone() {
+        let _held = super::super::test_globals();
+        let mut s = picture();
+        let first = on_page(&s, TAB_PICTURE)[0];
+        s.opts[first].env = Some(("fixed".into(), 1.0, "TEST"));
+        act_on(&mut s, CONFIRM);
+        assert!(s.menu.edit.is_none() && s.menu.note.is_some());
+        act_on(&mut s, UP);
+        draft::edit(&mut s, |s| set_see(s, 20));
+        act_on(&mut s, CONFIRM);
+        assert!(super::super::look::classic_question(&s).is_some());
+        assert_eq!(s.menu.armed, None);
+        act_on(&mut s, BACK);
+        assert_eq!((draft::count(&s), s.menu.armed), (1, None));
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, DISCARD);
+        assert_eq!((draft::count(&s), s.menu.armed), (0, Some(GameAction::Quit)));
+        assert!(s.opts[first].fixed().is_some() && s.menu.open);
+    }
+
+    #[test]
+    fn game_actions_fit_every_language() {
+        use larp_core::i18n::{display_width, lookup_for};
+        let width = usize::from(COLUMNS - 2);
+        let mut multiline = false;
+        for (tag, _) in larp_core::i18n::languages() {
+            let text = |key: &str| lookup_for(tag, key).unwrap_or_else(|| panic!("{tag} {key}"));
+            for key in ["look.menu_style", "look.share.export", "look.share.import", "recommend.row", "look.restart", "look.quit"] {
+                let label = text(&format!("{key}.label"));
+                let value = if key == "look.menu_style" { text("look.menu_style.classic") } else { text(&format!("{key}.value")) };
+                let row = option_row(true, label, span(VALUE_AT, value, Tone::Value), span(WHEN_AT, text("menu.when.now"), Tone::Now));
+                assert_eq!(row.spans.len(), 3, "{tag} {key} hides the timing tag");
+                let mut end = 0;
+                for sp in row.spans {
+                    assert!(end < usize::from(sp.column), "{tag} {key} overlaps at {sp:?}");
+                    end = usize::from(sp.column) + display_width(&sp.text);
+                }
+                assert!(end <= usize::from(COLUMNS), "{tag} {key}");
+            }
+            for action in ["look.restart", "look.quit"] {
+                let get = |suffix: &str| text(&format!("{action}.{suffix}"));
+                assert!(display_width(get("label")) < usize::from(VALUE_AT - LABEL_AT), "{tag} {action}");
+                assert!(display_width(get("value")) < usize::from(WHEN_AT - VALUE_AT), "{tag} {action}");
+                let about = wrap(get("about"), width);
+                let mut shown = about.clone();
+                let window = option_window(3, VISIBLE + 2, &mut shown);
+                assert!(window.contains(&(VISIBLE + 2)) && shown.starts_with(&about), "{tag} {action}");
+                assert!(shown.iter().all(|line| display_width(line) <= width));
+                let warning = get("again");
+                multiline |= display_width(warning) > width;
+                let lines = game_warning(warning);
+                assert_eq!(lines.len(), EFFECT_ROWS + 1);
+                assert!(lines.iter().all(|line| display_width(line) <= width));
+                assert_eq!(lines.join(" ").trim(), warning, "{tag} {action}");
+            }
+        }
+        assert!(multiline, "a long confirmation exercises wrapping");
+    }
 
     #[test]
     fn classic_help_keeps_every_line_and_the_selected_option() {

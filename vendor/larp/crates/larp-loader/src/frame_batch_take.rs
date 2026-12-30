@@ -195,9 +195,53 @@ fn report_pending() {
     }
 }
 
+/// One sample for the first occurrence and each doubling. A burst between
+/// reports can fill several slots. Each sample fits in one atomic word, so
+/// the handler never has to wait for the reporting thread or publish a pointer.
+pub(crate) struct Doublings {
+    total: AtomicU64,
+    samples: [AtomicU64; u64::BITS as usize],
+}
+
+impl Doublings {
+    const EMPTY: u64 = u64::MAX;
+
+    pub(crate) const fn new() -> Self {
+        Self {
+            total: AtomicU64::new(0),
+            samples: [const { AtomicU64::new(Doublings::EMPTY) }; u64::BITS as usize],
+        }
+    }
+
+    /// Count an occurrence. The sample must differ from u64::MAX.
+    pub(crate) fn record(&self, sample: u64) {
+        let times = self.total.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if times.is_power_of_two() {
+            self.samples[times.trailing_zeros() as usize].store(sample, Ordering::Relaxed);
+        }
+    }
+
+    /// The count since start, including samples already reported.
+    pub(crate) fn total(&self) -> u64 {
+        self.total.load(Ordering::Relaxed)
+    }
+
+    /// Drain only the samples, on the reporting thread.
+    pub(crate) fn report(&self, say: impl Fn(u64, u64)) {
+        for (bit, slot) in self.samples.iter().enumerate() {
+            if slot.load(Ordering::Relaxed) != Self::EMPTY {
+                let sample = slot.swap(Self::EMPTY, Ordering::Relaxed);
+                if sample != Self::EMPTY {
+                    say(sample, 1u64 << bit);
+                }
+            }
+        }
+    }
+}
+
 /// Drains handler counters on a normal thread, where a blocking log sink cannot delay recovery.
 #[cfg(not(test))]
-fn start_reporter() {
+pub(crate) fn start_reporter() {
     if REPORTER_STARTED
         .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
         .is_err()
@@ -207,13 +251,16 @@ fn start_reporter() {
     if let Err(error) = std::thread::Builder::new()
         .name("frame-batch-pool-report".to_owned())
         .spawn(|| loop {
+            crate::script_calls::report_pending();
             report_pending();
+            crate::frame_heap_wait::report_pending();
+            crate::empty_reads::report_pending();
             std::thread::sleep(Duration::from_millis(100));
         })
     {
         REPORTER_STARTED.store(false, Ordering::Relaxed);
         tracing::warn!(
-            "frame batch pool: reporting thread not started: {error}; recovery continues without periodic summaries"
+            "exception reports: reporting thread not started ({error}), recovery continues without periodic summaries"
         );
     }
 }
@@ -224,7 +271,7 @@ unsafe extern "system" fn on_break(info: *mut EXCEPTION_POINTERS) -> i32 {
 }
 
 #[cfg(test)]
-fn start_reporter() {
+pub(crate) fn start_reporter() {
     // Unit tests assert the process-wide counters synchronously; do not spawn
     // the production drain thread that could consume them between assertions.
 }
@@ -369,8 +416,23 @@ fn install_with(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Only the reporter may reach the subscriber, once for each pending line.
+    pub(crate) fn check_deferred(lines: usize, recover: impl FnOnce(), report: impl Fn()) {
+        let _serial = TEST_TAKE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: preserve the test thread's own last error across the fake sink.
+        let _last_error = unsafe { LastErrorOnExit(GetLastError()) };
+        let _subscriber = tracing::subscriber::set_default(ClobberingSubscriber);
+        SUBSCRIBER_EVENTS.store(0, Ordering::Relaxed);
+        recover();
+        assert_eq!(SUBSCRIBER_EVENTS.load(Ordering::Relaxed), 0, "tracing during recovery");
+        report();
+        assert_eq!(SUBSCRIBER_EVENTS.load(Ordering::Relaxed), lines, "pending reports");
+        report();
+        assert_eq!(SUBSCRIBER_EVENTS.load(Ordering::Relaxed), lines, "reported twice");
+    }
 
     /// The lock the tests of the process-wide `TAKE` share: Rust runs tests
     /// in parallel threads, and these ones both start from an empty global.

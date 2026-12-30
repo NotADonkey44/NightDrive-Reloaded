@@ -19,6 +19,11 @@ pub struct KeptLine {
 }
 
 impl KeptLine {
+    /// The assignment as written, independent of its line number.
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
     pub(crate) fn find(lines: &[String], wanted: impl Fn(&str) -> bool) -> Vec<KeptLine> {
         let all = lines.iter().enumerate().filter(|(_, l)| wanted(l));
         all.map(|(at, l)| KeptLine {

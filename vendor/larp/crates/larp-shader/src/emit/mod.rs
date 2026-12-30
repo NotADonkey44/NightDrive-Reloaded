@@ -107,6 +107,9 @@
 
 mod alike;
 mod bitcode;
+/// The check of a ray before it is traced, run on the host GPU with a structure (Windows).
+#[cfg(all(test, windows))]
+mod sound_ray_tests;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
@@ -115,6 +118,9 @@ mod lower_tests;
 /// The f32 to f16 conversion, run on the CPU in a small DXIL interpreter.
 #[cfg(test)]
 mod f16_tests;
+/// Pixel programs on a host wave that holds two console waves, run in an interpreter.
+#[cfg(test)]
+mod wave_halves_tests;
 /// Wave64 programs on a 64-lane host where not every lane runs: translated; the 16-bit sum
 /// also run on a 64-lane GPU (Windows).
 #[cfg(test)]
@@ -127,7 +133,7 @@ mod number_mask_tests;
 #[cfg(test)]
 mod sampler_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{CodeKey, ProgramFacts, code_key, rules_for};
+pub use by_hash::{CodeKey, ProgramFacts, code_key, counts_for_gi_ultra, gi_ultra_stretches, rules_for};
 
 /// First 8 bytes (big-endian) of `c`'s BLAKE3 digest.
 pub fn container_hash(c: &Container<'_>) -> u64 {
@@ -159,6 +165,10 @@ pub mod sites;
 mod container;
 mod bary_gs;
 mod counted;
+mod depth_kill;
+pub use depth_kill::{
+    kills_by_depth, kills_by_depth_key, kills_by_depth_unread, rejects_by_depth, with_kills_by_depth,
+};
 mod dof;
 pub use dof::{depth_of_field_left_out, without_depth_of_field};
 #[cfg(any(feature = "host", all(test, windows)))]
@@ -188,12 +198,12 @@ use larp_core::wine::on_wine;
 
 pub use sampler::{MIP_LOD_BIAS_MAX, MIP_LOD_BIAS_MIN, StaticSampler, lod_bias};
 pub use bary_gs::{barycentric_gs, hands_on_triangles, reads_emulated_barycentrics, solves_barycentrics};
-pub use lower::{folds_count_test, set_host_windows_rdna3};
+pub use lower::{asks_quad_by_lane, folds_count_test, set_host_windows_rdna3};
 pub use lower::{heap_nonuniform_key, set_host_rdna2};
 pub use lower::{
-    EMULATED_BARYCENTRICS, INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, INTEL_LIGHT_FORMS, INTEL_LDS_ANY_WIDTH, INTEL_MED3_BITS, EMULATED_CORNER, barycentrics_emulated, bvh_fences_enabled,
+    EMULATED_BARYCENTRICS, INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, INTEL_LIGHT_FORMS, INTEL_LDS_ANY_WIDTH, INTEL_MED3_BITS, INTEL_SUMMED_ADDS, EMULATED_CORNER, barycentrics_emulated, bvh_fences_enabled,
     coherent_views_enabled, fast_buf_addr, heap_first_lane_enabled, host_float_bits, host_nvidia,
-    host_is_intel, host_uses_wave32, intel_forms, plain_wave_counter, ps_keep_waterfall_enabled, set_emulate_barycentrics, set_host_amd, set_host_intel,
+    graphics_wave_halves, host_is_intel, host_is_intel_xe2, host_uses_wave32, is_intel_xe2_device, intel_forms, plain_wave_counter, ps_keep_waterfall_enabled, set_emulate_barycentrics, set_host_amd, set_host_intel, set_host_intel_xe2,
     set_host_max_wave, host_native16, set_host_native16, host_f32tof16, host_f32tof16_asked, set_host_f32tof16,
     set_host_nvidia, set_ps_keep_waterfall_default, table_atomics, lds_wave_fence_on, moves_user_data, take_list_reads, user_data_dense,
     user_data_layout, user_data_layout_in, user_words_cap, with_console_layout, with_triangles,
@@ -307,7 +317,8 @@ pub fn loop_exit() -> bool {
 /// program for the lane. Where the program has an `s_barrier` the rest of the thread group then
 /// waits for that lane, until Windows resets the card (`0x887A0006`). The lane goes on behind
 /// the loop instead, stuck as under [`loop_exit`], so its other folded loops leave at once.
-/// Off unless asked for: no log of ours shows the hang, and it changes the programs. From MrEikka's jaxe v2026.12.18.5 by way of skuza-oss/vodka #4602.
+/// Unless asked for more, only in the programs `by_hash::STOP_LEAVES_LOOP` names: no log of ours
+/// shows the hang, and it changes the programs. From MrEikka's jaxe v2026.12.18.5 by way of skuza-oss/vodka #4602.
 pub fn loop_fold() -> LoopFold {
     #[cfg(test)]
     if let Some(fold) = LOOP_FOLD_FOR_TEST.get() {
@@ -321,6 +332,8 @@ pub fn loop_fold() -> LoopFold {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoopFold {
     Off,
+    /// The programs `by_hash::STOP_LEAVES_LOOP` names.
+    Named,
     /// Mesh and compute programs with an `s_barrier`.
     Barriers,
     All,
@@ -328,33 +341,48 @@ pub enum LoopFold {
 
 impl LoopFold {
     fn read(value: Option<&str>) -> Self {
-        let v = value.map(str::trim).unwrap_or_default();
+        let v = value.map(larp_core::switch::unquoted).unwrap_or_default();
         match larp_core::switch::on_off(v) {
             _ if v.eq_ignore_ascii_case("all") => LoopFold::All,
             Some(true) => LoopFold::Barriers,
             _ if v.eq_ignore_ascii_case("barriers") => LoopFold::Barriers,
-            _ => LoopFold::Off,
+            Some(false) => LoopFold::Off,
+            None => LoopFold::Named,
         }
     }
 
     fn takes(self, pixel: bool, p: &ir::Program) -> bool {
         match self {
             LoopFold::Off => false,
+            LoopFold::Named => by_hash::current_lowering().stop_leaves_loop,
             LoopFold::Barriers => {
-                !pixel && p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
+                by_hash::current_lowering().stop_leaves_loop
+                    || !pixel && p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
             }
             LoopFold::All => true,
         }
     }
 
-    /// For the shader cache's key: nothing while it is off.
+    /// For the shader cache's key: nothing where no program or only named ones are folded (their
+    /// own rules key those).
     pub fn key(self) -> Option<&'static [u8]> {
         match self {
-            LoopFold::Off => None,
+            LoopFold::Off | LoopFold::Named => None,
             LoopFold::Barriers => Some(b"barriers"),
             LoopFold::All => Some(b"all"),
         }
     }
+}
+
+thread_local! {
+    /// How many loops the last program lowered on this thread has folded, where it was to be.
+    static FOLDED_LOOPS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// How many loops of the program last translated on this thread meet their limit at their way out,
+/// if `LARP_LOOP_FOLD`'s default names it, for the log; `None` for any other. Asked once.
+pub fn take_folded_loops() -> Option<usize> {
+    FOLDED_LOOPS.take().filter(|_| loop_fold() == LoopFold::Named)
 }
 
 #[cfg(test)]
@@ -1069,6 +1097,8 @@ pub fn differs_by_diagnostics_hash(hash: u64) -> bool {
 /// quad partners of a killed lane then take their texture detail from a lane that is gone:
 /// grainy fences and leaves, green or magenta glass. The third form, [`NoLiveQuads::Unasked`],
 /// has none of the code the compiler fails on and keeps those partners ([`WINDOWS_INTEL_UNASKED`]).
+/// With `depth_only` only programs that write no target leave at the kill. This remains an
+/// explicit choice even on Xe2 ([`WINDOWS_XE2_DEPTH_ONLY`]).
 ///
 /// The other form is the one a program falls back to when the first does not translate:
 /// a killed lane is no quad partner past the kill, so derivatives at the edge of an
@@ -1077,8 +1107,7 @@ pub fn differs_by_diagnostics_hash(hash: u64) -> bool {
 enum NoLiveQuads {
     /// Not set, or not readable: every such program on an AMD host under Windows where
     /// [`WINDOWS_AMD_DEFAULTS`] says so and on an Intel host under Windows ([`live_quads_host`]),
-    /// or there as [`NoLiveQuads::Unasked`] ([`unasked_quads_host`]); none on another, nor under
-    /// Wine.
+    /// or there as [`NoLiveQuads::Unasked`] ([`unasked_quads_host`]). No other vendor or Wine.
     ByHost,
     /// `export`: the killed lanes go on, but no quad is asked whether it still has a live lane:
     /// every lane goes on past the kill, and the killed ones are discarded at the export
@@ -1091,8 +1120,27 @@ enum NoLiveQuads {
     None,
     /// `1`, `on`, `all`, `true`, `yes`, also as one entry of a list (`all,<hash>`).
     All,
+    /// `depth_only`, `depth`: the programs that write no target ([`writes_no_target`]: depth
+    /// and shadow passes of alpha-tested surfaces), and no other. Such a program samples
+    /// nothing after its kill that a target could show, and the programs that do keep their
+    /// quads whole, so fences, leaves, glass and lamps keep their texture detail. By Fuad
+    /// (Battlemage Unified, `402c9eca`), the default there for Intel cards under Windows since
+    /// 12 December 2026.
+    DepthOnly,
     /// A list of program hashes (16 hex digits each, `0x` before them allowed, by commas), in order.
     Named(Vec<u64>),
+}
+
+/// Whether `c`, a pixel program's container, writes no target: none of its output signature's
+/// elements is an `SV_Target`. A depth, a stencil reference or a coverage is an output and no
+/// target. A signature that cannot be read has none either, so that such a program leaves at the
+/// kill, the form Intel's compiler takes.
+fn writes_no_target(c: &Container) -> bool {
+    /// The kind of an `SV_Target` element ([`signature`]).
+    const TARGET: u8 = 16;
+    c.part(FourCC::OSG1)
+        .and_then(|part| signature(part.data).ok())
+        .is_none_or(|outputs| outputs.iter().all(|e| e.kind != TARGET))
 }
 
 /// Whether `word` names every program for `LARP_NO_LIVE_QUADS`: `all` or an on word
@@ -1126,6 +1174,9 @@ fn read_no_live_quads(value: Option<&str>) -> (NoLiveQuads, Vec<String>) {
     }
     if v.eq_ignore_ascii_case("export") {
         return (NoLiveQuads::Unasked, Vec::new());
+    }
+    if v.eq_ignore_ascii_case("depth_only") || v.eq_ignore_ascii_case("depth") {
+        return (NoLiveQuads::DepthOnly, Vec::new());
     }
     let hash = |h: &str| {
         let digits = h.strip_prefix("0x").or_else(|| h.strip_prefix("0X")).unwrap_or(h);
@@ -1162,10 +1213,34 @@ impl NoLiveQuads {
     fn takes(&self, host: bool, hash: u64) -> bool {
         match self {
             NoLiveQuads::ByHost => host,
-            NoLiveQuads::None | NoLiveQuads::Unasked => false,
+            // (`DepthOnly` takes a program by what it writes: [`NoLiveQuads::leaves`].)
+            NoLiveQuads::None | NoLiveQuads::Unasked | NoLiveQuads::DepthOnly => false,
             NoLiveQuads::All => true,
             NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
         }
+    }
+
+    /// Whether only the programs that write no target leave at the kill
+    /// ([`NoLiveQuads::DepthOnly`]). `host`: whether that is the host's default
+    /// ([`depth_only_quads_host`]).
+    fn depth_only(&self, host: bool) -> bool {
+        *self == NoLiveQuads::DepthOnly || *self == NoLiveQuads::ByHost && host
+    }
+
+    /// [`NoLiveQuads::takes`] of the program `hash` on a host: `depth_host` as for
+    /// [`NoLiveQuads::depth_only`], which comes first and asks `no_target` (whether the
+    /// program writes no target) instead of the hash; `host` as for [`NoLiveQuads::takes`].
+    fn leaves(&self, host: bool, depth_host: bool, hash: u64, no_target: impl FnOnce() -> bool) -> bool {
+        if self.depth_only(depth_host) { no_target() } else { self.takes(host, hash) }
+    }
+
+    /// [`NoLiveQuads::key`] on a host: `depth_only` as for [`NoLiveQuads::depth_only`], which
+    /// comes first.
+    fn key_on(&self, host: bool, unasked: bool, depth_only: bool) -> Option<String> {
+        if self.depth_only(depth_only) {
+            return Some("depth_only".to_owned());
+        }
+        self.key(host, unasked)
     }
 
     /// Whether kills ask no quad ([`NoLiveQuads::Unasked`]). `host`: whether that is the
@@ -1185,6 +1260,7 @@ impl NoLiveQuads {
             NoLiveQuads::Unasked => None,
             NoLiveQuads::ByHost => host.then(|| "all".to_owned()),
             NoLiveQuads::None => None,
+            NoLiveQuads::DepthOnly => Some("depth_only".to_owned()),
             NoLiveQuads::All => Some("all".to_owned()),
             NoLiveQuads::Named(named) => {
                 Some(named.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(","))
@@ -1209,10 +1285,11 @@ pub fn no_live_quads_unread() -> &'static [String] {
 }
 
 /// `LARP_NO_LIVE_QUADS` as it comes out on this host ([`NoLiveQuads`]), for the translation
-/// cache's key and the log: `all`, `export`, a list of hashes, or nothing. The host's vendor is read
-/// at each call (`set_host_amd` and `set_host_intel`, when the host device is made), not kept.
+/// cache's key and the log: `all`, `depth_only`, `export`, a list of hashes, or nothing. The host's
+/// vendor is read at each call (`set_host_amd`, `set_host_intel` and `set_host_intel_xe2`, when the
+/// host device is made), not kept.
 pub fn no_live_quads_key() -> Option<String> {
-    no_live_quads().key(live_quads_host(), unasked_quads_host())
+    no_live_quads().key_on(live_quads_host(), unasked_quads_host(), depth_only_quads_host())
 }
 
 /// `LARP_KILLS_GO_ON`: the pixel programs every lane of which runs on past its kills to the
@@ -1277,6 +1354,11 @@ impl KillsGoOn {
             NoLiveQuads::Named(named) => KillsGoOn::Named(named),
             // `export` is a word of the other switch.
             NoLiveQuads::Unasked => {
+                unread.push(v.to_owned());
+                KillsGoOn::Off
+            }
+            // `depth_only` is a word of the other switch too.
+            NoLiveQuads::DepthOnly => {
                 unread.push(v.to_owned());
                 KillsGoOn::Off
             }
@@ -1361,6 +1443,33 @@ fn unasked_quads_host() -> bool {
 
 fn unasked_quads_host_for(intel: bool, windows: bool, wine: bool) -> bool {
     WINDOWS_INTEL_UNASKED && intel && windows && !wine
+}
+
+/// Keep the existing Intel default until native Arc B-series and Lunar Lake drivers
+/// build these pipelines and the cutout edges have been checked on both.
+const WINDOWS_XE2_DEPTH_ONLY: bool = false;
+
+/// The candidate for leaving at the kill only in programs that write no target
+/// ([`NoLiveQuads::DepthOnly`]): an Intel Xe2 card (Arc B570 and B580, Lunar Lake), under
+/// Windows only.
+///
+/// With every program leaving at its kill (`all`, the default of the other Intel cards) the
+/// quad partners of a killed pixel take their texture detail from a lane that is gone: grainy
+/// fences and leaves, green or magenta glass, and as reported from an Arc B580 (v1.4.0) bright
+/// specks that change from frame to frame. Battlemage Unified has had the B-series
+/// compile the first form for every program that writes a target since 12 December 2026
+/// (Fuad, `402c9eca`), and refuses `all` in its launcher for its picture on these cards. The
+/// A-series and the Meteor Lake and Arrow Lake chips keep `all` until one of them has made its
+/// pipelines with another form: their compiler is the one that ends the process (#2246).
+fn depth_only_quads_host() -> bool {
+    depth_only_quads_host_for(lower::host_is_intel(), lower::host_is_intel_xe2(), on_wine())
+}
+
+/// [`depth_only_quads_host`] of a host: whether its card is Intel's, whether an Xe2 one, whether
+/// the process runs under Wine. Not where [`WINDOWS_INTEL_UNASKED`] gives every Intel card the
+/// form without a question.
+fn depth_only_quads_host_for(intel: bool, xe2: bool, wine: bool) -> bool {
+    WINDOWS_XE2_DEPTH_ONLY && !WINDOWS_INTEL_UNASKED && intel && xe2 && !wine
 }
 
 /// Whether `p`, a pixel program, may read another lane of a quad after one of its kills, whose
@@ -1563,8 +1672,9 @@ fn translate_kills_hashed(
     let leaving = || structure::without_live_quads(|| translate_structured(c, hash, native, p));
     let asked = no_live_quads();
     let form = kill_form(
-        kills_go_on().takes(kills_removed_the_device(), hash),
-        asked.takes(live_quads_host(), hash),
+        // (inside `with_kills_by_depth` every lane goes on as well: see there)
+        kills_go_on().takes(kills_removed_the_device(), hash) || depth_kill::here(),
+        asked.leaves(live_quads_host(), depth_only_quads_host(), hash, || writes_no_target(c)),
         asked.unasked(unasked_quads_host()),
         || reads_quad_after_kill(p, &sources),
     );
@@ -3070,13 +3180,18 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     use crate::dxbc::u32_at;
     let count = u32_at(part, 0)? as usize;
     let base = u32_at(part, 4)? as usize;
+    // Bound the allocation by complete rows before trusting the declared count.
+    const ROW: usize = 32;
+    if base < 8 || part.get(base..).is_none_or(|rows| count > rows.len() / ROW) {
+        return Err(ShaderError::Malformed("signature rows out of bounds"));
+    }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        let at = base + 32 * i;
+        let at = base + ROW * i;
         let name_at = u32_at(part, at + 4)? as usize;
         let name = part
             .get(name_at..)
-            .and_then(|s| s.split(|&b| b == 0).next())
+            .and_then(|s| s.iter().position(|&b| b == 0).map(|end| &s[..end]))
             .ok_or(ShaderError::Malformed("signature name out of bounds"))?;
         let mask = *part
             .get(at + 24)
@@ -3303,8 +3418,8 @@ mod kills_go_on_tests {
 #[cfg(test)]
 mod no_live_quads_tests {
     use super::{
-        NoLiveQuads, live_quads_host_for, parse_no_live_quads, read_no_live_quads,
-        unasked_quads_host_for,
+        NoLiveQuads, depth_only_quads_host_for, live_quads_host_for, parse_no_live_quads, read_no_live_quads,
+        unasked_quads_host_for, writes_no_target,
     };
 
     const A: u64 = 0xc10e_7d95_d826_6d2a;
@@ -3529,6 +3644,172 @@ mod no_live_quads_tests {
         for host in [false, true] {
             assert!(export.unasked(host) && !export.takes(host, A));
             assert_eq!(export.key(host, host).as_deref(), Some("export"));
+        }
+    }
+
+    /// A pixel program's container with `osg1` as its output signature, or without one.
+    fn pixel_container(osg1: Option<&[u8]>) -> crate::dxbc::Container<'_> {
+        let parts = osg1
+            .map(|data| crate::dxbc::Part { fourcc: crate::dxbc::FourCC::OSG1, offset: 0, data })
+            .into_iter()
+            .collect();
+        crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts, raw: &[] }
+    }
+
+    /// The output signature with one element of each of `kinds`, as DXC writes it.
+    fn output_signature(kinds: &[u8]) -> Vec<u8> {
+        let elements: Vec<_> = kinds
+            .iter()
+            .enumerate()
+            .map(|(i, &kind)| {
+                let target = kind == 16;
+                super::container::SigElement {
+                    name: format!("SV_{kind}"),
+                    index: if target { i as u32 } else { 0 },
+                    kind,
+                    comp: if matches!(kind, 14 | 15 | 20) { 5 } else { 9 },
+                    interp: 0,
+                    row: target.then_some(i as u32),
+                    col: 0,
+                    cols: if target { 4 } else { 1 },
+                    usage: 0,
+                    half: false,
+                }
+            })
+            .collect();
+        super::container::signature(&elements, false)
+    }
+
+    /// What a program writes goes by the kinds of its outputs, not by how many it has: one that
+    /// writes its depth, a stencil reference or a coverage and no `SV_Target` writes no target.
+    #[test]
+    fn only_an_sv_target_counts_as_a_target() {
+        const TARGET: u8 = 16;
+        const DEPTH: u8 = 17;
+        const DEPTH_LESS_EQUAL: u8 = 18;
+        const DEPTH_GREATER_EQUAL: u8 = 19;
+        const STENCIL_REF: u8 = 20;
+        const COVERAGE: u8 = 14;
+        const INNER_COVERAGE: u8 = 15;
+        let others = [DEPTH, DEPTH_LESS_EQUAL, DEPTH_GREATER_EQUAL, STENCIL_REF, COVERAGE, INNER_COVERAGE];
+        let no_target = |kinds: &[u8]| writes_no_target(&pixel_container(Some(&output_signature(kinds))));
+        assert!(writes_no_target(&pixel_container(None)));
+        assert!(no_target(&[]));
+        assert!(no_target(&others));
+        assert!(!no_target(&[TARGET]));
+        assert!(!no_target(&[TARGET, TARGET, TARGET]));
+        for kind in others {
+            assert!(no_target(&[kind]), "{kind}");
+            assert!(!no_target(&[TARGET, kind]), "{kind}");
+            assert!(!no_target(&[kind, TARGET]), "{kind}");
+        }
+    }
+
+    /// A signature that cannot be read (cut short, an unknown system value) leaves the program
+    /// with the form that leaves at the kill.
+    #[test]
+    fn a_signature_that_cannot_be_read_has_no_target() {
+        let whole = output_signature(&[16]);
+        assert!(!writes_no_target(&pixel_container(Some(&whole))));
+        assert!(writes_no_target(&pixel_container(Some(&[]))));
+        assert!(writes_no_target(&pixel_container(Some(&whole[..20]))));
+        let mut unknown = whole;
+        unknown[8 + 12..8 + 16].copy_from_slice(&99u32.to_le_bytes());
+        assert!(writes_no_target(&pixel_container(Some(&unknown))));
+    }
+
+    #[test]
+    fn a_truncated_target_name_or_row_table_cannot_select_live_quads() {
+        let mut part = output_signature(&[16]);
+        assert!(!writes_no_target(&pixel_container(Some(&part))));
+        // The name's final byte is the terminator. A split alone accepts the truncated name.
+        assert_eq!(part.pop(), Some(0));
+        assert!(writes_no_target(&pixel_container(Some(&part))));
+        part[..4].copy_from_slice(&2u32.to_le_bytes());
+        assert!(matches!(
+            super::signature(&part),
+            Err(crate::ShaderError::Malformed(reason)) if reason.contains("rows")
+        ));
+    }
+
+    /// `depth_only` on any card: the programs that write no target leave at the kill, the
+    /// others keep the first form and ask their quad; the hash is not looked at, and the
+    /// cache keys it by its own name.
+    #[test]
+    fn depth_only_takes_the_programs_that_write_no_target_and_no_other() {
+        for word in ["depth_only", " Depth_Only ", "depth", "DEPTH"] {
+            let asked = parse_no_live_quads(Some(word));
+            assert_eq!(asked, NoLiveQuads::DepthOnly, "{word:?}");
+            assert!(read_no_live_quads(Some(word)).1.is_empty(), "{word:?}");
+            for (host, depth_host) in [(false, false), (true, false), (false, true), (true, true)] {
+                assert!(asked.depth_only(depth_host));
+                assert!(asked.leaves(host, depth_host, A, || true), "{word:?} host={host}");
+                assert!(!asked.leaves(host, depth_host, A, || false), "{word:?} host={host}");
+                assert!(!asked.unasked(true) && !asked.takes(host, A));
+                assert_eq!(asked.key_on(host, false, depth_host).as_deref(), Some("depth_only"));
+            }
+        }
+        // Not a word in a list, and not a word of `LARP_KILLS_GO_ON`.
+        assert_eq!(parse_no_live_quads(Some("depth_only,c10e7d95d8266d2a")), NoLiveQuads::ByHost);
+        assert_eq!(read_no_live_quads(Some("depth_only,c10e7d95d8266d2a")).1, ["depth_only"]);
+        let (kills, unread) = super::KillsGoOn::read(Some("depth_only"));
+        assert_eq!((kills, unread), (super::KillsGoOn::Off, vec!["depth_only".to_owned()]));
+    }
+
+    /// Without an explicit selection both colour and depth passes retain the old Intel form.
+    #[test]
+    fn xe2_keeps_the_windows_intel_default_until_depth_only_is_requested() {
+        let unset = parse_no_live_quads(None);
+        let amd = super::WINDOWS_AMD_DEFAULTS.then_some("all");
+        let intel = Some(if super::WINDOWS_INTEL_UNASKED { "export" } else { "all" });
+        let xe2 = Some("all");
+        // (amd, intel, xe2, wine, key)
+        let hosts = [
+            (false, true, true, false, xe2),    // Arc B580, Windows
+            (false, true, true, true, None),    // Arc B580, Wine
+            (false, true, false, false, intel), // Arc A770 or Meteor Lake, Windows: as before
+            (false, true, false, true, None),
+            (true, false, false, false, amd),    // AMD, Windows: as before
+            (false, false, false, false, None),  // NVIDIA: as before
+            // An id of the range on another vendor's card is no Intel card.
+            (false, false, true, false, None),
+            (true, false, true, false, amd),
+        ];
+        for (amd, intel, xe2, wine, key) in hosts {
+            let (leaves, unasked, depth) = (
+                live_quads_host_for(amd, intel, wine),
+                unasked_quads_host_for(intel, true, wine),
+                depth_only_quads_host_for(intel, xe2, wine),
+            );
+            let host = format!("amd={amd} intel={intel} xe2={xe2} wine={wine}");
+            assert_eq!(unset.key_on(leaves, unasked, depth).as_deref(), key, "{host}");
+            // A program that writes a target, and one that writes none.
+            let [target, none] = [false, true].map(|no_target| unset.leaves(leaves, depth, A, || no_target));
+            assert_eq!(target, key == Some("all"), "{host}");
+            assert_eq!(none, matches!(key, Some("all" | "depth_only")), "{host}");
+        }
+        assert!(super::lower::is_intel_xe2_device(0x8086, 0xe20b)); // B580
+        assert!(super::lower::is_intel_xe2_device(0x8086, 0xe20c)); // B570
+        assert!(super::lower::is_intel_xe2_device(0x8086, 0x64a0)); // Arc 140V (Lunar Lake)
+        assert!(!super::lower::is_intel_xe2_device(0x8086, 0x56a0)); // A770
+        assert!(!super::lower::is_intel_xe2_device(0x8086, 0x7d55)); // Meteor Lake
+        assert!(!super::lower::is_intel_xe2_device(0x10de, 0xe20b));
+    }
+
+    /// A value the player sets wins over the Xe2 default: `all` is the form these cards had
+    /// before, `0` the first form for every program, a list its programs.
+    #[test]
+    fn a_set_value_wins_over_the_xe2_default() {
+        for (value, key, target_leaves) in [
+            ("all", Some("all"), true),
+            ("0", None, false),
+            ("export", Some("export"), false),
+            ("c10e7d95d8266d2a", Some("c10e7d95d8266d2a"), true),
+        ] {
+            let asked = parse_no_live_quads(Some(value));
+            assert!(!asked.depth_only(true), "{value}");
+            assert_eq!(asked.key_on(true, false, true).as_deref(), key, "{value}");
+            assert_eq!(asked.leaves(true, true, A, || false), target_leaves, "{value}");
         }
     }
 }

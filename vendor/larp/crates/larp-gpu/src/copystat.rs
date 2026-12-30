@@ -1115,6 +1115,8 @@ struct Submitter {
     inside_user: u64,
     inside_kernel: u64,
     inside_wall: u64,
+    merge_requests: u64,
+    merge_allocations: u64,
 }
 
 /// By thread: the submitting threads, and list-call time (nanoseconds,
@@ -1129,6 +1131,7 @@ thread_local! {
     /// The thread's processor time when its running submission was called,
     /// and the time then ([`now_us`]).
     static ENTERED: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+    static MERGE_PAGES: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
     /// List-call nanoseconds of this thread since its last submission.
     static OURS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// List-call time not yet added to `RECORDERS` (nanoseconds, calls).
@@ -1224,6 +1227,12 @@ pub(crate) fn submission_begins() {
     }
 }
 
+/// Count scratch requests and allocations without taking the submitter lock again.
+pub(crate) fn merge_pages((requests, allocations): (u64, u64)) {
+    let (r, a) = MERGE_PAGES.get();
+    MERGE_PAGES.set((r + requests, a + allocations));
+}
+
 /// The submission returns; it waited `lock` microseconds for the
 /// submission lock, and `before` from then until its preparing began.
 pub(crate) fn submission_ends(lock: u64, before: u64) {
@@ -1241,6 +1250,9 @@ pub(crate) fn submission_ends(lock: u64, before: u64) {
     s.inside_user += user.saturating_sub(u);
     s.inside_kernel += kernel.saturating_sub(k);
     s.inside_wall += now.saturating_sub(called);
+    let (requests, allocations) = MERGE_PAGES.replace((0, 0));
+    s.merge_requests += requests;
+    s.merge_allocations += allocations;
 }
 
 /// The title calls its present (before our own copy to the window runs).
@@ -1575,6 +1587,11 @@ pub(crate) fn log(frames: f64) {
         );
     }
     let mut submitters = std::mem::take(&mut *SUBMITTERS.lock().unwrap_or_else(|e| e.into_inner()));
+    let requests: u64 = submitters.iter().map(|(_, s)| s.merge_requests).sum();
+    if requests != 0 {
+        let allocations: u64 = submitters.iter().map(|(_, s)| s.merge_allocations).sum();
+        tracing::debug!(requests, allocations, "merge scratch: page buffers requested and allocated since the last report");
+    }
     submitters.sort_by_key(|s| std::cmp::Reverse(s.1.submissions));
     for &(id, s) in submitters.iter().take(4) {
         let per = |v: u64| v as f64 / 1e3 / frames;

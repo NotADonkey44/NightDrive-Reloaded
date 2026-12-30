@@ -35,6 +35,7 @@
 //   a count past 0xfffe as a hit.
 
 #include "view_heap_layout.hlsli"
+#include "sound_rays.hlsli"
 
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
@@ -118,7 +119,7 @@ void comp_main()
         {
             RayDesc _1ident = {float3(_146, _147, _148), 0.0f, float3(_205, _206, _207), _157};
             // Site 1 (console entry 0x170): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xd5.
-            _241.TraceRayInline(_32, 17u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 213u, _1ident);
+            _241.TraceRayInline(_32, 17u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, sound_mask(213u, _1ident), sound_ray(_1ident));
             bool _247;
             do
             {

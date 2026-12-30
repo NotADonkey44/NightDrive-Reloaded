@@ -97,6 +97,10 @@ pub struct Reading {
     pub ram_speed: Option<RamSpeed>,
     /// The day the card's driver is from, in Unix seconds.
     pub driver_date: Option<u64>,
+    /// Bytes of the card's memory that the processor reaches at once.
+    pub card_window: Option<u64>,
+    /// Windows' Developer Mode.
+    pub developer_mode: Option<bool>,
     pub power_saver: Option<bool>,
     /// The drive each folder is on.
     pub drives: Vec<(Role, Drive)>,
@@ -119,6 +123,8 @@ impl Reading {
             page_drives: vec![(b'C', 86 * GB)],
             ram_speed: Some(RamSpeed::Below { configured: 2133, rated: 3200 }),
             driver_date: None,
+            card_window: Some(8 * GB),
+            developer_mode: Some(false),
             power_saver: Some(false),
             drives: vec![
                 (Role::Game, games.clone()),
@@ -190,6 +196,7 @@ pub fn checks(facts: &Facts) -> Vec<Check> {
     if facts.os == Os::Windows {
         all.push(ram_speed(facts.reading));
         all.push(driver(facts));
+        all.extend(card_reach(facts));
         all.extend(shader_heap(&facts.heap));
         all.extend(shader_cache(facts));
         all.extend(drives(facts.reading));
@@ -444,6 +451,34 @@ fn driver(facts: &Facts) -> Check {
         "It is more than a year old. Newer drivers fix crashes. Install the newest one from the maker of your card.",
         page.map(Help::Driver),
     )
+}
+
+/// Whether the processor writes into the card's memory directly, which takes Resizable BAR
+/// and, before Windows 11 24H2, Developer Mode. Not for graphics built into the processor.
+fn card_reach(facts: &Facts) -> Option<Check> {
+    const ID: &str = "resizable-bar";
+    const NAME: &str = "Direct way into the card's memory";
+    facts.gpu.primary().filter(|card| card.is_discrete())?;
+    let Some(window) = facts.reading.card_window else {
+        return Some(check(ID, NAME, State::Unknown, "Windows did not say."));
+    };
+    if !larp_pccheck::resizable_bar(window) {
+        return Some(check(ID, NAME, State::Look, "Resizable BAR is off").advise(
+            "With it LARP writes into the card's memory without a detour. Switch it on in the BIOS of the PC, where it is called Resizable BAR, Smart Access Memory or Above 4G Decoding; the manual of the mainboard says where. Older cards and many laptops do not have it, and the game runs without it.",
+            None,
+        ));
+    }
+    let on = "Resizable BAR is on";
+    Some(match (windows_build(&facts.sys.os), facts.reading.developer_mode) {
+        (Some(build), _) if build >= larp_pccheck::CARD_MEMORY_FROM_BUILD => check(ID, NAME, State::Fine, on),
+        (Some(_), Some(true)) => check(ID, NAME, State::Fine, format!("{on}, and so is Developer Mode")),
+        (Some(_), Some(false)) => check(ID, NAME, State::Look, format!("{on}, but Windows' Developer Mode is off"))
+            .advise(
+                "Your Windows lets LARP use Resizable BAR only in Developer Mode. Switch on \"Developer Mode\" on the page that opens. Windows 11 24H2 and newer do not need it.",
+                Help::Windows(WindowsPage::Developers),
+            ),
+        _ => check(ID, NAME, State::Unknown, format!("{on}. Whether your Windows lets LARP use it is not known.")),
+    })
 }
 
 fn shader_heap(heap: &Heap) -> Option<Check> {

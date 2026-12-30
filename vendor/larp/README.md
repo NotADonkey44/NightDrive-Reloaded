@@ -24,7 +24,7 @@ developer or publisher.
 
 | Guide | What It Covers |
 |---|---|
-| **[Releases — Which One Do I Download?](docs/releases.md)** | Stable vs AMD channels, FULL vs UPDATE zips, updating without recompiling shaders, verifying SHA-256 |
+| **[Releases — Which One Do I Download?](docs/releases.md)** | Choose a FULL zip, update without losing settings, verify SHA-256 |
 | **[Setup, Quick Start & Save Migration](docs/setup-and-quickstart.md)** | Required `Larp\` folder structure, `nv-profile`, VRAM presets (`series-s` vs `series-x`), laptop iGPU fix, save transfers, AmericasLauncher, larp Launcher, [MFG Unlocker + Streamline](docs/setup-and-quickstart.md#6-mfg-unlocker-and-streamline-dlss-frame-generation) |
 | **[Find, Verify & Back Up Saves](docs/save-migration.md)** | Offline `larp saves locate` / `verify` / `backup`, missing-`storage` and nested-folder warnings, BLAKE3 manifest, restore is manual for now |
 | **[Troubleshooting, Exit Codes & Crash Offsets](docs/troubleshooting-and-crashes.md)** | Instant fixes for `-2005270523`, `-1073741819` (AMD), `-1073740791` (`WaterTarget`), `-2147483645` (`+0x3e42541`, `+0x247af2d`, etc.) |
@@ -53,9 +53,11 @@ Both the **untouched original `larp` release (`1c2a608`)** and **LarpCity** (our
 
 ## 5-Step Quick Start
 
-> **Easiest:** Download the **FULL** zip for your platform: **Windows NVIDIA** users should start with the [**latest Stable release**](https://github.com/larpcitybackup/larp/releases/latest); **Windows AMD Radeon** and **Linux/Proton** users should check the [**Releases page**](https://github.com/larpcitybackup/larp/releases) for their platform's latest build, including pre-releases. See [release channels](docs/releases.md#channels) before choosing a package. The FULL zip is the complete ready-to-run `Larp\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). This is LarpCity's complete package: no CNF base package or files from another fork are needed. Extract it, run `configure.cmd` once (point it at your own game folder), then `series-x.cmd` / `series-s.cmd`. The smaller **UPDATE** zip is only for people who already have a working `Larp\` folder; use the UPDATE package for the same platform and follow that release's update instructions and shader/pipeline cache notes.
+> Download the **FULL** zip for your platform from [Releases](https://github.com/larpcitybackup/larp/releases). Choose Windows NVIDIA, AMD Radeon, Intel Arc or [Linux/Proton](docs/linux.md#playing-a-release-package). The zip contains the complete `Larp` folder. You supply your own game folder.
+>
+> **Updating to v1.4.2 or later?** In the launcher, open **Versions** and press **Switch to** for the new version. By hand, close the game and launcher and [unpack the matching FULL zip over your existing `Larp` folder](docs/releases.md#updating-without-recompiling-shaders). Your settings, saves, mods and cache stay in place.
 
-1. **Extract the FULL release zip** for a first install. For an existing installation, follow the [UPDATE steps](docs/releases.md#updating-without-recompiling-shaders).
+1. **For a first install on Windows**, extract the FULL zip outside your game folder.
 2. **Run `configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
 3. **NVIDIA GPUs on Windows — Set Shader Heap once** (on Linux, skip this step: there is nothing to set). In File Explorer, Shift-right-click the extracted folder containing `configure.cmd` and select **Copy as path**. Open **Windows PowerShell as Administrator**, type `cd -LiteralPath ` (including the space), paste the quoted folder path, and press Enter. From that folder run:
    ```powershell
@@ -109,7 +111,7 @@ For current changes and shader/pipeline cache impact, read the [release notes](h
 - **11-Language UI Localisation (`--lang` / `LARP_LANGUAGE` / `F10` Language Menu):** English, Deutsch, Français, Español, Italiano, Polski, Português (Brasil), Русский, Türkçe, 简体中文, and 繁體中文.
 - **Full Mouse & Keyboard + Live `F10 → Controls` Editor (`LARP_CONTROLS=auto|direct|mnk|pad`):** Raw Input mouse look, direct 1:1 camera, world-map mouse, full mouse-button bindings, keyboard driving toggle, and custom `controls.ini`.
 - **Native DualSense / DualSense Edge / DualShock 4 HID** (USB & Bluetooth) with rumble, lightbar (`LARP_DS_LIGHTBAR`), adaptive triggers (`LARP_DS_TRIGGERS=1`), and PlayStation / Nintendo / PC keycap prompts (`LARP_PROMPTS=auto|playstation|nintendo|keys|xbox`).
-- **Upscalers & Frame Gen:** DLSS, FSR, DittoSR, MVFG, NVIDIA Streamline FG (`LARP_FG_BACKEND=streamline`, or picked automatically when `LARP_MFG_UNLOCKER=1` and the Streamline files are present), Reflex, HDR10 (`LARP_HDR=1`), live Exposure slider, and `LARP_MFG_UNLOCKER=1` (larp's built-in unlocker on RTX 40/50, multiplier in `F10`). With an external MFG Unlocker DLL, the multiplier is chosen in that unlocker's own menu (Backspace by default), not only in `F10`. Setup: [docs/setup-and-quickstart.md](docs/setup-and-quickstart.md#6-mfg-unlocker-and-streamline-dlss-frame-generation).
+- **Upscalers & Frame Gen:** DLSS, FSR, DittoSR, Intel XeSS (`LARP_UPSCALER=xess`, any card with shader model 6.4), MVFG, NVIDIA Streamline FG (`LARP_FG_BACKEND=streamline`, or picked automatically when `LARP_MFG_UNLOCKER=1` and the Streamline files are present), Reflex, HDR10 (`LARP_HDR=1`), live Exposure slider, and `LARP_MFG_UNLOCKER=1` (larp's built-in unlocker on RTX 40/50, multiplier in `F10`). With an external MFG Unlocker DLL, the multiplier is chosen in that unlocker's own menu (Backspace by default), not only in `F10`. Setup: [docs/setup-and-quickstart.md](docs/setup-and-quickstart.md#6-mfg-unlocker-and-streamline-dlss-frame-generation).
 - **Built-in Tools:** `larp nv-profile` (auto NVIDIA shader heap without Profile Inspector), `larp zip-logs` (sanitized log packager), startup hardware/driver advisor, `mods\` DLL/ASI loader, and `LARP_TRAINER=1`.
 
 ---
@@ -147,9 +149,11 @@ cargo build --locked --profile local-fast -p larp
 
 It makes `target\local-fast\larp.exe`. It optimizes little, skips link-time optimization and rebuilds incrementally. The checks of a debug build stay on, so a number that overflows stops the program instead of passing unseen. Add `--features diagnostics` for a [zone trace](tools/frame-report/README.md#local-zone-traces). Don't compare its frame times with those of a release build, and don't put it into a package.
 
+The other way round, `--profile fast` optimizes over all crates at once ("fat" LTO). It makes `target\fast\larp.exe`, takes more than twice as long as a release build, and runs on the same processors. Use it to compare frame times with a release build of the same commit.
+
 ### Building for a CPU without AVX-512
 
-rustc targets generic x86-64 by default. If your build picks up host-native codegen instead — for example `$env:RUSTFLAGS = '-C target-cpu=native'`, or the same in a user-level `.cargo\config.toml` — the `.exe` uses every instruction of the CPU that builds it. Built that way on a CPU with AVX-512 (Ryzen 7000 and newer, Intel 11th-gen desktop), it stops on an AVX2-only CPU with `0xC000001D` (invalid instruction) before it writes a log. Pin the AVX2 baseline when the build must also start on those CPUs:
+rustc targets generic x86-64 by default. If your build picks up host-native codegen instead — for example `$env:RUSTFLAGS = '-C target-cpu=native'`, or the same in a user-level `.cargo\config.toml` — the `.exe` uses every instruction of the CPU that builds it. Built that way on a CPU with AVX-512 (Ryzen 7000 and newer, Intel 11th-gen desktop), it does not run on an AVX2-only CPU: on Windows it names what the CPU lacks and ends before it writes a log. That check is complete for `x86-64-v3` and `znver5` only. A build for another CPU, `native` too, can use instructions the check doesn't know, and then ends with `0xC000001D` (invalid instruction) on a CPU without them. Pin the AVX2 baseline when the build must also start on those CPUs:
 
 ```powershell
 $previous = $env:RUSTFLAGS
@@ -174,7 +178,7 @@ $env:CARGO_ENCODED_RUSTFLAGS = $previousEncoded
 
 One consequence of setting either variable (the manual recipes above and the script below all do): Cargo gives `CARGO_ENCODED_RUSTFLAGS` precedence over `RUSTFLAGS`, and either over `build.rustflags` set in a config file. While one of the variables is set, rustflags from config files — this repo's `.cargo\config.toml` or a user-level one, including linker arguments and `--cfg` flags — therefore do not reach rustc for those builds. Flags already in the variables themselves are preserved (the baseline is appended to them) and both variables are restored afterwards; a flag that lives only in a config file must be moved into `RUSTFLAGS` (or the encoded variable) for such a build, or it applies again only from the next build without them.
 
-Target overrides in those variables do not combine cleanly with the appended baseline. A `-C target-feature` that enables a feature above x86-64-v3 survives it — `rustc --print cfg -C target-feature=+avx512f -C target-cpu=x86-64-v3` still reports `avx512f` — so the artifact would require AVX-512 and stop with `0xC000001D` on CPUs without it, the very failure this section prevents. A negation (`-C target-feature=-avx2`) drops a baseline feature, and a caller `-C target-cpu` is replaced by the appended baseline. Remove target-feature and target-cpu overrides from the variables when the artifact must run on every v3 CPU.
+Target overrides in those variables do not combine cleanly with the appended baseline. A `-C target-feature` that enables a feature above x86-64-v3 survives it — `rustc --print cfg -C target-feature=+avx512f -C target-cpu=x86-64-v3` still reports `avx512f` — so the artifact would require AVX-512 and not start on CPUs without it, the very failure this section prevents. A negation (`-C target-feature=-avx2`) drops a baseline feature, and a caller `-C target-cpu` is replaced by the appended baseline. Remove target-feature and target-cpu overrides from the variables when the artifact must run on every v3 CPU.
 
 `tools\build-windows-x86-64-v3.ps1` does the same for `larp.exe` and the diagnostics build, for Intel and AMD CPUs alike:
 

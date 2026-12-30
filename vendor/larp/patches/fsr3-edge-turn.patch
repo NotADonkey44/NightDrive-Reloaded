@@ -1,0 +1,70 @@
+LARP: the screen-edge fade of fsr3-edge-fade.patch only while the camera goes ahead, not
+while it turns (crates/larp-gpu/src/fgcar, LARP_FG_EDGE_FIX). After the Hustler AMD
+contributors (GPL-3.0-or-later). Applied after fsr3-car-shadow.patch by
+tools/vendor-ffx-fg-sources.ps1 to FidelityFX SDK v2.4.0.
+
+diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
+@@ -80,6 +80,44 @@
+     fInPaintingWeight = ffxSaturate(ffxMax(fInPaintingWeight, fFactor));
+ }
+ 
++// LARP: how much of the motion on the screen is the camera's going ahead (1) and
++// not its turning (0): ahead, what is left goes left and what is right goes
++// right, below goes down and above less so; in a turn all of it goes one way.
++// The edge's fade is for the first. In a turn the one frame that has the pixel
++// has it in its place, and the current frame over it shows things twice.
++// (Pairs of places across the screen, the same for every pixel, so no line
++// falls where it changes. By the Hustler AMD contributors, GPL-3.0-or-later.)
++FfxFloat32 LarpDriveShare()
++{
++    const FfxFloat32x2 fSize = FfxFloat32x2(RenderSize());
++    FfxFloat32 fApart = 0.0f;
++    FfxFloat32 fAlike = 0.0f;
++    for (FfxInt32 i = 0; i < 4; ++i)
++    {
++        const FfxFloat32 fAlong = FfxFloat32(i);
++        const FfxFloat32 fY = 0.5f + 0.12f * fAlong;
++        const FfxFloat32 fX = 0.14f + 0.24f * fAlong;
++        VectorFieldEntry left, right, above, below;
++        UnpackVectorFieldEntries(LoadGameFieldMv(FfxInt32x2(FfxFloat32x2(0.1f, fY) * fSize)), left);
++        UnpackVectorFieldEntries(LoadGameFieldMv(FfxInt32x2(FfxFloat32x2(0.9f, fY) * fSize)), right);
++        UnpackVectorFieldEntries(LoadGameFieldMv(FfxInt32x2(FfxFloat32x2(fX, 0.08f) * fSize)), above);
++        UnpackVectorFieldEntries(LoadGameFieldMv(FfxInt32x2(FfxFloat32x2(fX, 0.92f) * fSize)), below);
++        if (left.bValid && right.bValid)
++        {
++            const FfxFloat32x2 v = FfxFloat32x2(left.fMotionVector.x, right.fMotionVector.x) * fSize.x;
++            fApart += abs(v.x - v.y);
++            fAlike += abs(v.x + v.y);
++        }
++        if (above.bValid && below.bValid)
++        {
++            const FfxFloat32x2 v = FfxFloat32x2(above.fMotionVector.y, below.fMotionVector.y) * fSize.y;
++            fApart += abs(v.x - v.y);
++            fAlike += abs(v.x + v.y);
++        }
++    }
++    return fApart + fAlike > 0.0f ? smoothstep(0.15f, 0.35f, fApart / (fApart + fAlike)) : 1.0f;
++}
++
+ FfxFloat32 ComputeGenerationEdgeFade(FfxFloat32x2 fRectMarginPx, FfxFloat32x2 fOffsetPx)
+ {
+ #if defined(LARP_NO_EDGE_FADE) && LARP_NO_EDGE_FADE
+@@ -95,7 +133,15 @@
+     const FfxFloat32x2 fWarpMarginPx = fRectMarginPx - fMotionPx;
+     const FfxFloat32x2 fFeatherPx = clamp(2.0f * fMotionPx, ffxBroadcast2(FFX_FRAMEINTERPOLATION_EPSILON), ffxBroadcast2(128.0f));
+     const FfxFloat32x2 fFade = 1.0f - smoothstep(ffxBroadcast2(0.0f), fFeatherPx, fWarpMarginPx);
+-    return ffxMax(fFade.x, fFade.y);
++    // LARP: asked only where there is a fade, which is along the edges.
++    const FfxFloat32 fMost = ffxMax(fFade.x, fFade.y);
++    FfxFloat32 fShare = 0.0f;
++    [branch]
++    if (fMost > 0.0f)
++    {
++        fShare = LarpDriveShare();
++    }
++    return fMost * fShare;
+ }
+ 
+ // LARP: the player's car (crates/larp-gpu/src/fgcar). Our disocclusion pass

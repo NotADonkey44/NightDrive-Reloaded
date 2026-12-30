@@ -6,8 +6,18 @@
 // over vehicle pixels until the depth jumps. Around the car's box the field
 // also marks a fading zone where its shadow can fall.
 //
+// Without a car the player on foot is looked for: the camera holds the
+// character too while the ground goes by, so the shadow has the same trouble.
+// A person has the vehicles' bit in the stencil. The player is the nearest
+// person about where the camera holds the character that stays on the screen
+// while the ground at both sides goes by. The mark is 2, does not spread, and
+// the field gets the shadow's zone alone: arms and legs swing, so no pixel is
+// held as a car's body is. (This and Followed are the Hustler AMD
+// contributors', GPL-3.0-or-later.)
+//
 // PASS 0 NEAREST, 1 MARK, 2 ROWS, 3 COLUMNS, 4 FIELD, 5 LINES, 6 UNDER, 7 CLEAR,
-// run as CLEAR, NEAREST, MARK, ROWS/COLUMNS/UNDER each behind a LINES, FIELD.
+// 8 FEET, 9 PERSON, 10 FIGURE, 11 LIMBS, run as CLEAR, NEAREST, MARK, then
+// PERSON/FIGURE/LIMBS behind FEET, ROWS/COLUMNS/UNDER each behind a LINES, FIELD.
 // Only CLEAR and FIELD go over the whole picture.
 //
 // The box around the mark is kept from MARK on. A row or column outside it has
@@ -21,9 +31,11 @@ Texture2D<uint> MarkBefore : register(t3);   // the previous frame's mark
 RWTexture2D<uint> Mark : register(u0);       // this frame's mark, render size
 RWTexture2D<float2> Field : register(u1);    // the distortion field, render size
 RWTexture2D<uint> Nearest : register(u2);    // 1x1: the candidate nearest Anchor, packed, complemented
-// 9x1: the mark's least x and y, most x and y; Left; the previous frame's four.
+// 14x1: the mark's least x and y, most x and y; Left; the previous frame's four;
+// Foot; the least x and y, most x and y of the player on foot.
 RWTexture2D<uint> Box : register(u3);
-RWByteAddressBuffer Lines : register(u4);    // the groups of ROWS, of COLUMNS and of UNDER
+// The groups of ROWS, of COLUMNS, of UNDER, and of PERSON, FIGURE and LIMBS.
+RWByteAddressBuffer Lines : register(u4);
 
 cbuffer Settings : register(b0)
 {
@@ -39,6 +51,8 @@ cbuffer Settings : register(b0)
     float ZoneUnit;       // one pixel: the zone is 0.26 to 0.38 of it, for its weight
     uint ShadowZone;      // 1: mark the shadow's zone
     float Zoom;           // from the previous frame to this: the field of view's change (1 none)
+    float FollowShare;    // what moves at most this share of the road's motion is held by the camera (0: not asked)
+    float FootShare;      // the same for the player on foot (0: not looked for)
 }
 
 // The zoom, 16 bits in the field's row 0 (x, highest first, 0 or Unit), for
@@ -59,6 +73,13 @@ float ZoomPx(int2 p)
 
 // The most a car pixel may move between real frames, in render pixels.
 static const float StillPx = 4.0f;
+// The most a pixel may that was the car's in the frame before, or that the
+// camera follows: over a kerb or in a hard turn the whole car goes further
+// than StillPx, more so the fewer frames there are, and without a seed that
+// frame's picture has the ghost again.
+static const float HeldPx = 24.0f;
+// The road's motion is read here, at both sides of the car, in fractions of the screen.
+static const float2 RoadAt[2] = { float2(0.1f, 0.95f), float2(0.9f, 0.95f) };
 // Where the chase camera holds the car, in fractions of the screen.
 static const float2 Anchor = float2(0.5f, 0.75f);
 // No seed further from Anchor than this, in fractions of the screen's height.
@@ -125,6 +146,9 @@ uint4 LoadBoxBefore() { return uint4(Box[uint2(5, 0)], Box[uint2(6, 0)], Box[uin
 // one is done with after one run until the other adds a mark, so 0 is the end;
 // at first both have to.
 static const uint2 Left = uint2(4, 0);
+// How near the player on foot is, 0 for none.
+static const uint2 Foot = uint2(9, 0);
+uint4 LoadFootBox() { return uint4(Box[uint2(10, 0)], Box[uint2(11, 0)], Box[uint2(12, 0)], Box[uint2(13, 0)]); }
 
 // Whether a mark can lie within Dilate of p. UNDER marks below the box, by BelowPx at most.
 bool NearMark(int2 p, uint4 box)
@@ -161,7 +185,7 @@ static const int Slack = 8;
 
 bool MarkedAt(int2 q, bool previous)
 {
-    return previous ? MarkBefore.Load(int3(q, 0)) != 0 : Mark[q] != 0;
+    return previous ? MarkBefore.Load(int3(q, 0)) == 1 : Mark[q] == 1;
 }
 
 // The strip's weight at p (0 none), from the nearest marked pixel above in
@@ -197,15 +221,96 @@ float StripWeight(int2 p, uint4 box, int below, int side, bool previous)
     return best;
 }
 
+// The slower of the two sides, and the nearer. A vehicle there says nothing; false if both have one.
+bool RoadBeside(out float moved, out float nearness)
+{
+    moved = 1e9f;
+    nearness = 0.0f;
+    [unroll]
+    for (uint k = 0; k < 2; ++k)
+    {
+        const int2 at = int2(RoadAt[k] * float2(RenderSize));
+        if (!Vehicle(at))
+        {
+            moved = min(moved, MotionPx(at));
+            nearness = max(nearness, Nearness(at));
+        }
+    }
+    return moved < 1e9f;
+}
+
+// The car in motion on the screen. With a mark of the previous frame: what had
+// it. Without one (the first frame after a break, a car that was lost once): at
+// speed the road goes many times as far as the car the camera follows, while a
+// car that is not followed goes about as far as the road.
+bool Followed(int2 p)
+{
+    if (FollowShare <= 0.0f)
+        return false;
+    const float moved = MotionPx(p) - ZoomPx(p);
+    if (moved > HeldPx)
+        return false;
+    if (BeforeValid != 0 && MarkBefore.Load(int3(p, 0)) == 1)
+        return true;
+    float road, ground;
+    return RoadBeside(road, ground) && moved <= FollowShare * road;
+}
+
 bool Candidate(uint2 p)
 {
-    return FromAnchor(p) <= AnchorReach * float(RenderSize.y) && Body(int2(p)) && Still(int2(p));
+    return FromAnchor(p) <= AnchorReach * float(RenderSize.y) && Body(int2(p)) && (Still(int2(p)) || Followed(int2(p)));
 }
 
 // NEAREST and MARK start here; `seed_groups` in mask.rs covers all candidates from here on.
 uint2 FirstCandidate()
 {
     return uint2(max(Anchor * float2(RenderSize) - AnchorReach * float(RenderSize.y) - 1.0f, 0.0f));
+}
+
+// The player on foot: where the camera holds the character, in fractions of
+// the screen, and how far from there it is looked for, in fractions of the
+// screen's height.
+static const float2 FootAnchor = float2(0.5f, 0.62f);
+static const float2 FootReach = float2(0.35f, 0.4f);
+// Slower ground than this per real frame leaves no shadow behind, as a share of the screen's height.
+static const float FootLeastRoad = 0.004f;
+// What was marked in the frame before may go this share of the ground's way: a
+// body that runs sways. (The ground has another stencil, so this may be much.)
+static const float FootHeldShare = 0.5f;
+// How near it may be, as a share of the ground low at the screen's sides:
+// nearer are a first person's hands, farther is the background.
+static const float FootNearest = 3.0f;
+static const float FootFarthest = 0.2f;
+// What is so much nearer or farther than the character is not part of it.
+static const float FootDepthRatio = 1.6f;
+// The shadow's zone, from the lowest mark, in heights of the mark.
+static const float FootSides = 2.2f;
+static const float FootAbove = 1.2f;
+static const float FootBelow = 1.2f;
+
+// PERSON, FIGURE and LIMBS start here and go over so many pixels.
+uint2 FirstFoot() { return uint2(max(FootAnchor * float2(RenderSize) - FootReach * float(RenderSize.y) - 1.0f, 0.0f)); }
+uint2 FootSize()
+{
+    const float2 end = (FootAnchor * float2(RenderSize) + FootReach * float(RenderSize.y)) + 1.0f;
+    return uint2(min(end, float2(RenderSize))) - FirstFoot();
+}
+
+bool Person(int2 p) { return (StencilAt(p) & 0x43u) == 0x41u; }
+
+bool AsNear(float a, float b) { return max(a, b) <= min(a, b) * FootDepthRatio; }
+
+bool OnFoot(int2 p)
+{
+    if (any(abs(float2(p) + 0.5f - FootAnchor * float2(RenderSize)) > FootReach * float(RenderSize.y)) || !Person(p))
+        return false;
+    float road, ground;
+    if (!RoadBeside(road, ground) || road < FootLeastRoad * float(RenderSize.y))
+        return false;
+    const float near = Nearness(p);
+    const bool held = BeforeValid != 0 && MarkBefore.Load(int3(p, 0)) == 2;
+    return near <= ground * FootNearest && near >= ground * FootFarthest
+        && MotionPx(p) <= (held ? FootHeldShare : FootShare) * road + 2.0f + ZoomPx(p);
 }
 
 // UNDER starts here, in the middle of the box.
@@ -455,7 +560,7 @@ void main(uint2 p : SV_DispatchThreadID)
         for (int y = -Dilate; y <= Dilate; ++y)
         {
             for (int x = -Dilate; x <= Dilate; ++x)
-                now = now || Mark[clamp(int2(p) + int2(x, y), int2(0, 0), last)] != 0;
+                now = now || Mark[clamp(int2(p) + int2(x, y), int2(0, 0), last)] == 1;
         }
     }
     [branch]
@@ -464,7 +569,7 @@ void main(uint2 p : SV_DispatchThreadID)
         for (int v = -Dilate; v <= Dilate; ++v)
         {
             for (int u = -Dilate; u <= Dilate; ++u)
-                before = before || MarkBefore.Load(int3(clamp(int2(p) + int2(u, v), int2(0, 0), last), 0)) != 0;
+                before = before || MarkBefore.Load(int3(clamp(int2(p) + int2(u, v), int2(0, 0), last), 0)) == 1;
         }
     }
     const bool body = now;
@@ -501,6 +606,33 @@ void main(uint2 p : SV_DispatchThreadID)
             zone = saturate(2.0f * (1.0f - past));
             // Not over traffic, which moves on its own.
             if (zone > 0.0f && Vehicle(int2(p)))
+                zone = 0.0f;
+        }
+    }
+    const uint foot = FootShare > 0.0f ? Box[Foot] : 0u;
+    const uint4 figure = LoadFootBox();
+    [branch]
+    if (foot != 0 && !NoBox(figure) && !now && !before)
+    {
+        const float height = float(figure.w - figure.y) + 1.0f;
+        const float2 off = float2(p) + 0.5f - float2(0.5f * float(figure.x + figure.z) + 0.5f, float(figure.w) + 1.0f);
+        const float past = max(abs(off.x) / (FootSides * height), off.y > 0.0f ? off.y / (FootBelow * height) : -off.y / (FootAbove * height));
+        zone = saturate(3.0f * (1.0f - past));
+        [branch]
+        if (zone > 0.0f)
+        {
+            // The ground about the character, and nothing far behind it.
+            zone *= smoothstep(0.25f, 0.4f, Nearness(int2(p)) / asfloat(foot));
+            bool person = false;
+            for (int j = -Dilate; j <= Dilate && !person; ++j)
+            {
+                for (int i = -Dilate; i <= Dilate; ++i)
+                {
+                    const int2 q = clamp(int2(p) + int2(i, j), int2(0, 0), last);
+                    person = person || Vehicle(q) || (BeforeValid != 0 && MarkBefore.Load(int3(q, 0)) == 2);
+                }
+            }
+            if (person)
                 zone = 0.0f;
         }
     }
@@ -566,6 +698,99 @@ void main(uint2 thread : SV_DispatchThreadID)
 void main(uint2 p : SV_DispatchThreadID)
 {
     Mark[p] = 0u;
+}
+
+#elif PASS == 8
+
+// The player on foot is looked for only without a car.
+[numthreads(1, 1, 1)]
+void main()
+{
+    Box[Foot] = 0u;
+    Box[uint2(10, 0)] = 0xffffffffu;
+    Box[uint2(11, 0)] = 0xffffffffu;
+    Box[uint2(12, 0)] = 0u;
+    Box[uint2(13, 0)] = 0u;
+    const bool car = Nearest[uint2(0, 0)] != 0;
+    Lines.Store3(36, car ? uint3(0, 0, 0) : uint3((FootSize() + 7) / 8, 1));
+}
+
+#elif PASS == 9
+
+groupshared uint GroupFoot;
+
+[numthreads(8, 8, 1)]
+void main(uint2 thread : SV_DispatchThreadID, uint t : SV_GroupIndex)
+{
+    const uint2 p = thread + FirstFoot();
+    if (t == 0)
+        GroupFoot = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (all(p < RenderSize) && OnFoot(int2(p)))
+    {
+        uint ignored;
+        InterlockedMax(GroupFoot, asuint(Nearness(int2(p))), ignored);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (t == 0 && GroupFoot != 0)
+    {
+        uint ignored;
+        InterlockedMax(Box[Foot], GroupFoot, ignored);
+    }
+}
+
+#elif PASS == 10
+
+groupshared uint GroupFigure[4];
+
+[numthreads(8, 8, 1)]
+void main(uint2 thread : SV_DispatchThreadID, uint t : SV_GroupIndex)
+{
+    const uint2 p = thread + FirstFoot();
+    if (t == 0)
+    {
+        GroupFigure[0] = 0xffffffffu;
+        GroupFigure[1] = 0xffffffffu;
+        GroupFigure[2] = 0u;
+        GroupFigure[3] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    const uint foot = Box[Foot];
+    if (foot != 0 && all(p < RenderSize) && OnFoot(int2(p)) && AsNear(Nearness(int2(p)), asfloat(foot)))
+    {
+        Mark[p] = 2u;
+        uint ignored;
+        InterlockedMin(GroupFigure[0], p.x, ignored);
+        InterlockedMin(GroupFigure[1], p.y, ignored);
+        InterlockedMax(GroupFigure[2], p.x, ignored);
+        InterlockedMax(GroupFigure[3], p.y, ignored);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (t == 0 && GroupFigure[0] <= GroupFigure[2])
+    {
+        uint ignored;
+        InterlockedMin(Box[uint2(10, 0)], GroupFigure[0], ignored);
+        InterlockedMin(Box[uint2(11, 0)], GroupFigure[1], ignored);
+        InterlockedMax(Box[uint2(12, 0)], GroupFigure[2], ignored);
+        InterlockedMax(Box[uint2(13, 0)], GroupFigure[3], ignored);
+    }
+}
+
+#elif PASS == 11
+
+// Arms and legs that swing, however fast.
+[numthreads(8, 8, 1)]
+void main(uint2 thread : SV_DispatchThreadID)
+{
+    const uint2 p = thread + FirstFoot();
+    const uint4 box = LoadFootBox();
+    if (any(p >= RenderSize) || NoBox(box))
+        return;
+    const float2 size = float2(box.zw - box.xy) + 1.0f;
+    const float2 at = float2(p) + 0.5f;
+    if (at.x >= float(box.x) - 0.3f * size.x && at.x <= float(box.z) + 1.0f + 0.3f * size.x && at.y >= float(box.y) - 0.1f * size.y
+        && at.y <= float(box.w) + 1.0f + 0.3f * size.y && Person(int2(p)) && AsNear(Nearness(int2(p)), asfloat(Box[Foot])))
+        Mark[p] = 2u;
 }
 
 #endif

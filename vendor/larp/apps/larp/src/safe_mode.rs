@@ -131,11 +131,24 @@ impl Plan {
             self.stream_budget = self.given.stream_budget;
             self.card_budget = self.given.card_budget;
             self.console = self.given.console;
-            self.overrides.retain(|o| o.var != PIPELINE_CACHE_VAR);
+            // Automatic recovery still needs to catch a repeat compiler fault.
+            self.overrides.retain(|o| !matches!(o.var, PIPELINE_CACHE_VAR | "LARP_COMPILER_GUARD"));
             self.overrides.push(Override {
                 var: WARM_MANIFEST_VAR,
                 value: "0".to_owned(),
                 why: "the normal warm manifest is left untouched while Safe Mode switches are set",
+            });
+        }
+        self
+    }
+
+    /// Safe Mode can select Series S and thereby activate automatic pool shrinking.
+    pub fn with_rt_positions(mut self, raw: Option<&str>) -> Self {
+        if self.safe && let Some(mb) = larp_gpu::rt_positions_recovery_mb(raw) {
+            self.overrides.push(Override {
+                var: "LARP_RT_POSITIONS_MB",
+                value: mb.to_string(),
+                why: "use the default ray tracing positions pool during recovery",
             });
         }
         self
@@ -514,6 +527,7 @@ impl Executable {
 struct MarkerData {
     exe: Executable,
     run_id: Option<String>,
+    xefg: bool,
     /// The run that left it was itself a start after a crash.
     after_crash: bool,
 }
@@ -550,7 +564,7 @@ fn parse_marker(text: &str) -> Option<MarkerData> {
         return None;
     }
     let (mut path, mut size, mut modified, mut run_id) = (None, None, None, None);
-    let (mut run_seen, mut after_crash) = (false, false);
+    let (mut run_seen, mut after_crash, mut xefg) = (false, false, false);
     for line in lines.filter(|line| !line.is_empty()) {
         let (key, value) = line.split_once('=')?;
         match key {
@@ -574,6 +588,7 @@ fn parse_marker(text: &str) -> Option<MarkerData> {
                 }
                 run_id = Some(value.to_owned());
             }
+            "xefg" if !xefg && value == "1" => xefg = true,
             "after" if !after_crash && value == "crash" => after_crash = true,
             _ => return None,
         }
@@ -585,6 +600,7 @@ fn parse_marker(text: &str) -> Option<MarkerData> {
             modified: modified?,
         },
         run_id,
+        xefg,
         after_crash,
     })
 }
@@ -703,6 +719,7 @@ struct MarkerState {
     claimed_run_id: Option<String>,
     /// What the claimed marker says of the run that left it.
     claimed_run: LastRun,
+    previous_xefg: bool,
     armed_run_id: Option<String>,
 }
 
@@ -800,6 +817,7 @@ impl CrashMarker {
             return LastRun::Ended;
         }
         state.claimed = true;
+        state.previous_xefg = previous.xefg;
         state.claimed_run_id = previous.run_id;
         state.claimed_run = if previous.after_crash { LastRun::CrashedAgain } else { LastRun::Crashed };
         state.claimed_run
@@ -877,6 +895,21 @@ impl CrashMarker {
         state.armed_run_id = Some(run_id);
         state.claimed = false;
         state.claimed_run_id = None;
+    }
+
+    /// A previous crash with the provider mapped, even after declining Safe Mode.
+    pub fn previous_xefg(&self) -> bool {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).previous_xefg
+    }
+
+    /// Cover DllMain and all subsequent calls, including a switch away in play.
+    /// Never write if another process owns the marker or shutdown already cleared it.
+    pub fn mark_xefg(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(id) = &state.armed_run_id else { return false };
+        let Some(mut text) = marker_text(&self.exe, id, self.after_crash) else { return false };
+        text.push_str("xefg=1\n");
+        write_atomic(&self.path, &text).is_ok()
     }
 
     /// Resolves the recovery choice and arms this run in one step, right
@@ -1014,9 +1047,49 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
 
     let mut overrides = vec![
         Override {
+            var: "LARP_LISTS_IN_AIR",
+            value: "256".to_owned(),
+            why: "keep the usual command list limit during recovery",
+        },
+        Override {
+            var: "LARP_INFLATE_CACHE_MB",
+            value: "0".to_owned(),
+            why: "decode directly without retaining zlib blocks during recovery",
+        },
+        Override {
+            var: "LARP_PLAY_VARIANTS",
+            value: "0".to_owned(),
+            why: "skip speculative pipeline creation during recovery",
+        },
+        Override {
+            var: "LARP_STUCK_COMPILE",
+            value: "0".to_owned(),
+            why: "log slow compiles without giving up workers or listing shaders during recovery",
+        },
+        Override {
             var: "LARP_DRIVER_CACHE_FILL",
             value: "0".to_owned(),
             why: "no background driver pipeline creation while recovering a crash",
+        },
+        Override {
+            var: "LARP_COMPILER_GUARD",
+            value: "0".to_owned(),
+            why: "explicit Safe Mode leaves driver exceptions to Windows",
+        },
+        Override {
+            var: "LARP_PRELOAD_LOW_RAM",
+            value: "0".to_owned(),
+            why: "keep the ordinary pipeline worker limits during recovery",
+        },
+        Override {
+            var: "LARP_BOUND_TABLE_ROWS",
+            value: "0".to_owned(),
+            why: "allow single rows to use the whole heap view",
+        },
+        Override {
+            var: "LARP_REUSE_STAGE_NOTES",
+            value: "0".to_owned(),
+            why: "record queue access again for each shader stage",
         },
         Override {
             var: "LARP_BIND_SPARE_TRIM",
@@ -1024,9 +1097,29 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "keep the ordinary spare-pool retention policy",
         },
         Override {
+            var: "LARP_MOUSE_AUTO_CAPTURE",
+            value: "0".to_owned(),
+            why: "a free mouse waits for a click instead of a move",
+        },
+        Override {
+            var: "LARP_PHASE_RING_WAIT",
+            value: "0".to_owned(),
+            why: "leave the title's recording queue and its lock unchanged",
+        },
+        Override {
+            var: "LARP_DRIVER_PRIORITY",
+            value: "0".to_owned(),
+            why: "no detour of the system call for card memory",
+        },
+        Override {
             var: "LARP_RELAY_EACH",
             value: "0".to_owned(),
             why: "submissions the card has run land all at once, as before",
+        },
+        Override {
+            var: "LARP_RT_REUSE_TRIMMED",
+            value: "0".to_owned(),
+            why: "release all trimmed ray-tracing decode pages before allocating",
         },
         // It only saves card memory, so it is off while recovering.
         Override {
@@ -1035,9 +1128,64 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "keep the ordinary ray tracing BLAS snapshot cache policy",
         },
         Override {
+            var: "LARP_OBJECT_ROOM",
+            value: "0".to_owned(),
+            why: "the title makes its pool of world objects itself",
+        },
+        Override {
+            var: "LARP_RT_KEEP_IDLE",
+            value: "0".to_owned(),
+            why: "release idle ray tracing memory after the ordinary wait",
+        },
+        Override {
             var: "LARP_JOB_WAKE_REPAIR",
             value: "0".to_owned(),
             why: "the title's job worker goes to sleep as the title wrote it",
+        },
+        Override {
+            var: "LARP_LOW_PRIORITY_TURN",
+            value: "0".to_owned(),
+            why: "threads below normal priority are not raised on a full processor",
+        },
+        Override {
+            var: "LARP_MIP_ALIGNED_BC_TAIL",
+            value: "0".to_owned(),
+            why: "keep the ordinary full BC backing on devices requiring aligned top levels",
+        },
+        Override {
+            var: "LARP_REUSE_FED_BOUNDS",
+            value: "0".to_owned(),
+            why: "count each graphics heap read even inside a range already recorded",
+        },
+        Override {
+            var: "LARP_DRAW_SEARCH_GUARD",
+            value: "0".to_owned(),
+            why: "the title searches its draw table as it was written",
+        },
+        Override {
+            var: "LARP_SPARE_JOBS",
+            value: "0".to_owned(),
+            why: "the title works with the jobs of its own pool only",
+        },
+        Override {
+            var: "LARP_FRAME_HEAP_WAIT",
+            value: "0".to_owned(),
+            why: "leave the title's frame heap breakpoints unchanged",
+        },
+        Override {
+            var: "LARP_LOAD_LIST_GUARD",
+            value: "0".to_owned(),
+            why: "leave the title's load queue loop unchanged",
+        },
+        Override {
+            var: "LARP_OPTION_CHANGE_GUARD",
+            value: "0".to_owned(),
+            why: "the title frees its shader object at an option change by itself",
+        },
+        Override {
+            var: "LARP_ALIAS_EVICT_FIRST",
+            value: "0".to_owned(),
+            why: "wait for recorded lists before evicting replaced alias heaps",
         },
         Override {
             var: "LARP_ALIAS_THROUGH_IDLE_TRIM",
@@ -1045,9 +1193,74 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "keep the ordinary alias-copy scratch lifetime",
         },
         Override {
+            var: "LARP_ELEMENT_POOL_GUARD",
+            value: "0".to_owned(),
+            why: "leave the title's full element pool check unchanged",
+        },
+        Override {
+            var: "LARP_CONSTANT_FIT",
+            value: "0".to_owned(),
+            why: "reserve space for the maximum draw record count",
+        },
+        Override {
+            var: "LARP_CONSTANT_ROOM",
+            value: "0".to_owned(),
+            why: "the title makes the heap for its materials itself",
+        },
+        Override {
+            var: "LARP_COPY_SIGNAL_RETRY",
+            value: "0".to_owned(),
+            why: "stop at the first failed copy queue signal",
+        },
+        Override {
+            var: "LARP_ROOT_UAV_SPARES",
+            value: "0".to_owned(),
+            why: "take a fresh slot for each new root UAV",
+        },
+        Override {
+            var: "LARP_QUEUE_TURN",
+            value: "0".to_owned(),
+            why: "a thread waits to put into a queue as the title wrote it",
+        },
+        Override {
+            var: "LARP_DEFER_REQUIRED_FIRST",
+            value: "0".to_owned(),
+            why: "translate deferred lists in their usual order during recovery",
+        },
+        Override {
+            var: "LARP_DEFER_COPY_TOUCH",
+            value: "0".to_owned(),
+            why: "build the full resource map before checking pending copies",
+        },
+        Override {
+            var: "LARP_THIN_ROOM",
+            value: "0".to_owned(),
+            why: "check queue space under the lock at every list handoff",
+        },
+        Override {
+            var: "LARP_LEND_PRIORITY",
+            value: "0".to_owned(),
+            why: "threads that translate lists keep their own priority",
+        },
+        Override {
+            var: "LARP_OVERLAY_COMMIT_TRIM",
+            value: "0".to_owned(),
+            why: "keep spare panel uploads for the next redraw",
+        },
+        Override {
+            var: "LARP_COMPUTE_PAGES",
+            value: "0".to_owned(),
+            why: "send only released pages at compute enqueue",
+        },
+        Override {
             var: "LARP_OVERLAY_CARD_IDLE_TRIM",
             value: "0".to_owned(),
             why: "keep the ordinary overlay card-copy retention policy",
+        },
+        Override {
+            var: "LARP_FULL_SUN_SHADOWS",
+            value: "0".to_owned(),
+            why: "keep the title's choice of sun shadow tiles",
         },
         Override {
             var: "LARP_NO_MODS",
@@ -1055,9 +1268,39 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "no mods are loaded; a mod can crash the title",
         },
         Override {
+            var: "LARP_VOLUME_MIP_DEPTH",
+            value: "0".to_owned(),
+            why: "keep the original depth of streamed volumes",
+        },
+        Override {
+            var: "LARP_TEXTURE_RECOVERY",
+            value: "0".to_owned(),
+            why: "keep the usual delay before returning texture detail",
+        },
+        Override {
+            var: "LARP_RESIDENCY_STREAMED_FIRST",
+            value: "0".to_owned(),
+            why: "streamed textures rank on the card as Windows ranks them",
+        },
+        Override {
             var: "LARP_RR_IDLE_GUIDES_TRIM",
             value: "0".to_owned(),
             why: "keep the normal RR guide lifetime",
+        },
+        Override {
+            var: "LARP_UPSCALER_MASKS",
+            value: "0".to_owned(),
+            why: "leave the title's upscaler code as built, without its stencil and G-buffer mask pass or textures",
+        },
+        Override {
+            var: "LARP_XESS_CLEAN",
+            value: "0".to_owned(),
+            why: "give XeSS the original colour without the extra HDR pass",
+        },
+        Override {
+            var: "LARP_XESS_REACTIVE",
+            value: "0".to_owned(),
+            why: "give XeSS no responsive pixel mask",
         },
         Override {
             var: "LARP_MFG_UNLOCKER",
@@ -1065,9 +1308,24 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "MFG Unlocker off: its loader is not asked",
         },
         Override {
+            var: "LARP_RT_SCRATCH_INDEX",
+            value: "0".to_owned(),
+            why: "scan the original ray-tracing scratch addresses for each build",
+        },
+        Override {
+            var: "LARP_RT_INSTANCE_PAGES",
+            value: "0".to_owned(),
+            why: "give each ray tracing instance pass its own buffer",
+        },
+        Override {
             var: "LARP_RT_DECODE_IDLE_TRIM",
             value: "0".to_owned(),
             why: "keep the ordinary ray-tracing decode page cache policy",
+        },
+        Override {
+            var: "LARP_SWEEP",
+            value: "0".to_owned(),
+            why: "restore ordinary individual retirement while recovering",
         },
         Override {
             var: "LARP_MFG_UNLOCKER_DLL",
@@ -1075,14 +1333,54 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "no external MFG Unlocker DLL is named",
         },
         Override {
+            var: "LARP_WATCH_UNCOVERED",
+            value: "0".to_owned(),
+            why: "keep the ordinary submission write-watch asking order",
+        },
+        Override {
             var: "LARP_NIS_IDLE_COPY_TRIM",
             value: "0".to_owned(),
             why: "the sharpening copy keeps its established lifetime",
         },
         Override {
+            var: "LARP_GATHER_ADDRESS",
+            value: "0".to_owned(),
+            why: "keep the earlier clamping of texture gathers while recovering",
+        },
+        Override {
+            var: "LARP_UPSCALER_CLEAN",
+            value: "0".to_owned(),
+            why: "no pass of the layer's before the upscaler",
+        },
+        Override {
+            var: "LARP_VRAM_EARLY_TRIM",
+            value: "0".to_owned(),
+            why: "keep the normal card memory thresholds during recovery",
+        },
+        Override {
             var: "LARP_ADAPTIVE_CARD_HEAPS",
             value: "0".to_owned(),
             why: "restore normal device-local heap growth while recovering",
+        },
+        Override {
+            var: "LARP_CARD_PEAKS",
+            value: "0".to_owned(),
+            why: "skip the history of local memory charges while recovering",
+        },
+        Override {
+            var: "LARP_SCRATCH_CARD_ROOM",
+            value: "0".to_owned(),
+            why: "list scratch is made in the card's memory whatever the card holds",
+        },
+        Override {
+            var: "LARP_GPU_DETILE",
+            value: "0".to_owned(),
+            why: "streamed textures are put in order by the processor, with no compute work on the card",
+        },
+        Override {
+            var: "LARP_GUARD_ONCE",
+            value: "0".to_owned(),
+            why: "refreshes release the guard lock after checking for a known view",
         },
         // It only saves card memory, so it is off while recovering.
         Override {
@@ -1091,9 +1389,70 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "restore ordinary empty heap retirement while recovering",
         },
         Override {
+            var: "LARP_ALIAS_HEAP_MAX_MB",
+            value: "512".to_owned(),
+            why: "keep shared render targets in the larger heaps while recovering",
+        },
+        Override {
+            var: "LARP_TITLE_TEXTURES_IN_HEAPS",
+            value: "0".to_owned(),
+            why: "keep title textures out of the shared streaming heaps",
+        },
+        Override {
+            var: "LARP_LIVE_TEXHEAP_COMPACTION",
+            value: "0".to_owned(),
+            why: "streamed textures stay where they are on the card",
+        },
+        Override {
+            var: "LARP_GUARD_BITS",
+            value: "0".to_owned(),
+            why: "the write guards check clean blocks one at a time",
+        },
+        Override {
+            var: "LARP_MIP_READ_REUSE",
+            value: "0".to_owned(),
+            why: "reuse only exact sizes for texture reads",
+        },
+        Override {
+            var: "LARP_DSTORAGE_MIP_IN_PLACE",
+            value: "0".to_owned(),
+            why: "read plain files into scratch space before copying texture levels",
+        },
+        Override {
+            var: "LARP_COLD_SKIP",
+            value: "0".to_owned(),
+            why: "every refresh of a memory copy looks at every page",
+        },
+        Override {
+            var: "LARP_GEOMETRY_GROWTH",
+            value: "0".to_owned(),
+            why: "use the ordinary shared heap size when geometry needs space",
+        },
+        Override {
+            var: "LARP_GEOMETRY_MISSES",
+            value: "0".to_owned(),
+            why: "search every shared geometry buffer on each request",
+        },
+        Override {
             var: "LARP_GEOMETRY_EMPTY_TRIM",
             value: "0".to_owned(),
             why: "restore ordinary committed geometry retirement while recovering",
+        },
+        Override {
+            var: "LARP_ASYNC_RESIDENCY",
+            value: "0".to_owned(),
+            why: "textures are in the card's memory once they are made, with no paging behind them",
+        },
+        // It only saves card memory, so it is off while recovering.
+        Override {
+            var: "LARP_TIGHT_COPIES",
+            value: "0".to_owned(),
+            why: "small copies of title memory keep 64 KiB each, as before",
+        },
+        Override {
+            var: "LARP_OWNED_SLAB_SMALL_BINS",
+            value: "0".to_owned(),
+            why: "use 16 MiB slabs for device-local copies",
         },
         Override {
             var: "LARP_STABILISE_LAZY_HISTORY",
@@ -1101,9 +1460,39 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "experimental stabiliser history allocation off",
         },
         Override {
+            var: "LARP_GEOMETRY_SMALL_WHOLE",
+            value: "0".to_owned(),
+            why: "restore full-sized geometry buffers during recovery",
+        },
+        Override {
+            var: "LARP_DEFER_TIE_BACKOFF",
+            value: "0".to_owned(),
+            why: "retry tied translation trials after one minute",
+        },
+        Override {
+            var: "LARP_REA_SCHED",
+            value: "0".to_owned(),
+            why: "keep lighting and water recording on the original schedule",
+        },
+        Override {
             var: "LARP_FRAME_GENERATION",
             value: "off".to_owned(),
             why: "frame generation off; its path touches the upscaler and reflex hooks",
+        },
+        Override {
+            var: "LARP_BACKGROUND_FPS",
+            value: "off".to_owned(),
+            why: "keep frame pacing independent of window focus",
+        },
+        Override {
+            var: "LARP_FG_RESET_CUTS",
+            value: "0".to_owned(),
+            why: "frame generation starts anew at every reset the game asks for",
+        },
+        Override {
+            var: "LARP_SL_CHECK_COUNT",
+            value: "0".to_owned(),
+            why: "use the frame count reported by Streamline",
         },
         // It only saves card memory, so it is off while recovering.
         Override {
@@ -1112,9 +1501,24 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "keep the ordinary Streamline UI ring lifetime",
         },
         Override {
+            var: "LARP_SL_DISPLAY_POWER",
+            value: "0".to_owned(),
+            why: "leave Streamline generation independent of monitor power",
+        },
+        Override {
             var: "LARP_SL_INPUT_IDLE_TRIM",
             value: "0".to_owned(),
             why: "keep the ordinary Streamline input copy lifetime",
+        },
+        Override {
+            var: "LARP_DEPTH_REBUILD",
+            value: "0".to_owned(),
+            why: "keep the original depth clear when the title rebuilds its summary",
+        },
+        Override {
+            var: "LARP_KEPT_PROTECT",
+            value: "0".to_owned(),
+            why: "keep the usual texture eviction order",
         },
         Override {
             var: "LARP_MVFG_SCALED_DEPTH_TRIM",
@@ -1122,14 +1526,30 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "keep the ordinary MVFG scaled depth scratch lifetime",
         },
         Override {
+            var: "LARP_LAMP_DISPATCH_PARTS",
+            value: "0".to_owned(),
+            why: "keep the original set of indirect dispatches that run in parts",
+        },
+        Override {
             var: "LARP_MVFG_HISTORY_MEMBER_REUSE",
             value: "0".to_owned(),
             why: "experimental MVFG history copy reuse off",
         },
         Override {
+            var: "LARP_FG_BLACK_CHECK",
+            value: "0".to_owned(),
+            why: "frame generation is not looked at for a black screen",
+        },
+        Override {
             var: "LARP_FG_PICTURE_REUSE",
             value: "0".to_owned(),
             why: "experimental frame-generation picture reuse off",
+        },
+        // Manual MVFG incompatible picture release before rebuilding.
+        Override {
+            var: "LARP_FG_PICTURE_RESIZE_RELEASE",
+            value: "0".to_owned(),
+            why: "keep the ordinary frame generation picture rebuild order",
         },
         // It only saves card memory, so it is off while recovering.
         Override {
@@ -1138,14 +1558,109 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "keep the ordinary manual MVFG context lifetime",
         },
         Override {
+            var: "LARP_TORN_DOWN_GUARDS",
+            value: "0".to_owned(),
+            why: "leave the title's object creation and cleanup unchanged",
+        },
+        Override {
+            var: "LARP_DETAIL_POINTS_GUARD",
+            value: "1".to_owned(),
+            why: "keep the vehicle detail list within the stack space available after a pause",
+        },
+        Override {
             var: "LARP_LOD_GOVERNOR",
             value: "0".to_owned(),
             why: "keep the chosen object-detail distance fixed while recovering",
         },
         Override {
+            var: "LARP_LEVEL_HOLD_MS",
+            value: "0".to_owned(),
+            why: "let the title release texture levels without delay",
+        },
+        Override {
+            var: "LARP_NEAREST_DETAIL",
+            value: "0".to_owned(),
+            why: "leave the title's code for the nearest textures as it is",
+        },
+        Override {
+            var: "LARP_TEXTURE_SETTLE",
+            value: "0".to_owned(),
+            why: "use the ordinary interval between cuts to texture detail",
+        },
+        Override {
+            var: "LARP_STREAM_SPEED_RULE",
+            value: "title".to_owned(),
+            why: "keep the title's limit on texture upgrades at driving speed; its function is not replaced",
+        },
+        Override {
+            var: "LARP_SAVE_LOAN",
+            value: "0".to_owned(),
+            why: "use the ordinary streaming budget rules while a save waits",
+        },
+        Override {
+            var: "LARP_LOAD_HAND_OVER",
+            value: "0".to_owned(),
+            why: "the title's sleeps while it loads end when they are over",
+        },
+        Override {
+            var: "LARP_OPT_RECORD_PRIORITY",
+            value: "off".to_owned(),
+            why: "recording threads keep their priority even without deferred lists",
+        },
+        Override {
+            var: "LARP_WORLD_LOADER_PRIORITY",
+            value: "off".to_owned(),
+            why: "the title's loop that brings the world in is left as it is",
+        },
+        Override {
+            var: "LARP_TEXTURES_IN_RAM",
+            value: "0".to_owned(),
+            why: "keep no streamed texture in the PC's memory once it left the card while recovering",
+        },
+        Override {
+            var: "LARP_INLINE_WORDS_ONLY",
+            value: "0".to_owned(),
+            why: "restore ordinary GPU descriptor-list assembly while recovering",
+        },
+        Override {
+            var: "LARP_DSTORAGE_JOIN_WEIGHTED",
+            value: "0".to_owned(),
+            why: "restore ordinary DirectStorage joining while recovering",
+        },
+        Override {
             var: "LARP_STAGING_CARD_CAP",
             value: "0".to_owned(),
             why: "restore uncapped staging and normal idle retirement while recovering",
+        },
+        Override {
+            var: "LARP_GEOMETRY_WAKE",
+            value: "0".to_owned(),
+            why: "finish geometry cleanup before waking uploaders",
+        },
+        Override {
+            var: "LARP_TAKEN_RANGES",
+            value: "0".to_owned(),
+            why: "restore the previous upload rules for buffers the GPU writes",
+        },
+        Override {
+            var: "LARP_TEXTURE_OVERLAPS",
+            value: "0".to_owned(),
+            why: "limit texture refreshes to the previous lookup after a write",
+        },
+        Override {
+            var: "LARP_HEAPFEED_REUSE",
+            value: "0".to_owned(),
+            why: "clear the space for each graphics heap snapshot before filling it",
+        },
+        Override {
+            var: "LARP_UPLOAD_STOCK",
+            value: "0".to_owned(),
+            why: "no speculative startup upload stock while recovering",
+        },
+        Override {
+            var: "LARP_FEED_DIRECT",
+            value: "0".to_owned(),
+            why: "use the copy queue for the graphics heap during recovery",
         },
         // Completed manual FG retirement while its presenter steps aside.
         Override {
@@ -1159,9 +1674,24 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "windowed, so a swap-chain or fullscreen mode is not the cause",
         },
         Override {
+            var: "LARP_FSR_FG_INPUT_CHECK",
+            value: "0".to_owned(),
+            why: "frame generation is off, including its input size check",
+        },
+        Override {
             var: "LARP_FG_HUDLESS_LAZY",
             value: "0".to_owned(),
             why: "experimental leased HUD-less capture off",
+        },
+        Override {
+            var: "LARP_ALIAS_REPACK",
+            value: "0".to_owned(),
+            why: "pack the shared heaps largest first",
+        },
+        Override {
+            var: "LARP_RT_PREVIOUS_DEST",
+            value: "0".to_owned(),
+            why: "check earlier ray tracing jobs again before reusing indices",
         },
         Override {
             var: "LARP_RT_SPARSE_PREBUILT",
@@ -1169,9 +1699,29 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "restore whole prebuilt ray tracing slabs instead of experimental tile backing",
         },
         Override {
+            var: "LARP_RT_RANGE_ENDS",
+            value: "0".to_owned(),
+            why: "check all earlier ray tracing ranges for overlap",
+        },
+        Override {
             var: "LARP_RT_POSITIONS_STEP_KB",
             value: "1024".to_owned(),
             why: "restore the default ray tracing positions backing granularity",
+        },
+        Override {
+            var: "LARP_SHORT_NORM",
+            value: "0".to_owned(),
+            why: "keep explicit endpoint checks on normalized buffer reads",
+        },
+        Override {
+            var: "LARP_SOUND_RAYS",
+            value: "1".to_owned(),
+            why: "keep invalid rays away from the card during crash recovery",
+        },
+        Override {
+            var: "LARP_RT_SLOT_GUARD",
+            value: "0".to_owned(),
+            why: "use the previous cleanup of ray tracing views",
         },
         Override {
             var: "LARP_RT_COMPACT_PREBUILT",
@@ -1179,14 +1729,59 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "keep prebuilt ray tracing structures as they are built, with no copies on the card",
         },
         Override {
+            var: "LARP_RT_SIZE_IN_PLACE",
+            value: "0".to_owned(),
+            why: "size ray tracing builds with a separate copy of the geometry descriptions",
+        },
+        Override {
+            var: "LARP_RT_UPDATE_DROP_COMPACTION",
+            value: "0".to_owned(),
+            why: "updates of ray tracing structures get the game's own flags",
+        },
+        Override {
+            var: "LARP_DRIVER_CORES",
+            value: "0".to_owned(),
+            why: "leave configurable driver thread placement off while recovering a crash",
+        },
+        Override {
             var: PIPELINE_CACHE_VAR,
             value: pipelines_dir(cache_dir).to_string_lossy().into_owned(),
             why: "a separate pipeline cache; stale or corrupt normal caches are not read",
         },
         Override {
+            var: "LARP_AUDIO_ASYNC",
+            value: "0".to_owned(),
+            why: "restore inline audio decoding and convolution while recovering",
+        },
+        Override {
+            var: "LARP_SCRIPT_CALL_GUARD",
+            value: "0".to_owned(),
+            why: "no made-up answer for a script's call on a missing object",
+        },
+        Override {
+            var: "LARP_RR_HIT_DEPTH",
+            value: "0".to_owned(),
+            why: "select reflection hits without matching the upscaler's depth texture",
+        },
+        Override {
             var: "LARP_RR_HIT_IDLE_TRIM",
             value: "0".to_owned(),
             why: "keep the ordinary ray reconstruction hit snapshot cache policy",
+        },
+        Override {
+            var: "LARP_SDL_SLOT_RESET",
+            value: "0".to_owned(),
+            why: "keep the previous input history when SDL reuses a controller slot",
+        },
+        Override {
+            var: "LARP_WATER_DISTURBER_ORDER",
+            value: "0".to_owned(),
+            why: "no hooks in the title's water code while recovering",
+        },
+        Override {
+            var: "LARP_WEATHER_RAIN_SKY",
+            value: "0".to_owned(),
+            why: "disable experimental rain clouds and drop requests",
         },
     ];
     if strict {
@@ -1203,6 +1798,13 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             },
         ]);
     }
+
+    // Strict mode also needs the default slots for translated shaders.
+    overrides.push(Override {
+        var: "LARP_VIEW_HEAP",
+        value: String::new(),
+        why: "restore the default view heap selection",
+    });
 
     // Chosen in `main` before the arguments are parsed, so `--safe-strict`
     // cannot set it; leave it out rather than move `agility::choose`.
@@ -1385,6 +1987,18 @@ mod tests {
         std::env::temp_dir().join("larp-safe-mode-cache")
     }
 
+    #[test]
+    fn safe_mode_skips_split_lighting_and_mirror_hooks() {
+        let var = "LARP_REA_SCHED";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), var), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            for start in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&start, var), Some("0"));
+            }
+        }
+    }
+
     fn value<'a>(plan: &'a Plan, var: &str) -> Option<&'a str> {
         plan.overrides
             .iter()
@@ -1392,8 +2006,55 @@ mod tests {
             .map(|o| o.value.as_str())
     }
 
+    #[test]
+    fn recovery_disables_decoded_zlib_retention() {
+        let var = "LARP_INFLATE_CACHE_MB";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), var), None);
+        for strict in [false, true] {
+            assert_eq!(value(&plan(true, strict, &cache(), Given::default()), var), Some("0"));
+        }
+    }
+
     fn safe_plan() -> Plan {
         plan(true, false, &cache(), Given::default())
+    }
+
+    #[test]
+    fn recovery_keeps_the_usual_list_limit() {
+        let limit = "LARP_LISTS_IN_AIR";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), limit), None);
+        for strict in [false, true] {
+            assert_eq!(value(&plan(true, strict, &cache(), Given::default()), limit), Some("256"));
+        }
+    }
+
+    /// Not by the card budget: a start after a crash has the usual one again.
+    #[test]
+    fn safe_mode_does_not_ask_streamed_textures_to_leave_first() {
+        const VAR: &str = "LARP_RESIDENCY_STREAMED_FIRST";
+        for card_budget in [None, Some(12_288)] {
+            let given = || Given { card_budget, ..Given::default() };
+            assert_eq!(value(&plan(false, false, &cache(), given()), VAR), None);
+            for strict in [false, true] {
+                let p = plan(true, strict, &cache(), given());
+                for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                    assert_eq!(value(&p, VAR), Some("0"), "{card_budget:?}, strict {strict}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_keeps_replaced_alias_heaps_until_recorded_lists_finish() {
+        const VAR: &str = "LARP_ALIAS_EVICT_FIRST";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), VAR), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, VAR), Some("0"));
+                assert_eq!(p.overrides.iter().filter(|o| o.var == VAR).count(), 1);
+            }
+        }
     }
 
     #[test]
@@ -1403,7 +2064,39 @@ mod tests {
             let p = plan(safe, strict, &cache(), Given::default());
             for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
                 assert_eq!(value(&p, "LARP_ALIAS_THROUGH_IDLE_TRIM"), Some("0"));
+                assert_eq!(value(&p, "LARP_ALIAS_REPACK"), Some("0"));
                 assert_eq!(p.overrides.iter().filter(|o| o.var == "LARP_ALIAS_THROUGH_IDLE_TRIM").count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn safe_mode_leaves_the_frame_heap_load_list_and_option_change_to_the_title() {
+        let guards = ["LARP_FRAME_HEAP_WAIT", "LARP_LOAD_LIST_GUARD", "LARP_OPTION_CHANGE_GUARD"];
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                for var in guards {
+                    assert_eq!(value(&p, var), Some("0"), "{var}");
+                    assert_eq!(p.overrides.iter().filter(|o| o.var == var).count(), 1, "{var}");
+                }
+            }
+        }
+        let normal = plan(false, false, &cache(), Given::default());
+        for var in guards {
+            assert_eq!(value(&normal, var), None, "{var}");
+        }
+    }
+
+    #[test]
+    fn safe_mode_keeps_the_titles_sun_shadow_tiles() {
+        const VAR: &str = "LARP_FULL_SUN_SHADOWS";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), VAR), None);
+        for (safe, strict) in [(true, false), (false, true), (true, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, VAR), Some("0"));
+                assert_eq!(p.overrides.iter().filter(|o| o.var == VAR).count(), 1);
             }
         }
     }
@@ -1423,6 +2116,41 @@ mod tests {
         assert_eq!(plan.stream_budget, Some(3000));
         assert_eq!(plan.card_budget, Some(5000));
         assert_eq!(banner(&plan), "");
+    }
+
+    #[test]
+    fn recovery_keeps_the_previous_sdl_slot_history() {
+        const RESET: &str = "LARP_SDL_SLOT_RESET";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), RESET), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, RESET), Some("0"));
+            }
+        }
+    }
+
+    #[test]
+    fn safe_mode_places_no_water_hooks() {
+        const ORDER: &str = "LARP_WATER_DISTURBER_ORDER";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), ORDER), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, ORDER), Some("0"));
+                assert_eq!(p.overrides.iter().filter(|o| o.var == ORDER).count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn every_safe_start_disables_rain_clouds() {
+        let normal = plan(false, false, &cache(), Given::default());
+        assert_eq!(value(&normal, "LARP_WEATHER_RAIN_SKY"), None);
+        let plan = |strict| plan(true, strict, &cache(), Given::default());
+        for start in [plan(false), plan(true), plan(false).from_previous_crash(false), plan(true).from_previous_crash(false)] {
+            assert_eq!(value(&start, "LARP_WEATHER_RAIN_SKY"), Some("0"));
+        }
     }
 
     #[test]
@@ -1452,45 +2180,257 @@ mod tests {
     }
 
     #[test]
+    fn recovery_keeps_the_usual_translation_order() {
+        let var = "LARP_DEFER_REQUIRED_FIRST";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), var), None);
+        for (safe, strict) in [(true, false), (false, true), (true, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&p, var), Some("0"));
+            assert_eq!(value(&p.from_previous_crash(false), var), Some("0"));
+        }
+    }
+
+    #[test]
+    fn safe_mode_lets_texture_levels_go_when_the_title_asks() {
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_LEVEL_HOLD_MS"), None);
+        for strict in [false, true] {
+            let p = plan(true, strict, &cache(), Given::default());
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, "LARP_LEVEL_HOLD_MS"), Some("0"));
+                assert!(banner(&p).lines().any(|line| {
+                    line.contains("LARP_LEVEL_HOLD_MS=0") && line.contains("release texture levels without delay")
+                }), "describe the hold even when diagnostics still count requests");
+            }
+        }
+    }
+
+    #[test]
+    fn safe_mode_forces_async_audio_off() {
+        let normal = plan(false, false, &cache(), Given::default());
+        assert_eq!(value(&normal, "LARP_AUDIO_ASYNC"), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let mode = plan(safe, strict, &cache(), Given::default());
+            for p in [mode.clone(), mode.clone().from_previous_crash(false), mode.from_previous_crash(true)] {
+                assert_eq!(value(&p, "LARP_AUDIO_ASYNC"), Some("0"));
+                assert_eq!(p.overrides.iter().filter(|o| o.var == "LARP_AUDIO_ASYNC").count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_leaves_the_recording_queue_unchanged() {
+        let var = "LARP_PHASE_RING_WAIT";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), var), None);
+        for (safe, strict) in [(true, false), (false, true), (true, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&p, var), Some("0"));
+            assert_eq!(value(&p.from_previous_crash(false), var), Some("0"));
+        }
+    }
+
+    #[test]
+    fn safe_mode_keeps_ordinary_texture_raises() {
+        const VAR: &str = "LARP_TEXTURE_SETTLE";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), VAR), None);
+        for (safe, strict) in [(true, false), (false, true), (true, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&p, VAR), Some("0"));
+            assert_eq!(value(&p.from_previous_crash(false), VAR), Some("0"));
+        }
+    }
+
+    #[test]
+    fn safe_mode_keeps_the_titles_own_sleeps_while_loading() {
+        let normal = plan(false, false, &cache(), Given::default());
+        assert_eq!(value(&normal, "LARP_LOAD_HAND_OVER"), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&p, "LARP_LOAD_HAND_OVER"), Some("0"));
+        }
+    }
+
+    /// Also where the player set it: it changes the title's code.
+    #[test]
+    fn safe_mode_leaves_loader_and_recording_priorities_alone() {
+        for name in ["LARP_WORLD_LOADER_PRIORITY", "LARP_OPT_RECORD_PRIORITY"] {
+            for strict in [false, true] {
+                assert_eq!(value(&plan(true, strict, &cache(), Given::default()), name), Some("off"));
+            }
+            assert_eq!(value(&plan(false, false, &cache(), Given::default()), name), None);
+        }
+    }
+
+    #[test]
+    fn safe_mode_disables_save_loans() {
+        let var = "LARP_SAVE_LOAN";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), var), None);
+        for strict in [false, true] {
+            let p = plan(true, strict, &cache(), Given::default());
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, var), Some("0"));
+                assert!(banner(&p).contains("LARP_SAVE_LOAN=0"));
+            }
+        }
+    }
+
+    #[test]
+    fn safe_recovery_restores_gpu_list_assembly() {
+        let normal = plan(false, false, &cache(), Given::default());
+        assert_eq!(value(&normal, "LARP_INLINE_WORDS_ONLY"), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let mode = plan(safe, strict, &cache(), Given::default());
+            for mode in [mode.clone(), mode.from_previous_crash(false)] {
+                assert_eq!(value(&mode, "LARP_INLINE_WORDS_ONLY"), Some("0"));
+            }
+        }
+    }
+
+    #[test]
     fn safe_mode_forces_staging_card_policy_off() {
         let normal = plan(false, false, &cache(), Given::default());
         assert_eq!(value(&normal, "LARP_STAGING_CARD_CAP"), None);
+        assert_eq!(value(&normal, "LARP_DSTORAGE_JOIN_WEIGHTED"), None);
         for strict in [false, true] {
             let safe = plan(true, strict, &cache(), Given::default());
             assert_eq!(value(&safe, "LARP_STAGING_CARD_CAP"), Some("0"));
+            assert_eq!(value(&safe, "LARP_DSTORAGE_JOIN_WEIGHTED"), Some("0"));
         }
         let marker = plan(true, false, &cache(), Given::default()).from_previous_crash(false);
         assert_eq!(value(&marker, "LARP_PIPELINE_CACHE_DIR"), None);
         assert_eq!(value(&marker, "LARP_STAGING_CARD_CAP"), Some("0"));
+        assert_eq!(value(&marker, "LARP_DSTORAGE_JOIN_WEIGHTED"), Some("0"));
+    }
+
+    #[test]
+    fn safe_mode_keeps_no_textures_in_pc_memory() {
+        let normal = plan(false, false, &cache(), Given::default());
+        assert_eq!(value(&normal, "LARP_TEXTURES_IN_RAM"), None);
+        for strict in [false, true] {
+            let safe = plan(true, strict, &cache(), Given::default());
+            for p in [safe.clone(), safe.clone().from_previous_crash(false), safe.from_previous_crash(true)] {
+                assert_eq!(value(&p, "LARP_TEXTURES_IN_RAM"), Some("0"));
+                assert_eq!(p.overrides.iter().filter(|o| o.var == "LARP_TEXTURES_IN_RAM").count(), 1);
+            }
+        }
+        assert!(banner(&safe_plan()).contains("LARP_TEXTURES_IN_RAM=0"));
+    }
+
+    #[test]
+    fn safe_mode_makes_list_scratch_in_the_cards_memory_as_before() {
+        let normal = plan(false, false, &cache(), Given::default());
+        assert_eq!(value(&normal, "LARP_SCRATCH_CARD_ROOM"), None);
+        for strict in [false, true] {
+            let safe = plan(true, strict, &cache(), Given::default());
+            assert_eq!(value(&safe, "LARP_SCRATCH_CARD_ROOM"), Some("0"));
+        }
+        let marker = plan(true, false, &cache(), Given::default()).from_previous_crash(false);
+        assert_eq!(value(&marker, "LARP_SCRATCH_CARD_ROOM"), Some("0"));
+    }
+
+    #[test]
+    fn safe_mode_keeps_the_fed_heap_on_the_copy_queue() {
+        let key = "LARP_FEED_DIRECT";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), key), None);
+        for (safe, strict) in [(true, false), (false, true), (true, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            for start in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&start, key), Some("0"));
+                assert_eq!(start.overrides.iter().filter(|o| o.var == key).count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn safe_mode_keeps_the_ray_check_on_even_after_a_crash() {
+        let key = "LARP_SOUND_RAYS";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), key), None);
+        for p in [safe_plan(), safe_plan().from_previous_crash(false), plan(false, true, &cache(), Given::default())] {
+            assert_eq!(value(&p, key), Some("1"));
+        }
     }
 
     #[test]
     fn safe_turns_off_the_optional_pieces() {
         let plan = safe_plan();
+        assert_eq!(value(&plan, "LARP_VOLUME_MIP_DEPTH"), Some("0"));
+        assert_eq!(value(&plan, "LARP_REUSE_STAGE_NOTES"), Some("0"));
         assert_eq!(value(&plan, "LARP_RR_IDLE_GUIDES_TRIM"), Some("0"));
         assert_eq!(value(&plan, "LARP_BIND_SPARE_TRIM"), Some("0"));
+        assert_eq!(value(&plan, "LARP_MIP_ALIGNED_BC_TAIL"), Some("0"));
+        assert_eq!(value(&plan, "LARP_MOUSE_AUTO_CAPTURE"), Some("0"));
+        assert_eq!(value(&plan, "LARP_SPARE_JOBS"), Some("0"));
+        assert_eq!(value(&plan, "LARP_BOUND_TABLE_ROWS"), Some("0"));
+        assert_eq!(value(&plan, "LARP_GEOMETRY_MISSES"), Some("0"));
+        assert_eq!(value(&plan, "LARP_ROOT_UAV_SPARES"), Some("0"));
+        assert_eq!(value(&plan, "LARP_SHORT_NORM"), Some("0"));
+        assert_eq!(value(&plan, "LARP_DRAW_SEARCH_GUARD"), Some("0"));
+        assert_eq!(value(&plan, "LARP_REUSE_FED_BOUNDS"), Some("0"));
         assert_eq!(value(&plan, "LARP_NO_MODS"), Some("1"));
         assert_eq!(value(&plan, "LARP_STABILISE_LAZY_HISTORY"), Some("0"));
+        assert_eq!(value(&plan, "LARP_GEOMETRY_WAKE"), Some("0"));
         assert_eq!(value(&plan, "LARP_MFG_UNLOCKER"), Some("0"));
+        assert_eq!(value(&plan, "LARP_OBJECT_ROOM"), Some("0"));
+        assert_eq!(value(&plan, "LARP_DEFER_COPY_TOUCH"), Some("0"));
+        assert_eq!(value(&plan, "LARP_DEPTH_REBUILD"), Some("0"));
         assert_eq!(value(&plan, "LARP_FG_PARKED_MVFG_TRIM"), Some("0"));
         assert_eq!(value(&plan, "LARP_MFG_UNLOCKER_DLL"), Some(""));
         assert_eq!(value(&plan, "LARP_NIS_IDLE_COPY_TRIM"), Some("0"));
+        assert_eq!(value(&plan, "LARP_UPSCALER_MASKS"), Some("0"));
+        assert_eq!(value(&plan, "LARP_COMPUTE_PAGES"), Some("0"));
         assert_eq!(value(&plan, "LARP_FG_ASIDE_RETIRE"), Some("0"));
+        assert_eq!(value(&plan, "LARP_NEAREST_DETAIL"), Some("0"));
+        assert_eq!(value(&plan, "LARP_TEXTURE_OVERLAPS"), Some("0"));
+        assert_eq!(value(&plan, "LARP_CONSTANT_ROOM"), Some("0"));
         assert_eq!(value(&plan, "LARP_FRAME_GENERATION"), Some("off"));
         assert_eq!(value(&plan, "LARP_MVFG_HISTORY_MEMBER_REUSE"), Some("0"));
+        assert_eq!(value(&plan, "LARP_FG_BLACK_CHECK"), Some("0"));
         assert_eq!(value(&plan, "LARP_FG_PICTURE_REUSE"), Some("0"));
+        assert_eq!(value(&plan, "LARP_LAMP_DISPATCH_PARTS"), Some("0"));
         assert_eq!(value(&plan, "LARP_FG_HUDLESS_LAZY"), Some("0"));
+        assert_eq!(value(&plan, "LARP_FSR_FG_INPUT_CHECK"), Some("0"));
         assert_eq!(value(&plan, "LARP_DISPLAY_MODE"), Some("windowed"));
+        assert_eq!(value(&plan, "LARP_BACKGROUND_FPS"), Some("off"));
+        assert_eq!(value(&plan, "LARP_FG_RESET_CUTS"), Some("0"));
+        assert_eq!(value(&plan, "LARP_CONSTANT_FIT"), Some("0"));
         assert_eq!(value(&plan, "LARP_SL_UI_IDLE_SPARES"), Some("0"));
+        assert_eq!(value(&plan, "LARP_LOAD_HAND_OVER"), Some("0"));
         assert_eq!(value(&plan, "LARP_SL_INPUT_IDLE_TRIM"), Some("0"));
+        assert_eq!(value(&plan, "LARP_LOW_PRIORITY_TURN"), Some("0"));
+        assert_eq!(value(&plan, "LARP_SL_DISPLAY_POWER"), Some("0"));
         assert_eq!(
             value(&plan, "LARP_PIPELINE_CACHE_DIR"),
             Some(cache().join("safe-pipelines").to_string_lossy().as_ref())
         );
+        assert_eq!(value(&plan, "LARP_DRIVER_PRIORITY"), Some("0"));
         // The upscaler and the replacement shaders are strict's.
         assert_eq!(value(&plan, "LARP_UPSCALER"), None);
         assert_eq!(value(&plan, "LARP_SHADER_REPLACE"), None);
+        assert_eq!(value(&plan, "LARP_FRAME_HEAP_WAIT"), Some("0"));
+        assert_eq!(value(&plan, "LARP_LOAD_LIST_GUARD"), Some("0"));
+        assert_eq!(value(&plan, "LARP_OPTION_CHANGE_GUARD"), Some("0"));
         assert!(plan.left_alone.is_empty());
+    }
+
+    #[test]
+    fn safe_mode_makes_textures_resident_at_their_creation() {
+        const VAR: &str = "LARP_ASYNC_RESIDENCY";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), VAR), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, VAR), Some("0"));
+                assert_eq!(p.overrides.iter().filter(|o| o.var == VAR).count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn safe_mode_rechecks_known_views() {
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_GUARD_ONCE"), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let mode = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&mode, "LARP_GUARD_ONCE"), Some("0"));
+        }
     }
 
     #[test]
@@ -1509,18 +2449,195 @@ mod tests {
     }
 
     #[test]
+    fn safe_mode_disables_taken_ranges() {
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_TAKEN_RANGES"), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&p, "LARP_TAKEN_RANGES"), Some("0"));
+            assert_eq!(value(&p.from_previous_crash(false), "LARP_TAKEN_RANGES"), Some("0"));
+        }
+    }
+
+    #[test]
+    fn safe_mode_disables_heap_snapshot_reuse() {
+        let key = "LARP_HEAPFEED_REUSE";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), key), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&p, key), Some("0"));
+            assert_eq!(value(&p.from_previous_crash(false), key), Some("0"));
+        }
+    }
+
+    #[test]
+    fn safe_mode_disables_only_the_startup_upload_stock() {
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_UPLOAD_STOCK"), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, "LARP_UPLOAD_STOCK"), Some("0"));
+                assert_eq!(value(&p, "LARP_UPLOAD_AHEAD"), None);
+                assert_eq!(p.overrides.iter().filter(|o| o.var == "LARP_UPLOAD_STOCK").count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn safe_mode_keeps_streamed_textures_off_the_cards_detiling() {
+        const VAR: &str = "LARP_GPU_DETILE";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), VAR), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, VAR), Some("0"));
+                assert_eq!(p.overrides.iter().filter(|o| o.var == VAR).count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn safe_mode_keeps_small_copies_on_64_kib() {
+        let normal = plan(false, false, &cache(), Given::default());
+        assert_eq!(value(&normal, "LARP_TIGHT_COPIES"), None);
+        const BINS: &str = "LARP_OWNED_SLAB_SMALL_BINS";
+        assert_eq!(value(&normal, BINS), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let mode = plan(safe, strict, &cache(), Given::default());
+            for mode in [mode.clone(), mode.clone().from_previous_crash(false), mode.from_previous_crash(true)] {
+                assert_eq!(value(&mode, "LARP_TIGHT_COPIES"), Some("0"));
+                assert_eq!(value(&mode, BINS), Some("0"));
+                assert_eq!(mode.overrides.iter().filter(|o| o.var == BINS).count(), 1);
+                assert_eq!(mode.overrides.iter().filter(|o| o.var == "LARP_TIGHT_COPIES").count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn safe_mode_keeps_ordinary_geometry_growth() {
+        const VAR: &str = "LARP_GEOMETRY_GROWTH";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), VAR), None);
+        for (safe, strict) in [(true, false), (false, true), (true, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&p, VAR), Some("0"));
+            assert_eq!(value(&p.from_previous_crash(false), VAR), Some("0"));
+        }
+    }
+
+    #[test]
     fn safe_mode_forces_local_spare_pressure_trim_off() {
         let normal = plan(false, false, &cache(), Given::default());
         assert_eq!(value(&normal, "LARP_LOCAL_SPARE_PRESSURE_TRIM"), None);
         assert_eq!(value(&normal, "LARP_GEOMETRY_EMPTY_TRIM"), None);
+        assert_eq!(value(&normal, "LARP_GEOMETRY_SMALL_WHOLE"), None);
         for (safe, strict) in [(true, false), (true, true), (false, true)] {
             let mode = plan(safe, strict, &cache(), Given::default());
             assert_eq!(value(&mode, "LARP_LOCAL_SPARE_PRESSURE_TRIM"), Some("0"));
             assert_eq!(value(&mode, "LARP_GEOMETRY_EMPTY_TRIM"), Some("0"));
+            assert_eq!(value(&mode, "LARP_GEOMETRY_SMALL_WHOLE"), Some("0"));
         }
         let marker = plan(true, false, &cache(), Given::default()).from_previous_crash(false);
         assert_eq!(value(&marker, "LARP_LOCAL_SPARE_PRESSURE_TRIM"), Some("0"));
         assert_eq!(value(&marker, "LARP_GEOMETRY_EMPTY_TRIM"), Some("0"));
+        assert_eq!(value(&marker, "LARP_GEOMETRY_SMALL_WHOLE"), Some("0"));
+    }
+
+    #[test]
+    fn safe_mode_keeps_the_full_texture_recovery_delay() {
+        const VAR: &str = "LARP_TEXTURE_RECOVERY";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), VAR), None);
+        for (safe, strict) in [(true, false), (false, true), (true, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&p, VAR), Some("0"));
+            assert_eq!(value(&p.from_previous_crash(false), VAR), Some("0"));
+        }
+    }
+
+    #[test]
+    fn safe_mode_restores_the_larger_alias_heaps() {
+        let key = "LARP_ALIAS_HEAP_MAX_MB";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), key), None);
+        for strict in [false, true] {
+            let p = plan(true, strict, &cache(), Given::default());
+            assert_eq!(value(&p, key), Some("512"));
+            assert_eq!(value(&p.from_previous_crash(false), key), Some("512"));
+        }
+    }
+
+    #[test]
+    fn safe_mode_disables_title_texture_heaps() {
+        let var = "LARP_TITLE_TEXTURES_IN_HEAPS";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), var), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            for start in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&start, var), Some("0"));
+            }
+        }
+    }
+
+    #[test]
+    fn safe_mode_leaves_streamed_textures_in_their_heaps() {
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_LIVE_TEXHEAP_COMPACTION"), None);
+        for strict in [false, true] {
+            let p = plan(true, strict, &cache(), Given::default());
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, "LARP_LIVE_TEXHEAP_COMPACTION"), Some("0"));
+            }
+        }
+    }
+
+    #[test]
+    fn safe_mode_restores_plain_mip_bounce_reads() {
+        let key = "LARP_DSTORAGE_MIP_IN_PLACE";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), key), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let mode = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&mode, key), Some("0"));
+            assert_eq!(value(&mode.from_previous_crash(false), key), Some("0"));
+        }
+    }
+
+    #[test]
+    fn safe_mode_keeps_mip_reads_at_exact_sizes() {
+        let key = "LARP_MIP_READ_REUSE";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), key), None);
+        for strict in [false, true] {
+            assert_eq!(value(&plan(true, strict, &cache(), Given::default()), key), Some("0"));
+        }
+    }
+
+    #[test]
+    fn safe_mode_has_every_refresh_look_at_every_page() {
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_COLD_SKIP"), None);
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_GUARD_BITS"), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let mode = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&mode, "LARP_COLD_SKIP"), Some("0"));
+            assert_eq!(value(&mode, "LARP_GUARD_BITS"), Some("0"));
+        }
+    }
+
+    #[test]
+    fn safe_mode_restores_clamped_gathers() {
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_GATHER_ADDRESS"), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let start = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&start, "LARP_GATHER_ADDRESS"), Some("0"));
+            assert_eq!(value(&start.from_previous_crash(false), "LARP_GATHER_ADDRESS"), Some("0"));
+        }
+    }
+
+    #[test]
+    fn every_safe_start_leaves_the_upscalers_inputs_as_they_are() {
+        let normal = plan(false, false, &cache(), Given::default());
+        assert_eq!(value(&normal, "LARP_XESS_CLEAN"), None);
+        assert_eq!(value(&normal, "LARP_XESS_REACTIVE"), None);
+        let plan = |strict| plan(true, strict, &cache(), Given::default());
+        for start in [plan(false), plan(true), plan(false).from_previous_crash(false), plan(true).from_previous_crash(false)] {
+            assert_eq!(value(&start, "LARP_UPSCALER_CLEAN"), Some("0"));
+            assert_eq!(value(&start, "LARP_XESS_CLEAN"), Some("0"));
+            assert_eq!(value(&start, "LARP_XESS_REACTIVE"), Some("0"));
+        }
     }
 
     #[test]
@@ -1530,9 +2647,18 @@ mod tests {
         for (safe, strict) in [(true, false), (true, true), (false, true)] {
             let mode = plan(safe, strict, &cache(), Given::default());
             assert_eq!(value(&mode, "LARP_SL_INPUT_IDLE_TRIM"), Some("0"));
+            assert_eq!(value(&mode, "LARP_SL_CHECK_COUNT"), Some("0"));
         }
         let marker = plan(true, false, &cache(), Given::default()).from_previous_crash(false);
         assert_eq!(value(&marker, "LARP_SL_INPUT_IDLE_TRIM"), Some("0"));
+    }
+
+    #[test]
+    fn every_safe_start_leaves_the_upscalers_masks_off() {
+        let plan = |strict| plan(true, strict, &cache(), Given::default());
+        for start in [plan(false), plan(true), plan(false).from_previous_crash(false), plan(true).from_previous_crash(false)] {
+            assert_eq!(value(&start, "LARP_UPSCALER_MASKS"), Some("0"));
+        }
     }
 
     #[test]
@@ -1555,6 +2681,29 @@ mod tests {
     }
 
     #[test]
+    fn safe_recovery_scans_scratch_addresses() {
+        const VAR: &str = "LARP_RT_SCRATCH_INDEX";
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, VAR), Some("0"));
+            }
+        }
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), VAR), None);
+    }
+
+    #[test]
+    fn safe_recovery_disables_rt_instance_pages() {
+        let key = "LARP_RT_INSTANCE_PAGES";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), key), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&p, key), Some("0"));
+            assert_eq!(value(&p.from_previous_crash(true), key), Some("0"));
+        }
+    }
+
+    #[test]
     fn safe_recovery_disables_experimental_decode_idle_trim() {
         for (safe, strict) in [(true, false), (true, true), (false, true)] {
             let p = plan(safe, strict, &cache(), Given::default());
@@ -1567,15 +2716,43 @@ mod tests {
     }
 
     #[test]
+    fn safe_mode_disables_experimental_sweep_retire_batch() {
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_SWEEP"), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let mode = plan(safe, strict, &cache(), Given::default());
+            for mode in [mode.clone(), mode.clone().from_previous_crash(false), mode.from_previous_crash(true)] {
+                assert_eq!(value(&mode, "LARP_SWEEP"), Some("0"));
+                assert_eq!(mode.overrides.iter().filter(|o| o.var == "LARP_SWEEP").count(), 1);
+                assert_eq!(value(&mode, "LARP_SCRATCH_CARD_ROOM"), Some("0"));
+            }
+        }
+    }
+
+    #[test]
+    fn safe_recovery_disables_experimental_uncovered_watch_asking() {
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, "LARP_WATCH_UNCOVERED"), Some("0"));
+                assert_eq!(p.overrides.iter().filter(|o| o.var == "LARP_WATCH_UNCOVERED").count(), 1);
+            }
+        }
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_WATCH_UNCOVERED"), None);
+    }
+
+    #[test]
     fn safe_recovery_disables_experimental_completed_aside_retirement() {
         for (safe, strict) in [(true, false), (true, true), (false, true)] {
             let p = plan(safe, strict, &cache(), Given::default());
             for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, "LARP_FG_PICTURE_RESIZE_RELEASE"), Some("0"));
+                assert_eq!(p.overrides.iter().filter(|o| o.var == "LARP_FG_PICTURE_RESIZE_RELEASE").count(), 1);
                 assert_eq!(value(&p, "LARP_FG_ASIDE_RETIRE"), Some("0"));
                 assert_eq!(p.overrides.iter().filter(|o| o.var == "LARP_FG_ASIDE_RETIRE").count(), 1);
             }
         }
         assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_FG_ASIDE_RETIRE"), None);
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_FG_PICTURE_RESIZE_RELEASE"), None);
     }
 
     #[test]
@@ -1589,15 +2766,28 @@ mod tests {
     }
 
     #[test]
-    fn safe_recovery_disables_experimental_rt_live_idle_trim() {
+    fn safe_recovery_disables_rt_idle_retention_and_live_trim() {
         for (safe, strict) in [(true, false), (true, true), (false, true)] {
             let p = plan(safe, strict, &cache(), Given::default());
             for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
                 assert_eq!(value(&p, "LARP_RT_LIVE_IDLE_TRIM"), Some("0"));
+                assert_eq!(value(&p, "LARP_RT_KEEP_IDLE"), Some("0"));
                 assert_eq!(p.overrides.iter().filter(|o| o.var == "LARP_RT_LIVE_IDLE_TRIM").count(), 1);
             }
         }
         assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_RT_LIVE_IDLE_TRIM"), None);
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_RT_KEEP_IDLE"), None);
+    }
+
+    #[test]
+    fn safe_recovery_rescans_rt_update_destinations() {
+        let key = "LARP_RT_PREVIOUS_DEST";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), key), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&p, key), Some("0"));
+            assert_eq!(value(&p.from_previous_crash(true), key), Some("0"));
+        }
     }
 
     #[test]
@@ -1617,6 +2807,25 @@ mod tests {
                 .map(|o| o.value.as_str())
                 .collect();
             assert_eq!(entries, ["0"]);
+        }
+    }
+
+    #[test]
+    fn recovery_disables_automatic_positions_sizing_but_keeps_explicit_limits() {
+        let key = "LARP_RT_POSITIONS_MB";
+        let normal = plan(false, false, &cache(), Given::default());
+        assert_eq!(value(&normal.with_rt_positions(Some("auto")), key), None);
+        for safe in [
+            plan(true, false, &cache(), Given::default()),
+            plan(false, true, &cache(), Given::default()),
+            plan(true, false, &cache(), Given::default()).from_previous_crash(false),
+        ] {
+            for raw in [None, Some("256"), Some("4095"), Some("invalid")] {
+                assert_eq!(value(&safe.clone().with_rt_positions(raw), key), None);
+            }
+            for word in ["auto", " AUTO ", "\"auto\""] {
+                assert_eq!(value(&safe.clone().with_rt_positions(Some(word)), key), Some("512"));
+            }
         }
     }
 
@@ -1641,6 +2850,28 @@ mod tests {
     }
 
     #[test]
+    fn safe_mode_restores_the_previous_ray_tracing_slot_cleanup() {
+        let var = "LARP_RT_SLOT_GUARD";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), var), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let mode = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&mode, var), Some("0"));
+            assert_eq!(value(&mode.from_previous_crash(false), var), Some("0"));
+        }
+    }
+
+    #[test]
+    fn safe_recovery_copies_rt_sizing_inputs() {
+        let key = "LARP_RT_SIZE_IN_PLACE";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), key), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&p, key), Some("0"));
+            assert_eq!(value(&p.from_previous_crash(true), key), Some("0"));
+        }
+    }
+
+    #[test]
     fn safe_mode_compacts_no_prebuilt_structures() {
         assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_RT_COMPACT_PREBUILT"), None);
         for (safe, strict) in [(true, false), (true, true), (false, true)] {
@@ -1649,26 +2880,67 @@ mod tests {
         }
     }
 
+    /// Also over a 1 of the player's: an override is set over what the environment has.
+    #[test]
+    fn safe_mode_updates_ray_tracing_structures_with_the_games_own_flags() {
+        const VAR: &str = "LARP_RT_UPDATE_DROP_COMPACTION";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), VAR), None);
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let asked = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&asked, VAR), Some("0"), "{safe} {strict}");
+            let after_a_crash = asked.from_previous_crash(false);
+            assert_eq!(value(&after_a_crash, VAR), Some("0"), "after a crash, {safe} {strict}");
+            assert_eq!(after_a_crash.overrides.iter().filter(|o| o.var == VAR).count(), 1);
+        }
+    }
+
     #[test]
     fn safe_defaults_the_budgets_and_the_console() {
         let plan = safe_plan();
+        assert_eq!(value(&plan, "LARP_STREAM_SPEED_RULE"), Some("title"));
         assert_eq!(plan.stream_budget, Some(STREAM_BUDGET_MB));
         assert_eq!(plan.card_budget, Some(CARD_BUDGET_MB));
         assert_eq!(plan.console, Some(Console::SeriesS));
+        assert_eq!(value(&plan, "LARP_SCRATCH_CARD_ROOM"), Some("0"));
         assert_eq!(STREAM_BUDGET_MB, 2000);
         assert_eq!(CARD_BUDGET_MB, 4096);
     }
 
     #[test]
-    fn safe_recovery_disables_experimental_hit_snapshot_trim() {
+    fn safe_mode_answers_no_call_of_a_script() {
         for (safe, strict) in [(true, false), (true, true), (false, true)] {
             let p = plan(safe, strict, &cache(), Given::default());
             for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, "LARP_SCRIPT_CALL_GUARD"), Some("0"));
+                assert_eq!(p.overrides.iter().filter(|o| o.var == "LARP_SCRIPT_CALL_GUARD").count(), 1);
+            }
+        }
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_SCRIPT_CALL_GUARD"), None);
+    }
+
+    #[test]
+    fn safe_recovery_disables_hit_depth_matching_and_snapshot_trim() {
+        for (safe, strict) in [(true, false), (true, true), (false, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                assert_eq!(value(&p, "LARP_RR_HIT_DEPTH"), Some("0"));
                 assert_eq!(value(&p, "LARP_RR_HIT_IDLE_TRIM"), Some("0"));
                 assert_eq!(p.overrides.iter().filter(|o| o.var == "LARP_RR_HIT_IDLE_TRIM").count(), 1);
             }
         }
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_RR_HIT_DEPTH"), None);
         assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_RR_HIT_IDLE_TRIM"), None);
+    }
+
+    #[test]
+    fn safe_mode_disables_kept_protection() {
+        let key = "LARP_KEPT_PROTECT";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), key), None);
+        for (safe, strict) in [(true, false), (false, true), (true, true)] {
+            let mode = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&mode, key), Some("0"));
+            assert_eq!(value(&mode.from_previous_crash(false), key), Some("0"));
+        }
     }
 
     #[test]
@@ -1684,20 +2956,58 @@ mod tests {
         assert_eq!(plan.console, Some(Console::SeriesX));
         // Every safe override is still applied.
         assert_eq!(value(&plan, "LARP_NO_MODS"), Some("1"));
+        assert_eq!(value(&plan, "LARP_LEVEL_HOLD_MS"), Some("0"));
         assert_eq!(value(&plan, "LARP_FRAME_GENERATION"), Some("off"));
+    }
+
+    #[test]
+    fn play_variants_are_disabled_only_in_safe_mode() {
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_PLAY_VARIANTS"), None);
+        for strict in [false, true] {
+            let safe = plan(true, strict, &cache(), Given::default());
+            assert_eq!(value(&safe, "LARP_PLAY_VARIANTS"), Some("0"));
+            assert_eq!(value(&safe.from_previous_crash(false), "LARP_PLAY_VARIANTS"), Some("0"));
+        }
+    }
+
+    #[test]
+    fn safe_mode_only_logs_stuck_compiles() {
+        let switch = "LARP_STUCK_COMPILE";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), switch), None);
+        for (safe, strict) in [(true, false), (false, true), (true, true)] {
+            let recovery = plan(safe, strict, &cache(), Given::default());
+            for p in [recovery.clone(), recovery.clone().from_previous_crash(false), recovery.from_previous_crash(true)] {
+                assert_eq!(value(&p, switch), Some("0"));
+                assert!(banner(&p).contains("LARP_STUCK_COMPILE=0"));
+            }
+        }
     }
 
     #[test]
     fn driver_cache_fill_is_disabled_only_in_safe_mode() {
         let normal = plan(false, false, &cache(), Given::default());
         assert_eq!(value(&normal, "LARP_DRIVER_CACHE_FILL"), None);
+        assert_eq!(value(&normal, "LARP_PRELOAD_LOW_RAM"), None);
         for strict in [false, true] {
             let safe = plan(true, strict, &cache(), Given::default());
             assert_eq!(value(&safe, "LARP_DRIVER_CACHE_FILL"), Some("0"));
+            assert_eq!(value(&safe, "LARP_PRELOAD_LOW_RAM"), Some("0"));
         }
         let marker = plan(true, false, &cache(), Given::default()).from_previous_crash(false);
         assert_eq!(value(&marker, "LARP_PIPELINE_CACHE_DIR"), None);
         assert_eq!(value(&marker, "LARP_DRIVER_CACHE_FILL"), Some("0"));
+        assert_eq!(value(&marker, "LARP_PRELOAD_LOW_RAM"), Some("0"));
+    }
+
+    #[test]
+    fn driver_core_count_is_disabled_only_in_safe_mode() {
+        let normal = plan(false, false, &cache(), Given::default());
+        assert_eq!(value(&normal, "LARP_DRIVER_CORES"), None);
+        for strict in [false, true] {
+            let safe = plan(true, strict, &cache(), Given::default());
+            assert_eq!(value(&safe, "LARP_DRIVER_CORES"), Some("0"));
+            assert_eq!(value(&safe.from_previous_crash(false), "LARP_DRIVER_CORES"), Some("0"));
+        }
     }
 
     #[test]
@@ -1707,6 +3017,17 @@ mod tests {
         assert_ne!(safe, cache().join("pipelines"));
         assert!(!safe.starts_with(env!("CARGO_MANIFEST_DIR")));
         assert!(larp_core::ensure_outside_repo(&safe).is_ok());
+    }
+
+    #[test]
+    fn safe_mode_disables_tie_backoff() {
+        let key = "LARP_DEFER_TIE_BACKOFF";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), key), None);
+        for (safe, strict) in [(true, false), (false, true), (true, true)] {
+            let mode = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(value(&mode, key), Some("0"));
+            assert_eq!(value(&mode.from_previous_crash(false), key), Some("0"));
+        }
     }
 
     #[test]
@@ -1722,27 +3043,92 @@ mod tests {
     }
 
     #[test]
+    fn recovery_turns_off_draw_search_and_priority_changes_once_each() {
+        for (safe, strict) in [(true, false), (false, true), (true, true)] {
+            let p = plan(safe, strict, &cache(), Given::default());
+            for p in [p.clone(), p.clone().from_previous_crash(false), p.from_previous_crash(true)] {
+                for var in ["LARP_DRAW_SEARCH_GUARD", "LARP_LOW_PRIORITY_TURN"] {
+                    let mut entries = p.overrides.iter().filter(|o| o.var == var);
+                    assert_eq!(entries.next().map(|o| o.value.as_str()), Some("0"), "{var}");
+                    assert!(entries.next().is_none(), "duplicate {var}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_keeps_the_stack_bound_and_leaves_cleanup_alone() {
+        for (key, expected) in [
+            ("LARP_TORN_DOWN_GUARDS", "0"),
+            ("LARP_DETAIL_POINTS_GUARD", "1"),
+        ] {
+            assert_eq!(value(&plan(false, false, &cache(), Given::default()), key), None);
+            for (safe, strict) in [(true, false), (false, true), (true, true)] {
+                let p = plan(safe, strict, &cache(), Given::default());
+                assert_eq!(value(&p, key), Some(expected), "{key}");
+                assert_eq!(value(&p.from_previous_crash(false), key), Some(expected), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_leaves_both_the_queue_and_pool_unchanged() {
+        for var in ["LARP_QUEUE_TURN", "LARP_ELEMENT_POOL_GUARD", "LARP_COPY_SIGNAL_RETRY"] {
+            assert_eq!(value(&plan(false, false, &cache(), Given::default()), var), None);
+            for (safe, strict) in [(true, false), (false, true), (true, true)] {
+                let p = plan(safe, strict, &cache(), Given::default());
+                assert_eq!(value(&p, var), Some("0"));
+                assert_eq!(value(&p.from_previous_crash(false), var), Some("0"));
+            }
+        }
+    }
+
+    #[test]
     fn the_banner_lists_every_override_budget_and_console() {
         let text = banner(&safe_plan());
         for important in [
             "SAFE MODE",
+            "LARP_THIN_ROOM=0",
+            "LARP_LEND_PRIORITY=0",
+            "LARP_REUSE_STAGE_NOTES=0",
             "LARP_BIND_SPARE_TRIM=0",
             "LARP_RELAY_EACH=0",
             "LARP_NO_MODS=1",
+            "LARP_FRAME_HEAP_WAIT=0",
+            "LARP_LOAD_LIST_GUARD=0",
+            "LARP_OPTION_CHANGE_GUARD=0",
             "LARP_JOB_WAKE_REPAIR=0",
+            "LARP_REUSE_FED_BOUNDS=0",
             "LARP_MFG_UNLOCKER=0",
+            "LARP_ROOT_UAV_SPARES=0",
+            "LARP_QUEUE_TURN=0",
+            "LARP_LOW_PRIORITY_TURN=0",
             "LARP_STABILISE_LAZY_HISTORY=0",
             "LARP_ADAPTIVE_CARD_HEAPS=0",
+            "LARP_AUDIO_ASYNC=0",
+            "LARP_VRAM_EARLY_TRIM=0",
             "LARP_LOCAL_SPARE_PRESSURE_TRIM=0",
+            "LARP_CARD_PEAKS=0",
+            "LARP_SCRATCH_CARD_ROOM=0",
             "LARP_GEOMETRY_EMPTY_TRIM=0",
+            "LARP_OWNED_SLAB_SMALL_BINS=0",
+            "LARP_TIGHT_COPIES=0",
+            "LARP_SWEEP=0",
             "LARP_FRAME_GENERATION=off",
             "LARP_MVFG_HISTORY_MEMBER_REUSE=0",
             "LARP_FG_PICTURE_REUSE=0",
+            "LARP_FSR_FG_INPUT_CHECK=0",
             "LARP_FG_HUDLESS_LAZY=0",
+            "LARP_UPSCALER_MASKS=0",
             "LARP_SL_INPUT_IDLE_TRIM=0",
             "LARP_DISPLAY_MODE=windowed",
             "LARP_LOD_GOVERNOR=0",
+            "LARP_LEVEL_HOLD_MS=0",
+            "LARP_NEAREST_DETAIL=0",
+            "LARP_LOAD_HAND_OVER=0",
+            "LARP_SDL_SLOT_RESET=0",
             "LARP_STAGING_CARD_CAP=0",
+            "LARP_STREAM_SPEED_RULE=title",
             "safe-pipelines",
             "2000 MB",
             "4096 MB",
@@ -1768,11 +3154,25 @@ mod tests {
         for (safe, strict) in [(true, false), (true, true), (false, true)] {
             let p = plan(safe, strict, &cache(), Given::default());
             for p in [p.clone(), p.from_previous_crash(false)] {
+                assert_eq!(value(&p, "LARP_OVERLAY_COMMIT_TRIM"), Some("0"));
                 assert_eq!(value(&p, "LARP_OVERLAY_CARD_IDLE_TRIM"), Some("0"));
                 assert_eq!(p.overrides.iter().filter(|o| o.var == "LARP_OVERLAY_CARD_IDLE_TRIM").count(), 1);
             }
         }
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_OVERLAY_COMMIT_TRIM"), None);
         assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_OVERLAY_CARD_IDLE_TRIM"), None);
+    }
+
+    #[test]
+    fn safe_mode_restores_the_default_view_heap() {
+        let key = "LARP_VIEW_HEAP";
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), key), None);
+        for (safe, strict) in [(true, false), (false, true), (true, true)] {
+            let mode = plan(safe, strict, &cache(), Given::default());
+            assert_eq!(mode.overrides.iter().filter(|o| o.var == key).count(), 1);
+            assert_eq!(value(&mode, key), Some(""));
+            assert_eq!(value(&mode.from_previous_crash(false), key), Some(""));
+        }
     }
 
     #[test]
@@ -2181,7 +3581,7 @@ mod tests {
             }
             if cache.ends_with("crashed") {
                 // SAFETY: the report takes null exception pointers.
-                unsafe { larp_loader::report_unhandled(std::ptr::null()) };
+                unsafe { larp_loader::report_unhandled(std::ptr::null(), || 0) };
                 larp_hle::modules::kernel::exit(29);
             }
             // Not 3: a C runtime abort ends the process with that code.
@@ -2222,6 +3622,28 @@ mod tests {
         assert!(next.take_previous().crashed(), "the next start is Safe Mode");
         assert!(!next.path.exists(), "the marker is consumed");
         assert!(!next.take_previous().crashed(), "only one start is forced");
+    }
+
+    #[test]
+    fn xefg_marks_only_the_run_that_loads_it() {
+        let dir = Scratch::new("xefg");
+        let exe = write_exe(dir.path(), b"build");
+        let start = || CrashMarker::new(dir.path(), &exe).expect("marker");
+        let run = start();
+        assert!(!run.mark_xefg());
+        run.arm();
+        assert!(run.mark_xefg());
+        drop(run);
+        let next = start();
+        assert!(next.previous().crashed());
+        assert!(next.previous_xefg());
+        next.arm();
+        drop(next);
+        let third = start();
+        assert!(third.previous().crashed());
+        assert!(!third.previous_xefg());
+        third.arm();
+        third.clear();
     }
 
     #[test]
@@ -2829,6 +4251,15 @@ mod tests {
     }
 
     #[test]
+    fn only_explicit_safe_mode_turns_off_the_compiler_guard() {
+        let guard = "LARP_COMPILER_GUARD";
+        assert_eq!(value(&safe_plan(), guard), Some("0"));
+        assert_eq!(value(&safe_plan().from_previous_crash(false), guard), None);
+        assert_eq!(value(&safe_plan().from_previous_crash(true), guard), Some("0"));
+        assert_eq!(value(&plan(true, true, &cache(), Given::default()), guard), Some("0"));
+    }
+
+    #[test]
     fn a_previous_crash_is_named_in_the_banner() {
         let plan = safe_plan().from_previous_crash(false);
         assert!(plan.from_previous_crash);
@@ -2907,9 +4338,12 @@ mod tests {
         assert_eq!(value(&marker, "LARP_MFG_UNLOCKER"), Some("0"));
         assert_eq!(value(&marker, "LARP_FRAME_GENERATION"), Some("off"));
         assert_eq!(value(&marker, "LARP_MVFG_HISTORY_MEMBER_REUSE"), Some("0"));
+        assert_eq!(value(&marker, "LARP_FG_BLACK_CHECK"), Some("0"));
         assert_eq!(value(&marker, "LARP_FG_PICTURE_REUSE"), Some("0"));
+        assert_eq!(value(&marker, "LARP_FSR_FG_INPUT_CHECK"), Some("0"));
         assert_eq!(value(&marker, "LARP_FG_HUDLESS_LAZY"), Some("0"));
         assert_eq!(value(&marker, "LARP_DISPLAY_MODE"), Some("windowed"));
+        assert_eq!(value(&marker, "LARP_BACKGROUND_FPS"), Some("off"));
         assert_eq!(value(&marker, "LARP_STABILISE_LAZY_HISTORY"), Some("0"));
 
         let text = banner(&marker);

@@ -68,8 +68,8 @@ larp_wine_dir_on_host() {
 # The switches launch.ini may set: the tuning knobs docs/environment-variables.md
 # describes and linux/launch.ini explains. Loader and path variables are
 # deliberately not here: `LARP_SDL_PATH` reaches `LoadLibraryW`,
-# `LARP_DLSS_PATH`/`LARP_FSR_PATH`/`LARP_DITTOSR_PATH` name the folders NGX and
-# FSR load models from, and `LARP_GAME_EXE`, `LARP_HOME`,
+# `LARP_DLSS_PATH`/`LARP_FSR_PATH`/`LARP_DITTOSR_PATH`/`LARP_XESS_PATH` name the
+# folders NGX, FSR and XeSS load their libraries and models from, and `LARP_GAME_EXE`, `LARP_HOME`,
 # `LARP_PIPELINE_CACHE_DIR`, `LARP_CONTROLS_INI` and the `LARP_LINUX_*` folders
 # say what larp opens. Those belong in linux.env, the shell file a user writes
 # themselves, not in a settings file that may be copied from somewhere.

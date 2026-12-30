@@ -761,6 +761,15 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         words: &[0x8709_8F14] }, // s_and_b32 s9, s20, 15
     Code { len: 7424, fnv: 0x7c6d_ae8c_1b0c_607b, every_host: true, from: 0x1354, to: 0x1358,
         words: &[0x98AE_0809] }, // s_lshl4_add_u32 s46, s9, s8
+    // CS_DepthProcessing (6298cb5bfeb38e94), the build of that program without the HBO part, packs
+    // the same byte: the OR over the wave in s16 (read at 0x840), the tile's four bits in s10 (at
+    // most 15). The AND over the wave beside it (s17) the title does hold to four bits, at 0xc68.
+    // The four bits go through s11, as the title's shifted OR did, and no scalar condition of the
+    // two is read before the next one is made (0xcd4).
+    Code { len: 5376, fnv: 0xef59_5edc_73bc_edba, every_host: true, from: 0xc6c, to: 0xc70,
+        words: &[0x870B_8F10] }, // s_and_b32 s11, s16, 15 (s_lshl_b32 s11, s16, 4)
+    Code { len: 5376, fnv: 0xef59_5edc_73bc_edba, every_host: true, from: 0xca4, to: 0xca8,
+        words: &[0x98AC_0A0B] }, // s_lshl4_add_u32 s44, s11, s10 (s_or_b32 s44, s10, s11)
     // CS_GenerateRayCoords (022eb4531da1421b) emits a 2x2 block of fog
     // reconstruction tiles per group. The final group can extend one tile
     // past the visible grid on either axis. Padding must never take a slot

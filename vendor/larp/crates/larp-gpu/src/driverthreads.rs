@@ -21,14 +21,14 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{FILETIME, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, FILETIME, GetLastError, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
-use windows_sys::Win32::System::SystemInformation::GetSystemCpuSetInformation;
+use windows_sys::Win32::System::SystemInformation::{GROUP_AFFINITY, GetSystemCpuSetInformation};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetProcessIdOfThread, GetThreadDescription, GetThreadSelectedCpuSets,
-    GetThreadTimes, OpenThread,
+    GetThreadGroupAffinity, GetThreadTimes, OpenThread,
     SetThreadSelectedCpuSets, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
 };
 
@@ -92,14 +92,20 @@ fn watch(asked: Asked) {
     let process = unsafe { GetCurrentProcessId() };
     let mut known = Known::default();
     loop {
-        let found = known.pass(&threads(), |tid| open(tid, process), |thread| hold(thread, &sets));
-        if found.held + found.refused > 0 {
-            tracing::info!(
-                held = found.held,
-                refused = found.refused,
-                processors = format_args!("{:#x}", asked.cpus),
-                "driver threads: the runtime's background threads are kept to these processors (LARP_BACKGROUND_QUIET)"
-            );
+        // A later process-wide restriction leaves the policy inactive; no
+        // restoration or hard-affinity writes can override the host's decision.
+        if crate::affinity::unrestricted_process(asked.system)
+            && let Some(live) = threads()
+        {
+            let found = known.pass(&live, |tid| open(tid, process), |thread| hold(thread, &sets, asked.system));
+            if found.held + found.refused > 0 {
+                tracing::info!(
+                    held = found.held,
+                    refused = found.refused,
+                    processors = format_args!("{:#x}", asked.cpus),
+                    "driver threads: the runtime's background threads are asked to prefer these processors"
+                );
+            }
         }
         std::thread::sleep(EVERY);
     }
@@ -148,7 +154,15 @@ impl Known {
         let mut now = HashMap::with_capacity(live.len());
         let mut pass = Pass::default();
         for &tid in live {
-            let Some((began, thread)) = open(tid) else { continue };
+            let Some((began, thread)) = open(tid) else {
+                // Enumeration confirmed the number exists but opening it did
+                // not confirm identity. Never forget a settled identity and
+                // reapply our policy over a later external change.
+                if let Some(seen) = self.0.get(&tid) {
+                    now.insert(tid, *seen);
+                }
+                continue;
+            };
             let looks = self.0.get(&tid).filter(|seen| seen.began == began).map_or(LOOKS, |seen| seen.looks);
             let left = if looks == 0 {
                 0
@@ -172,13 +186,14 @@ impl Known {
     }
 }
 
-/// The numbers of this process's threads.
-fn threads() -> Vec<u32> {
+/// The numbers of this process's threads, or none if the snapshot was not
+/// complete. A failed enumeration must not forget a settled identity.
+fn threads() -> Option<Vec<u32>> {
     let mut all = Vec::new();
     // SAFETY: a plain call; the handle it returns is checked before it is owned.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
     if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
-        return all;
+        return None;
     }
     // SAFETY: a valid handle that nothing else owns.
     let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
@@ -194,7 +209,9 @@ fn threads() -> Vec<u32> {
         // SAFETY: as above.
         more = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) };
     }
-    all
+    // SAFETY: reads the calling thread's last error immediately after the
+    // failed enumeration call. Only this status denotes its normal end.
+    (unsafe { GetLastError() } == ERROR_NO_MORE_FILES).then_some(all)
 }
 
 /// Opens thread `tid` if it is one of `process`'s: since the snapshot its
@@ -219,10 +236,23 @@ pub(crate) fn open(tid: u32, process: u32) -> Option<(u64, OwnedHandle)> {
     (told != 0).then(|| (u64::from(began.dwHighDateTime) << 32 | u64::from(began.dwLowDateTime), thread))
 }
 
-/// Asks `thread` to stay on `sets` if it is one of the runtime's.
-fn hold(thread: &OwnedHandle, sets: &[u32]) -> Held {
+/// A successful query must describe the full, nonempty system mask in its
+/// sole processor group. CPU sets do not replace hard affinity restrictions.
+fn unrestricted_mask(told: bool, group: u16, mask: usize, system: usize) -> bool {
+    told && group == 0 && system != 0 && mask == system
+}
+
+/// Asks the thread to stay on these sets if it is one of the runtime's.
+fn hold(thread: &OwnedHandle, sets: &[u32], system: usize) -> Held {
     if !is_driver_thread(&name(thread)) {
         return Held::Other;
+    }
+    let mut affinity = GROUP_AFFINITY::default();
+    // SAFETY: a live handle and a writable group-affinity output. Never
+    // write hard affinity, even if a thread's owner changes its mask later.
+    let told = unsafe { GetThreadGroupAffinity(thread.as_raw_handle(), &mut affinity) };
+    if !unrestricted_mask(told != 0, affinity.Group, affinity.Mask, system) {
+        return Held::Refused;
     }
     let mut own = 0;
     // SAFETY: a live handle and a writable count for a query that reads no ids.
@@ -311,6 +341,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hard_affinity_restrictions_and_failed_queries_are_refused() {
+        assert!(unrestricted_mask(true, 0, 0xff, 0xff));
+        assert!(!unrestricted_mask(true, 0, 0xc0, 0xff));
+        assert!(!unrestricted_mask(true, 1, 0xff, 0xff));
+        assert!(!unrestricted_mask(false, 0, 0xff, 0xff));
+        assert!(!unrestricted_mask(true, 0, 0, 0));
+    }
+
+    #[test]
     fn only_the_runtimes_background_threads_are_taken() {
         assert!(is_driver_thread("D3D Background Thread 6"));
         assert!(is_driver_thread("D3D Background Thread"));
@@ -388,9 +427,11 @@ mod tests {
         }
         assert_eq!(pass(300, Held::Yes), (0, 0));
         assert_eq!(pass(400, Held::Yes), (1, 1));
-        // One that cannot be opened is no thread seen: it is asked again.
+        // A transient open failure must not make us reapply to the same
+        // identity after another owner cleared its CPU set.
         assert_eq!(known.pass(&[5], |_| None::<(u64, u32)>, |_| Held::Yes), Pass::default());
-        assert_eq!(known.pass(&[5], |tid| Some((400, tid)), |_| Held::Yes), Pass { held: 1, refused: 0 });
+        assert_eq!(known.pass(&[5], |tid| Some((400, tid)), |_| Held::Yes), Pass::default());
+        assert_eq!(known.pass(&[5], |tid| Some((401, tid)), |_| Held::Yes), Pass { held: 1, refused: 0 });
     }
 
     /// A thread with a name that runs until its sender is dropped: its number,
@@ -421,7 +462,7 @@ mod tests {
     #[test]
     fn a_thread_opens_only_for_its_own_process_and_tells_when_it_began() {
         let (tid, stop, thread) = worker("somebody else's");
-        assert!(threads().contains(&tid));
+        assert!(threads().is_some_and(|live| live.contains(&tid)));
         let process = std::process::id();
         let began = open(tid, process).expect("a live thread of this process").0;
         assert_ne!(began, 0);
@@ -436,6 +477,15 @@ mod tests {
         if crate::host::on_wine() {
             return;
         }
+        use windows_sys::Win32::System::Threading::GetProcessAffinityMask;
+        let (mut allowed, mut system) = (0, 0);
+        // SAFETY: current-process pseudo handle and two stack outputs.
+        if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut allowed, &mut system) } == 0
+            || !crate::affinity::unrestricted_process(system)
+        {
+            eprintln!("skipped: the process has restricted affinity or CPU sets");
+            return;
+        }
         let Some(sets) = cpu_sets().and_then(|bytes| ids_of(&bytes, 1)) else {
             eprintln!("skipped: processor 0 has no CPU set this process may use");
             return;
@@ -443,8 +493,21 @@ mod tests {
         let (driver, stop_driver, driver_thread) = worker("D3D Background Thread 99");
         let (other, stop_other, other_thread) = worker("somebody else's");
         let process = std::process::id();
+        let eligible = open(driver, process).is_some_and(|(_, thread)| {
+            let mut affinity = GROUP_AFFINITY::default();
+            // SAFETY: this live owned test-thread handle has a writable output.
+            let told = unsafe { GetThreadGroupAffinity(thread.as_raw_handle(), &mut affinity) };
+            unrestricted_mask(told != 0, affinity.Group, affinity.Mask, system)
+        });
+        if !eligible {
+            eprintln!("skipped: the test thread cannot use the system mask");
+            drop((stop_driver, stop_other));
+            driver_thread.join().unwrap();
+            other_thread.join().unwrap();
+            return;
+        }
         let look = |process: u32| {
-            Known::default().pass(&[driver, other], |tid| open(tid, process), |thread| hold(thread, &sets))
+            Known::default().pass(&[driver, other], |tid| open(tid, process), |thread| hold(thread, &sets, system))
         };
         // As if both numbers had gone to threads of another program: neither is
         // touched, or the next look would find sets.

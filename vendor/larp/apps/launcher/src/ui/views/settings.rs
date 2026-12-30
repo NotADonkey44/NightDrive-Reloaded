@@ -128,6 +128,10 @@ fn setting_row(ui: &mut Ui, app: &mut App, p: &Palette, setting: &'static Settin
         None => format!("{} (LARP's default: {})", setting.key, setting.default),
     };
     let overruled = app.setting_overruled(setting);
+    let help = match setting.other_shape(current.as_deref(), app.monitor) {
+        Some(note) => format!("{} {note}", setting.help),
+        None => setting.help.to_owned(),
+    };
     let (resp, ()) = w::field(
         ui,
         p,
@@ -137,7 +141,7 @@ fn setting_row(ui: &mut Ui, app: &mut App, p: &Palette, setting: &'static Settin
             .as_deref()
             .or_else(|| app.setting_held(setting))
             .or(unused)
-            .unwrap_or(setting.help),
+            .unwrap_or(&help),
         &tip,
         |ui, label| {
             if unused.is_some() {

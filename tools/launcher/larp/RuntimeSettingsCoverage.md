@@ -5,7 +5,7 @@ switches offered on the launcher's Graphics, Audio and Performance pages. This f
 records where each entry's option values and numeric bounds come from, and what was
 deliberately left out.
 
-Pinned runtime: `vendor/larp` at larp3d150012 (repo HEAD `fe8f90646`).
+Pinned runtime: `vendor/larp` at larp `989b83495`. Existing launcher controls retain their profile keys; newer runtime options not listed here remain available through the in-game settings.
 
 ## How the catalogue is built
 

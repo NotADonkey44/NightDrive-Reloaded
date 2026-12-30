@@ -2,13 +2,71 @@
 //! HTTP access policy: HTTPS only, no credentials sent anywhere except an
 //! optional GitHub token to api.github.com.
 
-use std::time::Duration;
+use super::download::CANCELLED;
+use std::{
+    io::Read,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ResponseHead {
+    pub status: u16,
+    pub content_length: Option<u64>,
+    pub content_range: Option<String>,
+}
+
+pub(super) trait ResponseSink {
+    fn head(&mut self, head: &ResponseHead) -> Result<(), String>;
+    fn chunk(&mut self, bytes: &[u8]) -> Result<(), String>;
+}
+
+pub(super) const MAX_REDIRECTS: usize = 6;
+
+pub(super) fn parse_decimal(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+pub(super) fn redirect_url(base: &str, location: &str) -> Result<String, String> {
+    if location.starts_with('/') {
+        let scheme_end = base
+            .find("://")
+            .map(|index| index + 3)
+            .ok_or("The redirect base is not an absolute URL.")?;
+        let host_end = base[scheme_end..]
+            .find('/')
+            .map_or(base.len(), |index| index + scheme_end);
+        Ok(format!("{}{location}", &base[..host_end]))
+    } else {
+        Ok(location.to_owned())
+    }
+}
+
+/// Whether the value of a variable switches something on, read as LARP reads its switches.
+#[cfg(windows)]
+fn switched_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value.and_then(|v| v.to_str()).is_some_and(|v| {
+        let v = v.trim().trim_matches('"').trim();
+        !["", "0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off))
+    })
+}
+
+/// A connection that ended in the middle of a download, for the player.
+pub(super) fn interrupted(error: &dyn std::fmt::Display) -> String {
+    format!("The download was interrupted ({error}). Start it again to continue where it stopped.")
+}
 
 #[derive(Clone)]
 pub struct Net {
     agent: ureq::Agent,
     /// Tests serve fixtures from 127.0.0.1 over plain HTTP. Never set by the application.
     allow_loopback_http: bool,
+    /// Large downloads go through WinHTTP on Windows, unless `LARP_DISABLE_WINHTTP` is on.
+    #[cfg(windows)]
+    use_winhttp: bool,
 }
 
 impl Default for Net {
@@ -28,6 +86,8 @@ impl Net {
         Self {
             agent,
             allow_loopback_http,
+            #[cfg(windows)]
+            use_winhttp: !switched_on(std::env::var_os("LARP_DISABLE_WINHTTP").as_deref()),
         }
     }
 
@@ -62,7 +122,7 @@ impl Net {
     pub fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<ureq::Response, String> {
         let mut url = url.to_owned();
         let mut retry_available = true;
-        for _ in 0..6 {
+        for _ in 0..MAX_REDIRECTS {
             self.check_url(&url)?;
             let resp = retry_interrupted_get(
                 &mut retry_available,
@@ -90,17 +150,66 @@ impl Net {
             let location = resp
                 .header("Location")
                 .ok_or_else(|| format!("{} sent a redirect without a target.", host_of(&url)))?;
-            url = if location.starts_with('/') {
-                let scheme_end = url.find("://").map_or(0, |i| i + 3);
-                let host_end = url[scheme_end..]
-                    .find('/')
-                    .map_or(url.len(), |i| i + scheme_end);
-                format!("{}{location}", &url[..host_end])
-            } else {
-                location.to_owned()
-            };
+            url = redirect_url(&url, location)?;
         }
         Err(format!("Too many redirects from {}.", host_of(&url)))
+    }
+
+    /// Streams a response without buffering the archive in memory. Windows asks WinHTTP
+    /// first; where that gets no answer, as with a proxy setting that is out of date, the
+    /// way of the other systems is tried too, and what it says is what the player reads.
+    pub(super) fn stream(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        sink: &mut dyn ResponseSink,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        self.check_url(url)?;
+        #[cfg(windows)]
+        if self.use_winhttp {
+            let Err(error) = super::winhttp::stream(self, url, headers, sink, cancel) else {
+                return Ok(());
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CANCELLED.into());
+            }
+            if !error.is::<super::winhttp::CallFailed>() {
+                return Err(format!("{error:#}"));
+            }
+        }
+        self.stream_ureq(url, headers, sink, cancel)
+    }
+
+    fn stream_ureq(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        sink: &mut dyn ResponseSink,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        let response = self.get(url, headers)?;
+        let head = ResponseHead {
+            status: response.status(),
+            content_length: response.header("Content-Length").and_then(parse_decimal),
+            content_range: response.header("Content-Range").map(str::to_owned),
+        };
+        sink.head(&head)?;
+        let mut reader = response.into_reader();
+        let mut buffer = vec![0u8; 1 << 16];
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CANCELLED.into());
+            }
+            let count = reader
+                .read(&mut buffer)
+                .map_err(|error| interrupted(&error))?;
+            if count == 0 {
+                break;
+            }
+            sink.chunk(&buffer[..count])?;
+        }
+        Ok(())
     }
 
     /// A small text body (release lists, checksum files), capped at `limit` bytes.
@@ -175,15 +284,20 @@ pub fn host_of(url: &str) -> &str {
 fn describe(e: ureq::Error, url: &str) -> String {
     let host = host_of(url);
     match e {
-        ureq::Error::Status(451, _) => format!(
+        ureq::Error::Status(code, _) => refusal(code, host),
+        ureq::Error::Transport(t) => format!("Could not reach {host}: {t}"),
+    }
+}
+
+/// What a server says with a status of 400 and more, for the player.
+pub(super) fn refusal(status: u16, host: &str) -> String {
+    match status {
+        451 => format!(
             "{host} has blocked this address (HTTP 451). Choose another release source in Settings."
         ),
-        ureq::Error::Status(404, _) => format!("{host} has nothing at this address (HTTP 404)."),
-        ureq::Error::Status(403 | 429, _) => {
-            format!("{host} is limiting requests. Try again in a few minutes.")
-        }
-        ureq::Error::Status(code, _) => format!("{host} answered HTTP {code}."),
-        ureq::Error::Transport(t) => format!("Could not reach {host}: {t}"),
+        404 => format!("{host} has nothing at this address (HTTP 404)."),
+        403 | 429 => format!("{host} is limiting requests. Try again in a few minutes."),
+        code => format!("{host} answered HTTP {code}."),
     }
 }
 
@@ -298,6 +412,38 @@ mod tests {
             let error: ureq::Error = Error::from(kind).into();
             assert_eq!(interrupted_connection(&error), expected, "{kind:?}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_way_without_winhttp_is_a_switch() {
+        for off in ["", "0", " 0 ", "off", "False", "NO", "\"0\""] {
+            assert!(!switched_on(Some(off.as_ref())), "{off:?}");
+        }
+        for on in ["1", "on", "true", "yes", "2"] {
+            assert!(switched_on(Some(on.as_ref())), "{on:?}");
+        }
+        assert!(!switched_on(None));
+    }
+
+    #[test]
+    fn relative_redirect_resolution_keeps_the_current_origin() {
+        assert_eq!(
+            redirect_url("https://github.com/org/repo/releases", "/asset").unwrap(),
+            "https://github.com/asset"
+        );
+        assert_eq!(
+            redirect_url("https://github.com", "/asset").unwrap(),
+            "https://github.com/asset"
+        );
+        assert_eq!(
+            redirect_url("https://github.com/start", "https://cdn.example/asset").unwrap(),
+            "https://cdn.example/asset"
+        );
+        assert!(redirect_url("not an absolute URL", "/asset").is_err());
+        let downgrade =
+            redirect_url("https://127.0.0.1:8123/start", "http://example.com/asset").unwrap();
+        assert!(Net::new(true).check_url(&downgrade).is_err());
     }
 
     #[test]

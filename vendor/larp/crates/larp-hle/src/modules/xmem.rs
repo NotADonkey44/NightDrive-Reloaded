@@ -1093,6 +1093,8 @@ pub fn alias_pool_pages(count: usize) {
 struct Places {
     taken: Vec<u64>,
     next: usize,
+    /// One of the sections a large allocation is split into ([`physical_section_ranges`]).
+    chunk: bool,
 }
 
 impl Places {
@@ -1140,10 +1142,16 @@ impl Places {
 impl Section {
     /// Takes a place for a page: `wanted` if it is in the section and
     /// free, else the first free one. There is one for every page of the
-    /// allocation, and none is given back.
+    /// allocation, and none is given back. In a chunk of an allocation
+    /// `wanted` counts from the last border between chunks: without that
+    /// only the first chunk would follow the addresses, and the others the
+    /// order the title maps its regions in, which leaves views that can not
+    /// be joined.
     fn take(&self, wanted: Option<usize>) -> usize {
         let n = self.2 / PAGE;
-        self.3.lock().unwrap_or_else(|e| e.into_inner()).take(n, wanted)
+        let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
+        let wanted = wanted.map(|i| if places.chunk { i % PHYSICAL_SECTION_MAX_PAGES } else { i });
+        places.take(n, wanted)
     }
 }
 
@@ -1171,8 +1179,8 @@ mod places_scan_tests {
     }
 
     fn compare(taken: Vec<u64>, next: usize, n: usize, wanted: Option<usize>) {
-        let mut a = Places { taken: taken.clone(), next };
-        let mut b = Places { taken, next };
+        let mut a = Places { taken: taken.clone(), next, chunk: false };
+        let mut b = Places { taken, next, chunk: false };
         assert_eq!(scalar_take(&mut a, n, wanted), b.take(n, wanted));
         assert_eq!((a.next, a.taken), (b.next, b.taken));
     }
@@ -1214,7 +1222,7 @@ mod places_scan_tests {
             compare(vec![u64::MAX, final_word], 0, 65, None);
         }
         // A preferred free place beyond the cursor leaves next unchanged.
-        let mut p = Places { taken: vec![u64::MAX, 0], next: 0 };
+        let mut p = Places { taken: vec![u64::MAX, 0], next: 0, chunk: false };
         assert_eq!(p.take(128, Some(127)), 127);
         assert_eq!(p.next, 0);
         assert_eq!(p.take(128, Some(127)), 64);
@@ -1223,7 +1231,7 @@ mod places_scan_tests {
 
     #[test]
     fn a_short_bitmap_does_not_change_prefix_progress_before_failure() {
-        let mut p = Places { taken: vec![u64::MAX], next: 1 };
+        let mut p = Places { taken: vec![u64::MAX], next: 1, chunk: false };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.take(129, None)));
         assert!(result.is_err());
         assert_eq!(p.next, 64);
@@ -1497,12 +1505,50 @@ const fn section_mode(size: usize, pool: bool, on_wine: bool) -> SectionMode {
     }
 }
 
+/// The most pages of one section where an allocation is split
+/// ([`PHYSICAL_SECTION_CHUNKS`]). A page or a mapped view keeps its whole
+/// section, and the pages committed in it, so one page left of an allocation
+/// of several GiB can hold all of it.
+const PHYSICAL_SECTION_MAX_PAGES: usize = LAZY_SECTION_MIN_BYTES / PAGE;
+
+/// `LARP_XMEM_PHYSICAL_SECTION_CHUNKS`: whether allocations over
+/// [`PHYSICAL_SECTION_MAX_PAGES`] are split. Off unless asked for: a view
+/// ends at each border, and whether the title gives such allocations back
+/// in parts is not known. The alias pool and Wine keep one section.
+static PHYSICAL_SECTION_CHUNKS: LazyLock<bool> =
+    LazyLock::new(|| larp_core::switch::asked("LARP_XMEM_PHYSICAL_SECTION_CHUNKS").unwrap_or(false));
+
+/// Allocations over [`PHYSICAL_SECTION_MAX_PAGES`] besides the alias pool.
+static LARGE_PHYSICAL_ALLOCATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn physical_section_ranges(
+    n: usize,
+    pool: bool,
+    on_wine: bool,
+    chunking: bool,
+) -> impl ExactSizeIterator<Item = Range<usize>> {
+    let max_pages = if pool || on_wine || !chunking {
+        n.max(1)
+    } else {
+        PHYSICAL_SECTION_MAX_PAGES
+    };
+    (0..n)
+        .step_by(max_pages)
+        .map(move |start| start..start + (n - start).min(max_pages))
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
     count: *mut usize,
     pages: *mut usize,
 ) -> BOOL {
+    allocate_physical_pages(flags, count, pages, *PHYSICAL_SECTION_CHUNKS)
+}
+
+/// [`XMemAllocatePhysicalPages`], with large allocations split (`chunking`)
+/// or not.
+fn allocate_physical_pages(flags: u64, count: *mut usize, pages: *mut usize, chunking: bool) -> BOOL {
     if count.is_null() || pages.is_null() {
         return 0;
     }
@@ -1528,125 +1574,195 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // ([`lift`]). A view of a section made reserved stays closed until the
     // section is there. (Asking for such a view's protection, or changing it,
     // then costs a request to the wineserver.)
-    let make = |kind| {
-        // SAFETY: plain section creation.
-        unsafe {
-            CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                PAGE_READWRITE | kind,
-                (size as u64 >> 32) as u32,
-                size as u32,
-                std::ptr::null(),
-            )
-        }
-    };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mode = section_mode(size, pool, larp_core::wine::on_wine());
-    let (handle, whole) = match mode {
-        SectionMode::CommitUpfront => {
-            let mut handle = make(SEC_COMMIT);
-            let whole = !handle.is_null();
-            if handle.is_null() {
-                let error = std::io::Error::last_os_error();
-                if larp_core::commit::is_commitment_limit(&error) {
-                    let (refused, say) = commit_limit_hit(&PHYS_WHOLE_COMMIT_LIMIT);
-                    if say {
-                        tracing::warn!(
-                            n,
-                            %error,
-                            refused,
-                            "physical pages: a section could not be committed whole at the commit limit, made reserved with its pages committed as they are mapped (said at each power of two)"
-                        );
-                    }
-                } else {
-                    tracing::warn!(
-                        n,
-                        %error,
-                        "physical pages: a section could not be committed whole, made reserved with its pages committed as they are mapped"
-                    );
-                }
-                handle = make(SEC_RESERVE);
-            }
-            (handle, whole)
-        }
-        SectionMode::ReserveThenCommitWhole => {
-            let handle = make(SEC_RESERVE);
-            let whole = !handle.is_null() && commit_whole(handle, size);
-            if !handle.is_null() && !whole {
-                // (The view of all of it needs as much free address space in one
-                // piece, which a section mapped page by page does not.)
-                let error = std::io::Error::last_os_error();
-                if larp_core::commit::is_commitment_limit(&error) {
-                    let (refused, say) = commit_limit_hit(&PHYS_WHOLE_COMMIT_LIMIT);
-                    if say {
-                        tracing::warn!(
-                            n,
-                            %error,
-                            refused,
-                            "physical pages: a section was not committed whole at the commit limit, its pages are committed as they are mapped (said at each power of two)"
-                        );
-                    }
-                } else {
-                    tracing::warn!(n, %error, "physical pages: a section was not committed whole, its pages are committed as they are mapped");
-                }
-            }
-            (handle, whole)
-        }
-        SectionMode::ReserveLazy => (make(SEC_RESERVE), false),
-    };
-    if handle.is_null() {
-        let error = std::io::Error::last_os_error();
-        if larp_core::commit::is_commitment_limit(&error) {
-            larp_core::commit::record_failure(
-                larp_core::commit::Subsystem::PhysicalPages,
-                0,
-                size,
-                larp_core::commit::ERROR_COMMITMENT_LIMIT,
-            );
-            let (refused, say) = commit_limit_hit(&PHYS_ALLOC_COMMIT_LIMIT);
-            if !COMMIT_LIMIT_SAID.swap(true, Ordering::Relaxed) {
-                larp_loader::log_crash(&larp_core::commit::format_limit_message(
-                    "physical pages",
-                    size,
-                    &error,
-                    larp_core::commit::system_commit_mib(),
-                ));
-            } else if say {
-                tracing::warn!(
-                    n,
-                    size,
-                    %error,
-                    refused,
-                    "XMemAllocatePhysicalPages: refused at the commit limit (said at each power of two)"
-                );
-            }
-        } else {
-            tracing::warn!(n, %error, "XMemAllocatePhysicalPages: failed");
-        }
-        // SAFETY: checked non-null.
+    let on_wine = larp_core::wine::on_wine();
+    let mode = section_mode(size, pool, on_wine);
+    let ranges = physical_section_ranges(n, pool, on_wine, chunking);
+    let section_count = ranges.len();
+    let mut sections = Vec::new();
+    if let Err(error) = sections.try_reserve_exact(section_count) {
+        tracing::warn!(
+            total_pages = n,
+            total_bytes = size,
+            section_count,
+            %error,
+            "XMemAllocatePhysicalPages: could not reserve section metadata"
+        );
+        // SAFETY: count was checked non-null above.
         unsafe { count.write(0) };
         return 0;
     }
+    let mut whole_sections = 0usize;
+    for range in ranges {
+        let section_pages = range.len();
+        let section_size = section_pages * PAGE;
+        let make = |kind| {
+            // SAFETY: INVALID_HANDLE_VALUE requests a pagefile-backed section; null
+            // security attributes and name are permitted, and section_size is a
+            // nonzero PAGE multiple bounded by the checked total size above.
+            unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    PAGE_READWRITE | kind,
+                    (section_size as u64 >> 32) as u32,
+                    section_size as u32,
+                    std::ptr::null(),
+                )
+            }
+        };
+        let (handle, whole) = match mode {
+            SectionMode::CommitUpfront => {
+                let mut handle = make(SEC_COMMIT);
+                let whole = !handle.is_null();
+                if handle.is_null() {
+                    let error = std::io::Error::last_os_error();
+                    if larp_core::commit::is_commitment_limit(&error) {
+                        let (refused, say) = commit_limit_hit(&PHYS_WHOLE_COMMIT_LIMIT);
+                        if say {
+                            tracing::warn!(
+                                n,
+                                size,
+                                section_pages,
+                                section_bytes = section_size,
+                                %error,
+                                refused,
+                                "physical pages: a section could not be committed whole at the commit limit, made reserved with its pages committed as they are mapped (said at each power of two)"
+                            );
+                        }
+                    } else {
+                        tracing::warn!(
+                            n,
+                            size,
+                            section_pages,
+                            section_bytes = section_size,
+                            %error,
+                            "physical pages: a section could not be committed whole, made reserved with its pages committed as they are mapped"
+                        );
+                    }
+                    handle = make(SEC_RESERVE);
+                }
+                (handle, whole)
+            }
+            SectionMode::ReserveThenCommitWhole => {
+                let handle = make(SEC_RESERVE);
+                let whole = !handle.is_null() && commit_whole(handle, section_size);
+                if !handle.is_null() && !whole {
+                    // The view of all of it needs as much free address space in
+                    // one piece, which a section mapped page by page does not.
+                    let error = std::io::Error::last_os_error();
+                    if larp_core::commit::is_commitment_limit(&error) {
+                        let (refused, say) = commit_limit_hit(&PHYS_WHOLE_COMMIT_LIMIT);
+                        if say {
+                            tracing::warn!(
+                                n,
+                                size,
+                                section_pages,
+                                section_bytes = section_size,
+                                %error,
+                                refused,
+                                "physical pages: a section was not committed whole at the commit limit, its pages are committed as they are mapped (said at each power of two)"
+                            );
+                        }
+                    } else {
+                        tracing::warn!(
+                            n,
+                            size,
+                            section_pages,
+                            section_bytes = section_size,
+                            %error,
+                            "physical pages: a section was not committed whole, its pages are committed as they are mapped"
+                        );
+                    }
+                }
+                (handle, whole)
+            }
+            SectionMode::ReserveLazy => (make(SEC_RESERVE), false),
+        };
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            if larp_core::commit::is_commitment_limit(&error) {
+                larp_core::commit::record_failure(
+                    larp_core::commit::Subsystem::PhysicalPages,
+                    0,
+                    size,
+                    larp_core::commit::ERROR_COMMITMENT_LIMIT,
+                );
+                let (refused, say) = commit_limit_hit(&PHYS_ALLOC_COMMIT_LIMIT);
+                if !COMMIT_LIMIT_SAID.swap(true, Ordering::Relaxed) {
+                    larp_loader::log_crash(&larp_core::commit::format_limit_message(
+                        "physical pages",
+                        size,
+                        &error,
+                        larp_core::commit::system_commit_mib(),
+                    ));
+                } else if say {
+                    tracing::warn!(
+                        n,
+                        size,
+                        section_pages,
+                        section_bytes = section_size,
+                        %error,
+                        refused,
+                        "XMemAllocatePhysicalPages: refused at the commit limit (said at each power of two)"
+                    );
+                }
+            } else {
+                tracing::warn!(n, size, section_pages, section_bytes = section_size, %error, "XMemAllocatePhysicalPages: failed");
+            }
+            // SAFETY: checked non-null.
+            unsafe { count.write(0) };
+            return 0;
+        }
+        if whole {
+            whole_sections += 1;
+        }
+        let committed = (0..section_pages.div_ceil(64))
+            .map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 }))
+            .collect();
+        sections.push(Arc::new(Section(
+            handle,
+            committed,
+            section_size,
+            Mutex::new(Places { chunk: section_count > 1, ..Places::default() }),
+            pool,
+        )));
+    }
     tracing::debug!(
         n,
+        size,
         flags = format_args!("{flags:#x}"),
         ?mode,
-        whole,
+        sections = sections.len(),
+        whole = whole_sections == sections.len(),
+        whole_sections,
         "XMemAllocatePhysicalPages: allocated"
     );
-    // Every page of a section committed whole is committed.
-    let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    if !pool && n > PHYSICAL_SECTION_MAX_PAGES {
+        let count = LARGE_PHYSICAL_ALLOCATIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_power_of_two() {
+            tracing::info!(
+                count,
+                mb = size / MIB,
+                sections = sections.len(),
+                "physical pages: an allocation over 64 MiB besides the alias pool (LARP_XMEM_PHYSICAL_SECTION_CHUNKS \
+                 splits it; said at each power of two)"
+            );
+        }
+    }
     counter_add(&PHYSICAL_BYTES, size);
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
-    for index in 0..n {
-        let number = first + index * FRAMES;
-        physical.pages.insert(number, Page { section: section.clone(), place: None });
-        // SAFETY: the title passes room for `n` page numbers.
-        unsafe { pages.add(index).write(number) };
+    let mut index = 0usize;
+    for section in sections {
+        for _ in 0..(section.2 / PAGE) {
+            let number = first + index * FRAMES;
+            physical.pages.insert(number, Page { section: section.clone(), place: None });
+            // SAFETY: the title passes room for the requested page numbers.
+            unsafe { pages.add(index).write(number) };
+            index += 1;
+        }
     }
     1
 }
@@ -1849,6 +1965,13 @@ fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> b
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return false,
     };
+    collect_mapped_pages(&physical, from, to, out);
+    true
+}
+
+/// Append only page starts inside the requested window. Each ready view gives
+/// an exact count without reserving space for holes or non-ready views.
+fn collect_mapped_pages(physical: &Physical, from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) {
     let first = physical
         .views
         .range(..=from)
@@ -1861,13 +1984,20 @@ fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> b
         }
         let View { len, slice, .. } = view;
         let section = Arc::as_ptr(&slice.section) as usize;
-        let mut at = if base < from { base + (from - base).next_multiple_of(PAGE) } else { base };
-        while at < (base + len).min(to) {
-            out.push((at, [section, slice.index + (at - base) / PAGE]));
-            at += PAGE;
+        if *len == PAGE && base >= from {
+            out.push((base, [section, slice.index]));
+            continue;
         }
+        let start = from.saturating_sub(base).div_ceil(PAGE);
+        let end = (*len).min(to - base).div_ceil(PAGE);
+        // Keep the growth pattern of individual pushes. Starting with an
+        // odd-sized run can otherwise inflate every subsequent doubling.
+        let count = end.saturating_sub(start);
+        if count > out.capacity() - out.len() {
+            out.reserve((out.len() + count).next_power_of_two() - out.len());
+        }
+        out.extend((start..end).map(|i| (base + i * PAGE, [section, slice.index + i])));
     }
-    true
 }
 
 /// Whether every page of `pages` is shown at `base` on, page after page, by
@@ -3968,6 +4098,96 @@ mod tests {
         assert_eq!(PHYSICAL_BYTES.load(Ordering::Relaxed), before);
     }
 
+    #[test]
+    fn native_non_pool_sections_release_independently_when_their_pages_are_freed() {
+        if larp_core::wine::on_wine() {
+            return; // Wine keeps its workaround.
+        }
+        let _guard = physical_bytes_guard();
+        let mut n = PHYSICAL_SECTION_MAX_PAGES + 1;
+        if n == ALIAS_POOL_PAGES.load(Ordering::Relaxed) {
+            n += 1;
+        }
+        let before = PHYSICAL_BYTES.load(Ordering::Relaxed);
+        let mut count = n;
+        let mut page_numbers = vec![0usize; n];
+        assert_eq!(
+            allocate_physical_pages(0, &mut count, page_numbers.as_mut_ptr(), true),
+            1
+        );
+        struct Pages(Vec<usize>);
+        impl Drop for Pages {
+            fn drop(&mut self) {
+                XMemFreePhysicalPages(self.0.len(), self.0.as_ptr());
+            }
+        }
+        let pages = Pages(page_numbers);
+        assert_eq!(count, n);
+        assert_eq!(PHYSICAL_BYTES.load(Ordering::Relaxed), before + n * PAGE);
+        let (first, last) = {
+            let physical = physical();
+            (
+                std::sync::Arc::downgrade(&physical.pages[&pages.0[0]].section),
+                std::sync::Arc::downgrade(
+                    &physical.pages[&pages.0[PHYSICAL_SECTION_MAX_PAGES]].section,
+                ),
+            )
+        };
+        assert!(!std::sync::Weak::ptr_eq(&first, &last));
+        assert_eq!(
+            XMemFreePhysicalPages(PHYSICAL_SECTION_MAX_PAGES, pages.0.as_ptr()),
+            1
+        );
+        assert!(
+            first.upgrade().is_none(),
+            "freed chunk releases its section handle"
+        );
+        assert!(last.upgrade().is_some(), "the remaining chunk stays live");
+        assert_eq!(
+            PHYSICAL_BYTES.load(Ordering::Relaxed),
+            before + (n - PHYSICAL_SECTION_MAX_PAGES) * PAGE
+        );
+        assert_eq!(
+            XMemFreePhysicalPages(
+                n - PHYSICAL_SECTION_MAX_PAGES,
+                pages.0[PHYSICAL_SECTION_MAX_PAGES..].as_ptr()
+            ),
+            1
+        );
+        assert!(
+            last.upgrade().is_none(),
+            "the final section releases with its final page"
+        );
+        assert_eq!(PHYSICAL_BYTES.load(Ordering::Relaxed), before);
+    }
+
+    /// Each section of a split allocation follows the addresses, in
+    /// whichever order the title maps its regions.
+    #[test]
+    fn places_follow_the_addresses_in_every_section_of_a_split_allocation() {
+        if larp_core::wine::on_wine() {
+            return; // One section there.
+        }
+        let _guard = physical_bytes_guard();
+        const REGION: usize = PHYSICAL_SECTION_MAX_PAGES / 2;
+        let mut n = 2 * PHYSICAL_SECTION_MAX_PAGES + REGION;
+        if n == ALIAS_POOL_PAGES.load(Ordering::Relaxed) {
+            n += 1;
+        }
+        for chunking in [true, false] {
+            let (mut count, mut pages) = (n, vec![0usize; n]);
+            assert_eq!(allocate_physical_pages(0, &mut count, pages.as_mut_ptr(), chunking), 1);
+            for region in [3, 0, 4, 2, 1] {
+                for at in region * REGION..(region + 1) * REGION {
+                    let index = physical().place(pages[at], Some(at)).expect("a page of ours");
+                    let expected = if chunking { at % PHYSICAL_SECTION_MAX_PAGES } else { at };
+                    assert_eq!(index, expected, "page {at} of region {region}, split: {chunking}");
+                }
+            }
+            assert_eq!(XMemFreePhysicalPages(n, pages.as_ptr()), 1);
+        }
+    }
+
     /// `XMemAllocDefault` blocks count while they live.
     #[test]
     fn title_memory_counts_default_allocator_blocks() {
@@ -4823,15 +5043,25 @@ mod tests {
         assert_eq!(commit_at(explicit_second, PAGE), explicit_second);
 
         // Free-address fixed MEM_RESERVE | MEM_COMMIT control succeeds.
-        let fence = reserve_pages(3);
-        let middle = fence.wrapping_byte_add(PAGE);
-        let fence_tail = fence.wrapping_byte_add(2 * PAGE);
-        assert_ne!(title_virtual_free(middle, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
-        assert_ne!(title_virtual_free(middle, 0, MEM_RELEASE), 0);
-        assert_eq!(
-            XMemVirtualAlloc(middle, PAGE, MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE),
-            middle
-        );
+        // The address is free for a moment, and a test beside this one can be
+        // given it first: then another fence is tried.
+        let mut tries = 0;
+        let (fence, middle, fence_tail) = loop {
+            let fence = reserve_pages(3);
+            let middle = fence.wrapping_byte_add(PAGE);
+            let fence_tail = fence.wrapping_byte_add(2 * PAGE);
+            assert_ne!(title_virtual_free(middle, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+            assert_ne!(title_virtual_free(middle, 0, MEM_RELEASE), 0);
+            let made = XMemVirtualAlloc(middle, PAGE, MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE);
+            if made == middle {
+                break (fence, middle, fence_tail);
+            }
+            assert!(made.is_null(), "a fixed reserve+commit is made at {middle:p} or not at all");
+            // `middle` is not ours any more.
+            release_parts(&[fence, fence_tail]);
+            tries += 1;
+            assert!(tries < 8, "a fixed reserve+commit at a free address must succeed");
+        };
         assert_eq!(query_region(middle as usize).unwrap().State, MEM_COMMIT);
         assert!(reservations().contains_key(&(middle as usize)));
 
@@ -5602,6 +5832,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn physical_section_ranges_bound_native_allocations_but_preserve_alias_and_wine_layouts() {
+        let max = PHYSICAL_SECTION_MAX_PAGES;
+        assert_eq!(
+            physical_section_ranges(0, false, false, true).collect::<Vec<_>>(),
+            Vec::<std::ops::Range<usize>>::new()
+        );
+        assert_eq!(
+            physical_section_ranges(3, false, false, true).collect::<Vec<_>>(),
+            vec![0..3]
+        );
+        assert_eq!(
+            physical_section_ranges(max + 1, false, false, true).collect::<Vec<_>>(),
+            vec![0..max, max..max + 1]
+        );
+        assert_eq!(
+            physical_section_ranges(max + 1, false, false, false).collect::<Vec<_>>(),
+            vec![0..max + 1]
+        );
+        assert_eq!(
+            physical_section_ranges(max + 1, true, false, true).collect::<Vec<_>>(),
+            vec![0..max + 1]
+        );
+        assert_eq!(
+            physical_section_ranges(max + 1, false, true, true).collect::<Vec<_>>(),
+            vec![0..max + 1]
+        );
+    }
+
     fn release_placeholder_span(base: usize, len: usize) {
         let mut at = base;
         while at < base + len {
@@ -6244,6 +6503,171 @@ mod tests {
         if !report_title_memory() {
             assert_eq!(snap.tracked_total, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod probe_and_pool_view_tests {
+    use super::*;
+
+    // Static so Section::drop never touches the placeholder null HANDLE.
+    static SECTION: LazyLock<Arc<Section>> = LazyLock::new(|| {
+        Arc::new(Section(std::ptr::null_mut(), Box::new([]), 0, Mutex::default(), false))
+    });
+
+    #[test]
+    fn probing_pages_borrows_the_section_and_checks_each_place_and_ready_flag() {
+        let mut table = Physical::default();
+        for (page, place) in [(1, Some(6)), (2, Some(7)), (3, None)] {
+            table.pages.insert(page, Page { section: SECTION.clone(), place });
+        }
+        table.views.insert(
+            PAGE,
+            View { len: 2 * PAGE, slice: Slice { section: SECTION.clone(), index: 6 }, ready: true },
+        );
+        table.place(1, Some(9));
+        let (section, index) = table.placed_ref(1).unwrap();
+        assert!(std::ptr::eq(section, &table.pages[&1].section));
+        assert_eq!(index, 6);
+        assert!(shown_already(&table, PAGE, &[1, 2]));
+        table.views.insert(
+            PAGE,
+            View { len: PAGE, slice: Slice { section: SECTION.clone(), index: 6 }, ready: true },
+        );
+        assert!(!shown_already(&table, PAGE, &[1, 2]));
+        table.views.insert(
+            2 * PAGE,
+            View { len: PAGE, slice: Slice { section: SECTION.clone(), index: 7 }, ready: false },
+        );
+        assert!(!shown_already(&table, PAGE, &[1, 2]));
+        table.views.insert(
+            2 * PAGE,
+            View { len: PAGE, slice: Slice { section: SECTION.clone(), index: 7 }, ready: true },
+        );
+        assert!(shown_already(&table, PAGE, &[1, 2]));
+        for other in [1, 3, 4] {
+            assert!(!shown_already(&table, PAGE, &[1, other]));
+        }
+    }
+
+    static OTHER: LazyLock<Arc<Section>> = LazyLock::new(|| {
+        Arc::new(Section(std::ptr::null_mut(), Box::new([]), 0, Mutex::default(), false))
+    });
+
+    /// Views of two sections, ready or not, with holes between them: the
+    /// lists are those the search for every page alone gives.
+    #[test]
+    fn random_tables_answer_as_the_search_for_each_page() {
+        let mut seed = 0x1571_9E37_79B9_7F4Au64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize % n
+        };
+        let section = |other: usize| if other == 0 { SECTION.clone() } else { OTHER.clone() };
+        for _ in 0..300 {
+            let mut table = Physical::default();
+            // Page number n lives at place n % 40 of section n / 40.
+            for page in 0..80 {
+                let place = (next(12) != 0).then_some(page % 40);
+                table.pages.insert(page, Page { section: section(page / 40), place });
+            }
+            let mut at = 1;
+            while at < 60 {
+                let len = 1 + next(12);
+                let slice = Slice { section: section(next(2)), index: next(28) };
+                table.views.insert(at * PAGE, View { len: len * PAGE, slice, ready: next(6) != 0 });
+                at += len + next(3);
+            }
+            let view_at = |at: usize| {
+                let (&start, view) = table.views.range(..=at).next_back()?;
+                (view.ready && at < start + view.len)
+                    .then(|| (Arc::as_ptr(&view.slice.section) as usize, view.slice.index + (at - start) / PAGE))
+            };
+            for _ in 0..40 {
+                let from = next(75 * PAGE);
+                let to = from + next(30 * PAGE);
+                let want: Vec<_> = (from.div_ceil(PAGE)..to.div_ceil(PAGE))
+                    .filter_map(|page| view_at(page * PAGE).map(|(s, i)| (page * PAGE, [s, i])))
+                    .collect();
+                let mut got = Vec::new();
+                collect_mapped_pages(&table, from, to, &mut got);
+                assert_eq!(got, want);
+
+                // The pages shown there, some with one that is not.
+                let base = next(70);
+                let mut pages: Vec<usize> = (base..base + next(16))
+                    .map(|page| match view_at(page * PAGE) {
+                        Some((s, i)) if s == Arc::as_ptr(&SECTION) as usize => i,
+                        Some((_, i)) => i + 40,
+                        None => next(80),
+                    })
+                    .collect();
+                if !pages.is_empty() && next(3) == 0 {
+                    let odd = next(pages.len());
+                    // The same place of the other section, or any page.
+                    pages[odd] = if next(2) == 0 { (pages[odd] + 40) % 80 } else { next(90) };
+                }
+                let want = pages.iter().enumerate().all(|(k, page)| {
+                    let Some(p) = table.placed(*page) else { return false };
+                    view_at((base + k) * PAGE) == Some((Arc::as_ptr(&p.section) as usize, p.index))
+                });
+                assert_eq!(shown_already(&table, base * PAGE, &pages), want);
+            }
+        }
+    }
+
+    #[test]
+    fn pool_page_runs_keep_the_push_capacity_for_repeated_views() {
+        let mut table = Physical::default();
+        let mut expected = Vec::new();
+        for i in 0..32 {
+            let base = (i * 25 + 1) * PAGE;
+            table.views.insert(
+                base,
+                View { len: 24 * PAGE, slice: Slice { section: SECTION.clone(), index: 0 }, ready: true },
+            );
+            for j in 0..24 {
+                expected.push((base + j * PAGE, [Arc::as_ptr(&SECTION) as usize, j]));
+            }
+        }
+        let mut pages = Vec::new();
+        collect_mapped_pages(&table, 0, 801 * PAGE, &mut pages);
+        assert_eq!(pages, expected);
+        assert!(pages.capacity() <= expected.capacity());
+    }
+
+    #[test]
+    fn pool_page_runs_clip_to_page_starts_and_skip_unready_views() {
+        let mut table = Physical::default();
+        let section = Arc::as_ptr(&SECTION) as usize;
+        table.views.insert(
+            PAGE,
+            View { len: 5 * PAGE, slice: Slice { section: SECTION.clone(), index: 12 }, ready: true },
+        );
+        table.views.insert(
+            7 * PAGE,
+            View { len: PAGE, slice: Slice { section: SECTION.clone(), index: 99 }, ready: false },
+        );
+        table.views.insert(
+            9 * PAGE,
+            View { len: PAGE, slice: Slice { section: SECTION.clone(), index: 1 }, ready: true },
+        );
+        let mut out = vec![(0, [0, 0])];
+        collect_mapped_pages(&table, PAGE + 1, 4 * PAGE, &mut out);
+        collect_mapped_pages(&table, 4 * PAGE + 1, 5 * PAGE, &mut out);
+        collect_mapped_pages(&table, 5 * PAGE, 9 * PAGE + 1, &mut out);
+        assert_eq!(
+            out,
+            [
+                (0, [0, 0]),
+                (2 * PAGE, [section, 13]),
+                (3 * PAGE, [section, 14]),
+                (5 * PAGE, [section, 16]),
+                (9 * PAGE, [section, 1]),
+            ]
+        );
     }
 }
 

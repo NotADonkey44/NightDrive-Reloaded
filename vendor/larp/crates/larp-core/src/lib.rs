@@ -4,6 +4,7 @@
 //!   and the one a test program that makes devices runs on.
 //! * [`commit`]: Windows' commit limit: refusals recorded for the crash
 //!   report, and the messages that say them.
+//! * [`i18n`]: the texts of `locales/` in the player's language.
 //! * [`config`]: where the user's files live (never inside the repository).
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
@@ -16,19 +17,22 @@
 pub mod agility;
 pub mod commit;
 pub mod config;
-pub mod i18n;
+#[cfg(target_arch = "x86_64")]
+pub mod foreign;
 pub mod logging;
 pub mod out;
 pub mod pad;
-#[cfg(test)]
-mod placeholders;
 pub mod policy;
+pub mod processors;
 pub mod runinfo;
 pub mod switch;
 pub mod upscale;
-pub mod wine;
+pub mod xess_files;
+/// Whether this process runs under Wine: kept in `larp-pccheck`, which asks it too.
+pub use larp_pccheck::wine;
 
 pub use config::Config;
+pub use larp_i18n as i18n;
 pub use policy::{PolicyError, ensure_outside_repo};
 
 /// Native output of another shape than 16:9 (ultrawide or 16:10), selected and

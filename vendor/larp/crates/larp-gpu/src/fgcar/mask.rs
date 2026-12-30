@@ -2,7 +2,7 @@
 //! from our copies of the frame's depth, stencil and motion vectors.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, Ordering::{Acquire, Relaxed, Release}};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -20,28 +20,76 @@ const FIELD: usize = 4;
 const LINES: usize = 5;
 const UNDER: usize = 6;
 const CLEAR: usize = 7;
-const PASSES: usize = 8;
+const FEET: usize = 8;
+const PERSON: usize = 9;
+const FIGURE: usize = 10;
+const LIMBS: usize = 11;
+const PASSES: usize = 12;
 
 /// Rounds of spreading the mark along rows, then columns, at most: the shader ends them when nothing is added.
 const SPREADS: usize = 4;
 /// The longest line a spread takes (256 threads of 16 pixels).
 const LONGEST: u32 = 4096;
 
-/// The arguments of ROWS', COLUMNS' and UNDER's dispatch, one behind the other, as LINES writes them.
+/// The arguments of ROWS', COLUMNS' and UNDER's dispatch, one behind the other, as LINES writes them, then those of
+/// PERSON, FIGURE and LIMBS, which FEET writes.
 const ARGUMENTS: u64 = size_of::<D3D12_DISPATCH_ARGUMENTS>() as u64;
-const LINES_BYTES: u64 = 3 * ARGUMENTS;
+const LINES_BYTES: u64 = 4 * ARGUMENTS;
 
 /// t0-t3: stencil, motion, depth, previous mark; u0-u3: mark, field, nearest seed, box.
 /// (u4, the lines, is a root descriptor.)
 const TABLE: u32 = 8;
 const SRVS: u32 = 4;
-/// A ring of tables, each in use until its list has run.
-const TABLES: u32 = 32;
+/// One bit per table in the shared heap, held until the recording's fence retires.
+const TABLES: u32 = u32::BITS;
+
+pub(crate) struct Table<'a> {
+    busy: &'a AtomicU32,
+    index: u32,
+}
+
+impl<'a> Table<'a> {
+    fn take(busy: &'a AtomicU32) -> Option<Self> {
+        // Acquire the previous recording's release before writing its descriptors.
+        let previous = busy
+            .try_update(Acquire, Relaxed, |bits| (bits != u32::MAX).then(|| bits | (1u32 << bits.trailing_ones())))
+            .ok()?;
+        Some(Table { busy, index: previous.trailing_ones() })
+    }
+}
+
+impl Drop for Table<'_> {
+    fn drop(&mut self) {
+        // The list has retired. Publish this slot to the next recording.
+        self.busy.fetch_and(!(1u32 << self.index), Release);
+    }
+}
+
+#[test]
+fn a_mask_table_waits_for_its_own_list_even_across_masks() {
+    let busy = AtomicU32::new(0);
+    let mut pending: Vec<_> = (0..TABLES).map(|_| Table::take(&busy).expect("a free table")).collect();
+    assert!(Table::take(&busy).is_none());
+    let freed = pending.remove(7);
+    let index = freed.index;
+    drop(freed);
+    let next = Table::take(&busy).expect("one retired list");
+    assert_eq!(next.index, index);
+    assert!(pending.iter().all(|held| held.index != next.index));
+    assert!(Table::take(&busy).is_none());
+    drop((pending, next));
+    assert_eq!(busy.load(Relaxed), 0);
+}
 
 /// Stencil: any vehicle part, and a vehicle's body (`stencil & BODY_MASK == BODY`).
 const VEHICLE_STENCIL: u32 = 0x40;
 const BODY_MASK: u32 = 0x43;
 const BODY: u32 = 0x42;
+
+/// The car the camera follows goes at most this share of the road's way from one frame to the next, once it is fast.
+const FOLLOWED: f32 = 0.2;
+/// The same for the player on foot: whoever goes further is somebody the player runs past.
+const ON_FOOT: f32 = 0.25;
 
 const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
@@ -60,9 +108,11 @@ struct Settings {
     zone_unit: f32,
     shadow_zone: u32,
     zoom: f32,
+    follow_share: f32,
+    foot_share: f32,
 }
 const SETTINGS: u32 = (size_of::<Settings>() / 4) as u32;
-const _: () = assert!(size_of::<Settings>() == 60);
+const _: () = assert!(size_of::<Settings>() == 68);
 
 struct Shared {
     root: ID3D12RootSignature,
@@ -73,7 +123,7 @@ struct Shared {
     cpu: usize,
     gpu: u64,
     step: u32,
-    next: AtomicU32,
+    busy: AtomicU32,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -165,7 +215,7 @@ impl Shared {
                 root,
                 pipelines,
                 indirect,
-                next: AtomicU32::new(0),
+                busy: AtomicU32::new(0),
             })
         }
     }
@@ -184,7 +234,7 @@ fn plane_views(format: DXGI_FORMAT) -> Option<(DXGI_FORMAT, DXGI_FORMAT)> {
     }
 }
 
-fn motion_view(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(crate) fn motion_view(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     match format {
         DXGI_FORMAT_R16G16_TYPELESS | DXGI_FORMAT_R16G16_FLOAT => Some(DXGI_FORMAT_R16G16_FLOAT),
         DXGI_FORMAT_R32G32_TYPELESS | DXGI_FORMAT_R32G32_FLOAT => Some(DXGI_FORMAT_R32G32_FLOAT),
@@ -233,7 +283,8 @@ pub(crate) struct Mask {
     next: usize,
     before_valid: bool,
     fov_before: Option<f32>,
-    /// 1x1 and 9x1, resting in unordered access: the nearest seed, and the mark's box with the one before it.
+    /// 1x1 and 14x1, resting in unordered access: the nearest seed, and the mark's box with the one before it, then the
+    /// player's on foot.
     nearest: ID3D12Resource,
     bounds: ID3D12Resource,
     /// How much of the picture the mark's box has ([`LINES`]): common between lists.
@@ -292,7 +343,7 @@ impl Mask {
             before_valid: false,
             fov_before: None,
             nearest: texture([1, 1], DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "the nearest seed")?,
-            bounds: texture([9, 1], DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "the mark's box")?,
+            bounds: texture([14, 1], DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "the mark's box")?,
             lines: lines()?,
             field: texture(size, DXGI_FORMAT_R16G16_FLOAT, REST, "the distortion field")?,
         })
@@ -302,14 +353,36 @@ impl Mask {
         self.size
     }
 
+    /// A proxy frame can succeed without a mask. Its successor must start
+    /// fresh, but earlier lists can still name both textures and the field.
+    pub(crate) fn finish_frame(&mut self, table: Option<&Table<'_>>) {
+        if table.is_none() {
+            self.before_valid = false;
+            self.fov_before = None;
+        }
+    }
+
+    /// The mark and camera history available to the next recording.
+    #[cfg(test)]
+    pub(crate) fn history(&self) -> (bool, Option<f32>) {
+        (self.before_valid, self.fov_before)
+    }
+
     /// The mark recorded last, in [`REST`].
     #[cfg(test)]
     pub(crate) fn last(&self) -> &ID3D12Resource {
         &self.marks[1 - self.next]
     }
 
-    /// Records this frame's mark into `list`; returns the field, left in [`REST`].
-    pub(crate) fn record(&mut self, list: &ID3D12GraphicsCommandList, f: &Inputs) -> Result<&ID3D12Resource, String> {
+    /// The field is left in [`REST`]. Retain the table until the list finishes.
+    pub(crate) fn record(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        f: &Inputs,
+    ) -> Result<(&ID3D12Resource, Table<'static>), String> {
+        // A skipped mask breaks the chain even when generation itself succeeds.
+        let before_valid = std::mem::take(&mut self.before_valid) && !f.reset;
+        let previous_fov = self.fov_before.take().filter(|_| before_valid);
         let host = crate::host::host().ok_or("no host device")?;
         let device = &host.device;
         let shared = shared(device)?;
@@ -328,14 +401,12 @@ impl Mask {
         if vectors_desc.Width < u64::from(f.vectors_size[0]) || vectors_desc.Height < f.vectors_size[1] {
             return Err("the motion vectors are smaller than their size in use".to_owned());
         }
-        if f.reset {
-            self.before_valid = false;
-            self.fov_before = None;
-        }
-        let zoom = self.fov_before.map_or(1.0, |before| zoom(before, f.fov));
+        let held = Table::take(&shared.busy).ok_or("all mask tables are still in use")?;
+        let zoom = previous_fov.map_or(1.0, |before| zoom(before, f.fov));
         self.fov_before = sane_fov(f.fov).then_some(f.fov);
         let write = self.next;
         let before = 1 - write;
+        let foot = f.shadow && super::foot_on();
         let settings = Settings {
             render: f.render,
             vectors_size: [f.vectors_size[0].max(1), f.vectors_size[1].max(1)],
@@ -344,14 +415,16 @@ impl Mask {
             seed_mask: BODY_MASK,
             seed_value: BODY,
             depth_inverted: u32::from(f.depth_inverted),
-            before_valid: u32::from(self.before_valid),
+            before_valid: u32::from(before_valid),
             unit: super::field_unit(f.render),
             zone_unit: super::zone_unit(f.render),
             shadow_zone: u32::from(f.shadow),
             zoom,
+            follow_share: if super::follow_on() { FOLLOWED } else { 0.0 },
+            foot_share: if foot { ON_FOOT } else { 0.0 },
         };
 
-        let slot = shared.next.fetch_add(1, Relaxed) % TABLES * TABLE;
+        let slot = held.index * TABLE;
         let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
         let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) };
         let srv = |resource: &ID3D12Resource, format: DXGI_FORMAT, plane: u32, at: u32| {
@@ -416,6 +489,17 @@ impl Mask {
             dispatch(CLEAR, groups[0], groups[1]);
             dispatch(NEAREST, seeds, seeds);
             dispatch(MARK, seeds, seeds);
+            if foot {
+                dispatch(FEET, 1, 1);
+                let (written, read) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                list.ResourceBarrier(&[transition(&self.lines, written, read)]);
+                for pass in [PERSON, FIGURE, LIMBS] {
+                    list.SetPipelineState(&shared.pipelines[pass]);
+                    list.ExecuteIndirect(&shared.indirect, 1, &self.lines, 3 * ARGUMENTS, None::<&ID3D12Resource>, 0);
+                    list.ResourceBarrier(std::slice::from_ref(&all_uav));
+                }
+                list.ResourceBarrier(&[transition(&self.lines, read, written)]);
+            }
             for _ in 0..SPREADS {
                 in_box(ROWS, 0);
                 in_box(COLUMNS, ARGUMENTS);
@@ -429,7 +513,7 @@ impl Mask {
         }
         self.next = before;
         self.before_valid = true;
-        Ok(&self.field)
+        Ok((&self.field, held))
     }
 }
 

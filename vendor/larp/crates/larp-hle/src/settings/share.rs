@@ -7,11 +7,12 @@
 //! and a `version`.
 //!
 //! Nothing machine-specific goes in: no folder (the pipeline cache), no
-//! path, no DLL, nothing that names a device, and no memory budget (its
-//! sensible size is the card's). On import an unknown key is ignored, a value
-//! the option does not take is skipped, and so is an excluded key or a value
-//! that is a path, even if a hand-made file has them. Every value goes through
-//! the same save path the menu's own changes use.
+//! path, no DLL, nothing that names a device, and neither a memory budget nor
+//! the profile for small cards (what is sensible is up to the card). On import
+//! an unknown key is ignored, a value the option does not take is skipped, and
+//! so is an excluded key or a value that is a path, even if a hand-made file
+//! has them. Every value goes through the same save path the menu's own
+//! changes use.
 //!
 //! The pure part (`render`, `parse`, `plan`) knows nothing of the running
 //! game; `snapshot` reads the menu's state and `apply` puts a plan into it.
@@ -34,6 +35,14 @@ pub(super) const FILE_NAME: &str = "larp-settings-export.ini";
 /// The format's name and version, in `[larp-settings]`.
 const FORMAT: &str = "larp-settings";
 const VERSION: u32 = 1;
+/// How the start options' values are meant, `automatic` in `[larp-settings]`
+/// (an older build passes over it). Without it the file is from before
+/// [`FORMER_DEFAULTS`] had an `auto`.
+const AUTOMATIC: &str = "automatic";
+/// Start options that got an `auto` in front of the value that was their
+/// default until then, and that value: an export of before names it for
+/// everybody who had chosen nothing.
+const FORMER_DEFAULTS: [(&str, &str); 2] = [("fg_backend", "ngx"), ("mfg_unlocker", "0")];
 /// A file larger than this is not a settings file.
 const MAX_BYTES: u64 = 1 << 20;
 
@@ -43,9 +52,10 @@ const MENU_SECTION: &str = "menu";
 const CONTROLS_SECTION: &str = "controls";
 
 /// Keys that are never exported and never imported besides the layer's own
-/// (`LAYER_KEYS`: folders): the memory budgets, which depend on the machine's
-/// card and memory.
-const EXCLUDED: &[&str] = &["stream_budget", "card_budget"];
+/// (`LAYER_KEYS`: folders): the memory budgets and the profile for small cards,
+/// which depend on the machine's card and memory. The profile also goes before
+/// the console the player starts.
+const EXCLUDED: &[&str] = &["stream_budget", "card_budget", "small_card"];
 
 /// Whether `key` is machine-specific: by name, or by looking like a folder,
 /// a path, a library or a device.
@@ -92,8 +102,9 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     out.push(entry(MENU_SECTION, "see", menu::see(s).to_string()));
     out.push(entry(MENU_SECTION, "text", look::size(s).to_string()));
     // The console only when it was chosen in the menu: else it follows the host.
-    if menu::value(s, "console").is_some() {
-        out.push(entry(MENU_SECTION, "console", if menu::series_s(s) { "series-s" } else { "series-x" }));
+    // The small-card profile can force Series S over a saved Series X.
+    if let Some(console @ ("series-s" | "series-x")) = menu::value(s, "console").as_deref() {
+        out.push(entry(MENU_SECTION, "console", console));
     }
     for (i, start) in STARTS.iter().enumerate() {
         if start.store == Store::Menu && !not_kept(start.key) {
@@ -131,9 +142,10 @@ pub(super) fn render(entries: &[Entry]) -> String {
         "; LarpCity settings export (F10 menu). Share this file and import it with\n\
          ; F10 > Import settings (Picture tab; Display tab in the new look).\n\
          ; Never in it: folders (pipeline cache), paths, DLLs, device names,\n\
-         ; memory budgets. Unknown keys are ignored and invalid values skipped.\n\n",
+         ; memory budgets, the small graphics card profile. Unknown keys are\n\
+         ; ignored and invalid values skipped.\n\n",
     );
-    out.push_str(&format!("[{HEADER}]\nformat = {FORMAT}\nversion = {VERSION}\n"));
+    out.push_str(&format!("[{HEADER}]\nformat = {FORMAT}\nversion = {VERSION}\n{AUTOMATIC} = 1\n"));
     for section in [SETTINGS_SECTION, MENU_SECTION, CONTROLS_SECTION] {
         let mut any = false;
         for e in entries.iter().filter(|e| e.section == section) {
@@ -243,6 +255,7 @@ fn last_line_wins(lines: &[Line]) -> Vec<&Line> {
 /// Checks every line of an import file against what the menu has.
 pub(super) fn plan(lines: &[Line]) -> Plan {
     let mut plan = Plan::default();
+    let automatic = lines.iter().any(|l| l.section == HEADER && l.key == AUTOMATIC);
     for l in last_line_wins(lines) {
         if l.section == HEADER {
             continue;
@@ -288,6 +301,7 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                 },
                 key => match STARTS.iter().position(|st| st.key == key && st.store == Store::Menu && !not_kept(key)) {
                     None => plan.ignored.push(name),
+                    Some(i) if !automatic && FORMER_DEFAULTS.contains(&(key, l.value.as_str())) => plan.starts.push((i, 0)),
                     Some(i) => match STARTS[i].values.iter().position(|v| v.0.eq_ignore_ascii_case(&l.value)) {
                         Some(v) => plan.starts.push((i, v)),
                         None => bad(&mut plan),
@@ -374,7 +388,7 @@ fn start_needs_restart(key: &str) -> bool {
 }
 
 fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
-    !matches!(key, "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
+    !matches!(key, "display_mode" | "tearing" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
         && !key.starts_with("panel_")
         && !(key == "ds_haptics" && haptics_live)
 }
@@ -388,6 +402,8 @@ fn controls_need_restart(c: &ControlsImport, auto_center_now: AutoCenterMode, ho
 /// Puts a checked plan into the menu: every value through the menu's own
 /// way of changing it (so it is saved where the menu saves it).
 pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
+    // What was changed while the file was chosen: the file's values win.
+    super::draft::discard(s);
     let mut applied = 0;
     let mut restart = false;
     for (i, pick) in std::mem::take(&mut plan.settings) {
@@ -520,7 +536,7 @@ fn strip_verbatim(text: &str) -> String {
 /// `text` in at most `width` columns, its end kept (`...` before it).
 /// Columns as the panel counts them: a CJK character takes two, so a path
 /// under a Chinese or Japanese user name still fits its line.
-pub(super) fn shorten_tail(text: &str, width: usize) -> String {
+pub(crate) fn shorten_tail(text: &str, width: usize) -> String {
     use larp_core::i18n::{char_width, display_width};
     if display_width(text) <= width {
         return text.to_owned();
@@ -987,7 +1003,7 @@ mod tests {
     #[test]
     fn a_choice_of_every_option_round_trips() {
         // Each option's every value, as the export would write it.
-        for def in SETTINGS.iter() {
+        for def in SETTINGS.iter().filter(|def| !excluded(def.key)) {
             let mut texts = vec!["default"];
             texts.extend(def.choices.iter().map(|c| c.text));
             for (n, text) in texts.iter().enumerate() {
@@ -1008,6 +1024,25 @@ mod tests {
         assert_eq!(plan.settings.len(), 1);
         assert_eq!(SETTINGS[plan.settings[0].0].key, "texture_distance_all");
         assert!(plan.ignored.is_empty());
+    }
+
+    /// An export of before the two options had an `auto` names their default
+    /// for everybody: it stays the default, and does not keep an unlocker or
+    /// Streamline out. A newer one means what it says.
+    #[test]
+    fn an_old_exports_defaults_are_no_choice_against_streamline_or_the_unlocker() {
+        let body = "[menu]\nfg_backend = ngx\nmfg_unlocker = 0\n";
+        let words = |header: &str| -> Vec<&str> {
+            let plan = plan(&parse(&format!("[larp-settings]\nversion = 1\n{header}{body}")).unwrap());
+            assert!(plan.skipped.is_empty() && plan.ignored.is_empty(), "{:?} {:?}", plan.skipped, plan.ignored);
+            plan.starts.iter().map(|&(i, v)| STARTS[i].values[v].0).collect()
+        };
+        assert_eq!(words(""), ["auto", "auto"]);
+        assert_eq!(words("automatic = 1\n"), ["ngx", "0"]);
+        assert!(render(&[]).contains("\nautomatic = 1\n"));
+        // What was a choice in an old file still is one.
+        let old = plan(&parse("[larp-settings]\nversion = 1\n[menu]\nfg_backend = streamline\nmfg_unlocker = 1\n").unwrap());
+        assert_eq!(old.starts.iter().map(|&(i, v)| STARTS[i].values[v].0).collect::<Vec<_>>(), ["streamline", "1"]);
     }
 
     #[test]
@@ -1042,12 +1077,25 @@ mod tests {
     #[test]
     fn machine_specific_keys_and_paths_are_never_imported() {
         let text = "[larp-settings]\nversion = 1\n[layer]\nkeep_graphics_pipelines = 1\npipeline_cache_dir = E:\\pso\n\
-                    [settings]\npipeline_cache_dir = default\ngamma = D:\\x\n[menu]\nstream_budget = 4000\ncard_budget = 8192\n\
+                    [settings]\npipeline_cache_dir = default\nsmall_card = on\ngamma = D:\\x\n[menu]\nstream_budget = 4000\ncard_budget = 8192\n\
                     dlss_dll_path = C:\\a.dll\nstyle = /etc/passwd\n";
         let plan = plan(&parse(text).unwrap());
         assert_eq!(plan.count(), 0);
-        assert_eq!(plan.skipped.len(), 8, "{:?}", plan.skipped);
+        assert_eq!(plan.skipped.len(), 9, "{:?}", plan.skipped);
+        assert!(plan.skipped.iter().any(|(key, _)| key == "settings.small_card"), "{:?}", plan.skipped);
         assert!(plan.ignored.is_empty());
+    }
+
+    #[test]
+    fn a_small_card_exports_the_saved_console_even_while_forcing_series_s() {
+        super::super::look::tests::with_controls(b"", |s, _| {
+            menu::set_value(s, "console", Some("series-x"));
+            super::super::small_card::set(true);
+            assert!(menu::series_s(s));
+            let exported = snapshot(s);
+            assert!(exported.contains(&entry(MENU_SECTION, "console", "series-x")));
+            assert!(!exported.contains(&entry(MENU_SECTION, "console", "series-s")));
+        });
     }
 
     #[test]
@@ -1056,7 +1104,7 @@ mod tests {
             assert!(excluded(key), "{key}");
         }
         for def in SETTINGS.iter() {
-            assert!(!excluded(def.key), "{} would never be exported", def.key);
+            assert_eq!(excluded(def.key), def.key == "small_card", "{}", def.key);
         }
         for st in STARTS {
             assert_eq!(excluded(st.key), matches!(st.key, "stream_budget" | "card_budget"), "{}", st.key);

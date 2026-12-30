@@ -53,9 +53,17 @@ pub fn choose() {
     );
     let _ = DECISION.set((version, why));
     D3D12SDKVersion.store(version, Ordering::Relaxed);
+    // The first use of Direct3D 12, where it is one: Windows reads the version there.
+    larp_gpu::uploadheaps::ask(upload_heap_runtime(off, version));
     if tell {
         eprintln!("D3D12 runtime: asking Windows for SDK version {version} ({why})");
     }
+}
+
+// An explicit choice of the system runtime also opts out of experimental features,
+// even when that runtime is new enough to accept the request.
+fn upload_heap_runtime(off: bool, version: u32) -> Option<u32> {
+    (!off).then_some(version)
 }
 
 /// What [`choose`] decides, with the system runtime resolved only by the
@@ -173,6 +181,14 @@ mod tests {
             );
             assert_eq!(tell, expect_tell, "off={off} local={local:?}");
             assert!(!why.is_empty());
+        }
+    }
+
+    #[test]
+    fn agility_off_skips_upload_heaps_even_with_a_new_system_runtime() {
+        for (off, expected) in [(true, None), (false, Some(616))] {
+            let (version, _, _) = decide(off, None, || 616);
+            assert_eq!(super::upload_heap_runtime(off, version), expected);
         }
     }
 

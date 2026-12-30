@@ -762,6 +762,45 @@ fn heap_translation(records: &[u32], strides: bool, replaced: bool) -> super::su
     t
 }
 
+#[test]
+fn words_only_plan_requires_explicit_fixed_words_and_no_gpu_table_consumer() {
+    use larp_shader::{HwStage, ResourceType, RootType, UsedResource};
+    use larp_shader::emit::{SLOT_TABLES, USER_TABLE_WORD, UserData};
+    let fixture = || {
+        let mut h = dense(HwStage::Cs, 4);
+        h.root_srvs.clear();
+        h.user_data = vec![
+            UserData { index: 0, slot: 0, root: RootType::Constants, dword: 0 },
+            UserData { index: 1, slot: 1, root: RootType::Other(USER_TABLE_WORD), dword: 1 },
+        ];
+        let mut t = translated(h);
+        t.used = vec![UsedResource {
+            kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 8,
+            lower_bound: 1, stride: 0, dwords: 8, user_data: 0, slot: 1,
+        }];
+        t
+    };
+    let plan = super::Plan::of(&fixture());
+    assert!(plan.lists && plan.words_only_carrier, "CPU prep remains required");
+    assert_eq!(plan.tables.len(), 1);
+    for case in 0..7 {
+        let mut t = fixture();
+        match case {
+            0 => t.host.root_srvs.push(SLOT_TABLES),
+            1 => t.host.user_data.push(UserData { index: 2, slot: 3, root: RootType::Table, dword: 0 }),
+            2 => t.replaced = true,
+            3 => t.used[0].kind = ResourceType::Sampler,
+            4 => t.used.clear(),
+            5 => t.used[0].table_offset_dwords = 9,
+            6 => { t.host.user_data.pop(); }
+            _ => unreachable!(),
+        }
+        let plan = super::Plan::of(&t);
+        assert!(!plan.words_only_carrier, "refusal {case}");
+        assert_eq!(plan.lists, case != 6, "ordinary preparation unchanged {case}");
+    }
+}
+
 const ROOT_BUFFER: u32 = (3 << 30) | (10 << 8) | 6;
 const DYNAMIC_BUFFER: u32 = 1 << 30;
 const HEAP_TEXTURE: u32 = 2 << 30;
@@ -1002,4 +1041,356 @@ fn live_pipeline_variants_share_their_translation_plan_without_pinning_it() {
     let rebuilt = prepare(false);
     check_normal(&rebuilt.plan);
     assert!(!old.ptr_eq(&Arc::downgrade(&rebuilt.plan)));
+}
+
+/// The title's opaque pass: reversed depth, tested `GREATER_EQUAL` and written, a stencil
+/// plane, one sample.
+fn opaque_state() -> GraphicsState {
+    use windows::Win32::Graphics::Direct3D12::D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+    let mut g = GraphicsState::default();
+    g.depth_format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    g.depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+    g
+}
+
+#[test]
+fn killed_pixels_are_rejected_by_depth_only_where_the_state_draws_the_same() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
+    let test_of = |change: &dyn Fn(&mut GraphicsState)| {
+        let mut g = opaque_state();
+        change(&mut g);
+        super::depth_test_for_kills(&g).ok()
+    };
+    let greater = Some(D3D12_COMPARISON_FUNC_GREATER);
+    // Depth 0 passes `GREATER_EQUAL` over what was cleared to 0, so the test becomes `GREATER`.
+    assert_eq!(test_of(&|_| {}), greater);
+    // `GREATER` rejects it as it is, with depth written or not.
+    assert_eq!(test_of(&|g| g.depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER), greater);
+    assert_eq!(
+        test_of(&|g| {
+            g.depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
+            g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        }),
+        greater
+    );
+    // A pass over depth laid down ahead of it would lose every pixel under `GREATER`.
+    assert_eq!(test_of(&|g| g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO), None);
+    for other in [
+        D3D12_COMPARISON_FUNC_NEVER,
+        D3D12_COMPARISON_FUNC_LESS,
+        D3D12_COMPARISON_FUNC_EQUAL,
+        D3D12_COMPARISON_FUNC_LESS_EQUAL,
+        D3D12_COMPARISON_FUNC_NOT_EQUAL,
+        D3D12_COMPARISON_FUNC_ALWAYS,
+    ] {
+        assert_eq!(test_of(&|g| g.depth.DepthFunc = other), None, "{other:?}");
+    }
+    assert_eq!(test_of(&|g| g.depth.DepthEnable = false.into()), None);
+    assert_eq!(test_of(&|g| g.depth_format = DXGI_FORMAT_UNKNOWN), None);
+    for samples in [2, 4, 8] {
+        assert_eq!(test_of(&|g| g.samples.Count = samples), None, "{samples}");
+    }
+    // A stencil that is written where the pixel passes, and kept where a test fails.
+    let passing = |g: &mut GraphicsState| {
+        g.depth.StencilEnable = true.into();
+        g.depth.FrontFace.StencilPassOp = D3D12_STENCIL_OP_REPLACE;
+        g.depth.BackFace.StencilPassOp = D3D12_STENCIL_OP_REPLACE;
+    };
+    assert_eq!(test_of(&passing), greater);
+    // One that changes where a test fails, on either face, by either test.
+    for back in [false, true] {
+        for by_depth in [false, true] {
+            let failing = |g: &mut GraphicsState| {
+                passing(&mut *g);
+                let face = if back { &mut g.depth.BackFace } else { &mut g.depth.FrontFace };
+                if by_depth {
+                    face.StencilDepthFailOp = D3D12_STENCIL_OP_INCR;
+                } else {
+                    face.StencilFailOp = D3D12_STENCIL_OP_ZERO;
+                }
+            };
+            assert_eq!(test_of(&failing), None, "back {back}, by depth {by_depth}");
+            // Unless nothing of it is written, or it is off.
+            let unwritten = |g: &mut GraphicsState| {
+                failing(&mut *g);
+                g.depth.StencilWriteMask = 0;
+            };
+            assert_eq!(test_of(&unwritten), greater, "back {back}, by depth {by_depth}");
+            let off = |g: &mut GraphicsState| {
+                failing(&mut *g);
+                g.depth.StencilEnable = false.into();
+            };
+            assert_eq!(test_of(&off), greater, "back {back}, by depth {by_depth}");
+        }
+    }
+}
+
+#[test]
+fn a_mesh_pipeline_that_rejects_kills_by_depth_has_that_test_and_a_blob_of_its_own() {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_COMPARISON_FUNC_GREATER, D3D12_COMPARISON_FUNC_GREATER_EQUAL};
+    let asked = opaque_state().describe();
+    let name = |state: &str| {
+        super::super::blobs::name(
+            "mesh triangles",
+            b"root",
+            &super::super::samplers::Places::none(),
+            &[b"ms", b"ps"],
+            state,
+        )
+    };
+    let own = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+    assert_eq!(super::mesh_depth(own, asked.clone(), None), (own, asked.clone()));
+    let (test, state) = super::mesh_depth(own, asked.clone(), Some(D3D12_COMPARISON_FUNC_GREATER));
+    assert_eq!(test, D3D12_COMPARISON_FUNC_GREATER);
+    assert_ne!(name(&state), name(&asked));
+    // A pipeline that tests `GREATER` already has the program's other code: its own blob too.
+    let greater = D3D12_COMPARISON_FUNC_GREATER;
+    assert_ne!(super::mesh_depth(greater, asked.clone(), Some(greater)).1, asked);
+}
+
+#[test]
+fn refused_depth_kill_variant_retries_original_code_depth_and_blob() {
+    use std::sync::Arc;
+    use windows::Win32::Graphics::Direct3D12::{D3D12_COMPARISON_FUNC_GREATER, D3D12_COMPARISON_FUNC_GREATER_EQUAL};
+
+    let own: Arc<[u8]> = Arc::from(&b"original"[..]);
+    let alternate = (Arc::from(&b"depth variant"[..]), D3D12_COMPARISON_FUNC_GREATER);
+    let own_depth = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+    let state = "test state".to_owned();
+    let attempts = RefCell::new(Vec::new());
+    let retries = Cell::new(0);
+    let checks = Cell::new(0);
+    let name = |pixel: &[u8], state: &str| {
+        super::super::blobs::name(
+            "mesh triangles", b"root", &super::super::samplers::Places::none(), &[b"ms", pixel], state,
+        )
+    };
+    let made = super::with_optional_pipeline_fallback(
+        true,
+        |variant| {
+            let (pixel, test, state) = super::mesh_depth_variant(
+                Some(&own), own_depth, state.clone(), variant.then_some(&alternate),
+            );
+            let bytes = super::code_slice(pixel);
+            let descriptor = super::shader_bytecode(pixel);
+            assert_eq!(descriptor.pShaderBytecode, bytes.as_ptr().cast());
+            assert_eq!(descriptor.BytecodeLength, bytes.len());
+            attempts.borrow_mut().push((bytes.to_vec(), test, name(bytes, &state)));
+            if variant { Err(E_INVALIDARG.into()) } else { Ok(7u32) }
+        },
+        || false,
+        |error| super::kills_by_depth_can_retry(error, || {
+            checks.set(checks.get() + 1);
+            true
+        }),
+        || retries.set(retries.get() + 1),
+    );
+    assert!(matches!(made, Fallback::Made(7, false)), "{made:?}");
+    let asked = attempts.into_inner();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0].0, b"depth variant");
+    assert_eq!(asked[0].1, D3D12_COMPARISON_FUNC_GREATER);
+    assert_eq!(asked[0].2, name(b"depth variant", &format!("{state} kills by depth {}", D3D12_COMPARISON_FUNC_GREATER.0)));
+    assert_eq!(asked[1], (b"original".to_vec(), own_depth, name(b"original", &state)));
+    assert!(super::shader_bytecode(None).pShaderBytecode.is_null());
+    assert_eq!(super::shader_bytecode(None).BytecodeLength, 0);
+    assert_ne!(asked[0].2, asked[1].2);
+    assert_eq!(retries.get(), 1);
+    assert_eq!(checks.get(), 1);
+}
+
+#[test]
+fn depth_kill_fallback_preserves_pass_over_loss_and_plain_refusal() {
+    let run = |alternate, healthy, outcomes: &[Outcome]| {
+        let passed = Cell::new(false);
+        let asked = RefCell::new(Vec::new());
+        let retries = Cell::new(0);
+        let checks = Cell::new(0);
+        let made = super::with_optional_pipeline_fallback(
+            alternate,
+            |variant| {
+                let mut asked = asked.borrow_mut();
+                let outcome = outcomes[asked.len()];
+                asked.push(variant);
+                passed.set(matches!(outcome, Outcome::PassedOver));
+                match outcome {
+                    Outcome::Made => Ok(7),
+                    Outcome::Refused => Err(E_INVALIDARG.into()),
+                    Outcome::OutOfMemory => Err(E_OUTOFMEMORY.into()),
+                    Outcome::DeviceRemoved => Err(DXGI_ERROR_DEVICE_REMOVED.into()),
+                    Outcome::PassedOver => Err(E_ABORT.into()),
+                }
+            },
+            || passed.get(),
+            |e| super::kills_by_depth_can_retry(e, || {
+                checks.set(checks.get() + 1);
+                healthy
+            }),
+            || retries.set(retries.get() + 1),
+        );
+        (made, asked.into_inner(), retries.get(), checks.get())
+    };
+    let (made, asked, retries, checks) = run(true, true, &[Outcome::PassedOver]);
+    assert!(matches!(made, Fallback::PassedOver));
+    assert_eq!((asked, retries, checks), (vec![true], 0, 0));
+    let (made, asked, retries, checks) = run(true, true, &[Outcome::Refused, Outcome::PassedOver]);
+    assert!(matches!(made, Fallback::PassedOver));
+    assert_eq!((asked, retries, checks), (vec![true, false], 1, 1));
+    let (made, asked, retries, checks) = run(true, true, &[Outcome::DeviceRemoved]);
+    assert!(matches!(made, Fallback::Refused(e) if e.code() == DXGI_ERROR_DEVICE_REMOVED));
+    assert_eq!((asked, retries, checks), (vec![true], 0, 0));
+    let (made, asked, retries, checks) = run(true, false, &[Outcome::Refused]);
+    assert!(matches!(made, Fallback::Refused(e) if e.code() == E_INVALIDARG));
+    assert_eq!((asked, retries, checks), (vec![true], 0, 1));
+    let (made, asked, retries, checks) = run(false, true, &[Outcome::Refused]);
+    assert!(matches!(made, Fallback::Refused(e) if e.code() == E_INVALIDARG));
+    assert_eq!((asked, retries, checks), (vec![false], 0, 0));
+    let (made, asked, retries, checks) = run(true, true, &[Outcome::Made]);
+    assert!(matches!(made, Fallback::Made(7, true)));
+    assert_eq!((asked, retries, checks), (vec![true], 0, 0));
+    let (made, asked, retries, checks) = run(true, true, &[Outcome::Refused, Outcome::Refused]);
+    assert!(matches!(made, Fallback::Refused(e) if e.code() == E_INVALIDARG));
+    assert_eq!((asked, retries, checks), (vec![true, false], 1, 1));
+}
+
+/// A container whose output signature has one element for each system value of `values`
+/// (64 a target, 65 the depth): all that tells whether a pixel stage's code exports depth.
+fn with_outputs(values: &[u32]) -> Vec<u8> {
+    let names = 8 + 32 * values.len() as u32;
+    let mut signature = Vec::new();
+    for word in [values.len() as u32, 8] {
+        signature.extend(word.to_le_bytes());
+    }
+    for (row, &value) in values.iter().enumerate() {
+        let (register, mask) = if value == 64 { (row as u32, 0x0F) } else { (u32::MAX, 0x01) };
+        for word in [0, names, 0, value, 3, register, mask, 0] {
+            signature.extend(word.to_le_bytes());
+        }
+    }
+    signature.extend(b"SV\0\0");
+    let mut out = b"DXBC".to_vec();
+    out.extend([0u8; 16]);
+    for word in [1u32, 36 + 8 + signature.len() as u32, 1, 36] {
+        out.extend(word.to_le_bytes());
+    }
+    out.extend(b"OSG1");
+    out.extend((signature.len() as u32).to_le_bytes());
+    out.extend(signature);
+    out
+}
+
+/// The stage of a program `hash` of `stage` ("mesh", "pixel"), of our translation or `replaced`.
+fn stage_of(stage: &'static str, hash: &str, replaced: bool) -> super::Stage {
+    let ps = larp_shader::HwStage::Ps;
+    let mut t = translated(dense(ps, 4));
+    t.replaced = replaced;
+    super::Stage {
+        plan: t.binding_plan(),
+        shader: super::super::Shader::for_test(stage, hash, t, None),
+        user_data: None,
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        walks_listed: false,
+        heap_structures: false,
+        quad: false,
+        fallback: false,
+    }
+}
+
+/// With `LARP_KILLS_BY_DEPTH` unset a mesh pipeline of a reported program is made as it is
+/// without it: one attempt, with the stage's own code, the title's depth test and the same name
+/// on disk.
+#[test]
+fn a_reported_program_keeps_its_pipeline_unless_asked_for() {
+    use std::sync::Arc;
+
+    assert!(std::env::var_os("LARP_KILLS_BY_DEPTH").is_none(), "the test is of the variable unset");
+    let g = opaque_state();
+    let own: Arc<[u8]> = Arc::from(with_outputs(&[64]));
+    let translate = |_: &super::Stage| {
+        let mut host = dense(larp_shader::HwStage::Ps, 4);
+        host.dxil = with_outputs(&[64, 65]);
+        Ok::<_, String>(host)
+    };
+    for hash in ["a5650efaef2741c6", "47ec43235084505f"] {
+        let stages = [stage_of("mesh", "4e12d1e7c112dfc2", false), stage_of("pixel", hash, false)];
+        // (a stage and a state that take the form: only the switch is in the way)
+        assert!(super::kills_by_depth_by(&stages[1], &g, &own, translate).is_some(), "{hash}");
+        let by_depth = super::kills_by_depth(&stages, &g, &own, translate);
+        assert!(by_depth.is_none(), "{hash}");
+        let attempts = RefCell::new(Vec::new());
+        let made = super::with_optional_pipeline_fallback(
+            by_depth.is_some(),
+            |variant| {
+                let (pixel, test, state) = super::mesh_depth_variant(
+                    Some(&own),
+                    g.depth.DepthFunc,
+                    g.describe(),
+                    by_depth.as_ref().filter(|_| variant),
+                );
+                assert!(Arc::ptr_eq(pixel.expect("the pixel stage"), &own));
+                attempts.borrow_mut().push((test, state));
+                Err::<u32, _>(E_INVALIDARG.into())
+            },
+            || false,
+            |_| panic!("nothing to try again"),
+            || panic!("nothing to try again"),
+        );
+        assert!(matches!(made, Fallback::Refused(_)), "{made:?}");
+        assert_eq!(attempts.into_inner(), [(g.depth.DepthFunc, g.describe())]);
+    }
+}
+
+#[test]
+fn a_pixel_stage_takes_its_code_that_kills_by_depth_only_when_it_fits() {
+    use larp_shader::HwStage::Ps;
+    use larp_shader::emit::HostShader;
+    use windows::Win32::Graphics::Direct3D12::{D3D12_COMPARISON_FUNC_GREATER, D3D12_DEPTH_WRITE_MASK_ZERO};
+
+    let stage = |replaced| stage_of("pixel", "a5650efaef2741c6", replaced);
+    // The stage's own code writes a target; its code for this writes the depth too.
+    let own = with_outputs(&[64]);
+    let made = || {
+        let mut host = dense(Ps, 4);
+        host.dxil = with_outputs(&[64, 65]);
+        host
+    };
+    let g = opaque_state();
+    // What the stage gets where its translation for this is changed by `change`.
+    let taken = |change: &dyn Fn(&mut HostShader)| {
+        super::kills_by_depth_by(&stage(false), &g, &own, |_| {
+            let mut host = made();
+            change(&mut host);
+            Ok(host)
+        })
+    };
+    let (code, test) = taken(&|_| {}).expect("the stage fits");
+    assert_eq!(code.to_vec(), made().dxil);
+    assert_eq!(test, D3D12_COMPARISON_FUNC_GREATER);
+
+    // What a bind gives the stage is read by its own translation's places.
+    assert!(taken(&|h| h.user_data.swap(0, 1)).is_none(), "another order");
+    assert!(taken(&|h| h.root_srvs.push(3)).is_none(), "a view the signature lacks");
+    // A program that keeps its own form comes back as it is.
+    assert!(taken(&|h| h.dxil = with_outputs(&[64])).is_none(), "no depth exported");
+    assert!(taken(&|h| h.dxil = Vec::new()).is_none(), "no code of ours");
+    // A program that exports depth of its own is not told apart by it.
+    let exporting = super::kills_by_depth_by(&stage(false), &g, &with_outputs(&[64, 65]), |_| Ok(made()));
+    assert!(exporting.is_none());
+    let refused = super::kills_by_depth_by(&stage(false), &g, &own, |_| Err("refused".to_owned()));
+    assert!(refused.is_none());
+    // A replacement's code is not the translator's.
+    assert!(super::kills_by_depth_by(&stage(true), &g, &own, |_| Ok(made())).is_none());
+    // A state that would draw another picture is not asked for a translation at all.
+    let mut unwritten = opaque_state();
+    unwritten.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    let asked = Cell::new(false);
+    let none = super::kills_by_depth_by(&stage(false), &unwritten, &own, |_| {
+        asked.set(true);
+        Ok(made())
+    });
+    assert!(none.is_none() && !asked.get());
 }

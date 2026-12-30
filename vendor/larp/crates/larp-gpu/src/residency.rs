@@ -18,15 +18,21 @@
 //!    (`crate::shadow`, fed), one heap of buffers that every frame's shaders read.
 //! 3. [`Priority::Elevated`]: what shaders write otherwise (textures and buffers
 //!    for unordered access) and the card's heaps of buffers.
-//! 4. [`Priority::Normal`], left as Windows has it: textures that are only read, so
-//!    that streamed ones go before anything a frame is made with.
-//! 5. [`Priority::Low`]: upload, read-back and shared memory, which is the PC's
+//! 4. [`Priority::Normal`], left as Windows has it: textures that are only read and
+//!    have memory of their own, and what we do not make: the memory the upscalers,
+//!    frame generation and the driver keep, which every frame needs.
+//! 5. [`Priority::Streamed`]: the heaps of streamed textures and the other textures the
+//!    title only reads from its own memory, the interface's among them
+//!    ([`streamed_first_for`]). Beside 4 they would be as good as what the upscaler keeps,
+//!    and Windows takes either. Not where texture objects of the title's, which shaders
+//!    may write, are cut from the same heaps.
+//! 6. [`Priority::Low`]: upload, read-back and shared memory, which is the PC's
 //!    already, and cold texture heaps ([`cold_heaps`]).
 //!
 //! 1 to 3 are all in the step `HIGH`: the low 16 bits hold the rank, and under
 //! it the size as Windows counts it. So none of them is under what Windows would
 //! give it, and none reaches `D3D12_RESIDENCY_PRIORITY_MAXIMUM`, which is not
-//! guaranteed on all systems.
+//! guaranteed on all systems. 5 and 6 are in the step `LOW`, ranked the same way.
 //!
 //! Note: D3D12 requires `SetResidencyPriority` to be called on committed
 //! resources or on the owning `ID3D12Heap` (never on placed resources).
@@ -53,6 +59,8 @@ use windows::core::Interface;
 
 /// The bits of a priority under its step that hold the size.
 const SIZE_BITS: u32 = 0x3fff;
+/// The place of [`Priority::Streamed`] within the step `LOW`, over the cold heaps'.
+const STREAMED_RANK: i32 = 0x8000;
 /// The bytes of one step of size. Windows counts in "10 MB"; the smaller
 /// reading of that never ranks a resource under Windows' own value.
 const SIZE_STEP: u64 = 10_000_000;
@@ -70,6 +78,8 @@ pub(crate) enum Priority {
     /// Standard WDDM default residency priority (`D3D12_RESIDENCY_PRIORITY_NORMAL`),
     /// used when restoring a previously demoted cold texture heap back to active use.
     Normal,
+    /// The heaps of streamed textures: over the cold ones of them, in the step `LOW`.
+    Streamed,
     /// System-memory upload, read-back, and shared staging allocations, and
     /// cold texture heaps demoted under VRAM pressure (`D3D12_RESIDENCY_PRIORITY_LOW`).
     Low,
@@ -82,7 +92,7 @@ impl Priority {
         match self {
             Self::Critical | Self::TitleHeap | Self::Elevated => D3D12_RESIDENCY_PRIORITY_HIGH,
             Self::Normal => D3D12_RESIDENCY_PRIORITY_NORMAL,
-            Self::Low => D3D12_RESIDENCY_PRIORITY_LOW,
+            Self::Streamed | Self::Low => D3D12_RESIDENCY_PRIORITY_LOW,
         }
     }
 
@@ -92,7 +102,7 @@ impl Priority {
             Self::Critical => Some(0x8000),
             Self::TitleHeap => Some(0x4000),
             Self::Elevated => Some(0),
-            Self::Normal | Self::Low => None,
+            Self::Normal | Self::Streamed | Self::Low => None,
         }
     }
 
@@ -105,6 +115,7 @@ impl Priority {
             Self::Low => 2,
             Self::Normal => 4,
             Self::TitleHeap => 5,
+            Self::Streamed => 6,
         }
     }
 }
@@ -113,15 +124,18 @@ impl Priority {
 /// `HIGH` its rank and then its size, the larger the higher, as Windows does it.
 const fn value(priority: Priority, bytes: u64) -> D3D12_RESIDENCY_PRIORITY {
     let step = priority.raw();
+    if matches!(priority, Priority::Streamed) {
+        return D3D12_RESIDENCY_PRIORITY(step.0 | STREAMED_RANK);
+    }
     let Some(rank) = priority.rank() else { return step };
     let steps = bytes / SIZE_STEP;
     let size = if steps < SIZE_BITS as u64 { steps as u32 } else { SIZE_BITS };
     D3D12_RESIDENCY_PRIORITY(step.0 | (rank | size) as i32)
 }
 
-/// Applied residency priority calls by tier (`[Critical, Elevated, Low, failures, Normal, TitleHeap]`).
+/// Applied residency priority calls by tier (`[Critical, Elevated, Low, failures, Normal, TitleHeap, Streamed]`).
 #[cfg(test)]
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 #[cfg(test)]
 thread_local! {
@@ -220,6 +234,59 @@ pub(crate) fn cold_heaps() -> bool {
             tracing::info!(flag, "residency: cold texture heap demotion (LARP_RESIDENCY_COLD_HEAPS)");
             flag
         })
+}
+
+/// Cards of the 8 GB class report a little under 8 GiB; under this are the 6 GB ones.
+const STREAMED_FIRST_FROM: u64 = 7 << 30;
+
+/// Whether the heaps of streamed textures are the first memory to leave a full card
+/// ([`Priority::Streamed`], `LARP_RESIDENCY_STREAMED_FIRST`; needs `LARP_RESIDENCY_PRIORITY` on),
+/// for a card with `card` bytes of its own (0: not known). By default on cards of 8 GB and more:
+/// on 6 GB ranking the targets over all else has been seen to leave Windows too little to move,
+/// and this would take more from the same textures. On Windows only by default (`wine`: vkd3d-proton
+/// hands a priority to the driver, for which nothing of this was measured).
+///
+/// Never where the heaps are `mixed`: with `LARP_TITLE_TEXTURES_IN_HEAPS` they also hold texture
+/// objects of the title's. Keep the ordinary priority for the whole shared heap.
+///
+/// Beer measured it on a card of 12 GB asked for more than it has: DLSS's own memory was moved
+/// to the PC's, and a frame took 764 ms instead of 50 at 3440x1440, 280 instead of 48 at 4K.
+pub(crate) fn streamed_first_for(tiers: bool, asked: Option<bool>, card: u64, wine: bool, mixed: bool) -> bool {
+    tiers && !mixed && asked.unwrap_or(!wine && card >= STREAMED_FIRST_FROM)
+}
+
+/// The priority the texture heaps are made with, as the shim takes it (0: left alone).
+pub(crate) fn of_heaps_made(streamed_first: bool) -> i32 {
+    if streamed_first { value(Priority::Streamed, 0).0 } else { 0 }
+}
+
+/// [`streamed_first_for`] this run, settled as the texture heaps' allocator is made.
+static STREAMED_FIRST: OnceLock<bool> = OnceLock::new();
+
+/// The priority the streamed textures' heaps are made with on `host`'s card (0: left alone).
+pub(crate) fn of_streamed_heaps(host: &crate::host::Host) -> i32 {
+    let on = *STREAMED_FIRST.get_or_init(|| {
+        let asked = larp_core::switch::asked("LARP_RESIDENCY_STREAMED_FIRST");
+        // D3D12 Memory Allocator sets the priority of the heaps it makes and tells nobody how that
+        // went, so whether there is anything to ask is found out here.
+        let tiers = enabled() && SUPPORTED.load(Ordering::Relaxed) && host.device.cast::<ID3D12Device1>().is_ok();
+        let mixed = crate::texheap::title_textures_in_heaps(&host.device);
+        let card = crate::cardmem::known_card_memory(host);
+        let on = streamed_first_for(tiers, asked, card, crate::host::on_wine(), mixed);
+        tracing::info!(
+            on,
+            tiers,
+            mixed,
+            "residency: streamed textures are asked to leave a full card first (LARP_RESIDENCY_STREAMED_FIRST)"
+        );
+        on
+    });
+    of_heaps_made(on)
+}
+
+/// What a texture heap in use has: [`of_streamed_heaps`]'s tier, or Windows' own.
+pub(crate) fn warm_heap() -> Priority {
+    if STREAMED_FIRST.get() == Some(&true) { Priority::Streamed } else { Priority::Normal }
 }
 
 /// Whether the shared alias pool's heaps (`crate::poolheap`, on the cards
@@ -366,11 +433,10 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{
-        LAST_SET, Priority, counts, enabled_for_local_budget, flag_on, for_texture_flags,
-        set_pageable, value,
-    };
     use windows::core::Interface;
+    use super::{
+        LAST_SET, Priority, counts, enabled_for_local_budget, flag_on, for_texture_flags, set_heap, set_pageable, set_resource, streamed_first_for, value,
+    };
 
     #[test]
     fn env_flag_parses_explicit_overrides_and_empty_means_default() {
@@ -431,12 +497,72 @@ mod tests {
 
     #[test]
     fn targets_are_over_the_titles_heap_and_that_over_the_rest_whatever_their_sizes() {
-        let tiers = [Priority::Critical, Priority::TitleHeap, Priority::Elevated, Priority::Normal, Priority::Low];
+        let tiers = [
+            Priority::Critical,
+            Priority::TitleHeap,
+            Priority::Elevated,
+            Priority::Normal,
+            Priority::Streamed,
+            Priority::Low,
+        ];
         for pair in tiers.windows(2) {
             for (upper, lower) in SIZES.iter().flat_map(|&a| SIZES.map(|b| (a, b))) {
                 let of = |tier, bytes| value(tier, bytes).0 as u32;
                 assert!(of(pair[0], upper) > of(pair[1], lower), "{pair:?} with {upper} and {lower} bytes");
                 assert!(of(pair[0], 0) > of(pair[1], u64::MAX), "{pair:?}: the size never reaches the rank");
+            }
+        }
+    }
+
+    /// Which of the things on a full card Windows moves out first, by priority alone: `names` in
+    /// the order they go.
+    #[test]
+    fn a_full_card_loses_streamed_textures_before_what_the_upscaler_keeps() {
+        let own = D3D12_RESIDENCY_PRIORITY_NORMAL.0;
+        let order = |streamed: Priority| {
+            let mut held = [
+                ("targets", value(Priority::Critical, 66 << 20).0),
+                ("the title's graphics heap", value(Priority::TitleHeap, 174 << 20).0),
+                ("buffers", value(Priority::Elevated, 128 << 20).0),
+                ("the upscaler's memory", own),
+                ("streamed textures", value(streamed, 32 << 20).0),
+                ("cold textures", value(Priority::Low, 32 << 20).0),
+            ]
+            .map(|(name, p)| (p as u32, name));
+            held.sort_unstable();
+            held
+        };
+        let ours = order(Priority::Streamed);
+        assert_eq!(
+            ours.map(|(_, name)| name),
+            [
+                "cold textures",
+                "streamed textures",
+                "the upscaler's memory",
+                "buffers",
+                "the title's graphics heap",
+                "targets"
+            ]
+        );
+        assert!(ours.windows(2).all(|w| w[0].0 < w[1].0), "no two are level: {ours:x?}");
+        // As Windows has them, the textures and the upscaler's memory are level.
+        let level = order(Priority::Normal).iter().filter(|(p, _)| *p == own as u32).count();
+        assert_eq!(level, 2);
+    }
+
+    #[test]
+    fn streamed_textures_go_first_on_cards_of_8_gb_and_more() {
+        const MB: u64 = 1 << 20;
+        for (card, usual) in [(0, false), (5980 * MB, false), (7956 * MB, true), (12 << 30, true), (24 << 30, true)] {
+            assert_eq!(streamed_first_for(true, None, card, false, false), usual, "{card}");
+            assert!(!streamed_first_for(true, None, card, true, false), "not by itself under Wine");
+            for wine in [false, true] {
+                assert!(streamed_first_for(true, Some(true), card, wine, false), "asked for");
+                assert!(!streamed_first_for(true, Some(false), card, wine, false), "turned off");
+                for asked in [None, Some(true)] {
+                    assert!(!streamed_first_for(false, asked, card, wine, false), "Windows ranks everything");
+                    assert!(!streamed_first_for(true, asked, card, wine, true), "title objects in the same heaps");
+                }
             }
         }
     }

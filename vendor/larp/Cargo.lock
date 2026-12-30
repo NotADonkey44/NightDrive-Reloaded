@@ -245,6 +245,7 @@ name = "larp-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "larp-i18n",
  "larp-pccheck",
  "thiserror",
  "tracing",
@@ -283,6 +284,8 @@ dependencies = [
  "larp-core",
  "larp-formats",
  "larp-gpu",
+ "larp-loader",
+ "larp-pccheck",
  "larp-pipeline",
  "larp-recommend",
  "larp-shader",
@@ -315,6 +318,10 @@ dependencies = [
  "windows-sys",
  "zlib-rs",
 ]
+
+[[package]]
+name = "larp-i18n"
+version = "0.1.0"
 
 [[package]]
 name = "larp-loader"

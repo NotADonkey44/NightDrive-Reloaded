@@ -22,7 +22,7 @@
 //!   lowering lists [`LIFTED_LIMITS`], [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
 //!   [`CUBE_ARRAYS`], [`BOUNDED_SCALAR_READS`], [`ROUNDED_POINT_SAMPLES`], [`FENCED_MEETINGS`], [`ROUNDS_OF_NOTHING`],
-//!   [`STRIPPED_GONE`]): a
+//!   [`STOP_LEAVES_LOOP`], [`STRIPPED_GONE`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule_of`], [`idle_lds_reads`],
 //!   [`lowering_of`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
@@ -74,7 +74,66 @@ pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
 /// [`lds_bytes`] of a program whose code has `len` bytes and [`code_key`] `fnv`, where it is not
 /// what the header says.
 fn lds_bytes_for_key(len: usize, fnv: u64) -> Option<u32> {
+    if gi_ultra_rules(len, fnv, gi_ultra_probes()).any(|r| r.fnv == GI_ULTRA_LIGHT_PROBES[0].fnv) {
+        return Some(GI_ULTRA_LIGHT_PROBE_BYTES);
+    }
     REFLECTION_CACHE.iter().any(|r| r.len == len && r.fnv == fnv).then_some(REFLECTION_CACHE_BYTES)
+}
+
+/// The screen's light probes at the global illumination setting Ultra, one on every 8 x 8 pixels:
+/// the two programs that take a cell for a block of 16 x 16 ([`gi_ultra_probes`]), see the file.
+const GI_ULTRA_PROBES: &[Code] = include!("by_hash/gi_ultra_probes.rs");
+
+/// The world's light probes at Ultra, 32 x 32 texels: the program that writes over its own sums
+/// ([`gi_ultra_probes`]), see the file.
+const GI_ULTRA_LIGHT_PROBES: &[Code] = include!("by_hash/gi_ultra_light_probes.rs");
+
+/// The group memory [`GI_ULTRA_LIGHT_PROBES`] use: twelve bytes for each of 32 x 32 texels from
+/// 0x1400 on, in the 512-byte steps of a program's header (which asks for 5,120).
+const GI_ULTRA_LIGHT_PROBE_BYTES: u32 = 17408;
+
+/// Whether the three programs of [`GI_ULTRA_PROBES`] and [`GI_ULTRA_LIGHT_PROBES`] are translated
+/// with their rules: on, unless `LARP_GI_ULTRA_PROBES` is an off word. No other program depends
+/// on it.
+fn gi_ultra_probes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_GI_ULTRA_PROBES") != Some(false))
+}
+
+/// The rules of [`GI_ULTRA_PROBES`] and [`GI_ULTRA_LIGHT_PROBES`] for the program whose code has
+/// `len` bytes and [`code_key`] `fnv`, if `on`.
+fn gi_ultra_rules(len: usize, fnv: u64, on: bool) -> impl Iterator<Item = &'static Code> {
+    GI_ULTRA_PROBES.iter().chain(GI_ULTRA_LIGHT_PROBES).filter(move |r| on && r.len == len && r.fnv == fnv)
+}
+
+/// The containers ([`hash`]) of the three programs of [`GI_ULTRA_PROBES`] and
+/// [`GI_ULTRA_LIGHT_PROBES`], for the log only: the rules go by the code.
+const GI_ULTRA_PROGRAMS: [u64; 3] = [0xb538_852f_58c9_9307, 0x39f0_e9ae_b156_a61c, 0x5ed7_7e9e_8f08_4dea];
+
+/// What `LARP_GI_ULTRA_PROBES` does to the program `hash` with the code `code`, for the log: how
+/// many stretches of it are replaced (0: its code is not as expected and stays the title's), or
+/// `None` for any other program and with the switch off.
+pub fn gi_ultra_stretches(hash: u64, code: Option<CodeKey>) -> Option<usize> {
+    gi_ultra_stretches_if(gi_ultra_probes(), hash, code)
+}
+
+fn gi_ultra_stretches_if(on: bool, hash: u64, code: Option<CodeKey>) -> Option<usize> {
+    (on && GI_ULTRA_PROGRAMS.contains(&hash))
+        .then(|| code.map_or(0, |(len, fnv)| gi_ultra_rules(len as usize, fnv, on).count()))
+}
+
+/// Whether the program with the container hash `hash`, as the log writes it, is one of the three
+/// that [`gi_ultra_stretches`] speaks of.
+pub fn counts_for_gi_ultra(hash: &str) -> bool {
+    gi_ultra_probes() && u64::from_str_radix(hash, 16).is_ok_and(|h| GI_ULTRA_PROGRAMS.contains(&h))
+}
+
+/// For tests: the words of [`GI_ULTRA_PROBES`]' longest stretch, behind the end of the program that
+/// chooses the probes' places, and those of each rule of [`GI_ULTRA_LIGHT_PROBES`].
+#[cfg(test)]
+pub(super) fn gi_ultra_words() -> (&'static [u32], Vec<&'static [u32]>) {
+    let place = GI_ULTRA_PROBES.iter().max_by_key(|r| r.words.len()).expect("a rule").words;
+    (place, GI_ULTRA_LIGHT_PROBES.iter().map(|r| r.words).collect())
 }
 
 /// For tests: the words of [`REFLECTION_CACHE`] that go into a program's code at `from`.
@@ -161,6 +220,7 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 fn code_rules_for_key(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     code_rules_with(len, fnv, linear_shadow_atlas(), lamp_contact_shadows_left_out(), heat_haze_left_out())
         .chain(low_light_history_rules(len, fnv, low_light_history()))
+        .chain(gi_ultra_rules(len, fnv, gi_ultra_probes()))
 }
 
 /// [`code_rules_for_key`], with those of [`SHADOW_ATLAS`] if `linear_atlas`, those of
@@ -184,14 +244,22 @@ fn code_rules_with(
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
-/// this host.
-pub(crate) fn replace_code(code: &mut [u8]) {
+/// this host. A stretch may lie right behind the code's end: the code grows by it.
+pub(crate) fn replace_code(code: &mut Vec<u8>) {
     let rules: Vec<&Code> = code_rules(code).collect();
     for rule in rules {
-        let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
-        for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
-            code[at..at + 4].copy_from_slice(&word.to_le_bytes());
-        }
+        put(code, rule);
+    }
+}
+
+/// `code` with the stretch of `rule` replaced, or added behind its end.
+fn put(code: &mut Vec<u8>, rule: &Code) {
+    if rule.to > code.len() {
+        code.resize(rule.to, 0);
+    }
+    let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
+    for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
+        code[at..at + 4].copy_from_slice(&word.to_le_bytes());
     }
 }
 
@@ -236,6 +304,8 @@ pub fn has_code_rule(code: Option<CodeKey>) -> bool {
         .chain(LAMP_CONTACT)
         .chain(HEAT_HAZE)
         .chain(LOW_LIGHT_HISTORY)
+        .chain(GI_ULTRA_PROBES)
+        .chain(GI_ULTRA_LIGHT_PROBES)
         .any(|r| r.len == len as usize && r.fnv == fnv)
         || WHOLE_RECORDS.contains(&(len as usize, fnv))
 }
@@ -519,6 +589,12 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Compute programs in which many lanes of a wave add to the same few dwords of a buffer and do
+/// not take the old value: where `lower::summed_adds` is on, one lane adds the sum for all that
+/// have its dword (`lower::Lower::one_add`). The memory ends up the same. What each program
+/// counts: with the entries.
+const SUMMED_ADDS: &[u64] = include!("by_hash/summed_adds.rs");
+
 /// Programs whose scalar buffer reads (`s_buffer_load_dword*`) of a table's SRV at an offset
 /// the code computes must stop at the title's view (`Lower::smem`): each such entry is taken
 /// as a slot alone (`HostShader::slot_views`), so the host binds a raw view with the title's
@@ -537,14 +613,27 @@ const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
 /// Programs whose point samples through an immediate sampler that rounds (truncation bit clear)
 /// move their coordinates up by 1/512 of a texel, half the 1/256 grid read back on PC RDNA2 (the
 /// console's own is not measured), so the host reads the texel that grid rounds to at an edge
-/// (`lower`, `point_rounds`). Each entry's comment says which samples read at texel edges and
-/// what reading the texel before them breaks.
+/// (`lower`, `point_rounds`), on every host; on NVIDIA all compute programs do
+/// (`lower`, `round_point_samples`). Each entry's comment says which samples read at texel edges
+/// and what reading the texel before them breaks.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
 
 /// Programs that go as many rounds of a loop as the place of a number's lowest set bit says, and
 /// do not look first whether it has one: of 0 the console's `s_ff1_i32_b32` gives -1, which as a
 /// count is 4,294,967,295 rounds. In these it is 0 (`lower`). Which programs: with the entries.
 const ROUNDS_OF_NOTHING: &[u64] = include!("by_hash/rounds_of_nothing.rs");
+
+/// Programs in which the iteration limit of a loop closed by jumps sends a lane on behind the loop
+/// (`lower`, `ways_out`), not out of the program: CS_DepthProcessingHBO and CS_DepthProcessing, its
+/// build without the HBO part. Each lane looks for the shadow cascade its pixel lies in and leaves
+/// that loop in its own round. Behind the loop the
+/// wave's lanes work out the nearest and farthest depth of a tile together, and the group meets at
+/// barriers. A limit that ends the program is a second way out, and the two ways meet only at the
+/// program's end. A driver then need not bring the lanes together behind the loop: on an RTX 3070 Ti
+/// two or four of 32 met there, and all 32 with the limit at the loop's own way out. That such a
+/// loop is what parts them is the find of the Hustler AMD contributors (GPL-3.0-or-later).
+/// An off word in `LARP_LOOP_FOLD` leaves the limit where it was.
+const STOP_LEAVES_LOOP: &[u64] = &[0x2f03_a2df_1050_3cef, 0x6298_cb5b_feb3_8e94];
 
 /// (code length, [`code_key`]): programs whose accesses to group memory are each behind a fence
 /// of it (`lower::Fixed::lds_fence`) on every card, as `lower::lds_wave_fence_on` has it for all
@@ -633,6 +722,8 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`SUMMED_ADDS`], where `lower::summed_adds` is on.
+    pub summed_adds: bool,
     /// [`CUBE_ARRAYS`]: the offset of the sample.
     pub cube_array: Option<usize>,
     /// [`BOUNDED_SCALAR_READS`].
@@ -643,6 +734,8 @@ pub(super) struct Lowering {
     pub fenced_meetings: bool,
     /// [`ROUNDS_OF_NOTHING`].
     pub rounds_of_nothing: bool,
+    /// [`STOP_LEAVES_LOOP`], unless `LARP_LOOP_FOLD` is off.
+    pub stop_leaves_loop: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword,
     /// disabled only by an explicit `LARP_CLASSIFIER_UINT=0`.
     pub uint_buffer: Option<(u8, u32)>,
@@ -693,11 +786,13 @@ fn lowering_of_with_classifier_uint(h: u64, classifier_uint: bool) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        summed_adds: SUMMED_ADDS.contains(&h) && super::lower::summed_adds(),
         cube_array: CUBE_ARRAYS.iter().find(|e| e.0 == h).map(|e| e.1),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
         fenced_meetings: FENCED_MEETINGS.contains(&h),
         rounds_of_nothing: ROUNDS_OF_NOTHING.contains(&h),
+        stop_leaves_loop: STOP_LEAVES_LOOP.contains(&h) && super::loop_fold() != super::LoopFold::Off,
         // Keep the classifiers' packed tile flags in R32_UINT as main does; allow an
         // explicit diagnostic opt-out for the reported but unverified tiled-shadow regression.
         uint_buffer: (classifier_uint
@@ -730,11 +825,13 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            summed_adds: false,
             cube_array: None,
             bounded_scalar_reads: false,
             rounded_points: false,
             fenced_meetings: false,
             rounds_of_nothing: false,
+            stop_leaves_loop: false,
             uint_buffer: None,
             uint_image: None,
             lifted_limit: None,
@@ -883,7 +980,7 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
 }
 
 /// The rules by hash and optional subsystem sources that apply to `container`,
-/// as one digest (tags 1–7 for rules/tables, 40 for wide descriptor joins, 41 for no depth of field, and tags 11–17 for scoped
+/// as one digest (tags 1–7 for rules/tables, 40 for wide descriptor joins, 41 for no depth of field, 42 for kills by depth, 48 for the check of the rays of `sites`, and tags 11–17 for scoped
 /// subsystems: `rayquery.rs` + `sites/plan.rs` for `sites`, `alike.rs` for
 /// `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
 /// `bitcode/pairs.rs` for `Rule::LanePairs` and `Rule::PairsOrLocalWaves` on wave64 CS targeting wave32 and
@@ -1027,8 +1124,8 @@ impl ProgramFacts {
     }
 }
 
-/// The digest of the rules of tags 2–7, 40 and 41 (the tables, [`WHOLE`], the lowering lists,
-/// [`super::sites`], wide joins and no depth of field): what the program's hash picks, known without its code. The
+/// The digest of the rules of tags 2–7, 40 to 42 and 48 (the tables, [`WHOLE`], the lowering lists,
+/// [`super::sites`], wide joins, no depth of field and kills by depth): what the program's hash picks, known without its code. The
 /// shader cache keys on it; [`rules_for_with_code`] gives the full digest.
 pub(crate) fn static_rules_for(c: &Container, h: u64) -> [u8; 32] {
     let mut f = Feed(blake3::Hasher::new());
@@ -1071,7 +1168,7 @@ fn rules_digest(
     )
 }
 
-/// Tags 2–7, 40 and 41 into `f`, each tag also to `log`: whether any applies, and whether the
+/// Tags 2–7, 40 to 42 and 48 into `f`, each tag also to `log`: whether any applies, and whether the
 /// [`super::sites`] entry does.
 fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (bool, bool) {
     let mut any = false;
@@ -1112,7 +1209,7 @@ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (boo
         let Lowering {
             cube_array,
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, rounded_points, fenced_meetings, rounds_of_nothing, uint_buffer,
+            summed_adds, bounded_scalar_reads, rounded_points, fenced_meetings, rounds_of_nothing, stop_leaves_loop, uint_buffer,
             uint_image, lifted_limit,
         } = l;
         tag(f, 4);
@@ -1167,6 +1264,12 @@ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (boo
         if rounds_of_nothing {
             f.u64(15);
         }
+        if summed_adds {
+            f.u64(16);
+        }
+        if stop_leaves_loop {
+            f.u64(17);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -1186,11 +1289,22 @@ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (boo
         tag(f, 41);
         any = true;
     }
+    // (likewise only for a program `LARP_KILLS_BY_DEPTH` takes, which unset takes none: its pipelines are
+    // made from another translation of it then, and the warm manifest follows this digest)
+    if super::depth_kill::kills_by_depth(h) {
+        tag(f, 42);
+        any = true;
+    }
     // (tag 7)
     let has_site = super::sites::feed(h, f);
     if has_site {
         log(7);
         any = true;
+        // (48: the check of a site's rays, only when on)
+        if super::sites::sound_rays() {
+            f.u64(48);
+            log(48);
+        }
     }
     (any, has_site)
 }
@@ -1428,6 +1542,19 @@ mod tests {
     }
 
     #[test]
+    fn summed_adds_change_only_the_ray_binning_rules() {
+        use super::super::lower::{INTEL_SUMMED_ADDS, TEST_INTEL_FORMS};
+        let digest = |h, forms| {
+            crate::scope::with_cell(&TEST_INTEL_FORMS, Some(forms), || {
+                rules_digest(h, None, Rules::default(), false, None)
+            })
+        };
+        let bins = 0xcb6a_dcc6_da26_13ff;
+        assert_ne!(digest(bins, 0), digest(bins, INTEL_SUMMED_ADDS));
+        assert_eq!(digest(bins ^ 1, 0), digest(bins ^ 1, INTEL_SUMMED_ADDS));
+    }
+
+    #[test]
     fn classifier_uint_changes_only_named_rule_digests() {
         let digest = |h, on| {
             let previous = set_test_lowering(Some(lowering_of_with_classifier_uint(h, on)));
@@ -1459,6 +1586,34 @@ mod tests {
         assert!(!lowering_of(0).rounded_points);
     }
 
+    /// A program `LARP_KILLS_BY_DEPTH` takes has tag 42 in its rules, so that its key, and with
+    /// it its pipelines' entries in the warm manifest, are another's than without; a program it
+    /// does not take keeps its digest. Unset, it takes none, the two reported ones included.
+    #[test]
+    fn a_program_that_kills_by_depth_is_keyed_so() {
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0042;
+        let fed = |h: u64| {
+            let mut tags: Vec<u64> = Vec::new();
+            let mut f = Feed(blake3::Hasher::new());
+            let (any, _) = feed_static(h, Rules::default(), &mut f, &mut |t| tags.push(t));
+            (any, tags, *f.0.finalize().as_bytes())
+        };
+        let before = fed(UNLISTED);
+        assert!(!before.0 && before.1.is_empty(), "{before:?}");
+        let (taken, other) =
+            super::super::depth_kill::taking(UNLISTED, || (fed(UNLISTED), fed(UNLISTED + 1)));
+        assert!(taken.0);
+        assert_eq!(taken.1, [42]);
+        assert_ne!(taken.2, before.2);
+        assert_eq!(other, fed(UNLISTED + 1));
+        assert_eq!(fed(UNLISTED), before);
+        assert!(std::env::var_os("LARP_KILLS_BY_DEPTH").is_none(), "what follows is of the variable unset");
+        for reported in [0xa565_0efa_ef27_41c6, 0x47ec_4323_5084_505f] {
+            assert!(!super::super::depth_kill::kills_by_depth(reported), "{reported:016x}");
+            assert!(!fed(reported).1.contains(&42), "{reported:016x}");
+        }
+    }
+
     /// Each program [`ROUNDS_OF_NOTHING`] names gets the 0 in its lowering details, and a
     /// program it does not name does not.
     #[test]
@@ -1468,6 +1623,25 @@ mod tests {
             assert!(lowering_of(h).rounds_of_nothing, "{h:016x}");
         }
         assert!(!lowering_of(0).rounds_of_nothing);
+    }
+
+    /// The programs [`STOP_LEAVES_LOOP`] names are lowered so and keyed so, unless `LARP_LOOP_FOLD`
+    /// is off; no other program is.
+    #[test]
+    fn stop_leaves_loop_reaches_the_lowering() {
+        use super::super::{LOOP_FOLD_FOR_TEST, LoopFold};
+        let under = |fold, h| {
+            crate::scope::with_cell(&LOOP_FOLD_FOR_TEST, Some(fold), || {
+                (lowering_of(h).stop_leaves_loop, rules_digest(h, None, Rules::default(), false, None))
+            })
+        };
+        for &h in STOP_LEAVES_LOOP {
+            let (named, off) = (under(LoopFold::Named, h), under(LoopFold::Off, h));
+            assert!(named.0 && !off.0, "{h:016x}");
+            assert_ne!(named.1, off.1, "{h:016x}: kept apart in the cache");
+        }
+        assert!(!under(LoopFold::Named, 0).0);
+        assert_eq!(under(LoopFold::Named, 0).1, under(LoopFold::Off, 0).1);
     }
 
     /// Each program [`CUBE_ARRAYS`] names gets its sample in its lowering details, and a program
@@ -1533,7 +1707,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 17] = [
+        let tables: [(&str, Vec<u64>); 18] = [
             ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
@@ -1550,6 +1724,7 @@ mod tests {
             ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("FENCED_MEETINGS", FENCED_MEETINGS.to_vec()),
             ("ROUNDS_OF_NOTHING", ROUNDS_OF_NOTHING.to_vec()),
+            ("STOP_LEAVES_LOOP", STOP_LEAVES_LOOP.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
         ];
         for (name, table) in tables {
@@ -1718,6 +1893,24 @@ mod tests {
         tags.clear();
         let _ = rules_digest(0xDEAD_BEEF_CAFE_0003, Some(&p), Rules::default(), false, Some(&mut tags));
         assert!(!tags.contains(&7) && !tags.contains(&11) && !tags.contains(&17));
+    }
+
+    #[test]
+    fn tag48_iff_a_site_and_its_rays_are_checked() {
+        let h_site = super::super::sites::first_table_hash();
+        let p = cs_program(false, [64, 1, 1]);
+        let digest = |h: u64, on: bool| {
+            let mut tags = Vec::new();
+            let digest = crate::scope::with_cell(&super::super::sites::TEST_SOUND_RAYS, Some(on), || {
+                rules_digest(h, Some(&p), Rules::default(), false, Some(&mut tags))
+            });
+            (digest, tags.contains(&48))
+        };
+        let (on, off) = (digest(h_site, true), digest(h_site, false));
+        assert_eq!((on.1, off.1), (true, false));
+        assert_ne!(on.0, off.0, "a program translated the other way is another one in the cache");
+        let other = 0xDEAD_BEEF_CAFE_0003;
+        assert_eq!(digest(other, true), digest(other, false), "a program without a site stays as it was");
     }
 
     #[test]
@@ -2050,6 +2243,7 @@ mod tests {
             .chain(ROUNDED_POINT_SAMPLES.iter().copied())
             .chain(FENCED_MEETINGS.iter().copied())
             .chain(ROUNDS_OF_NOTHING.iter().copied())
+            .chain(STOP_LEAVES_LOOP.iter().copied())
             .chain(STRIPPED_GONE.iter().copied())
             .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])
             .chain([0x6daa342503914b24, 0x2dc300328b06cea3])
@@ -2500,6 +2694,68 @@ mod tests {
         }
         assert!(has_code_rule(Some((there.len as u32, there.fnv))), "keyed by its code either way");
         assert!(CODE.iter().all(|r| (r.len, r.fnv) != (there.len, there.fnv)));
+    }
+
+    /// The light probes' rules at Ultra are for three programs, apart from each other and from
+    /// every other table, inside their program or right behind its end, and gone with the switch.
+    #[test]
+    fn the_probes_of_ultra_have_rules_in_three_programs_only() {
+        let programs = [
+            (488960, 0xcd23_0f7c_c5d9_725e, 6),
+            (333760, 0x8631_d364_a1b0_2e46, 2),
+            (14528, 0x6adf_0d11_6bee_b3e7, 7),
+        ];
+        for (len, fnv, n) in programs {
+            assert_eq!(gi_ultra_rules(len, fnv, true).count(), n);
+            assert_eq!(gi_ultra_rules(len, fnv, false).count(), 0);
+            assert_eq!(gi_ultra_rules(len, fnv ^ 1, true).count(), 0);
+            assert!(has_code_rule(Some((len as u32, fnv))), "keyed by its code either way");
+            assert!(CODE.iter().chain(REFLECTION_CACHE).chain(LOW_LIGHT_HISTORY).all(|r| r.fnv != fnv));
+        }
+        for (hash, (len, fnv, n)) in GI_ULTRA_PROGRAMS.into_iter().zip(programs) {
+            let code = Some((len as u32, fnv));
+            assert_eq!(gi_ultra_stretches_if(true, hash, code), Some(n));
+            assert_eq!(gi_ultra_stretches_if(true, hash, Some((len as u32, fnv ^ 1))), Some(0));
+            assert_eq!(gi_ultra_stretches_if(false, hash, code), None);
+            assert_eq!(gi_ultra_stretches_if(true, hash ^ 1, code), None);
+        }
+        let all: Vec<&Code> = GI_ULTRA_PROBES.iter().chain(GI_ULTRA_LIGHT_PROBES).collect();
+        assert_eq!(all.len(), 15);
+        for (i, r) in all.iter().enumerate() {
+            let at = format!("{:#018x} at {:#x}", r.fnv, r.from);
+            assert!(r.every_host && r.from < r.to && r.from % 4 == 0 && r.to % 4 == 0, "{at}");
+            assert!(r.to <= r.len || r.from == r.len, "{at}: neither in the code nor right behind it");
+            assert!(r.words.len() * 4 <= r.to - r.from, "{at}: too many words");
+            assert!(all[i + 1..].iter().all(|b| r.fnv != b.fnv || r.to <= b.from || b.to <= r.from), "{at}: overlaps");
+        }
+        assert_eq!(GI_ULTRA_LIGHT_PROBE_BYTES, (0x1400u32 + 12 * 32 * 32).next_multiple_of(512));
+    }
+
+    /// The stretch behind a program's end is reached from the place it stands in for and leads
+    /// back to the instruction after it: the decoder walks the jump, the stretch and the way back.
+    #[test]
+    fn the_stretches_behind_the_end_lead_back() {
+        use crate::gfx10::{Flow, control, decode};
+        for (len, fnv, from, back) in
+            [(488960, 0xcd23_0f7c_c5d9_725e, 0x2f8, 0x34c), (333760, 0x8631_d364_a1b0_2e46, 0xc50, 0xc68)]
+        {
+            let mut code: Vec<u8> = S_NOP.to_le_bytes().repeat(len / 4);
+            code[len - 4..].copy_from_slice(&0xBF81_0000u32.to_le_bytes()); // s_endpgm
+            for rule in gi_ultra_rules(len, fnv, true) {
+                put(&mut code, rule);
+            }
+            let list = decode(&code).unwrap();
+            let jumps: Vec<(usize, usize)> = list
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| i.name() == Some("s_setpc_b64"))
+                .map(|(n, i)| match control(i, code.len(), |at| list[..n].iter().rfind(|b| b.offset < at)).unwrap() {
+                    Flow::Jump(to) => (i.offset, to),
+                    _ => panic!("{:#x} leads nowhere", i.offset),
+                })
+                .collect();
+            assert_eq!(jumps, [(from + 16, len), (code.len() - 4, back)], "{fnv:#018x}");
+        }
     }
 
     /// The three optional sets are independent: each adds only its own rules, whatever is said

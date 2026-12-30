@@ -12,6 +12,13 @@ const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
 }
 
+/// Texture detail as the menu and the launcher read it, in levels dropped.
+pub const TEXTURE_DETAIL_CHOICES: &[Choice] = &[
+    c("full", 0.0),
+    c("1 level down", 1.0),
+    c("2 levels down", 2.0),
+];
+
 /// The title's selectable texture bias values, -2 to 1 in steps of 0.1, also read by the launcher.
 pub const TEXTURE_LEVEL_BIAS_CHOICES: &[Choice] = &[
     c("-2", -2.0),

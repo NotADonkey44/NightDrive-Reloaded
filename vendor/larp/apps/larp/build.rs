@@ -413,6 +413,8 @@ fn replacements() -> Vec<String> {
         let needs_fast = shader_sources::mentions(&source, &sources, "LARP_FAST_REPLACE", &mut |include| {
             std::fs::read_to_string(include).ok()
         });
+        // Keep both heap layouts of the experimental decal and grading passes separate.
+        let finite = source.contains("#ifdef LARP_FINITE_DECALS");
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let counted = out.join("rt-counts");
         // A source that reads a ray query's committed hit has those reads behind a branch
@@ -430,6 +432,10 @@ fn replacements() -> Vec<String> {
         ]
         .into_iter()
         .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", None)))
+        .chain(finite.then(|| (out.join("finite-decals"), Some(1_000_000), "-O3", Some("LARP_FINITE_DECALS=1"))))
+        .chain(finite.then(|| {
+            (out.join("finite-decals/heap-2097152"), Some(2_097_152), "-O3", Some("LARP_FINITE_DECALS=1"))
+        }))
         .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", None)))
         .chain((needs_nvidia_od && uses_layout).then(|| {
             (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", None)

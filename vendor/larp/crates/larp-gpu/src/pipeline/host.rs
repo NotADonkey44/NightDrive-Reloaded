@@ -7,9 +7,7 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, Once, OnceLock, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -27,251 +25,27 @@ mod tests;
 mod user_data;
 pub(crate) use user_data::UserDataPlan;
 
-/// How long one host pipeline may take before the watchdog names it. The
-/// first compile of a large shader takes seconds; a call that has not
-/// returned after this many is the one a run stops at.
-const COMPILE_TOO_LONG: Duration = Duration::from_secs(20);
-
-/// One pipeline the driver is compiling right now, since when, and whether
-/// the watchdog has named it already.
-struct InFlight {
-    /// Unique per compile, so the same shader set compiled twice is two
-    /// entries rather than one that has already been named.
-    id: u64,
-    /// What the log line names: the shader set, which is what a reader puts
-    /// in `LARP_LEAVE_OUT` to skip it.
-    what: String,
-    since: Instant,
-    /// `true` once this compile has been named, so the next scan names the
-    /// one behind it instead of this one again.
-    reported: bool,
-}
-
-/// The pipelines the driver is compiling right now.
-///
-/// A pipeline is made by a call into the driver's compiler that does not
-/// return until the driver is done with it. A call that never returns
-/// therefore leaves nothing in the log: the title sits at its menu, the
-/// pipeline counts stay where they are, and the only sign is memory that
-/// keeps growing. A watchdog thread names the pipeline instead, so a run
-/// that stops at one can be told which one it is (its shader hashes go in
-/// `LARP_LEAVE_OUT` to skip it and get past).
-///
-/// Reporting is per compile, not per shader set: the entry is removed when
-/// the compile returns ([`Compiling`]), so a set that stalls again later is
-/// a new entry and is named again. With two compiles stuck at once the
-/// watchdog names the oldest unreported one each scan, so the second one is
-/// named on the next scan rather than never.
-static COMPILING: Mutex<Vec<InFlight>> = Mutex::new(Vec::new());
-static COMPILING_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Marks the compile `what` names as being in flight until the returned
-/// guard is dropped, and starts (once) the watchdog that reports one that
-/// takes too long.
+/// Marks the compile `what` names as being in the driver until the returned
+/// guard is dropped (`super::stuck`, which names one that takes too long and
+/// gives up a pipeline worker's that the driver is never done with).
 ///
 /// `what` is asked only when a compile actually starts, so a pipeline that
 /// `blobs::pipeline` passes over (an on-disk blob during warm-up) neither
 /// formats nor allocates a label.
 fn compiling(what: impl Fn() -> String) -> Compiling {
-    let id = COMPILING_ID.fetch_add(1, Ordering::Relaxed);
-    let what = what();
-    let since = Instant::now();
-    COMPILING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(InFlight {
-            id,
-            what,
-            since,
-            reported: false,
-        });
-    watch_compiling();
-    Compiling(id)
+    Compiling(super::stuck::entered(what()))
 }
 
 struct Compiling(u64);
 
 impl Drop for Compiling {
     fn drop(&mut self) {
-        let mut held = COMPILING.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = held.iter().position(|e| e.id == self.0) {
-            held.swap_remove(i);
+        // The driver has returned. If the call was given up meanwhile, the
+        // pipeline is left out and all this thread held is accounted for: it
+        // goes no further.
+        if super::stuck::IN_DRIVER.leave(self.0) == super::stuck::Left::GivenUp {
+            super::stuck::sleep_for_good();
         }
-    }
-}
-
-fn watch_compiling() {
-    static STARTED: Once = Once::new();
-    STARTED.call_once(|| {
-        let spawned = std::thread::Builder::new()
-            .name("larp-pipeline-watch".into())
-            .spawn(|| {
-                loop {
-                    std::thread::sleep(Duration::from_secs(5));
-                    // Named under the lock it is marked in: two scans cannot
-                    // both pick the same compile.
-                    let named = {
-                        let mut held = COMPILING.lock().unwrap_or_else(|e| e.into_inner());
-                        overdue(&mut held, COMPILE_TOO_LONG, Instant::now())
-                    };
-                    if let Some((waited, what)) = named {
-                        tracing::warn!(
-                            shaders = what,
-                            seconds = waited.as_secs(),
-                            "host pipeline: the driver has been compiling this one for too long (a run that \
-                             stops at one pipeline names it here; its shader hashes go in LARP_LEAVE_OUT)"
-                        );
-                    }
-                }
-            });
-        if spawned.is_err() {
-            tracing::warn!("host pipeline: the compile watchdog did not start");
-        }
-    });
-}
-
-/// The oldest compile that has been running past `threshold` and has not been
-/// named yet, marked as named.
-///
-/// Split out from [`watch_compiling`] so what counts as "too long" and which
-/// compile is picked can be tested without a driver: the caller decides the
-/// threshold and when to look, and the answer is picked from entries it
-/// passes in.
-///
-/// Unreported first, *then* oldest: picking the longest wait outright would
-/// pin the answer to one compile for as long as it hangs, and a second stuck
-/// compile behind it would never be named. Marking the entry it returns is
-/// what lets the next scan move on to that second one.
-fn overdue(held: &mut [InFlight], threshold: Duration, now: Instant) -> Option<(Duration, String)> {
-    let mut worst: Option<(usize, Duration)> = None;
-    for (i, compile) in held.iter().enumerate() {
-        if compile.reported {
-            continue;
-        }
-        let waited = now.duration_since(compile.since);
-        if waited < threshold {
-            continue;
-        }
-        if worst.is_none_or(|(_, w)| waited > w) {
-            worst = Some((i, waited));
-        }
-    }
-    let (i, waited) = worst?;
-    held[i].reported = true;
-    Some((waited, held[i].what.clone()))
-}
-
-#[cfg(test)]
-mod watchdog_tests {
-    use super::{InFlight, overdue};
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn dropping_a_guard_removes_only_its_own_compile() {
-        let first = super::compiling(|| "same".to_owned());
-        let second = super::compiling(|| "same".to_owned());
-        let tracked = |id| {
-            super::COMPILING
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .any(|e| e.id == id)
-        };
-        let id = first.0;
-        assert!(tracked(id));
-        drop(first);
-        assert!(!tracked(id));
-        assert!(tracked(second.0));
-    }
-
-    fn compiling(now: Instant, what: &str, since: Duration) -> InFlight {
-        InFlight {
-            id: 0,
-            what: what.to_owned(),
-            since: now - since,
-            reported: false,
-        }
-    }
-
-    #[test]
-    fn nothing_is_overdue_when_every_compile_is_young() {
-        let now = Instant::now() + Duration::from_secs(40);
-        let mut held = [compiling(now, "[compute abc]", Duration::from_secs(1))];
-        assert_eq!(overdue(&mut held, Duration::from_secs(20), now), None);
-    }
-
-    #[test]
-    fn a_compile_past_the_threshold_is_named() {
-        let now = Instant::now() + Duration::from_secs(40);
-        let mut held = [compiling(now, "[compute abc]", Duration::from_secs(25))];
-        assert_eq!(
-            overdue(&mut held, Duration::from_secs(20), now).map(|(_, what)| what),
-            Some("[compute abc]".to_owned())
-        );
-    }
-
-    #[test]
-    fn the_longest_waiting_compile_is_the_one_named() {
-        let now = Instant::now() + Duration::from_secs(40);
-        let mut held = [
-            compiling(now, "young", Duration::from_secs(21)),
-            compiling(now, "oldest", Duration::from_secs(40)),
-            compiling(now, "middle", Duration::from_secs(30)),
-        ];
-        assert_eq!(
-            overdue(&mut held, Duration::from_secs(20), now).map(|(_, w)| w),
-            Some("oldest".to_owned())
-        );
-    }
-
-    #[test]
-    fn an_empty_set_has_nothing_overdue() {
-        let now = Instant::now() + Duration::from_secs(40);
-        assert_eq!(overdue(&mut [], Duration::from_secs(20), now), None);
-    }
-
-    #[test]
-    fn a_second_stall_behind_the_first_is_named_on_the_next_scan() {
-        let now = Instant::now() + Duration::from_secs(40);
-        // A at 40 s and B at 30 s, both past the 20 s threshold. Naming the
-        // longest wait outright would return A on every scan and B never.
-        let mut held = [
-            compiling(now, "A", Duration::from_secs(40)),
-            compiling(now, "B", Duration::from_secs(30)),
-        ];
-        assert_eq!(
-            overdue(&mut held, Duration::from_secs(20), now).map(|(_, w)| w),
-            Some("A".to_owned())
-        );
-        assert_eq!(
-            overdue(&mut held, Duration::from_secs(20), now).map(|(_, w)| w),
-            Some("B".to_owned())
-        );
-        assert_eq!(
-            overdue(&mut held, Duration::from_secs(20), now),
-            None,
-            "each compile is named once"
-        );
-    }
-
-    #[test]
-    fn the_same_shader_set_stalling_twice_is_named_twice() {
-        let now = Instant::now() + Duration::from_secs(40);
-        // The first compile of the set stalls and is named...
-        let mut held = vec![compiling(now, "[compute abc]", Duration::from_secs(30))];
-        assert_eq!(
-            overdue(&mut held, Duration::from_secs(20), now).map(|(_, what)| what),
-            Some("[compute abc]".to_owned())
-        );
-        // ...it returns, so its guard removes the entry...
-        held.clear();
-        // ...and a later compile of the same set stalls, which is a compile of
-        // its own and is named again rather than suppressed for the run.
-        held.push(compiling(now, "[compute abc]", Duration::from_secs(25)));
-        assert_eq!(
-            overdue(&mut held, Duration::from_secs(20), now).map(|(_, what)| what),
-            Some("[compute abc]".to_owned())
-        );
     }
 }
 
@@ -476,10 +250,11 @@ fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, int
     host
 }
 
-/// The cable mesh program (`MSNC_VS_Cable`). The title asks for conservative rasterization in
-/// one of its pipelines, that with pixel program `d42a2d8a9d2c954a`, whose cross-fade between
+/// The cable mesh programs: the cables themselves (`MSNC_VS_Cable`), and their shadows from lamps
+/// (`Cable_LocalShadow`). The title asks for conservative rasterization in one of the first
+/// one's pipelines, that with pixel program `d42a2d8a9d2c954a`, whose cross-fade between
 /// levels of detail discards pixels by a dither.
-const CABLE_MESH: &str = "38ad582f523fd7cf";
+const CABLE_MESHES: [&str; 2] = ["38ad582f523fd7cf", "32c5e0e62380b489"];
 
 /// Whether a mesh pipeline of mesh program `mesh` is made without the conservative
 /// rasterization the title asks for.
@@ -492,9 +267,10 @@ const CABLE_MESH: &str = "38ad582f523fd7cf";
 /// card (`0`).
 ///
 /// DominickDuh found the flag (VIctory Bogdy #303); the switch follows hombagay's there (#334)
-/// and the default for RDNA 3 alone CJWLai-poem's (Theseus Studio #1). All GPL-3.0.
+/// and the default for RDNA 3 alone CJWLai-poem's (Theseus Studio #1). The shadows beside the
+/// cables are RYUKI's and Hustler AMD's. All GPL-3.0.
 fn conservative_left_out(asked: Option<bool>, rdna3: bool, mesh: &str) -> bool {
-    asked.map_or_else(|| rdna3 && mesh.eq_ignore_ascii_case(CABLE_MESH), |keep| !keep)
+    asked.map_or_else(|| rdna3 && CABLE_MESHES.iter().any(|m| mesh.eq_ignore_ascii_case(m)), |keep| !keep)
 }
 
 /// The rasterizer state of a mesh pipeline and the state text its blob is named by: with
@@ -512,6 +288,77 @@ fn mesh_raster(
         state.push_str(" conservative off");
     }
     (raster, state, changed)
+}
+
+/// The depth test of a pipeline whose pixel program rejects its killed pixels by depth
+/// (`larp_shader::emit::with_kills_by_depth`: a killed pixel exports depth 0, every other
+/// the depth it was given), or why this state would not draw with it what it draws with the
+/// program's discards.
+///
+/// The title's depth is reversed, so 0 is behind everything, and `GREATER` rejects it
+/// wherever it is asked. `GREATER_EQUAL` lets it pass over what was cleared to 0 (specks
+/// against the sky), so a pipeline that tests so and writes depth tests `GREATER` instead: a
+/// pixel at exactly the depth already there then stays as it is, where the title drew it
+/// again. One that tests so and writes no depth draws over depth laid down ahead of it, and
+/// would lose every pixel that way: it keeps the discards, as does every other test. One
+/// exported depth is every sample's, so one sample a pixel. And a pixel a test rejects takes
+/// the stencil's fail path, where a discarded one does nothing: that path has to keep the
+/// stencil as it is.
+///
+/// Not asked, and not known when a pipeline is made: a viewport whose least depth is above
+/// 0 clamps the exported 0 up to it.
+fn depth_test_for_kills(g: &GraphicsState) -> Result<D3D12_COMPARISON_FUNC, &'static str> {
+    let d = &g.depth;
+    if g.depth_format == DXGI_FORMAT_UNKNOWN || !d.DepthEnable.as_bool() {
+        return Err("no depth test");
+    }
+    if g.samples.Count > 1 {
+        return Err("more than one sample a pixel");
+    }
+    let keeps = |face: &D3D12_DEPTH_STENCILOP_DESC| {
+        face.StencilFailOp == D3D12_STENCIL_OP_KEEP && face.StencilDepthFailOp == D3D12_STENCIL_OP_KEEP
+    };
+    if d.StencilEnable.as_bool() && d.StencilWriteMask != 0 && !(keeps(&d.FrontFace) && keeps(&d.BackFace)) {
+        return Err("a stencil that changes where a test fails");
+    }
+    if d.DepthFunc == D3D12_COMPARISON_FUNC_GREATER {
+        Ok(D3D12_COMPARISON_FUNC_GREATER)
+    } else if d.DepthFunc != D3D12_COMPARISON_FUNC_GREATER_EQUAL {
+        Err("a depth test that is neither GREATER nor GREATER_EQUAL")
+    } else if d.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL {
+        Ok(D3D12_COMPARISON_FUNC_GREATER)
+    } else {
+        Err("GREATER_EQUAL with no depth written")
+    }
+}
+
+/// The depth test of a mesh pipeline and the state text its blob is named by: `by_depth`
+/// ([`kills_by_depth`]) where its pixel program rejects its killed pixels by depth, and the
+/// text saying so, so that the pipeline never shares a blob with the one the title
+/// describes. Otherwise both stay the state's `own`.
+fn mesh_depth(
+    own: D3D12_COMPARISON_FUNC,
+    state: String,
+    by_depth: Option<D3D12_COMPARISON_FUNC>,
+) -> (D3D12_COMPARISON_FUNC, String) {
+    match by_depth {
+        Some(test) => (test, format!("{state} kills by depth {}", test.0)),
+        None => (own, state),
+    }
+}
+
+/// Selects the pixel bytecode and the *matching* depth test and blob state
+/// for one mesh pipeline attempt. The original form remains borrowed until
+/// all attempts are done.
+fn mesh_depth_variant<'a>(
+    own: Option<&'a Arc<[u8]>>,
+    own_depth: D3D12_COMPARISON_FUNC,
+    state: String,
+    alternate: Option<&'a (Arc<[u8]>, D3D12_COMPARISON_FUNC)>,
+) -> (Option<&'a Arc<[u8]>>, D3D12_COMPARISON_FUNC, String) {
+    let pixel = alternate.map(|(code, _)| code).or(own);
+    let (test, state) = mesh_depth(own_depth, state, alternate.map(|(_, test)| *test));
+    (pixel, test, state)
 }
 
 impl GraphicsState {
@@ -536,6 +383,38 @@ impl GraphicsState {
             && self.depth.DepthEnable.as_bool()
             && self.depth.DepthFunc == D3D12_COMPARISON_FUNC_GREATER_EQUAL
             && self.depth_format.0 == 20
+    }
+
+    /// The state of the one-target variant the title makes in play of a
+    /// material with this one (`super::variants`): the same but for a single
+    /// colour target of format 29 and the title's depth format 55. `None`
+    /// unless this is a G-buffer state: six targets, the first of format 29,
+    /// depth format 20, and no input layout, as a mesh program has none.
+    pub(crate) fn one_target(&self) -> Option<GraphicsState> {
+        let first = self.targets.RTFormats[0];
+        if self.targets.NumRenderTargets != 6 || first.0 != 29 || self.depth_format.0 != 20 || !self.inputs.is_empty() {
+            return None;
+        }
+        let mut targets = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+        targets.RTFormats[0] = first;
+        Some(GraphicsState {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            title_depth_bias: self.title_depth_bias,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            inputs: Vec::new(),
+            names: Vec::new(),
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets,
+            // As `read` takes it from the title's own stream: the host's format
+            // for it, which is another where 16-bit depth is made 32-bit.
+            depth_format: DXGI_FORMAT(crate::resource::depth_format(55) as i32),
+            promoted_d16_s8: false,
+            samples: self.samples,
+        })
     }
 
     /// A state of [`GraphicsState::tests_view_depth`].
@@ -877,8 +756,12 @@ pub(crate) struct Plan {
     pub(crate) uses_heap_buffers: bool,
     /// A single CPU-evaluable buffer. Mixed or unknown indices use the sweep.
     pub(crate) heap_buffer: Option<larp_shader::resource::HeapUse>,
-    /// It reads its view tables through lists (`t<SLOT_TABLES>`).
+    /// Its view tables need the existing CPU list resolution and lifetime work.
     pub(crate) lists: bool,
+    /// This final translated stage needs only the already resolved CPU words,
+    /// not a GPU list carrier. A recording-time switch and actual bind check
+    /// decide whether to skip the final list assembly.
+    pub(crate) words_only_carrier: bool,
     /// The two phases of immutable user-data reads, with list words first.
     pub(crate) user_data: UserDataPlan,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
@@ -954,6 +837,30 @@ fn ended_entries(table_used: &[larp_shader::UsedResource]) -> Vec<(u8, u32)> {
         return Vec::new();
     }
     records(64).map(|u| (u.slot, u.table_offset_dwords / 8)).collect()
+}
+
+fn words_only_carrier(
+    host: &larp_shader::emit::HostShader,
+    table_used: &[larp_shader::UsedResource],
+    replaced: bool,
+) -> bool {
+    use larp_shader::{ResourceType, RootType};
+    use larp_shader::emit::{SLOT_TABLES, USER_TABLE_WORD};
+    if replaced || host.root_srvs.contains(&SLOT_TABLES)
+        || host.user_data.iter().any(|u| u.root == RootType::Table)
+        || table_used.iter().any(|u| u.kind == ResourceType::Sampler)
+    {
+        return false;
+    }
+    let mut words = host.user_data.iter().filter(|u| u.root == RootType::Other(USER_TABLE_WORD)).peekable();
+    // Require explicit fixed view metadata for every inline word, rather
+    // than guessing that a stage with no t252 never needs a list.
+    words.peek().is_some() && words.all(|word| {
+        table_used.iter().any(|u| {
+            u.slot == word.slot && u.table_offset_dwords % 8 == 0
+                && u.table_offset_dwords / 8 == word.dword
+        })
+    })
 }
 
 impl Plan {
@@ -1055,6 +962,7 @@ impl Plan {
             // from its user data (`USER_TABLE_WORD`): building them is what
             // makes the views they name readable and what the words come from.
             lists: host.root_srvs.contains(&SLOT_TABLES) || user_data.has_words(),
+            words_only_carrier: words_only_carrier(host, &table_used, t.replaced),
             user_data,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
@@ -1131,6 +1039,97 @@ fn triangles_handed_on_by(
         return None;
     }
     Some(codes)
+}
+
+/// The code of a mesh pipeline's pixel stage that rejects its killed pixels by depth and
+/// discards none (`larp_shader::emit::with_kills_by_depth`), with the depth test the pipeline
+/// then has ([`depth_test_for_kills`]): for a program `LARP_KILLS_BY_DEPTH` takes on this
+/// host. `own` is the stage's code as the pipeline would have it, `translate` its translation
+/// for this ([`translated_for_kills_by_depth`]). None, and the pipeline as the title describes
+/// it, for every other program, where the state does not allow it, and where the program has no
+/// such form; the log says which.
+fn kills_by_depth(
+    stages: &[Stage],
+    g: &GraphicsState,
+    own: &[u8],
+    translate: impl Fn(&Stage) -> Result<larp_shader::emit::HostShader, String>,
+) -> Option<(Arc<[u8]>, D3D12_COMPARISON_FUNC)> {
+    let stage = stages.get(1)?;
+    let s = &stage.shader;
+    if s.stage != "pixel" || !u64::from_str_radix(&s.hash, 16).is_ok_and(larp_shader::emit::kills_by_depth) {
+        return None;
+    }
+    kills_by_depth_by(stage, g, own, translate)
+}
+
+/// The translation of a pixel stage that rejects its killed pixels by depth.
+fn translated_for_kills_by_depth(stage: &Stage) -> Result<larp_shader::emit::HostShader, String> {
+    let s = &stage.shader;
+    super::catch_translation(s.stage, &s.hash, stage.quad, || {
+        crate::shader_cache::host_shader_kills_by_depth(&s.container, Some(&s.blake3), stage.quad, stage.fallback)
+    })
+}
+
+/// [`kills_by_depth`] of a pixel stage the switch takes, with its translation for it from
+/// `translate`.
+fn kills_by_depth_by(
+    stage: &Stage,
+    g: &GraphicsState,
+    own: &[u8],
+    translate: impl Fn(&Stage) -> Result<larp_shader::emit::HostShader, String>,
+) -> Option<(Arc<[u8]>, D3D12_COMPARISON_FUNC)> {
+    let (pixel, quad) = (stage.shader.hash.as_str(), stage.quad);
+    let t = stage.translated();
+    // Code that is not the translator's, or that reads what only its own pipeline's other
+    // stage writes ([`triangles_handed_on`]).
+    if t.replaced
+        || larp_shader::emit::solves_barycentrics(own)
+        || larp_shader::emit::reads_emulated_barycentrics(own)
+    {
+        tracing::info!(pixel, quad, "kills by depth: not for this stage's code, the pipeline keeps the program's discards");
+        return None;
+    }
+    let test = match depth_test_for_kills(g) {
+        Ok(test) => test,
+        Err(why) => {
+            tracing::info!(pixel, quad, why, "kills by depth: not with this state, the pipeline keeps the program's discards");
+            return None;
+        }
+    };
+    let host = match translate(stage) {
+        Ok(host) => host,
+        Err(error) => {
+            tracing::warn!(%error, pixel, quad, "kills by depth: the program does not translate for it");
+            return None;
+        }
+    };
+    if !bound_alike(&host, &t.host) {
+        tracing::warn!(pixel, quad, "kills by depth: the program's bindings differ");
+        return None;
+    }
+    if !larp_shader::emit::rejects_by_depth(own, &host.dxil) {
+        tracing::info!(
+            pixel,
+            quad,
+            "kills by depth: the program has no such form (it kills nowhere, is depth-tested before it runs, \
+             exports depth, coverage or a stencil reference, or writes memory after a kill)"
+        );
+        return None;
+    }
+    let (asked, tests) = (g.depth.DepthFunc.0, test.0);
+    let writes_depth = g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
+    let depth_bias = g.title_depth_bias;
+    tracing::info!(
+        pixel,
+        quad,
+        asked,
+        tests,
+        writes_depth,
+        depth_bias,
+        "kills by depth: this mesh pipeline's pixel program discards none and exports depth 0 from a killed pixel \
+         (LARP_KILLS_BY_DEPTH)"
+    );
+    Some((Arc::from(host.dxil), test))
 }
 
 /// Whether `made` reads what a bind for `own` gives it: the root signature is made from a stage's
@@ -1269,10 +1268,10 @@ pub(crate) fn group_base_in(user_data: Option<(u32, u32)>, host: &larp_shader::e
     Some((param, word.index))
 }
 
-/// How [`with_rect_fallback`] ended.
+/// How a pipeline with an optional alternate form was made.
 #[derive(Debug)]
 enum Fallback<T> {
-    /// Made, with the rectangle geometry stage if the `bool`.
+    /// Made, with the alternate form if the `bool`.
     Made(T, bool),
     /// Its blob is on disk: not made now (`super::blobs::unless_on_disk`),
     /// and not refused.
@@ -1288,26 +1287,44 @@ enum Fallback<T> {
 /// refused.
 fn with_rect_fallback<T>(
     gs: bool,
-    mut make: impl FnMut(bool) -> windows::core::Result<T>,
+    make: impl FnMut(bool) -> windows::core::Result<T>,
     passed_over: impl Fn() -> bool,
     retrying: impl FnOnce(),
 ) -> Fallback<T> {
-    let made = make(gs);
+    with_optional_pipeline_fallback(gs, make, passed_over, |e| !super::blobs::device_lost(e.code()), retrying)
+}
+
+/// Try an alternate form, then the original only after a genuine refusal
+/// that allows a retry. Each attempt owns its own complete pipeline description.
+fn with_optional_pipeline_fallback<T>(
+    alternate: bool,
+    mut make: impl FnMut(bool) -> windows::core::Result<T>,
+    passed_over: impl Fn() -> bool,
+    can_retry: impl FnOnce(&windows::core::Error) -> bool,
+    retrying: impl FnOnce(),
+) -> Fallback<T> {
+    let made = make(alternate);
     if made.is_err() && passed_over() {
         return Fallback::PassedOver;
     }
-    let (made, gs) = match made {
-        Err(ref e) if gs && !super::blobs::device_lost(e.code()) => {
+    let (made, alternate) = match made {
+        Err(ref e) if alternate && can_retry(e) => {
             retrying();
             (make(false), false)
         }
-        made => (made, gs),
+        made => (made, alternate),
     };
     match made {
-        Ok(pso) => Fallback::Made(pso, gs),
+        Ok(pso) => Fallback::Made(pso, alternate),
         Err(_) if passed_over() => Fallback::PassedOver,
         Err(e) => Fallback::Refused(e),
     }
+}
+
+/// A failed workaround must not turn a working original pipeline into a
+/// missing draw, but a device lost during creation is never asked again.
+fn kills_by_depth_can_retry(error: &windows::core::Error, healthy: impl FnOnce() -> bool) -> bool {
+    !super::blobs::device_lost(error.code()) && healthy()
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -1348,10 +1365,25 @@ impl HostPipeline {
     /// waits for it): `shaders` and `g` are what this pipeline was made from. The draw or
     /// dispatch waits, for it reads other data than the title's with this pipeline.
     pub(crate) fn plain_or_make(&self, shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<&HostPipeline> {
+        self.plain_or_make_with(shaders, || {
+            let quad = self.quad_stage || self.stages.iter().any(|s| s.quad);
+            Self::new_as(shaders, g, quad, true)
+        })
+    }
+
+    /// A sibling can be excluded after the original was made. Check only on
+    /// the first request for its plain variant, and remember a refusal too.
+    pub(super) fn plain_or_make_with(
+        &self,
+        shaders: &[Arc<Shader>],
+        make: impl FnOnce() -> Option<HostPipeline>,
+    ) -> Option<&HostPipeline> {
         self.plain
             .get_or_init(|| {
-                let quad = self.quad_stage || self.stages.iter().any(|s| s.quad);
-                let made = Self::new_as(shaders, g, quad, true).map(Box::new);
+                if super::make::never_done_shaders(shaders) {
+                    return None;
+                }
+                let made = make().map(Box::new);
                 // What the making left on this thread for the warm manifest is of another
                 // pipeline than the title pipeline's key names (`super::make`).
                 super::blobs::take_last_name();
@@ -1765,6 +1797,13 @@ impl HostPipeline {
             }
             _ => codes,
         };
+        // A pixel program `LARP_KILLS_BY_DEPTH` takes, behind a mesh shader, in a pipeline
+        // whose depth test makes it the same picture: its code that rejects the killed pixels
+        // by depth, and the test that goes with it (`mesh_depth`).
+        let by_depth = match (g, codes.get(1)) {
+            (Some(g), Some(ps)) if is_mesh => kills_by_depth(&bound, g, ps, translated_for_kills_by_depth),
+            _ => None,
+        };
         // Where the driver keeps the static samplers: a part of the blobs'
         // names beside the root signature.
         let places = super::samplers::places(device, &sampled);
@@ -1783,15 +1822,7 @@ impl HostPipeline {
                 return Err(BuildOutcome::Refused);
             }
         };
-        let code = |i: usize| {
-            codes.get(i).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |c| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: c.as_ptr().cast(),
-                    BytecodeLength: c.len(),
-                },
-            )
-        };
+        let code = |i: usize| shader_bytecode(codes.get(i));
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
         let dxil = |i: usize| code_slice(codes.get(i));
@@ -1828,6 +1859,9 @@ impl HostPipeline {
                 }
             };
             tracing::trace!(?shaders, "host pipeline: made");
+            if shaders.iter().any(|s| larp_shader::emit::counts_for_gi_ultra(&s.hash)) {
+                tracing::info!(?shaders, "LARP_GI_ULTRA_PROBES: pipeline made");
+            }
             crate::host::name(&pso, || format!("{shaders:?}"));
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
@@ -1892,22 +1926,47 @@ impl HostPipeline {
                     "host mesh pipeline: made without conservative rasterization (LARP_MESH_CONSERVATIVE=1 keeps it)"
                 );
             }
-            // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name(
-                "mesh triangles",
-                &root_blob,
-                &places,
-                &[dxil(0), dxil(1)],
-                &state,
+            let make = |use_by_depth| {
+                let (pixel, depth_test, state) = mesh_depth_variant(
+                    codes.get(1),
+                    g.depth.DepthFunc,
+                    state.clone(),
+                    by_depth.as_ref().filter(|_| use_by_depth),
+                );
+                // "triangles": the stream names its topology (`mesh_pipeline`).
+                // Each attempt names the shader bytes and depth test it actually uses.
+                let name = super::blobs::name(
+                    "mesh triangles",
+                    &root_blob,
+                    &places,
+                    &[dxil(0), code_slice(pixel)],
+                    &state,
+                );
+                // Before the host compiles it: a crash in the driver's compiler
+                // leaves this line without the "made" line after it.
+                tracing::trace!(?shaders, "host pipeline: creating");
+                mesh_pipeline(
+                    device, &root, code(0), shader_bytecode(pixel), g, raster, depth_test,
+                    sample_mask, depth_bounds, &name, || format!("{shaders:?}"),
+                )
+            };
+            let made = with_optional_pipeline_fallback(
+                by_depth.is_some(),
+                make,
+                super::blobs::passed_over,
+                |error| kills_by_depth_can_retry(error, || {
+                    // SAFETY: a plain query of the device that just rejected the PSO.
+                    unsafe { device.GetDeviceRemovedReason() }.is_ok()
+                }),
+                || {
+                    tracing::warn!(?shaders, "host mesh pipeline: refused kills by depth on a healthy device, retrying with the original shader and depth test");
+                    log_messages();
+                },
             );
-            // Before the host compiles it: a crash in the driver's compiler
-            // leaves this line without the "made" line after it.
-            tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(device, &root, code(0), code(1), g, raster, sample_mask, depth_bounds, &name, || format!("{shaders:?}")) {
-                Ok(pso) => pso,
-                // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-                Err(_) if super::blobs::passed_over() => return Err(BuildOutcome::PassedOver),
-                Err(e) => {
+            let pso = match made {
+                Fallback::Made(pso, _) => pso,
+                Fallback::PassedOver => return Err(BuildOutcome::PassedOver),
+                Fallback::Refused(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     log_messages();
                     return Err(BuildOutcome::Refused);
@@ -2312,7 +2371,8 @@ fn graphics_depth_bounds_pipeline(
 /// The stream names a triangle topology, which D3D12 does not need for a
 /// mesh shader but the debug layer wants to agree with the shader (1323).
 /// The translation makes triangle mesh shaders only (`mesh_prologue`
-/// refuses others). `raster` stands for the state's own ([`mesh_raster`]).
+/// refuses others). `raster` stands for the state's own ([`mesh_raster`]), and `depth_test`
+/// for its depth test ([`mesh_depth`]).
 #[allow(clippy::too_many_arguments)]
 fn mesh_pipeline(
     device: &ID3D12Device,
@@ -2321,6 +2381,7 @@ fn mesh_pipeline(
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
     raster: D3D12_RASTERIZER_DESC,
+    depth_test: D3D12_COMPARISON_FUNC,
     sample_mask: u32,
     depth_bounds: bool,
     name: &str,
@@ -2368,7 +2429,10 @@ fn mesh_pipeline(
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster),
-            depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
+            depth: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
+                D3D12_DEPTH_STENCIL_DESC1 { DepthFunc: depth_test, ..g.depth1() },
+            ),
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
             samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
@@ -2379,8 +2443,19 @@ fn mesh_pipeline(
         };
         stream_pipeline(device, &mut stream, name, "mesh", &what)
     } else {
-        build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
+        build(Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,
+            D3D12_DEPTH_STENCIL_DESC { DepthFunc: depth_test, ..g.depth },
+        ))
     }
+}
+
+/// The bytecode descriptor of a stage's borrowed code, or a missing stage.
+fn shader_bytecode(code: Option<&Arc<[u8]>>) -> D3D12_SHADER_BYTECODE {
+    code.map_or(D3D12_SHADER_BYTECODE::default(), |c| D3D12_SHADER_BYTECODE {
+        pShaderBytecode: c.as_ptr().cast(),
+        BytecodeLength: c.len(),
+    })
 }
 
 /// The bytes of a stage's shader code, borrowed from what [`Stage::dxil`]
@@ -3617,12 +3692,15 @@ mod host_blend_tests {
     fn the_cables_lose_conservative_raster_on_rdna3_alone() {
         use super::conservative_left_out;
         const CABLE: &str = "38ad582f523fd7cf";
+        const SHADOW: &str = "32c5e0e62380b489";
         const OTHER: &str = "8f690b0f5dbbce02";
-        assert!(conservative_left_out(None, true, CABLE));
-        assert!(!conservative_left_out(None, false, CABLE));
+        for cable in [CABLE, SHADOW] {
+            assert!(conservative_left_out(None, true, cable));
+            assert!(!conservative_left_out(None, false, cable));
+        }
         assert!(!conservative_left_out(None, true, OTHER));
         for rdna3 in [false, true] {
-            for mesh in [CABLE, OTHER] {
+            for mesh in [CABLE, SHADOW, OTHER] {
                 assert!(!conservative_left_out(Some(true), rdna3, mesh));
                 assert!(conservative_left_out(Some(false), rdna3, mesh));
             }

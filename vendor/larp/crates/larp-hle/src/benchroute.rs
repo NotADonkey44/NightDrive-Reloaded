@@ -239,6 +239,11 @@ pub fn asked() -> bool {
     )
 }
 
+/// Whether this run is for the route and the route has not ended.
+pub(crate) fn under_way() -> bool {
+    asked() && !DONE.load(Relaxed)
+}
+
 /// Whether the offsets here are those of the build with this hash.
 pub fn knows_build(blake3_hex: &str) -> bool {
     blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD)
@@ -1490,6 +1495,33 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize, save: String) 
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    /// The route is measured with any window in front, and what follows it is not.
+    #[test]
+    fn the_background_limit_waits_until_the_route_has_ended() {
+        const ROUTE: &str = "LARP_BENCH_ROUTE";
+        const CHILD: &str = "TEST_BENCH_ROUTE_AWAY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let route = std::env::var_os(ROUTE).is_some();
+            assert_eq!(crate::settings::played_away(), route, "on the route: {route}");
+            DONE.store(true, Relaxed);
+            assert!(!crate::settings::played_away(), "the route has ended");
+            return;
+        }
+        let name = std::thread::current().name().expect("named libtest thread").to_owned();
+        for route in [None, Some("downtown")] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &name]).env(CHILD, "1").env_remove(ROUTE);
+            child.envs(route.map(|route| (ROUTE, route)));
+            let out = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("test result: ok. 1 passed"),
+                "{stdout} {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 
     #[test]
     fn only_downtown_is_a_route() {

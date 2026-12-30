@@ -35,6 +35,15 @@ pub(super) fn on() -> bool {
     larp_core::switch::asked("LARP_DSTORAGE_JOIN_READS").unwrap_or(true)
 }
 
+/// The weighted path is a separate experiment, not a change to the default.
+/// Do not combine with an alternate deadline policy that may choose a
+/// different front than the ordinary weighted scheduler.
+fn weighted_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::settings::safe_mode()
+        && larp_core::switch::asked("LARP_DSTORAGE_JOIN_WEIGHTED") == Some(true))
+}
+
 /// Where a request's bytes are, if one read may have them and others beside
 /// them.
 #[derive(Clone, Copy)]
@@ -72,14 +81,49 @@ impl Piece {
     }
 }
 
+/// Union of two ranges of the same live file. The next may overlap, be
+/// contained in, or lie just before/after this one; it need not be at a
+/// larger offset. No speculative read beyond the bounded union.
+fn include(span: Piece, next: Piece) -> Option<Piece> {
+    if span.file != next.file
+        || next.at.saturating_sub(span.end).max(span.at.saturating_sub(next.end)) > GAP
+    {
+        return None;
+    }
+    let at = span.at.min(next.at);
+    let end = span.end.max(next.end);
+    (end.checked_sub(at)? <= TOGETHER).then_some(Piece { file: span.file, at, end })
+}
+
 /// [`Lanes::start`], with the reads that go along with the one it starts in
 /// `behind`.
 pub(super) fn start(scheduler: &Scheduler, lanes: &mut Lanes, behind: &mut Vec<Job>) -> Option<Job> {
-    let first = lanes.start()?;
-    if scheduler.joins {
-        lanes.take_behind(&first, scheduler.workers_started.load(Ordering::Relaxed), behind);
-    }
+    start_with_policy(scheduler, lanes, behind, weighted_on)
+}
+
+fn start_with_policy(scheduler: &Scheduler, lanes: &mut Lanes, behind: &mut Vec<Job>, weighted: impl FnOnce() -> bool) -> Option<Job> {
+    let mut first = lanes.start()?;
+    take_neighbours(scheduler, lanes, &mut first, behind, weighted);
     Some(first)
+}
+
+fn take_neighbours(scheduler: &Scheduler, lanes: &mut Lanes, first: &mut Job, behind: &mut Vec<Job>, weighted: impl FnOnce() -> bool) {
+    // A neighbour bypasses both the other lanes' older reads and the poll override limit.
+    let fifo = lanes.realtime == RealtimeOrder::Submitted && first.class == PRIORITY_CLASSES - 1;
+    if scheduler.joins && !fifo {
+        let workers = scheduler.workers_started.load(Ordering::Relaxed);
+        if weighted() {
+            if !lanes.realtime.polls() {
+                lanes.take_weighted(first, workers, behind);
+            } else if !first.barrier_override {
+                // Weighted joining yields to the barrier policy, but its
+                // ordinary selections keep their established same-lane join.
+                lanes.take_behind(first, workers, behind);
+            }
+        } else {
+            lanes.take_behind(first, workers, behind);
+        }
+    }
 }
 
 impl Lanes {
@@ -105,6 +149,60 @@ impl Lanes {
         }
         if !behind.is_empty() {
             self.refresh_ready(first.lane);
+        }
+    }
+
+    /// Follow the actual next ordinary winner at each step. No lane is
+    /// searched past its front, no staging bypass is taken, no higher class
+    /// is delayed, and the same accounting/arrival clocks run as for a
+    /// separate worker start. Reserve the full retained union in addition
+    /// to each request's usual staging, since those charges can leave early.
+    fn take_weighted(&mut self, first: &mut Job, workers: usize, behind: &mut Vec<Job>) {
+        self.take_weighted_with_spare(first, behind, |lanes, id| lanes.spare_reads(id, workers));
+    }
+
+    fn take_weighted_with_spare(&mut self, first: &mut Job, behind: &mut Vec<Job>, spare_reads: impl FnOnce(&Self, u64) -> usize) {
+        if self.realtime.polls() || self.blocked.is_some() {
+            return;
+        }
+        let Some(mut span) = Piece::of(&first.request) else { return };
+        let class = self.lanes[&first.lane].class;
+        // A nonmatching next ordinary winner needs no scan of all waiting
+        // lanes. Compute the spare budget once, only for a possible batch.
+        let mut available = Some(spare_reads);
+        let mut spare = MOST - 1;
+        while behind.len() < spare && behind.len() + 1 < MOST {
+            let Some((_, id, seq, staging)) = self.ordinary_winner() else { break };
+            let lane = &self.lanes[&id];
+            if lane.class != class {
+                break;
+            }
+            let Some(next) = lane.reads.front().and_then(|(_, r, ..)| Piece::of(r)) else { break };
+            let Some(union) = include(span, next) else { break };
+            let retained = union.end - union.at;
+            let extra = retained - first.joined_retained;
+            if self.staged.checked_add(staging).and_then(|n| n.checked_add(extra))
+                .is_none_or(|n| n > self.staging)
+            {
+                break;
+            }
+            if let Some(available) = available.take() {
+                spare = available(self, first.lane);
+                if behind.len() >= spare {
+                    break;
+                }
+            }
+            // The chosen front cannot change under this lock. The ordinary
+            // winner fits (including the union), no HoL bypass or barrier
+            // policy applies, and the spare scan changes no scheduler state.
+            // Commit through the same clock/index path as ordinary start,
+            // without looking for the exact same winner a second time.
+            debug_assert_eq!(self.lanes[&id].reads.front().map(|(seq, ..)| *seq), Some(seq));
+            let Some(job) = self.begin_selected(id, None, false) else { break };
+            self.staged += extra;
+            first.joined_retained = retained;
+            behind.push(job);
+            span = union;
         }
     }
 
@@ -137,10 +235,18 @@ pub(super) fn run<'a>(
     landed: fn(Destination, bool),
 ) -> MutexGuard<'a, Lanes> {
     let requests = 1 + behind.len();
-    let from = first.request.offset;
-    let last = behind.last().map_or(&*first.request, |job| &*job.request);
-    // At most TOGETHER bytes ([`Piece::goes_on_with`]), or `first` alone.
-    let size = (last.offset - from) as u32 + last.source_size;
+    let retained = first.joined_retained;
+    let (from, size) = if retained != 0 {
+        // take_weighted bounded the union; the first selected piece need not
+        // be its lowest offset.
+        let from = behind.iter().map(|job| job.request.offset).fold(first.request.offset, u64::min);
+        (from, retained as u32)
+    } else {
+        let from = first.request.offset;
+        let last = behind.last().map_or(&*first.request, |job| &*job.request);
+        // At most TOGETHER bytes, or first alone.
+        (from, (last.offset - from) as u32 + last.source_size)
+    };
     // What the read brought; none before it, and if it failed.
     let mut bytes: Option<ScratchBuf> = None;
     let mut lanes = run_job(
@@ -148,7 +254,7 @@ pub(super) fn run<'a>(
         first,
         |request, into| {
             // In here `first` holds the file, and a panic is caught.
-            bytes = read_file_bytes(&Request { options: 0, source_size: size, ..*request }).ok();
+            bytes = read_file_bytes(&Request { options: 0, offset: from, source_size: size, ..*request }).ok();
             stats::joined(requests, bytes.is_some());
             serve(request, into, from, bytes.as_deref(), execute)
         },
@@ -162,6 +268,17 @@ pub(super) fn run<'a>(
         } else {
             run_job(scheduler, job, |request, into| serve(request, into, from, bytes.as_deref(), execute), landed)
         };
+    }
+    if retained != 0 {
+        // Earlier request completion may have released its own staging
+        // charge; keep the additional charge until the retained read drops.
+        drop(lanes);
+        drop(bytes);
+        lanes = scheduler.lock();
+        lanes.staged -= retained;
+        if std::mem::take(&mut lanes.starved) {
+            scheduler.work.notify_all();
+        }
     }
     lanes
 }
@@ -483,13 +600,195 @@ pub(super) mod tests {
         release(array);
     }
 
+    #[test]
+    fn weighted_span_includes_overlapping_repeated_and_backward_ranges() {
+        let file = std::ptr::without_provenance::<c_void>(1);
+        let piece = |at, end| Piece { file, at, end };
+        let one = piece(64, 128);
+        for next in [piece(64, 128), piece(80, 90), piece(96, 160), piece(0, 64)] {
+            let span = include(one, next).expect("same read");
+            assert_eq!(span.at, one.at.min(next.at));
+            assert_eq!(span.end, one.end.max(next.end));
+        }
+        assert!(include(one, piece(128 + GAP + 1, 128 + GAP + 2)).is_none());
+        assert!(include(one, piece(128, 64 + TOGETHER + 1)).is_none());
+        assert!(include(one, Piece { file: std::ptr::without_provenance(2), ..one }).is_none());
+    }
+
+    #[test]
+    fn weighted_batch_shares_ranges_across_lanes_without_skipping_the_next_winner() {
+        let bytes: Vec<u8> = (0..256).map(|i| i as u8).collect();
+        let source = Source::new(&bytes);
+        for indexed in [false, true] {
+            let mut outs = [[0u8; 64]; 5];
+            let offsets = [64, 64, 32, 8192, 128];
+            let mut lanes = test_lanes(STAGING);
+            for id in 1..=if indexed { ready::ENABLE_AT as u64 } else { outs.len() as u64 } {
+                lanes.insert_lane(id, Lane::new(0, 64));
+            }
+            for (i, out) in outs.iter_mut().enumerate() {
+                let id = i as u64 + 1;
+                submit_to(&mut lanes, id, &[request(source.0.cast(), 0, offsets[i], 64, out)], std::ptr::null_mut());
+            }
+            let scheduler = scheduler(lanes, 1, true);
+            let mut lanes = scheduler.lock();
+            assert_eq!(lanes.ready.is_some(), indexed);
+            let mut behind = Vec::new();
+            let first = start_with_policy(&scheduler, &mut lanes, &mut behind, || true).expect("first");
+            assert_eq!(first.lane, 1);
+            assert_eq!(behind.iter().map(|j| j.lane).collect::<Vec<_>>(), [2, 3]);
+            assert_eq!(first.joined_retained, 96);
+            assert_eq!(lanes.staged, 3 * 64 + 96);
+            assert_eq!(lanes.ordinary_winner().unwrap().1, 4, "cannot skip to lane 5");
+            assert_eq!(lanes.clock[1], 3 * 64 * COST[1]);
+            assert_eq!(lanes.now, 2 * 64 * COST[1]);
+            assert_eq!(lanes.lane_now[1], 0);
+            for id in 1..=3 {
+                assert_eq!(lanes.lanes[&id].clock, 64);
+                assert_eq!(lanes.lanes[&id].running.len(), 1);
+            }
+            drop(lanes);
+            ALONE.set(0);
+            LANDED.set((0, 0));
+            drop(run(&scheduler, first, &mut behind, run_alone, landed));
+            let lanes = scheduler.lock();
+            assert_eq!(lanes.staged, 0);
+            assert_eq!(lanes.ordinary_winner().unwrap().1, 4);
+            assert_eq!(ALONE.get(), 0, "one read served all three");
+            assert_eq!(LANDED.get(), (3, 0));
+            for id in 1..=3 { assert!(lanes.lanes[&id].running.is_empty()); }
+            for i in [3, 4] { assert_eq!(lanes.lanes[&(i as u64 + 1)].reads.len(), 1); }
+            assert_eq!(&outs[0], &bytes[64..128]);
+            assert_eq!(&outs[1], &bytes[64..128]);
+            assert_eq!(&outs[2], &bytes[32..96]);
+        }
+    }
+
+    #[test]
+    fn weighted_nonmatching_winner_never_scans_spare_or_skips_to_a_match() {
+        let source = Source::new(&[0; 8]);
+        let mut outs = [[0u8; 64]; 3];
+        let offsets = [64, 8192, 128];
+        for indexed in [false, true] {
+            let mut lanes = test_lanes(STAGING);
+            for id in 1..=if indexed { ready::ENABLE_AT as u64 } else { outs.len() as u64 } {
+                lanes.insert_lane(id, Lane::new(0, 64));
+            }
+            for (i, out) in outs.iter_mut().enumerate() {
+                submit_to(&mut lanes, i as u64 + 1,
+                    &[request(source.0.cast(), 0, offsets[i], 64, out)], std::ptr::null_mut());
+            }
+            assert_eq!(lanes.ready.is_some(), indexed);
+            let mut first = lanes.start().unwrap();
+            assert_eq!(first.lane, 1);
+            let winner = lanes.ordinary_winner();
+            assert_eq!(winner.unwrap().1, 2, "lane 3 is nearby but not due");
+            let clocks = (lanes.clock, lanes.now, lanes.lane_now);
+            let mut behind = Vec::new();
+            lanes.take_weighted_with_spare(&mut first, &mut behind, |_, _| {
+                panic!("nonmatching winner should not scan the spare budget")
+            });
+            assert!(behind.is_empty());
+            assert_eq!(first.joined_retained, 0);
+            assert_eq!(lanes.staged, 64);
+            assert_eq!((lanes.clock, lanes.now, lanes.lane_now), clocks);
+            assert_eq!(lanes.ordinary_winner(), winner);
+            assert_eq!(lanes.lanes[&1].running.len(), 1);
+            for id in [2, 3] {
+                assert_eq!(lanes.lanes[&id].reads.len(), 1);
+                assert!(lanes.lanes[&id].running.is_empty());
+            }
+            lanes.finish(&first, Ok(()));
+            for id in [2, 3] {
+                let next = lanes.start().unwrap();
+                assert_eq!(next.lane, id);
+                lanes.finish(&next, Ok(()));
+            }
+            assert_eq!(lanes.staged, 0);
+        }
+    }
+
+    #[test]
+    fn weighted_batch_never_borrows_staging_or_crosses_a_class_turn() {
+        let source = Source::new(&[1; 64]);
+        let mut a = [0; 64];
+        let mut b = [0; 64];
+        let requests = [request(source.0.cast(), 0, 0, 64, &mut a),
+            request(source.0.cast(), 0, 0, 64, &mut b)];
+        // The ordinary next request fits, but its retained joined buffer does not.
+        let mut lanes = lane_of(&requests, std::ptr::null_mut());
+        lanes.staging = 160;
+        let mut first = lanes.start().unwrap();
+        let mut behind = Vec::new();
+        lanes.take_weighted(&mut first, 0, &mut behind);
+        assert!(behind.is_empty());
+        assert_eq!((lanes.staged, first.joined_retained), (64, 0));
+        assert!(lanes.start().is_some(), "ordinary request still fits");
+
+        let mut lanes = lane_of(&requests[..1], std::ptr::null_mut());
+        lanes.lanes.insert(2, Lane::new(-1, 64));
+        submit_to(&mut lanes, 2, &requests[1..], std::ptr::null_mut());
+        lanes.clock[0] = 1;
+        let mut first = lanes.start().unwrap();
+        assert_eq!(first.lane, 1);
+        assert_eq!(lanes.ordinary_winner().unwrap().1, 2);
+        lanes.take_weighted(&mut first, 0, &mut behind);
+        assert!(behind.is_empty(), "another class gets its ordinary turn");
+        assert_eq!((lanes.staged, first.joined_retained), (64, 0));
+    }
+
+    #[test]
+    fn weighted_read_failure_retries_each_piece_and_returns_the_retained_charge() {
+        let source = Source::new(&[5; 96]);
+        let (mut a, mut b) = ([0; 64], [0; 64]);
+        let first = request(source.0.cast(), 0, 32, 64, &mut a);
+        let second = request(source.0.cast(), 0, 64, 64, &mut b);
+        let mut lanes = lane_of(&[first], std::ptr::null_mut());
+        lanes.lanes.insert(2, Lane::new(0, 64));
+        submit_to(&mut lanes, 2, &[second], std::ptr::null_mut());
+        let scheduler = scheduler(lanes, 0, true);
+        let mut lanes = scheduler.lock();
+        let mut first = lanes.start().expect("first");
+        let mut behind = Vec::new();
+        lanes.take_weighted(&mut first, 0, &mut behind);
+        assert_eq!(behind.len(), 1);
+        assert_eq!(first.joined_retained, 96);
+        drop(lanes);
+        ALONE.set(0);
+        LANDED.set((0, 0));
+        drop(run(&scheduler, first, &mut behind, run_alone, landed));
+        assert_eq!(ALONE.get(), 2);
+        assert_eq!(LANDED.get(), (1, 1));
+        assert_eq!(a, [5; 64]);
+        assert_eq!(b, [0; 64]);
+        let lanes = scheduler.lock();
+        assert_eq!(lanes.staged, 0);
+        assert!(lanes.lanes.values().all(|l| l.running.is_empty()));
+    }
+
     /// What goes along with the first of `requests`, in a lane of its own.
     fn taken(requests: &[Request], workers: usize, change: impl FnOnce(&mut Lanes)) -> usize {
         let mut lanes = lane_of(requests, std::ptr::null_mut());
         change(&mut lanes);
         let mut behind = Vec::new();
-        start(&scheduler(test_lanes(0), workers, true), &mut lanes, &mut behind).expect("the first read");
+        let workers = scheduler(test_lanes(0), workers, true);
+        start_with_policy(&workers, &mut lanes, &mut behind, || false).expect("the first read");
         behind.len()
+    }
+
+    #[test]
+    fn only_weighted_joining_takes_a_repeated_range_in_one_lane() {
+        let source = Source::new(&[7; 64]);
+        let mut outs = [[0; 64]; 2];
+        let reads = outs.each_mut().map(|out| request(source.0.cast(), 0, 0, 64, out));
+        assert_eq!(taken(&reads, 0, |_| {}), 0);
+        let scheduler = scheduler(lane_of(&reads, std::ptr::null_mut()), 0, true);
+        let mut behind = Vec::new();
+        let first = start_with_policy(&scheduler, &mut scheduler.lock(), &mut behind, || true).unwrap();
+        assert_eq!((behind.len(), first.joined_retained), (1, 64));
+        drop(run(&scheduler, first, &mut behind, run_alone, landed));
+        assert_eq!(outs, [[7; 64]; 2]);
+        assert_nothing_is_held(&scheduler);
     }
 
     #[test]
@@ -526,6 +825,42 @@ pub(super) mod tests {
             ..ask(bytes.as_ptr().cast(), 0, 0, 32)
         };
         assert_eq!(taken(&[memory(0), memory(32)], 0, |_| {}), 0);
+    }
+
+    #[test]
+    fn fifo_workers_start_realtime_neighbours_in_order_with_and_without_the_index() {
+        let source = Source::new(&[0; 384]);
+        let mut out = [0; 384];
+        let workers = scheduler(test_lanes(0), 2, true);
+        for count in [ready::ENABLE_AT - 1, ready::ENABLE_AT] {
+            let mut starts = |order, priority, weighted: bool| {
+                let mut lanes = test_lanes(STAGING);
+                lanes.realtime = order;
+                for id in 0..count as u64 {
+                    lanes.insert_lane(id, Lane::new(priority, 8));
+                }
+                assert_eq!(lanes.ready.is_some(), count == ready::ENABLE_AT);
+                // Lane zero's second piece sits next to its first, but was submitted last.
+                for ((id, offset), dst) in [(0, 0), (1, 128), (2, 192), (3, 256), (4, 320), (0, 64)]
+                    .into_iter().zip(out.chunks_exact_mut(64))
+                {
+                    let piece = request(source.0.cast(), 0, offset, 64, dst);
+                    submit_to(&mut lanes, id, &[piece], std::ptr::null_mut());
+                }
+                let mut seq = Vec::new();
+                let mut behind = Vec::new();
+                while let Some(first) = start_with_policy(&workers, &mut lanes, &mut behind, || weighted) {
+                    seq.push(first.seq);
+                    seq.extend(behind.drain(..).map(|job| job.seq));
+                }
+                seq
+            };
+            assert_eq!(starts(RealtimeOrder::Weighted, 2, false), [0, 5, 1, 2, 3, 4]);
+            assert_eq!(starts(RealtimeOrder::Submitted, 1, false), [0, 5, 1, 2, 3, 4]);
+            for weighted in [false, true] {
+                assert_eq!(starts(RealtimeOrder::Submitted, 2, weighted), [0, 1, 2, 3, 4, 5], "{count} lanes, weighted {weighted}");
+            }
+        }
     }
 
     #[test]
@@ -569,6 +904,414 @@ pub(super) mod tests {
         assert!(behind.is_empty());
     }
 
+    #[test]
+    fn weighted_join_leaves_fifo_to_the_oldest_realtime_lane() {
+        let source = Source::new(&[0; 64]);
+        let mut outs = [[0u8; 64]; 2];
+        for indexed in [false, true] {
+            for order in [RealtimeOrder::Submitted, RealtimeOrder::Weighted] {
+                let mut lanes = test_lanes(STAGING);
+                lanes.realtime = order;
+                for id in 1..=if indexed { ready::ENABLE_AT as u64 } else { 2 } {
+                    let mut lane = Lane::new(2, 64);
+                    if id == 1 {
+                        lane.clock = 256;
+                    }
+                    lanes.insert_lane(id, lane);
+                }
+                for (i, out) in outs.iter_mut().enumerate() {
+                    let read = request(source.0.cast(), 0, 0, 64, out);
+                    submit_to(&mut lanes, i as u64 + 1, &[read], std::ptr::null_mut());
+                }
+                assert_eq!(lanes.ready.is_some(), indexed);
+                let scheduler = scheduler(test_lanes(0), 0, true);
+                let mut behind = Vec::new();
+                let first = start_with_policy(&scheduler, &mut lanes, &mut behind, || true).unwrap();
+                if order == RealtimeOrder::Submitted {
+                    assert_eq!((first.lane, first.joined_retained), (1, 0));
+                    assert!(behind.is_empty());
+                } else {
+                    assert_eq!((first.lane, first.joined_retained), (2, 64));
+                    assert_eq!(behind.len(), 1);
+                    assert_eq!(behind[0].lane, 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn weighted_yields_to_barrier_priority_without_disabling_ordinary_joining() {
+        let source = Source::new(&[0; 8]);
+        let mut out = vec![0; 64];
+        let reads: Vec<Request> = (0..4)
+            .map(|i| request(source.0.cast(), 0, i * 64, 64, &mut out))
+            .collect();
+        for indexed in [false, true] {
+            for weighted in [false, true] {
+                let mut lanes = test_lanes(STAGING);
+                lanes.realtime = RealtimeOrder::AgedTail;
+                for id in 1..=if indexed { ready::ENABLE_AT as u64 } else { 2 } {
+                    lanes.insert_lane(id, Lane::new(2, 64));
+                }
+                submit_to(&mut lanes, 1, &reads, std::ptr::null_mut());
+                submit_to(&mut lanes, 2, &reads, std::ptr::null_mut());
+                lanes.lanes.get_mut(&2).unwrap().clock = 64;
+                lanes.refresh_ready(2);
+                let array: Array = Instance::create(
+                    Object::new("dstorage status array", &STATUS_VTABLE),
+                    StatusArray::new(1, true),
+                ).cast();
+                let state = &unsafe { &*array }.state;
+                assert!(state.begin(0));
+                add_ref_instance(array);
+                lanes.lanes.get_mut(&2).unwrap().unsubmitted.push(Command::Status(Status {
+                    array, index: 0, submitted: Stamp::now(),
+                }));
+                lanes.submit(2);
+                assert_eq!(state.result(0, || 1), E_PENDING);
+                assert_eq!(lanes.ready.is_some(), indexed);
+                let scheduler = scheduler(test_lanes(0), 0, true);
+                let mut behind = Vec::new();
+                for _ in 0..if weighted { 3 } else { 1 } {
+                    let mut first = lanes.start_with_clock(|| 1 + BARRIER_AGE_US).unwrap();
+                    assert_eq!(first.lane, 2);
+                    assert!(first.barrier_override);
+                    take_neighbours(&scheduler, &mut lanes, &mut first, &mut behind, || weighted);
+                    assert_eq!(first.joined_retained, 0);
+                    assert_eq!(behind.len(), if weighted { 0 } else { 3 });
+                    lanes.finish(&first, Ok(()));
+                    for extra in behind.drain(..) {
+                        assert_eq!(extra.lane, 2);
+                        lanes.finish(&extra, Ok(()));
+                    }
+                }
+                let mut first = lanes.start_with_clock(|| 1 + BARRIER_AGE_US).unwrap();
+                assert_eq!(first.lane, 1);
+                assert!(!first.barrier_override);
+                take_neighbours(&scheduler, &mut lanes, &mut first, &mut behind, || weighted);
+                assert_eq!(first.joined_retained, 0);
+                assert_eq!(behind.len(), 3);
+                lanes.finish(&first, Ok(()));
+                for extra in behind.drain(..) {
+                    assert_eq!(extra.lane, 1);
+                    lanes.finish(&extra, Ok(()));
+                }
+                if weighted {
+                    let last = lanes.start_with_clock(|| 1 + BARRIER_AGE_US).unwrap();
+                    assert_eq!(last.lane, 2);
+                    assert!(!last.barrier_override);
+                    lanes.finish(&last, Ok(()));
+                }
+                assert_eq!(lanes.staged, 0);
+                assert_eq!(status_result(array, 0), S_OK);
+                release(array);
+            }
+        }
+    }
+
+    /// A bounded, warm-file, single-worker scheduling microbenchmark only.
+    /// No title, renderer, codec, cold-device or physical-drive throughput claim.
+    #[test]
+    #[ignore = "manual bounded warm-file scheduling benchmark; use --nocapture"]
+    fn weighted_warm_file_toy_benchmark() {
+        use std::time::{Duration, Instant};
+
+        const LANES: usize = 16;
+        const PER_LANE: usize = 2;
+        const REQUESTS: usize = LANES * PER_LANE;
+        const BLOCK: usize = 16 * 1024;
+        const PAYLOAD: usize = REQUESTS * BLOCK;
+        const TRIALS: usize = 6;
+
+        struct Sample {
+            elapsed: Duration,
+            max_selection_age: Duration,
+            joined_reads: usize,
+            individual_reads: usize,
+            peak_staged: u64,
+            peak_retained: u64,
+        }
+        impl Sample {
+            fn reads(&self) -> usize {
+                self.joined_reads + self.individual_reads
+            }
+        }
+
+        // All patterns share one sub-1 MiB temporary file. Setup and output
+        // validation are excluded; only enqueue through final finish is timed.
+        let bytes: Vec<u8> = (0..(2 * BLOCK * (REQUESTS - 1) + BLOCK))
+            .map(|i| (i ^ (i >> 8) ^ (i >> 16)) as u8)
+            .collect();
+        let source = Source::new(&bytes);
+
+        let trial = |weighted: bool, stride: usize| {
+            let mut lanes = test_lanes(2 * TOGETHER);
+            for id in 1..=LANES as u64 {
+                lanes.insert_lane(id, Lane::new(0, 64));
+            }
+            assert!(lanes.ready.is_some());
+            let mut outputs = vec![vec![0u8; BLOCK]; REQUESTS];
+            let offsets: Vec<_> = (0..REQUESTS)
+                .map(|i| ((i % PER_LANE) * LANES + i / PER_LANE) * stride)
+                .collect();
+            let start = Instant::now();
+            let mut queued_at = [start; LANES];
+            for lane in 0..LANES {
+                let from = lane * PER_LANE;
+                let requests: Vec<_> = outputs[from..from + PER_LANE].iter_mut()
+                    .enumerate()
+                    .map(|(slot, out)| request(source.0.cast(), 0, offsets[from + slot] as u64, BLOCK as u32, out))
+                    .collect();
+                queued_at[lane] = Instant::now();
+                submit_to(&mut lanes, lane as u64 + 1, &requests, std::ptr::null_mut());
+            }
+
+            let scheduler = scheduler(lanes, 1, true);
+            let mut lanes = scheduler.lock();
+            let mut behind = Vec::new();
+            let mut max_selection_age = Duration::ZERO;
+            let (mut joined_reads, mut joined_requests) = (0, 0);
+            let (mut peak_staged, mut peak_retained) = (0, 0);
+            ALONE.set(0);
+            LANDED.set((0, 0));
+
+            while let Some(first) = start_with_policy(&scheduler, &mut lanes, &mut behind, || weighted) {
+                let selected_at = Instant::now();
+                for job in std::iter::once(&first).chain(&behind) {
+                    max_selection_age = max_selection_age.max(selected_at.duration_since(queued_at[job.lane as usize - 1]));
+                }
+                peak_staged = peak_staged.max(lanes.staged);
+                peak_retained = peak_retained.max(first.joined_retained);
+                drop(lanes);
+                lanes = if behind.is_empty() {
+                    run_job(&scheduler, first, run_alone, landed)
+                } else {
+                    joined_reads += 1;
+                    joined_requests += 1 + behind.len();
+                    run(&scheduler, first, &mut behind, run_alone, landed)
+                };
+            }
+            let elapsed = start.elapsed();
+            let individual_reads = ALONE.get();
+            assert!(behind.is_empty());
+            assert_eq!(lanes.staged, 0);
+            assert!(lanes.lanes.values().all(|l| l.reads.is_empty() && l.running.is_empty()));
+            assert_eq!(LANDED.get(), (REQUESTS, 0));
+            assert_eq!(individual_reads + joined_requests, REQUESTS, "no fallback on a valid file");
+            assert!(peak_staged <= 2 * TOGETHER);
+            drop(lanes);
+            for (out, offset) in outputs.iter().zip(offsets) {
+                assert_eq!(out.as_slice(), &bytes[offset..offset + BLOCK]);
+            }
+            Sample {
+                elapsed, max_selection_age, joined_reads, individual_reads, peak_staged, peak_retained,
+            }
+        };
+        eprintln!("toy warm-file one-worker fixture; {} B payload/run, {} paired trials; logical read calls, not physical IO", PAYLOAD, TRIALS);
+        for (pattern, stride) in [
+            ("repeat", 0), ("overlap", BLOCK / 2), ("adjacent", BLOCK), ("nonmatching", 2 * BLOCK),
+        ] {
+            // Warm both paths against the same file before alternating AB/BA.
+            let _ = trial(false, stride);
+            let _ = trial(true, stride);
+            for pair in 0..TRIALS {
+                let (base, new) = if pair % 2 == 0 {
+                    (trial(false, stride), trial(true, stride))
+                } else {
+                    let new = trial(true, stride);
+                    (trial(false, stride), new)
+                };
+                if stride == 2 * BLOCK {
+                    assert_eq!(base.reads(), new.reads());
+                    assert_eq!(new.peak_retained, 0);
+                } else {
+                    assert!(new.reads() < base.reads(), "coalescible ranges should need fewer logical calls");
+                    assert!(new.peak_retained > 0);
+                }
+                for (mode, sample) in [("baseline", base), ("weighted", new)] {
+                    let seconds = sample.elapsed.as_secs_f64();
+                    let mib_per_sec = (PAYLOAD as f64 / (1024.0 * 1024.0)) / seconds;
+                    eprintln!(
+                        "{pattern:11} pair={pair} {mode:8} logical_reads={} joined={} individual={} peak_staged_B={} peak_retained_B={} max_selection_age_us={} elapsed_us={} toy_payload_MiB_s={mib_per_sec:.2}",
+                        sample.reads(), sample.joined_reads, sample.individual_reads,
+                        sample.peak_staged, sample.peak_retained, sample.max_selection_age.as_micros(), sample.elapsed.as_micros(),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Mixed warm-file fixture with two actual scheduler worker threads.
+    /// No title, renderer, codec, cold-drive or physical IO inference.
+    #[test]
+    #[ignore = "manual bounded mixed two-worker IO benchmark; use --nocapture"]
+    fn weighted_mixed_two_worker_benchmark() {
+        use std::sync::{Barrier, OnceLock};
+        use std::time::{Duration, Instant};
+
+        const LANES: usize = 16;
+        const PER_LANE: usize = 2;
+        const REQUESTS: usize = LANES * PER_LANE;
+        const BLOCK: usize = 64 * 1024;
+        const FILE_BYTES: usize = 2 * 1024 * 1024;
+        const PAYLOAD: usize = REQUESTS * BLOCK;
+        const STAGING_CAP: u64 = 4 * TOGETHER;
+        const TRIALS: usize = 6;
+        // Each entry is (file, offset in half-blocks); the first table has
+        // repeated, adjacent, scattered and overlapping groups. The second
+        // has fewer local runs and more unrelated/interleaved files.
+        const LOCAL: [(usize, usize); LANES] = [
+            (0, 0), (0, 2), (0, 4), (0, 6), (1, 12), (1, 12), (1, 12), (1, 12),
+            (0, 42), (1, 28), (0, 18), (1, 44), (0, 24), (0, 25), (0, 26), (0, 27),
+        ];
+        const SCATTERED: [(usize, usize); LANES] = [
+            (0, 0), (0, 0), (0, 0), (1, 10), (1, 12), (1, 14), (0, 28), (1, 48),
+            (0, 8), (1, 30), (0, 50), (1, 18), (0, 38), (1, 4), (0, 48), (1, 40),
+        ];
+        #[derive(Default)]
+        struct Worker {
+            joined: usize,
+            individual: usize,
+            joined_requests: usize,
+            landed: (usize, usize),
+            selected: usize,
+            peak_staged: u64,
+            peak_batch_retained: u64,
+            oldest_ready_age: Duration,
+            elapsed: Duration,
+        }
+        let bytes: [Vec<u8>; 2] = std::array::from_fn(|file| {
+            (0..FILE_BYTES).map(|i| (i ^ (i >> 8) ^ (i >> 16) ^ (file * 93)) as u8).collect()
+        });
+        // Two 2 MiB temp files; outputs in each trial total 2 MiB.
+        // Source::new uses the ordinary shared per-file handle, not a USB probe.
+        let sources = [Source::new(&bytes[0]), Source::new(&bytes[1])];
+        let trial = |weighted: bool, table: &[(usize, usize); LANES]| {
+            let mut lanes = test_lanes(STAGING_CAP);
+            for id in 1..=LANES as u64 {
+                lanes.insert_lane(id, Lane::new(0, 64));
+            }
+            assert!(lanes.ready.is_some());
+            let specs: Vec<_> = (0..REQUESTS).map(|i| {
+                let lane = i / PER_LANE;
+                let (file, half) = table[lane];
+                // Some second reads are adjacent in their own lane, so the
+                // default same-lane join also has an opportunity.
+                let (file, half) = if i % PER_LANE == 0 { (file, half) }
+                    else if lane % 4 == 0 { (file, half + 2) }
+                    else { (1 - file, half + 8) };
+                (file, half * (BLOCK / 2))
+            }).collect();
+            let mut outputs = vec![vec![0u8; BLOCK]; REQUESTS];
+            for lane in 0..LANES {
+                let from = lane * PER_LANE;
+                let requests: Vec<_> = outputs[from..from + PER_LANE].iter_mut()
+                    .enumerate().map(|(slot, out)| {
+                        let (file, offset) = specs[from + slot];
+                        request(sources[file].0.cast(), 0, offset as u64, BLOCK as u32, out)
+                    }).collect();
+                submit_to(&mut lanes, lane as u64 + 1, &requests, std::ptr::null_mut());
+            }
+            let scheduler = scheduler(lanes, 2, true);
+            let ready_to_start = Barrier::new(3);
+            let go = Barrier::new(3);
+            let started = OnceLock::new();
+            let worker = || {
+                let mut sample = Worker::default();
+                let mut behind = Vec::new();
+                ALONE.set(0);
+                LANDED.set((0, 0));
+                ready_to_start.wait();
+                go.wait();
+                let start: Instant = *started.get().unwrap();
+                let mut lanes = scheduler.lock();
+                while let Some(first) = start_with_policy(&scheduler, &mut lanes, &mut behind, || weighted) {
+                    sample.selected += 1 + behind.len();
+                    sample.oldest_ready_age = sample.oldest_ready_age.max(start.elapsed());
+                    sample.peak_staged = sample.peak_staged.max(lanes.staged);
+                    sample.peak_batch_retained = sample.peak_batch_retained.max(first.joined_retained);
+                    drop(lanes);
+                    lanes = if behind.is_empty() {
+                        run_job(&scheduler, first, run_alone, landed)
+                    } else {
+                        sample.joined += 1;
+                        sample.joined_requests += 1 + behind.len();
+                        run(&scheduler, first, &mut behind, run_alone, landed)
+                    };
+                }
+                sample.elapsed = start.elapsed();
+                sample.individual = ALONE.get();
+                sample.landed = LANDED.get();
+                assert!(behind.is_empty());
+                sample
+            };
+            // Both worker threads exist before the timing origin; no file
+            // setup, output allocation, thread launch or join is timed.
+            // Worker-local scratch starts fresh in each trial, unlike the
+            // warm file pages. Age means ready-at-release to selection.
+            let samples = std::thread::scope(|s| {
+                let a = s.spawn(&worker);
+                let b = s.spawn(&worker);
+                ready_to_start.wait();
+                started.set(Instant::now()).unwrap();
+                go.wait();
+                [a.join().unwrap(), b.join().unwrap()]
+            });
+            assert_eq!(samples.iter().map(|w| w.selected).sum::<usize>(), REQUESTS);
+            assert_eq!(samples.iter().map(|w| w.landed.0).sum::<usize>(), REQUESTS);
+            assert_eq!(samples.iter().map(|w| w.landed.1).sum::<usize>(), 0);
+            assert_eq!(samples.iter().map(|w| w.individual + w.joined_requests).sum::<usize>(),
+                REQUESTS, "no fallback on valid file ranges");
+            assert!(samples.iter().all(|w| w.peak_staged <= STAGING_CAP));
+            let lanes = scheduler.lock();
+            assert_eq!(lanes.staged, 0);
+            assert!(lanes.lanes.values().all(|l| l.reads.is_empty() && l.running.is_empty()));
+            drop(lanes);
+            for (out, (file, offset)) in outputs.iter().zip(specs) {
+                assert_eq!(out.as_slice(), &bytes[file][offset..offset + BLOCK]);
+            }
+            samples
+        };
+        eprintln!("mixed toy warm-file two-thread fixture with fresh worker scratch; {} B payload/run, {} paired trials; logical calls, not physical IO", PAYLOAD, TRIALS);
+        for (pattern, table) in [("local-mix", &LOCAL), ("scattered-mix", &SCATTERED)] {
+            let _ = trial(false, table);
+            let _ = trial(true, table);
+            let mut timings = [Vec::new(), Vec::new()];
+            let mut weighted_wins = 0;
+            let mut read_deltas = Vec::new();
+            for pair in 0..TRIALS {
+                let (base, new) = if pair % 2 == 0 {
+                    (trial(false, table), trial(true, table))
+                } else {
+                    let new = trial(true, table);
+                    (trial(false, table), new)
+                };
+                let elapsed = |workers: &[Worker; 2]| workers.iter().map(|w| w.elapsed).max().unwrap();
+                let count = |workers: &[Worker; 2]| workers.iter().map(|w| w.joined + w.individual).sum::<usize>();
+                weighted_wins += usize::from(elapsed(&new) < elapsed(&base));
+                read_deltas.push(count(&new) as i32 - count(&base) as i32);
+                for (mode, workers) in [("baseline", base), ("weighted", new)] {
+                    let duration = elapsed(&workers);
+                    timings[usize::from(mode == "weighted")].push(duration.as_micros());
+                    let logical = count(&workers);
+                    let joined = workers.iter().map(|w| w.joined).sum::<usize>();
+                    let peak_staged = workers.iter().map(|w| w.peak_staged).max().unwrap();
+                    let peak_batch_retained = workers.iter().map(|w| w.peak_batch_retained).max().unwrap();
+                    let oldest = workers.iter().map(|w| w.oldest_ready_age).max().unwrap();
+                    let throughput = (PAYLOAD as f64 / (1024.0 * 1024.0)) / duration.as_secs_f64();
+                    eprintln!(
+                        "{pattern:14} pair={pair} {mode:8} logical_reads={logical} joined={joined} individual={} worker_requests={}/{} peak_staged_B={peak_staged} peak_batch_retained_B={peak_batch_retained} oldest_ready_age_us={} elapsed_us={} toy_payload_MiB_s={throughput:.2}",
+                        logical - joined, workers[0].selected, workers[1].selected, oldest.as_micros(), duration.as_micros(),
+                    );
+                }
+            }
+            for times in &mut timings { times.sort_unstable(); }
+            let median = |times: &[u128]| (times[TRIALS / 2 - 1] + times[TRIALS / 2]) as f64 / 2.0;
+            eprintln!("{pattern}: baseline_median_us={} weighted_median_us={} weighted_wins={weighted_wins}/{TRIALS} logical_read_deltas={read_deltas:?}",
+                median(&timings[0]), median(&timings[1]));
+        }
+    }
+
     fn small_one(source: *mut Instance<File>) -> Request {
         request(source.cast(), 0, 0, 64, &mut [0; 64])
     }
@@ -589,7 +1332,9 @@ pub(super) mod tests {
             submit_to(lanes, 1, &small, std::ptr::null_mut());
         }
         let mut behind = Vec::new();
-        let mut jobs = vec![start(&scheduler(test_lanes(0), 2, true), &mut joined, &mut behind).unwrap()];
+        // Weighted batches charge the retained union as well.
+        let workers = scheduler(test_lanes(0), 2, true);
+        let mut jobs = vec![start_with_policy(&workers, &mut joined, &mut behind, || false).unwrap()];
         jobs.append(&mut behind);
         assert_eq!(jobs.len(), 4);
         let alone: Vec<Job> = (0..4).map(|_| single.start().unwrap()).collect();

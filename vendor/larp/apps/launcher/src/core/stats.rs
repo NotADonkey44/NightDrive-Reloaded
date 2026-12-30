@@ -7,6 +7,7 @@ use super::timefmt;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::path::Path;
+use std::time::SystemTime;
 
 /// One frame report line of play.log.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -107,7 +108,12 @@ pub fn summarize_log(text: &str) -> LogSummary {
     s
 }
 
-pub fn summarize_log_file(path: &Path) -> Option<LogSummary> {
+/// Summarizes play.log only if it was written since this launch. The launch
+/// script can exit before opening the log, leaving the last run's figures.
+pub fn summarize_log_file(path: &Path, began: SystemTime) -> Option<LogSummary> {
+    if !super::safemode::written_since(path, began) {
+        return None;
+    }
     let bytes = std::fs::read(path).ok()?;
     Some(summarize_log(&String::from_utf8_lossy(&bytes)))
 }
@@ -247,6 +253,20 @@ os             Windows 10.0 build 26100\n\
         assert!(
             parse_frame_report("no time larp_gpu::host: 60.0 fps, x, 900 draws/frame").is_none()
         );
+    }
+
+    #[test]
+    fn a_run_that_wrote_no_log_gets_no_fps_from_the_last_one() {
+        let dir = crate::core::ziputil::temp_dir("stats-log");
+        let log = dir.join("play.log");
+        std::fs::write(&log, LOG).unwrap();
+        let written = log.metadata().unwrap().modified().unwrap();
+        let next = written + std::time::Duration::from_millis(1);
+        assert_eq!(summarize_log_file(&log, next), None);
+        let current = summarize_log_file(&log, written).expect("log written at launch");
+        assert_eq!(current.average_fps, Some(60.0));
+        assert_eq!(current.lowest_fps, Some(58.0));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

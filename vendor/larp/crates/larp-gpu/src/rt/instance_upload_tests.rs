@@ -1,4 +1,84 @@
-use super::{Arc, InstanceUploads, REUSE_INSTANCE_TABLE_WORDS};
+use crate::commit_pressure::CommitPressure::{Normal, Tight};
+use super::{Arc, InstancePage, InstanceUploads, Job, Mutex, REUSE_INSTANCE_TABLE_WORDS};
+
+fn top(count: u32) -> Job {
+    Job { top: true, count, instances: (count != 0).then_some((0x4000, 0)), ..Default::default() }
+}
+
+#[test]
+fn instance_pages_share_one_allocation_and_wait_for_list_release() {
+    use crate::host::pix_test_support::mock_host_list;
+    let pool = Mutex::new(Vec::new());
+    let jobs = [top(1), top(0), top(5), top(4)];
+    let mut run = InstancePage::new(&jobs, true);
+    let addr = |r: &u64| *r;
+    let make = |bytes| {
+        assert_eq!(bytes, 1024);
+        Some(0x1000)
+    };
+    assert_eq!(run.take(1, &pool, Normal, make, addr), Some(0x1000));
+    // Even a failed table upload may leave a hole. Never overlap an earlier slice.
+    assert_eq!(run.take(5, &pool, Normal, |_| panic!("second allocation"), addr), Some(0x1100));
+    assert_eq!(run.take(4, &pool, Normal, |_| None, addr), Some(0x1300));
+    assert_eq!(run.take(1, &pool, Normal, |_| None, addr), None);
+    let (list, _) = mock_host_list();
+    list.hold(Box::new(run.page.take().expect("recorded page")));
+    let mut busy = InstancePage::new(&jobs, true);
+    assert_eq!(busy.take(1, &pool, Normal, |_| None, addr), None);
+    drop(list);
+    let mut next = InstancePage::new(&jobs, true);
+    assert_eq!(next.take(1, &pool, Normal, |_| panic!("idle page missed"), addr), Some(0x1000));
+}
+
+#[test]
+fn instance_pages_fall_back_for_pressure_size_failure_and_off() {
+    let pool = Mutex::new(Vec::new());
+    let addr = |r: &u64| *r;
+    let jobs = [top(4), top(1)];
+    let mut failed = InstancePage::new(&jobs, true);
+    assert_eq!(failed.take(4, &pool, Normal, |_| None, addr), None);
+    assert_eq!(failed.take(1, &pool, Normal, |_| panic!("retry per job"), addr), None);
+    let mut overflow = InstancePage::new(&jobs, true);
+    assert_eq!(overflow.take(4, &pool, Normal, |_| Some(u64::MAX - 255), addr), None);
+    for (on, pressure) in [(false, Normal), (true, Tight)] {
+        let mut run = InstancePage::new(&jobs, on);
+        assert_eq!(run.take(4, &pool, pressure, |_| panic!("unexpected allocation"), addr), None);
+        assert!(run.page.is_none());
+    }
+    assert_eq!(InstancePage::<u64>::new(&[top(0)], true).needed, None);
+    assert_eq!(InstancePage::<u64>::new(&[top(131072)], true).needed, Some(8 << 20));
+    assert_eq!(InstancePage::<u64>::new(&[top(131072), top(1)], true).needed, None);
+}
+
+/// CPU bookkeeping only, with an allocator that returns a synthetic GPU address.
+/// cargo test -p larp-gpu --release --lib bench_instance_pages -- --ignored --nocapture
+#[test]
+#[ignore]
+fn bench_instance_pages() {
+    for n in [1, 8, 64] {
+        let jobs: Vec<_> = (0..n).map(|_| top(1024)).collect();
+        for on in [false, true] {
+            let pool = Mutex::new(Vec::new());
+            let mut calls = 0u64;
+            let mut make = |size| {
+                calls += 1;
+                black_box(size);
+                Some(0x1000u64)
+            };
+            let start = Instant::now();
+            for _ in 0..10000 {
+                let mut run = InstancePage::new(black_box(&jobs), on);
+                for j in &jobs {
+                    let at = run.take(j.count, &pool, Normal, &mut make, |r| *r);
+                    let _ = black_box(at.or_else(|| make(super::instance_bytes(j.count))));
+                }
+            }
+            let elapsed = start.elapsed();
+            assert_eq!(calls, if on { 1 } else { n * 10000 });
+            println!("{n} jobs, pages {on}, {calls} allocation calls, {elapsed:?}");
+        }
+    }
+}
 
 // Model the recording call: failed scratch allocation exits the job before publication.
 fn address(
@@ -215,10 +295,13 @@ fn benchmark_instance_upload_pairs() {
 fn report_window_keeps_singletons_misses_and_hit_bytes_distinct() {
     use super::InstanceUploadStats;
     let mut first = InstanceUploadStats::default();
+    first.page_jobs = 3;
+    first.page_requests = 1;
     first.job(false, false, 1_280); // singleton or small table
     first.job(true, false, 81_920); // first upload in a qualifying run
     first.job(true, true, 81_920);
     let mut second = InstanceUploadStats::default();
+    second.separate = 2;
     second.job(true, false, 20_480); // new recording still starts with its own upload
     second.job(true, true, 20_480);
     let mut window = InstanceUploadStats::default();
@@ -230,7 +313,10 @@ fn report_window_keeps_singletons_misses_and_hit_bytes_distinct() {
             jobs: 5,
             eligible: 4,
             reused: 2,
-            skipped_bytes: 102_400
+            skipped_bytes: 102_400,
+            page_jobs: 3,
+            page_requests: 1,
+            separate: 2,
         }
     );
     assert_eq!(window, InstanceUploadStats::default());

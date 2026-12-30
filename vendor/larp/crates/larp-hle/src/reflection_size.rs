@@ -31,12 +31,22 @@
 //! frame that begins between the commit of the setting and its reset has the
 //! byte of the new size over textures of the old one; that ends with the reset.
 //!
+//! On a Radeon RX 6000 or 7000 under Windows High keeps the game's own half size
+//! while more than [`MOST_DRAWN`] pixels are drawn: Hustler AMD lost an RX 7900
+//! XT with all of 3840x2160 drawn, two seconds after the world was there, at
+//! every start, and never with the half size. The size asked about is the one
+//! the reset is about to size the textures from ([`DRAWN`]), what is drawn and
+//! not the window, and it is asked at each reset: the title runs one after every
+//! change of the resolution, the upscaler or its quality. `1` takes the full
+//! size there too. Ultra is at the full size by the game's own numbers and stays
+//! so, as in Hustler AMD; the log then says once what is known of it.
+//!
 //! `LARP_RT_HIGH_FULL_REFLECTIONS=0` is the game's own path at every tier:
 //! nothing of the image is read, changed or hooked, so High stays at half
 //! size and Ultra keeps the game's upscale byte.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 use larp_loader::callhook::{self, Regs};
 
@@ -56,10 +66,46 @@ const SR_UPSCALE: usize = 0x6b4_df58;
 const SR_RESET: usize = 0x1ee_a9e0;
 const SR_RESET_PROLOGUE: [u8; 7] = [0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
 
+/// `SR_RESET` sizes the textures only while this byte is 1.
+const SR_MAKES: usize = 0x876_e10c;
+/// Where its argument has the GI tier it makes them for, a dword.
+const SR_TIER: usize = 0x58;
+/// The title's two functions that `SR_RESET` asks for the width and the height
+/// that are drawn, with its own argument, and their code.
+const DRAWN: [usize; 2] = [0x7b_4dc0, 0x7b_4d80];
+const DRAWN_WIDTH_CODE: [u8; 60] = [
+    0x56, 0x48, 0x83, 0xEC, 0x50, 0x4C, 0x8D, 0x44, 0x24, 0x3C, 0x48, 0x8D, 0x54, 0x24, 0x40, 0x48, 0x8D, 0x74, 0x24, 0x44,
+    0x48, 0x8D, 0x44, 0x24, 0x38, 0x4C, 0x89, 0x44, 0x24, 0x28, 0x48, 0x89, 0x54, 0x24, 0x20, 0x48, 0x8D, 0x54, 0x24, 0x4C,
+    0x4C, 0x8D, 0x44, 0x24, 0x48, 0x49, 0x89, 0xF1, 0x48, 0x89, 0x44, 0x24, 0x30, 0xE8, 0x16, 0x00, 0x00, 0x00, 0x8B, 0x06,
+];
+const DRAWN_HEIGHT_CODE: [u8; 63] = [
+    0x56, 0x48, 0x83, 0xEC, 0x50, 0x48, 0x8D, 0x54, 0x24, 0x3C, 0x48, 0x8D, 0x44, 0x24, 0x38, 0x48, 0x8D, 0x74, 0x24, 0x40,
+    0x4C, 0x8D, 0x44, 0x24, 0x48, 0x4C, 0x8D, 0x4C, 0x24, 0x44, 0x48, 0x89, 0x54, 0x24, 0x28, 0x48, 0x8D, 0x54, 0x24, 0x4C,
+    0x48, 0x89, 0x44, 0x24, 0x30, 0x48, 0x89, 0x74, 0x24, 0x20, 0xE8, 0x59, 0x00, 0x00, 0x00, 0x8B, 0x06, 0x48, 0x83, 0xC4,
+    0x50, 0x5E, 0xC3,
+];
+/// The most pixels High has the full size for on these cards. Hustler AMD's RX 7900 XT was fine at
+/// 2960x1664 and lost at 3840x2160; the common size next above the first is taken, 0.6 % more.
+const MOST_DRAWN: i64 = 3440 * 1440;
+
+/// Whether High is at the full render size now: off only while the limit above holds.
+static HIGH_FULL: AtomicBool = AtomicBool::new(true);
+
 /// Whether GI `tier` traces reflections at the full render size once
-/// [`install`] has set the High row: High and Ultra.
+/// [`install`] has set the High row: Ultra, and High unless too much is drawn for the card.
 fn full_at(tier: i32) -> bool {
-    tier >= 2
+    tier > 2 || tier == 2 && HIGH_FULL.load(Relaxed)
+}
+
+/// Whether the drawn size bears on High: on a Radeon RX 6000 or 7000 under Windows, unless the
+/// switch asks for the full size.
+fn limited(asked: Option<bool>, radeon: bool) -> bool {
+    radeon && asked != Some(true)
+}
+
+/// Whether High takes the full size on such a card with `width` x `height` drawn.
+fn has_room(width: i32, height: i32) -> bool {
+    i64::from(width) * i64::from(height) <= MOST_DRAWN
 }
 
 /// What [`install`] does with the image, from the switch and the build
@@ -101,7 +147,14 @@ static SYNC: Mutex<()> = Mutex::new(());
 
 /// `LARP_RT_HIGH_FULL_REFLECTIONS`: on unless an off word.
 fn high_full_wanted() -> bool {
-    larp_core::switch::asked("LARP_RT_HIGH_FULL_REFLECTIONS").unwrap_or(true)
+    high_full_asked().unwrap_or(true)
+}
+
+/// The switch as it was set, read once.
+fn high_full_asked() -> Option<bool> {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| larp_core::switch::asked("LARP_RT_HIGH_FULL_REFLECTIONS"));
+    *ASKED
 }
 
 /// What the title's globals must be before anything is written.
@@ -133,6 +186,11 @@ fn not_retail(found: Found) -> Option<String> {
         ));
     }
     None
+}
+
+/// Whether `code` (an offset, a length) has the two functions of [`DRAWN`] as they are known.
+fn drawn_known<'a>(code: impl Fn(usize, usize) -> &'a [u8]) -> bool {
+    code(DRAWN[0], DRAWN_WIDTH_CODE.len()) == DRAWN_WIDTH_CODE && code(DRAWN[1], DRAWN_HEIGHT_CODE.len()) == DRAWN_HEIGHT_CODE
 }
 
 /// A dword of the title's. Read and written as an atomic: the title's own
@@ -231,10 +289,85 @@ fn serialized(
     (tier, full)
 }
 
-unsafe extern "C" fn on_sr_reset(_regs: *mut Regs) {
+/// Whether the textures about to be made for `tier` are full size above the limit all the same:
+/// Ultra's, which are the game's own.
+fn ultra_at_risk(tier: i32, room: bool) -> bool {
+    tier >= 3 && !room
+}
+
+/// Sets High's shifts and reports a change of size.
+///
+/// # Safety
+/// As for [`sync`].
+unsafe fn set_high(base: usize, full: bool) -> bool {
+    for s in SHIFTS {
+        // SAFETY: the caller's.
+        unsafe { dword(base, HIGH_ROW + s) }.store(i32::from(!full), Relaxed);
+    }
+    HIGH_FULL.swap(full, Relaxed) != full
+}
+
+/// Only a reset that sizes textures on a limited card needs the drawn size.
+///
+/// # Safety
+/// As [`sync`]. `context` gives this reset's argument and `known` must verify
+/// both functions before they can be called.
+unsafe fn size_high(base: usize, limit: bool, context: impl FnOnce() -> usize, known: impl FnOnce() -> bool) {
+    // SAFETY: the caller's.
+    if !limit || unsafe { byte(base, SR_MAKES) }.load(Relaxed) != 1 {
+        return;
+    }
+    if !known() {
+        // SAFETY: the checked High row can still take its retail shifts.
+        unsafe { set_high(base, false) };
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!("RT reflection size: the drawn size functions changed, keeping High at half size (said once)");
+        });
+        return;
+    }
+    let context = context();
+    let [width, height] = DRAWN.map(|at| {
+        // SAFETY: the title's functions, checked above. The reset calls them next with
+        // the same argument.
+        let drawn: extern "C" fn(usize) -> i32 = unsafe { std::mem::transmute(base + at) };
+        drawn(context)
+    });
+    let full = has_room(width, height);
+    // SAFETY: the reset's own argument, which it reads the tier from next.
+    let tier = unsafe { ((context + SR_TIER) as *const i32).read() };
+    if ultra_at_risk(tier, full) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                "RT reflection size: GI Ultra has full-size reflections by the game's own settings, and {width}x{height} drawn is more than 3440x1440: a Radeon RX 7900 XT was lost with full-size reflections at 3840x2160. If the card is lost here, choose GI High, which keeps the half size, or an upscaler"
+            )
+        });
+    }
+    // SAFETY: the caller's.
+    if unsafe { set_high(base, full) } {
+        if full {
+            tracing::info!("RT reflection size: GI High at the full render size again: {width}x{height} drawn");
+        } else {
+            tracing::info!(
+                "RT reflection size: GI High keeps the game's half size: {width}x{height} drawn is more than 3440x1440 on a Radeon RX 6000 or 7000 (LARP_RT_HIGH_FULL_REFLECTIONS=1 takes the full size)"
+            );
+        }
+    }
+}
+
+unsafe extern "C" fn on_sr_reset(regs: *mut Regs) {
     let base = BASE.load(Relaxed);
     if base != 0 {
-        // SAFETY: set by `install` after its checks.
+        // The card can become known after installation.
+        let limit = limited(high_full_asked(), larp_gpu::host_is_windows_rx_6000_or_7000());
+        let known = || drawn_known(|at, len| {
+            // SAFETY: the retail image's mapped code.
+            unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) }
+        });
+        // SAFETY: install checked the globals. The reset's argument is in rcx.
+        unsafe { size_high(base, limit, || (*regs).rcx as usize, known) };
+        // SAFETY: as above.
         unsafe { sync(base) };
     }
 }
@@ -400,25 +533,17 @@ mod tests {
         assert_eq!(*writes.lock().unwrap(), [("frame", false), ("reset", true)]);
     }
 
-    /// Runs `test` in a process of its own (the statics are the hook's), with the hook's
-    /// image set to memory that holds the retail upscale byte.
-    fn with_image(test: impl FnOnce(&AtomicI32, &AtomicU8)) {
+    /// Runs `test` in a process of its own (the statics are the hook's).
+    fn alone(test: impl FnOnce()) {
         const ALONE: &str = "TEST_REFLECTION_SIZE_CHILD";
         if std::env::var_os(ALONE).is_some() {
-            let mut image = vec![0u64; SR_UPSCALE / 8 + 1];
-            let base = image.as_mut_ptr() as usize;
-            // SAFETY: both lie in `image`, which outlives the test.
-            let (tier, upscale) = unsafe { (dword(base, GI_TIER), byte(base, SR_UPSCALE)) };
-            upscale.store(1, Relaxed);
-            BASE.store(base, Relaxed);
-            test(tier, upscale);
-            BASE.store(0, Relaxed);
-            return;
+            return test();
         }
         let current = std::thread::current();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", current.name().expect("named libtest thread")])
             .env(ALONE, "1")
+            .env_remove("LARP_RT_HIGH_FULL_REFLECTIONS")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -427,6 +552,20 @@ mod tests {
             "{stdout} {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    /// [`alone`], with the hook's image set to memory that holds the retail upscale byte.
+    fn with_image(test: impl FnOnce(&AtomicI32, &AtomicU8)) {
+        alone(|| {
+            let mut image = vec![0u64; SR_UPSCALE / 8 + 1];
+            let base = image.as_mut_ptr() as usize;
+            // SAFETY: both lie in `image`, which outlives the test.
+            let (tier, upscale) = unsafe { (dword(base, GI_TIER), byte(base, SR_UPSCALE)) };
+            upscale.store(1, Relaxed);
+            BASE.store(base, Relaxed);
+            test(tier, upscale);
+            BASE.store(0, Relaxed);
+        });
     }
 
     fn reset() {
@@ -534,6 +673,138 @@ mod tests {
                 frame();
                 assert_eq!(upscale.load(Relaxed), byte, "tier {to}");
                 assert_eq!(LOGGED_TIER.load(Relaxed), to, "and the log says it");
+            }
+        });
+    }
+
+    #[test]
+    fn only_a_radeon_6000_or_7000_not_asked_for_the_full_size_is_limited() {
+        for asked in [None, Some(false), Some(true)] {
+            assert!(!limited(asked, false), "{asked:?}");
+        }
+        assert!(limited(None, true));
+        assert!(!limited(Some(true), true), "a player who asks for the full size gets it");
+    }
+
+    #[test]
+    fn the_full_size_ends_above_3440x1440_drawn() {
+        for (w, h) in [(1920, 1080), (2560, 1440), (3440, 1440), (2960, 1664), (3840, 1080)] {
+            assert!(has_room(w, h), "{w}x{h}");
+        }
+        for (w, h) in [(3440, 1441), (3840, 1600), (3840, 2160), (5120, 1440), (7680, 4320), (65536, 65536)] {
+            assert!(!has_room(w, h), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn only_ultra_above_the_limit_is_told_of() {
+        assert!(ultra_at_risk(3, false));
+        assert!(!ultra_at_risk(3, true));
+        assert!((0..3).all(|tier| !ultra_at_risk(tier, false)), "High is at the half size then");
+    }
+
+    #[test]
+    fn another_function_for_the_drawn_size_is_seen() {
+        let [mut width, mut height] = [DRAWN_WIDTH_CODE.to_vec(), DRAWN_HEIGHT_CODE.to_vec()];
+        let known = |width: &[u8], height: &[u8]| {
+            let (width, height) = (width.to_vec().leak(), height.to_vec().leak());
+            drawn_known(|at, len| if at == DRAWN[0] { &width[..len] } else { &height[..len] })
+        };
+        assert!(known(&width, &height));
+        height[12] ^= 4;
+        assert!(!known(&width, &height));
+        height[12] ^= 4;
+        width[59] ^= 1;
+        assert!(!known(&width, &height));
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn changed_drawn_code_only_affects_resets_that_need_the_limit() {
+        alone(|| {
+            let title = crate::testtitle::Title::new();
+            let base = title.base;
+            title.put(HIGH_ROW, [1u32; 0x40]);
+            title.put(ULTRA_ROW, [0u32; 0x40]);
+            title.put(SR_UPSCALE, 1u8);
+            title.put(GI_TIER, 2i32);
+            title.put(SR_MAKES, 1u8);
+            title.put(SR_RESET, SR_RESET_PROLOGUE);
+            title.put(DRAWN[0], [0u8; DRAWN_WIDTH_CODE.len()]);
+            title.put(DRAWN[1], DRAWN_HEIGHT_CODE);
+            // SAFETY: the image above has the retail globals and reset prologue.
+            // Its changed width function must never be called.
+            unsafe {
+                install(RETAIL_BUILD, base);
+                assert_eq!(BASE.load(Relaxed), base, "the reflection repair still installs");
+                for (asked, radeon, half) in [(None, false, 0), (Some(true), true, 0), (None, true, 1)] {
+                    let mut checked = false;
+                    byte(base, SR_UPSCALE).store(1, Relaxed);
+                    size_high(base, limited(asked, radeon), || panic!("unexpected call"), || {
+                        checked = true;
+                        drawn_known(|at, len| std::slice::from_raw_parts((base + at) as *const u8, len))
+                    });
+                    sync(base);
+                    assert_eq!(checked, half == 1);
+                    assert_eq!(SHIFTS.map(|s| dword(base, HIGH_ROW + s).load(Relaxed)), [half; 3]);
+                    assert_eq!(byte(base, SR_UPSCALE).load(Relaxed), half as u8);
+                }
+            }
+        });
+    }
+
+    /// The resets of a run on such a card: the size is what the title's functions say of the reset's
+    /// own argument, the row and the byte follow it, and a reset that makes nothing changes neither.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn high_follows_what_each_reset_is_about_to_draw() {
+        extern "C" fn width(context: usize) -> i32 {
+            // SAFETY: the two numbers below.
+            unsafe { (context as *const i32).read() }
+        }
+        extern "C" fn height(context: usize) -> i32 {
+            // SAFETY: as above.
+            unsafe { (context as *const i32).add(1).read() }
+        }
+        alone(|| {
+            let title = crate::testtitle::Title::new();
+            title.put_function(DRAWN[0], width as *const () as usize);
+            title.put_function(DRAWN[1], height as *const () as usize);
+            title.put(HIGH_ROW, [0u32; 0x40]);
+            title.put(ULTRA_ROW, [0u32; 0x40]);
+            title.put(GI_TIER, 2i32);
+            title.put(SR_UPSCALE, 0u8);
+            title.put(SR_MAKES, 1u8);
+            let base = title.base;
+            // SAFETY: laid out above.
+            let (tier, upscale, makes) = unsafe { (dword(base, GI_TIER), byte(base, SR_UPSCALE), byte(base, SR_MAKES)) };
+            // SAFETY: as above.
+            let row = |at: usize| SHIFTS.map(|s| unsafe { dword(base, at + s) }.load(Relaxed));
+            let reset = |drawn: [i32; 2]| {
+                let mut context = [0i32; SR_TIER / 4 + 1];
+                context[..2].copy_from_slice(&drawn);
+                context[SR_TIER / 4] = tier.load(Relaxed);
+                // SAFETY: laid out above.
+                unsafe {
+                    size_high(base, true, || context.as_ptr() as usize, || true);
+                    sync(base);
+                }
+            };
+            for (drawn, half) in [([2560, 1440], 0), ([3840, 2160], 1), ([3840, 2160], 1), ([2880, 1620], 0), ([5120, 2880], 1)] {
+                reset(drawn);
+                assert_eq!((row(HIGH_ROW), upscale.load(Relaxed)), ([half; 3], half as u8), "{drawn:?}");
+                assert_eq!(row(ULTRA_ROW), [0; 3], "Ultra stays the game's");
+            }
+            // One that makes nothing: the textures are the old ones, so are the numbers.
+            makes.store(0, Relaxed);
+            reset([1920, 1080]);
+            assert_eq!((row(HIGH_ROW), upscale.load(Relaxed)), ([1; 3], 1));
+            makes.store(1, Relaxed);
+            // Ultra over the same size is the full one, Medium the half one.
+            for (to, byte) in [(3, 0), (1, 1)] {
+                tier.store(to, Relaxed);
+                reset([5120, 2880]);
+                assert_eq!(upscale.load(Relaxed), byte, "tier {to}");
             }
         });
     }

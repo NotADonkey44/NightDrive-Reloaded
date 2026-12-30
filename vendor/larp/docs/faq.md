@@ -32,7 +32,7 @@ Press `Alt + Enter` in-game to toggle borderless fullscreen. To start that way e
 
 ### 4. I don't see `series-s.cmd`, `series-x.cmd`, or `configure.cmd`!
 - **Windows may be hiding the file extensions.** Look for `configure`, `series-s` and `series-x` in your `Larp\` folder.
-- **You may have the source code instead of the program.** Download the `...-FULL.zip` from [Releases](https://github.com/larpcitybackup/larp/releases), not "Source code (zip)". The `...-UPDATE.zip` is only for updating an existing `Larp\` folder. See [which release to download](releases.md).
+- **You may have the source code instead of the program.** Download the `...-FULL.zip` from [Releases](https://github.com/larpcitybackup/larp/releases). From v1.4.2, update in **Versions** with **Switch to** or [unpack the matching FULL zip over your existing `Larp` folder](releases.md#updating-without-recompiling-shaders). Your own files stay in place.
 
 ---
 
@@ -52,7 +52,7 @@ Press `Alt + Enter` in-game to toggle borderless fullscreen. To start that way e
 ### 6. Why does my game crash after 5–10 minutes on an 8 GB GPU (e.g., RTX 3070 Laptop / 4060), or have random frame drops while driving?
 - **Crashes after 5–10 minutes:**
   1. Verify the NVIDIA shader heap (`0x001ABC0F`) is actually applied to **`larp.exe`** (`& "C:\path\to\Larp\bin\larp.exe" nv-profile` should say `1024 MiB` or `2048 MiB`, not `512 MiB`).
-  2. Leave **`stream_budget`** unset in `Larp\options.ini` on 8 GB cards (and, if you use F10's new look (Menu style = new), Memory → Memory for textures = Auto): on cards under 10 GiB the layer auto-picks a value (see the [setup guide](setup-and-quickstart.md)'s table for the numbers), and a manual value replaces the automatic one rather than only lowering it — so do not set a manual value on 8 GB. That automatic value is the sane default on 8 GB, but it is not yet measured there; if you see trouble with it unset, report it rather than assuming your config is wrong. (A manual lower value may still be needed on cards under 8 GiB.)
+  2. Leave **`stream_budget`** unset in `Larp\options.ini` on 8 GB cards (and, if you use F10's new look (Menu style = new), Memory → Texture and model streaming = Auto): on cards under 10 GiB the layer auto-picks a value (see the [setup guide](setup-and-quickstart.md)'s table for the numbers), and a manual value replaces the automatic one rather than only lowering it — so do not set a manual value on 8 GB. That automatic value is the sane default on 8 GB, but it is not yet measured there; if you see trouble with it unset, report it rather than assuming your config is wrong. (A manual lower value may still be needed on cards under 8 GiB.)
   3. Press **`F10`** in-game and set **Texture detail** to **1 level down** if VRAM still hits 100%.
   4. On 16 GB RAM PCs, keep your Windows **Pagefile (Virtual Memory)** enabled on an SSD — **System managed size** is the default guidance. The page file is a commit-limit/stability fallback, not a performance optimization and not a substitute for physical RAM: a larger page file can prevent commit-allocation failures, but if the working set is actively paged to disk it can still cause severe stalls. Only use a fixed size (such as 16–32 GB) when a measured commit-limit problem justifies it.
 - **Stutters / frame drops in new areas:**
@@ -86,8 +86,10 @@ If you'd rather not run a prebuilt `.exe`, [build it from source](../README.md#b
 
 ---
 
-### 10. Can I control vignette, screen gradients, lens flares and film grain?
-Yes, on game build 1.0.2.1. The **F10** menu has a **Vignette** row (vignette in settings.ini) for darkened corners and edges, and a separate **Edge tint** row (screen_gradient) for the tinted top, bottom and side gradients. In older settings.ini files without screen_gradient, Edge tint follows vignette until you set it explicitly. Both change while playing. Experimental **Lens flares** (lens_flares) and **Film grain** (film_grain) have their own rows; the last two are not yet confirmed in game. They are on by default and are set in the menu or settings.ini only (no variable). **Heat haze** (`heat_haze`, or `LARP_HEAT_HAZE`) can be turned off too, after a restart. **Motion blur** has its own rows (motion_blur, motion_blur_limit, motion_blur_scale). **Depth of field** has a row in the same place and in the launcher (`depth_of_field`, or `LARP_DEPTH_OF_FIELD`; experimental, after a restart). There is no switch yet for chromatic aberration. The option **Lens flare resolution** (Graphics tab of the new look, with **Show advanced settings** on; Untested page of the classic panel) (`lens_flares_screen_res_div_exponent`, values `0`–`4`) is a resolution control, not an on/off switch. For a useful bug report, include the Larp build, GPU/driver, HDR state, frame-generation mode, and a comparison with the row at its default.
+### 10. Can I control vignette, screen gradients, lens flares, film grain and the yellow tint?
+Yes, on game build 1.0.2.1. The **F10** menu has a **Vignette** row (vignette in settings.ini) for darkened corners and edges, and a separate **Edge tint** row (screen_gradient) for the tinted top, bottom and side gradients. In older settings.ini files without screen_gradient, Edge tint follows vignette until you set it explicitly. Both change while playing. Experimental **Lens flares** (lens_flares) and **Film grain** (film_grain) have their own rows; the last two are not yet confirmed in game. They are on by default and are set in the menu or settings.ini only (no variable). **Color filter** (color_filter) sets how much of the game's warm, yellowish tint stays, from off to 100% (the default, the game's own look), and changes while playing. **Heat haze** (`heat_haze`, or `LARP_HEAT_HAZE`) can be turned off too, after a restart. **Motion blur** has its own rows (motion_blur, motion_blur_limit, motion_blur_scale). **Depth of field** has a row in the same place and in the launcher (`depth_of_field`, or `LARP_DEPTH_OF_FIELD`; experimental, after a restart). There is no switch yet for chromatic aberration. The option **Lens flare resolution** (Graphics tab of the new look, with **Show advanced settings** on; Untested page of the classic panel) (`lens_flares_screen_res_div_exponent`, values `0`–`4`) is a resolution control, not an on/off switch. For a useful bug report, include the Larp build, GPU/driver, HDR state, frame-generation mode, and a comparison with the row at its default.
+
+At 4K output with DLSS, FSR or DittoSR, **Lens flare resolution** left at its default runs at `3`, the step nearest to the console's flare picture. Any value you set is used as it is.
 
 ---
 
@@ -159,7 +161,11 @@ A program can't cut the power. When the PC goes dark or restarts without a blue 
 ### 19. I updated and now it runs worse, or crashes. What about my old settings?
 Your own `Larp\user.env` and `Larp\user.ps1` stay when you update, and so do the switches in them. Advice for an older version can hurt in a newer one: many of those switches are on by default now, and a few turn a protection off. Two examples from players' logs: `LARP_ALLOCATOR_PER_LIST=0` on an Arc B-series card, and a streaming budget of 2048 MB on a card with 16 GB.
 
-Rename both files, for example to `user.env.old`, and play without them. If that helps, put back only the lines you still need, one at a time.
+Rename both files, for example to `user.env.old`, and play without them. If that helps, put back only the lines you still need, one at a time. If `user.env` names your folders (`LARP_DATA_DIR` and the like), keep those lines: your saves are found by them.
+
+On Linux the switches are in `~/.config/larp/launch.ini` and `~/.config/larp/linux.env`. Keep `linux.env` in place. It can set the game folder, Proton and the folder of your saves. Before commenting out a switch, check whether another line uses it to set a folder. Leave those switches and folder settings in place.
+
+After an update the launcher names such switches on Home and can start the game without them: see [Switches from before an update](launcher.md#switches-from-before-an-update).
 
 ---
 

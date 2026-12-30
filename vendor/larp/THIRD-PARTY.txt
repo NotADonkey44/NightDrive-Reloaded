@@ -1,0 +1,41 @@
+Third-party files in this package
+=================================
+These files are not part of LarpCity and are not under its licence
+(LICENSE.txt). The files below come with their own licences.
+
+bin\dlss\       NVIDIA DLSS 310.9.16: nvngx_dlss.dll (Super Resolution),
+                 nvngx_dlssd.dll (Ray Reconstruction), nvngx_dlssg.dll
+                 (Frame Generation). (C) NVIDIA Corporation.
+                 Licence: bin\dlss\LICENSE-NVIDIA-RTX-SDKs.txt
+bin\fsr\        AMD FSR SDK 2.4.0 signed DLLs: loader, upscaler, frame
+                 generation. (C) Advanced Micro Devices, Inc.
+                 Licence: bin\fsr\LICENSE-AMD-FSR-SDK.md and
+                 bin\fsr\THIRD-PARTY-NOTICE-AMD-FSR-SDK.md
+bin\xess\       Intel XeSS Super Resolution (libxess.dll).
+                 Copyright (C) 2025 Intel Corporation.
+                 Intel Simplified Software License. See LICENSE.txt and
+                 third-party-programs.txt in this folder.
+bin\xefg\       Intel XeSS Frame Generation (libxess_fg.dll).
+                 Copyright (C) 2025 Intel Corporation.
+                 Intel Simplified Software License. See LICENSE.txt and
+                 third-party-programs.txt in this folder.
+bin\xefg\       dlssg_to_xefg_intel_is_better.dll
+                 dlssg-to-xefg by FakeMichau, tuned by Valarck (GPL-3.0).
+                 Licence: bin\xefg\LICENSE-dlssg-to-xefg.txt
+                 Source and release: bin\xefg\SOURCE.txt
+bin\D3D12\      Microsoft DirectX 12 Agility SDK 1.620.2: D3D12Core.dll,
+                 d3d12SDKLayers.dll. (C) Microsoft Corporation.
+                 Licence: bin\D3D12\LICENSE-Microsoft-Agility-SDK.txt
+bin\sdl\        SDL 3.4.22: SDL3.dll, optional, not loaded unless you
+                 turn it on (bin\sdl\README-SDL3.txt).
+                 Licence (zlib): bin\sdl\LICENSE-SDL.txt
+bin\streamline\ (Windows NVIDIA package only) NVIDIA Streamline 2.14.16.
+                 Licences: the LICENSE-*.txt files in that folder.
+bin\*.dll       msvcp140.dll, vcruntime140.dll, vcruntime140_1.dll:
+                 Microsoft Visual C++ runtime 14.50, redistributed under
+                 the Microsoft Visual Studio licence terms.
+
+larpcity-launcher  built from apps/launcher of the LarpCity source
+                 (GPL-3.0-or-later). Its type is Inter, (C) The Inter
+                 Project Authors, SIL Open Font License 1.1.
+                 Licence: licenses\LICENSE-Inter-OFL.txt

@@ -28,11 +28,15 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+pub(crate) mod native_kbm;
+pub use native_kbm::look_at_start as look_for_native_kbm_mod;
+
 #[cfg(windows)]
 mod keyboard_state;
 mod pedals;
 pub(crate) mod actions;
 mod gamehints;
+pub(crate) mod prompted;
 mod connection;
 mod drop_pause;
 mod haptics;
@@ -193,7 +197,10 @@ pub fn shutdown() {
     }
     release_pads();
     #[cfg(windows)]
-    larp_gpu::overlay::shutdown();
+    {
+        larp_gpu::stop_display_watch();
+        larp_gpu::overlay::shutdown();
+    }
 }
 
 /// Signals the overlay without waiting for rasterization on fatal paths.
@@ -324,7 +331,8 @@ const ASYNC_ENUMERATION: u32 = 1;
 /// Gamepad buttons; the title maps each bit to one of its pad buttons.
 const MENU: u32 = 0x1;
 const VIEW: u32 = 0x2;
-const A: u32 = 0x4;
+/// The physical confirm button, also used to spot unrelated presses in F10.
+pub(crate) const A: u32 = 0x4;
 const B: u32 = 0x8;
 const X: u32 = 0x10;
 const Y: u32 = 0x20;
@@ -507,6 +515,12 @@ impl PadRests {
     }
 }
 
+/// How long (µs) a pad keeps its priority after a hand was on it.
+const PAD_BURST_US: u64 = 300_000;
+/// How long (µs) after a hand was on a pad the game still counts as played from it: quiet
+/// moments of play (a dialogue, a wait at a light) are shorter than this.
+const PAD_PLAYS_US: u64 = 10_000_000;
+
 struct PadActivity {
     /// Per slot, until when (µs) its pad keeps its priority.
     until: [AtomicU64; PADS],
@@ -527,8 +541,17 @@ impl PadActivity {
     /// burst, once per slot until its priority expires.
     fn observe(&self, slot: usize, now: u64) -> bool {
         // A late sample must not shorten the slot's active window.
-        let previous = self.until[slot].fetch_max(now.saturating_add(300_000), Ordering::Relaxed);
+        let previous = self.until[slot].fetch_max(now.saturating_add(PAD_BURST_US), Ordering::Relaxed);
         previous <= now
+    }
+
+    /// Whether a hand was on a pad in the `us` before `now`. A slot never used, or whose
+    /// pad is gone, says nothing.
+    fn in_hand_within(&self, now: u64, us: u64) -> bool {
+        self.until.iter().any(|until| {
+            let until = until.load(Ordering::Relaxed);
+            until != 0 && now < until.saturating_add(us.saturating_sub(PAD_BURST_US))
+        })
     }
 
     fn gone(&self, slot: usize) {
@@ -554,6 +577,13 @@ pub(crate) fn host_pad_recent() -> bool {
     ACTIVITY.until.iter().any(|until| now < until.load(Ordering::Relaxed))
 }
 
+/// The game is played from a pad of the host: one was in a hand in the last ten seconds.
+/// Pads are read while another window is in front, so the background frame limit
+/// (`larp_gpu::frame`) asks this before it slows such a game down.
+pub(crate) fn host_pad_plays() -> bool {
+    ACTIVITY.in_hand_within(now(), PAD_PLAYS_US)
+}
+
 /// Both native HID and packet-based backends reach this before any keyboard
 /// mapping, once per reading. True while a hand is on the pad.
 fn observe_host_pad(slot: usize, pad: &PadState) -> bool {
@@ -569,6 +599,25 @@ fn observe_host_pad(slot: usize, pad: &PadState) -> bool {
 
 fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
+}
+
+#[cfg(test)]
+#[test]
+fn a_pad_counts_as_played_for_ten_seconds_after_a_hand_was_on_it() {
+    let activity = PadActivity::new();
+    // No pad was ever used: the first seconds of a run are not play.
+    assert!(!activity.in_hand_within(1_000_000, PAD_PLAYS_US));
+    activity.observe(1, 5_000_000);
+    assert!(activity.in_hand_within(5_000_000, PAD_PLAYS_US));
+    assert!(activity.in_hand_within(14_999_999, PAD_PLAYS_US));
+    assert!(!activity.in_hand_within(15_000_000, PAD_PLAYS_US));
+    // Its short priority over the keyboard is as it was.
+    assert!(activity.in_hand_within(5_299_999, PAD_BURST_US));
+    assert!(!activity.in_hand_within(5_300_000, PAD_BURST_US));
+    // A pad that is unplugged plays no more.
+    activity.observe(1, 20_000_000);
+    activity.gone(1);
+    assert!(!activity.in_hand_within(20_000_001, PAD_PLAYS_US));
 }
 
 #[cfg(test)]
@@ -798,6 +847,8 @@ trait Source: Send {
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Controller family for the last reading of a host slot, when known.
     fn input_kind(&self, _slot: usize) -> Option<LastInput> { None }
+    /// Another pad took an occupied slot between polls, with no empty reading.
+    fn replaced_slots(&self) -> [bool; PADS] { [false; PADS] }
     /// Steam Input families in the slots just read. XInput has no such metadata.
     fn steam_pads(&self) -> [Option<playstation::Sony>; PADS] {
         [None; PADS]
@@ -1019,8 +1070,8 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
     use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
     // Q and E (the tabs of the new look), Space and F (back to the default:
-    // the row, the tab).
-    const KEYS: [(u8, u32); 15] = [
+    // the row, the tab), C and Z (apply and discard the changes).
+    const KEYS: [(u8, u32); 17] = [
         (0x79, menu::TOGGLE),
         (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
@@ -1036,6 +1087,8 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
         (0x45, menu::NEXT_PAGE),
         (0x20, menu::RESET),
         (0x46, menu::RESET_ALL),
+        (0x43, menu::APPLY),
+        (0x5A, menu::DISCARD),
     ];
     const BUTTONS: [(u32, u32); 10] = [
         (UP, menu::UP),
@@ -1070,10 +1123,25 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
                 held |= action;
             }
         }
+        // The triggers, pulled most of the way: a finger resting on one does nothing.
+        const PULLED: f32 = 0.6;
+        for (pull, action) in [(pad.right_trigger, menu::APPLY), (pad.left_trigger, menu::DISCARD)] {
+            if pull > PULLED {
+                held |= action;
+            }
+        }
     }
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     let pad_buttons = pads.iter().flatten().fold(0u32, |all, p| all | p.buttons);
     (held, pad_buttons, raw_vks)
+}
+
+/// Feed a pad through the real stick thresholds and digital button mask in menu tests.
+#[cfg(test)]
+pub(crate) fn menu_pad_for_test(buttons: u32, left_x: f32) -> (u32, u32, Vec<u8>) {
+    let mut pads = [None; PADS];
+    pads[0] = Some(PadState { buttons, left_x, ..Default::default() });
+    menu_poll_state(&pads, &[])
 }
 
 /// The settings menu's share of a poll (`crate::settings`): the actions
@@ -1128,6 +1196,26 @@ fn a_pad_alone_works_the_settings_menu() {
         assert!(seen().asking, "Y asks to set the tab back");
         press(B);
         assert!(!seen().asking && seen().open);
+        press(RIGHT);
+        poll(PadState { right_trigger: 0.4, ..Default::default() });
+        poll(PadState::default());
+        assert_eq!(seen().waiting, 1, "a finger resting on the trigger applies nothing");
+        poll(PadState { right_trigger: 1.0, ..Default::default() });
+        poll(PadState::default());
+        assert_eq!((seen().waiting, seen().size), (0, 105), "RT applies");
+        press(RIGHT);
+        poll(PadState { left_trigger: 1.0, ..Default::default() });
+        poll(PadState::default());
+        assert!(seen().asking, "LT asks to discard");
+        press(A);
+        assert_eq!((seen().waiting, seen().size), (0, 105));
+        press(RIGHT);
+        press(VIEW | MENU);
+        assert!(seen().open && seen().asking, "closing asks about what waits");
+        press(X);
+        assert_eq!((seen().open, seen().size), (false, 105), "X discards and closes");
+        press(VIEW | MENU);
+        assert!(seen().open);
         press(B);
         assert!(!seen().open, "B closes it");
     });
@@ -1692,7 +1780,7 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, pad_inputs, keys) = {
+        let (pads, pad_inputs, replaced, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
@@ -1709,7 +1797,7 @@ impl Hub {
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
-            (pads, pad_inputs, keys)
+            (pads, pad_inputs, source.replaced_slots(), keys)
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
@@ -1719,6 +1807,7 @@ impl Hub {
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
         let events = {
             let mut state = self.state();
+            state.reset_replaced(replaced);
             let (events, switched_from) =
                 state.poll_with_inputs(&self.devices, pads, pad_inputs, keys, blocked);
             // Write the stop-rumble while still holding `state` so a concurrent
@@ -1768,6 +1857,16 @@ impl Hub {
 }
 
 impl State {
+    fn reset_replaced(&mut self, replaced: [bool; PADS]) {
+        if replaced.contains(&true) {
+            self.takeover.reset_replaced(replaced);
+            // A host pad can feed a different logical device, even the stand-in.
+            for taps in &mut self.pad_taps {
+                taps.reset_replaced(&replaced);
+            }
+        }
+    }
+
     #[cfg(test)]
     fn poll(
         &mut self,
@@ -1790,7 +1889,11 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         #[cfg(windows)]
-        mouse::retake_after_release();
+        {
+            mouse::note_held_back(blocked);
+            mouse::retake_after_release_at(now);
+            mouse::watch_unheld((!blocked).then_some(!keys.is_empty()));
+        }
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
@@ -1808,7 +1911,9 @@ impl State {
             note_input(input);
             mouse::note_pad_activity();
         }
-        if !keys.is_empty() {
+        native_kbm::look_again(now);
+        let left_to_a_mod = native_kbm::claimed();
+        if !keys.is_empty() && !left_to_a_mod {
             mouse::note_kbm_activity();
             note_input(LastInput::KeyboardMouse);
         }
@@ -1819,14 +1924,15 @@ impl State {
             last: last_input(),
             blocked,
         });
-        let mapped = !blocked && maps_keys();
+        let mapped = !blocked && !left_to_a_mod && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
             // Relative mouse packets received during the other device's turn
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
         let direct = mouse::direct_actions_active();
-        if direct { actions::publish(&keys, mapped && mouse::mnk_enabled()); }
+        // Also once the direct mode is over, so that nothing stays held in it.
+        actions::publish(&keys, direct && mapped && mouse::mnk_enabled());
         let typed = if mapped && direct {
             let buttons = mouse::action_buttons();
             let enabled = mouse::mnk_enabled();
@@ -2099,6 +2205,26 @@ mod connection_tests {
         assert_eq!(told(&mut s, &devices, [pad, None, None, None]), [(0, true)]);
     }
 
+    #[test]
+    fn a_replacement_does_not_inherit_unread_presses_on_the_stand_in() {
+        let mut s = state();
+        let rest = PadState::default();
+        let press = PadState { buttons: A, right_trigger: 0.8, ..rest };
+        let mut pads = [None, Some(rest), None, None];
+        s.takeover.poll(&mut pads, true, false);
+        let source = s.takeover.rumble_slot(FALLBACK);
+        assert_eq!(source, Some(1));
+        s.pad_taps[FALLBACK].poll(press, source, true, 0);
+
+        // No title read between polls. A change in another slot leaves both presses waiting.
+        s.reset_replaced([true, false, false, false]);
+        assert_eq!(s.pad_taps[FALLBACK].poll(rest, source, true, 8_000), press);
+        s.reset_replaced([false, true, false, false]);
+        assert_eq!(s.takeover.rumble_slot(FALLBACK), source);
+        assert_eq!(s.pad_taps[FALLBACK].poll(rest, source, true, 16_000), rest);
+        assert_eq!(s.pad_taps[FALLBACK].poll(press, source, true, 24_000), press);
+    }
+
     /// A press the title has not read ends with the pad: the pad that comes
     /// next, in the same host slot and on the same device of the title's,
     /// starts at rest.
@@ -2306,6 +2432,10 @@ impl Source for PlayStationSource {
         } else {
             self.inner.input_kind(slot)
         }
+    }
+
+    fn replaced_slots(&self) -> [bool; PADS] {
+        self.inner.replaced_slots()
     }
 
     fn keys(&mut self) -> Vec<KeyState> {

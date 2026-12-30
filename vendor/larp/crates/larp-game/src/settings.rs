@@ -25,6 +25,8 @@ pub enum Kind {
 /// What an option sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
+    /// Limit title frames while another process has the foreground.
+    BackgroundFps,
     /// A field of the title's settings block, at this offset.
     Field { at: usize, kind: Kind },
     /// The render size while an upscaler of ours answers the title's, as
@@ -93,6 +95,9 @@ pub enum Target {
     /// The title's lens flares (`larp_hle::screenfx`): 0 left out, 1 as
     /// the title draws them.
     LensFlares,
+    /// How much of the title's warm colour filter stays, in percent
+    /// (`larp_hle::color_filter`): 0 none to 100, as the title draws it.
+    ColorFilter,
     /// The gameplay camera's horizontal field of view at 16:9 in one view,
     /// degrees (`larp_hle::fov`).
     Fov(FovView),
@@ -122,6 +127,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
+            Target::BackgroundFps => Some("off"),
             Target::Sharpening => Some("0.2"),
             Target::ShadowSharpness => Some("off"),
             Target::Stabilise => Some("on"),
@@ -141,6 +147,7 @@ impl Target {
             Target::Language => Some("auto"),
             Target::FirstPersonOnFoot | Target::FirstPersonVehicle => Some("on"),
             Target::Vignette | Target::ScreenGradient | Target::FilmGrain | Target::LensFlares => Some("on"),
+            Target::ColorFilter => Some("100%"),
             Target::Fov(_) => Some("the title's own"),
             Target::WeatherFix | Target::WeatherRainSky => Some("off"),
         }
@@ -155,6 +162,7 @@ impl Target {
             | Target::Reflex
             | Target::AntiLag2
             | Target::Upscaler
+            | Target::BackgroundFps
             | Target::Sharpening
             | Target::ShadowSharpness
             | Target::Stabilise
@@ -177,6 +185,7 @@ impl Target {
             | Target::ScreenGradient
             | Target::FilmGrain
             | Target::LensFlares
+            | Target::ColorFilter
             | Target::Fov(_)
             | Target::Language => false,
         }
@@ -549,12 +558,30 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_FRAME_RATE"),
     },
     Setting {
+        key: "background_fps",
+        page: Page::Picture,
+        label: "Background FPS limit",
+        about: "Limit game frames per second while another app is active. A controller in use keeps the full rate. Generated frames are extra.",
+        target: Target::BackgroundFps,
+        choices: &[
+            c("off", 0.0),
+            c("5", 5.0),
+            c("10", 10.0),
+            c("15", 15.0),
+            c("20", 20.0),
+            c("30", 30.0),
+            c("60", 60.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_BACKGROUND_FPS"),
+    },
+    Setting {
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH), in place of the title's own (off), which renders at two thirds of the output size unless the render scale is set.",
+        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH) or Intel XeSS (any card with shader model 6.4), in place of the title's own (off), which renders at two thirds of the output size unless the render scale is set. Choosing XeSS loads the included bin/xess/libxess.dll. If it is missing, unzip the FULL package again. LARP_XESS_PATH overrides its folder.",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0)],
+        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0), c("xess", 4.0)],
         when: When::Reset,
         env: Some("LARP_UPSCALER"),
     },
@@ -562,7 +589,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone, the output size), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, these to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS, FSR, DittoSR or XeSS upscales, each side as a part of the output's: native 1 (anti-aliasing alone, the output size), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, on the 16-pixel grid except for DLSS ultra performance, which uses the nearest third. XeSS runs the preset of its own that takes the size (Native Anti-Aliasing, Ultra Quality Plus, Ultra Quality, Quality, Balanced, Ultra Performance), and is never given less than a third of the output a side.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -579,7 +606,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_sharpening",
         page: Page::Picture,
         label: "Upscaler sharpening",
-        about: "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
+        about: "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS and XeSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
         target: Target::Sharpening,
         choices: STRENGTH,
         when: When::Now,
@@ -679,7 +706,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",
+        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR, DittoSR or XeSS upscaling.",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
@@ -689,9 +716,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). XeSS (2x to 6x) is included and takes effect after a restart. Each works with each upscaler.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("xess", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
     },
@@ -719,9 +746,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "texture_detail",
         page: Page::Picture,
         label: "Texture detail",
-        about: "Streamed textures one or two levels coarser than the title asks for, at every distance: each level down takes about three quarters off the nearest textures' memory on the card. For a card whose memory fills (the VRAM row of the panel, F9).",
+        about: "Streamed textures one or two levels coarser than the title asks for, each level about three quarters less of a texture's memory on the card. What is nearest stays one level finer than the rest (LARP_NEAREST_DETAIL): whole at 1 level down, one level coarser at 2. For a card whose memory fills (the VRAM row of the panel, F9).",
         target: Target::TextureDetail,
-        choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
+        choices: TEXTURE_DETAIL_CHOICES,
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
     },
@@ -820,6 +847,28 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "color_filter",
+        page: Page::Picture,
+        label: "Color filter",
+        about: "How much of the title's warm yellow-green tint stays: 100% is the picture as the title draws it, off takes the tint out. Costs no frame rate. Game build 1.0.2.1 only.",
+        target: Target::ColorFilter,
+        choices: &[
+            c("off", 0.0),
+            c("10%", 10.0),
+            c("20%", 20.0),
+            c("30%", 30.0),
+            c("40%", 40.0),
+            c("50%", 50.0),
+            c("60%", 60.0),
+            c("70%", 70.0),
+            c("80%", 80.0),
+            c("90%", 90.0),
+            c("100%", 100.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "weather_fix",
         page: Page::Picture,
         label: "Weather fix",
@@ -832,8 +881,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "weather_rain_sky",
         page: Page::Picture,
-        label: "Rain sky",
-        about: "Experimental: the season's rain types (drizzle, shower, rain, thunder) draw a sky with rain clouds, so rain falls where before only the sky clouded over and the ground got wet. Memory only; nothing is saved. Game build 1.0.2.1 only.",
+        label: "Rain clouds",
+        about: "Experimental. Changes the sky and lighting during rain in free roam. Drops may remain invisible. Restart to apply. Game build 1.0.2.1 only.",
         target: Target::WeatherRainSky,
         choices: SWITCH,
         when: When::Start("the hook is placed once, before the title starts"),
@@ -843,7 +892,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "scaling_mode",
         page: Page::Picture,
         label: "Render scale (title's)",
-        about: "The title's own upscaler's render size (upscaler off) as a part of the output size, 1/1 the whole output. Console default renders at 2/3: on Series S the upscaler takes it to the full output, on Series X it upscales only to 2/3 and the rest is stretched, so picking 2/3 is sharper there. While DLSS or FSR upscales its size is used instead.",
+        about: "The title's own upscaler's render size (upscaler off) as a part of the output size, 1/1 the whole output. Console default renders at 2/3: on Series S the upscaler takes it to the full output, on Series X it upscales only to 2/3 and the rest is stretched, so picking 2/3 is sharper there. DLSS, FSR, XeSS and DittoSR use the upscaler mode instead.",
         // advancedGraphics.scalingMode: frame_render_ratio_by_mode_q.
         target: field(0x594, Kind::I32),
         choices: &[
@@ -866,7 +915,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "taa",
         page: Page::Picture,
         label: "Temporal anti-aliasing",
-        about: "The title's temporal anti-aliasing: 0 turns it off, above 0 on. Under DLSS, FSR and DittoSR the title already runs its FidelityFX path instead of its own TAA2 pass, so leave it at default (the title's own value).",
+        about: "The title's temporal anti-aliasing: 0 turns it off, above 0 on. Under DLSS, FSR, DittoSR and XeSS the title already runs its FidelityFX path instead of its own TAA2 pass, so leave it at default (the title's own value).",
         // graphics.taa: frame_settings_apply_sharpen_taa_fsr (> 0, == 1).
         target: field(0x4CC, Kind::I32),
         choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0)],
@@ -1051,6 +1100,17 @@ mod picture_effect_tests {
             assert_eq!(target.layer_default(), Some("on"));
             assert!(!target.in_block());
         }
+    }
+
+    #[test]
+    fn the_color_filter_goes_from_none_to_the_titles_own_look() {
+        let s = option("color_filter");
+        assert_eq!((s.target, s.page, s.when, s.env), (Target::ColorFilter, Page::Picture, When::Now, None));
+        assert_eq!(s.choices.first().map(|c| (c.text, c.value)), Some(("off", 0.0)));
+        // Left at default, the picture is as the title draws it, which is also the last choice.
+        assert_eq!(s.choices.last().map(|c| (c.text, c.value)), Some(("100%", 100.0)));
+        assert_eq!(s.target.layer_default(), Some("100%"));
+        assert!(!s.target.in_block());
     }
 
     #[test]

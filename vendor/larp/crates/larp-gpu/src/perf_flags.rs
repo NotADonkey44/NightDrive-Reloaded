@@ -183,11 +183,10 @@ pub(crate) fn skip_repeated_targets() -> bool {
     })
 }
 
-/// `LARP_OPT_RECORD_PRIORITY` (opt-in, unlike the flags above): 1 (`1` or
-/// `on`) raises the title's recording threads to `THREAD_PRIORITY_HIGHEST`
-/// (`crate::list`'s `recording_priority`); 2 (`ab`) switches that at every
-/// frame-rate line, for a measurement in one run; 0 (unset or anything
-/// else) leaves them as the title made them.
+/// `LARP_OPT_RECORD_PRIORITY` is opt-in. Mode 1 (`1` or `on`) raises the
+/// title's recording threads to `THREAD_PRIORITY_HIGHEST`. Mode 2 (`ab`)
+/// switches that at every frame-rate line. `auto` picks 1 or 0 once
+/// ([`record_priority_auto`]). Mode 0 (the default) leaves them alone.
 ///
 /// Windows only, as the docs say: off Windows the setting is not read here
 /// at all and every reader reports 0, so raising the threads and the `ab`
@@ -196,7 +195,13 @@ pub(crate) fn opt_record_priority() -> u8 {
     #[cfg(windows)]
     {
         *RECORD_PRIORITY.get_or_init(|| {
-            let mode = record_priority_mode(std::env::var_os("LARP_OPT_RECORD_PRIORITY").as_deref());
+            let mode = record_priority_mode(std::env::var_os("LARP_OPT_RECORD_PRIORITY").as_deref(), || {
+                record_priority_auto(
+                    larp_core::processors::title_logical(),
+                    crate::host::on_wine(),
+                    crate::list::thin_requested(),
+                )
+            });
             if let Some(what) = record_priority_text(mode) {
                 tracing::info!(mode, "perf: {what} (LARP_OPT_RECORD_PRIORITY)");
             }
@@ -228,21 +233,45 @@ pub(crate) fn record_priority_if_read() -> u8 {
     }
 }
 
+/// The fewest eligible title processors on which `auto` raises the recording
+/// threads. With fewer, what they gain is taken from threads the same frame
+/// waits for.
+#[cfg(any(windows, test))]
+const RECORD_PRIORITY_FROM: u32 = 12;
+
+/// Use the request for deferred lists, even before the workers start.
+/// Adaptive trials can hand translation back to them after this one-time choice.
+#[cfg(any(windows, test))]
+fn record_priority_auto(processors: u32, wine: bool, deferred: bool) -> bool {
+    let raised = !deferred && !wine && processors >= RECORD_PRIORITY_FROM;
+    if !raised {
+        tracing::info!(
+            processors,
+            wine,
+            deferred,
+            "perf: title recording threads keep the title's own priority here (LARP_OPT_RECORD_PRIORITY=auto)"
+        );
+    }
+    raised
+}
+
 /// The mode a value of `LARP_OPT_RECORD_PRIORITY` asks for, through the
 /// shared switch parser (`larp_core::switch::word_in`): the listed words
 /// (`0`, `off`, `1`, `on`, `ab`, case-insensitive, padding ignored) map to
-/// 0/0/1/1/2; unset or empty is 0, and any other spelling warns and is 0.
+/// 0/0/1/1/2. Only `auto` checks eligibility. Unset or empty is 0, and
+/// any other spelling warns and is 0.
 /// See [`opt_record_priority`]. Compiled where it is used: Windows builds
 /// read it; tests anywhere exercise the parser (off Windows no reader calls
 /// it, so a non-Windows build without tests would leave it dead).
 #[cfg(any(windows, test))]
-fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
+fn record_priority_mode(value: Option<&std::ffi::OsStr>, auto: impl FnOnce() -> bool) -> u8 {
     match larp_core::switch::word_in(
         "LARP_OPT_RECORD_PRIORITY",
         value,
-        &["0", "off", "1", "on", "ab"],
+        &["0", "off", "1", "on", "ab", "auto"],
     ) {
         Some("1" | "on") => 1,
+        Some("auto") => u8::from(auto()),
         Some("ab") => 2,
         _ => 0,
     }
@@ -309,9 +338,28 @@ mod tests {
         }
     }
 
+    fn record_priority_mode(value: Option<&OsStr>) -> u8 {
+        super::record_priority_mode(value, || panic!("only `auto` asks the PC"))
+    }
+
+    #[test]
+    fn record_priority_auto_checks_placement_wine_and_deferred_lists() {
+        for (processors, wine, mode) in [
+            (0, false, 0), (4, false, 0), (8, false, 0), (11, false, 0),
+            (12, false, 1), (16, false, 1), (32, false, 1), (12, true, 0),
+        ] {
+            for word in ["auto", " AUTO "] {
+                let read = |deferred| super::record_priority_mode(Some(OsStr::new(word)), || {
+                    super::record_priority_auto(processors, wine, deferred)
+                });
+                assert_eq!(read(false), mode, "{word:?} on {processors} processors, wine {wine}");
+                assert_eq!(read(true), 0, "{word:?} with deferred lists on {processors} processors");
+            }
+        }
+    }
+
     #[test]
     fn record_priority_is_opt_in() {
-        use super::record_priority_mode;
         for (v, mode) in [
             (None, 0),
             (Some(""), 0),
@@ -330,7 +378,7 @@ mod tests {
 
     #[test]
     fn record_priority_says_what_each_mode_does() {
-        use super::{record_priority_mode, record_priority_text};
+        use super::record_priority_text;
         let text = |v: &str| record_priority_text(record_priority_mode(Some(OsStr::new(v))));
         // Off: the threads keep the title's priority, so no line claims one.
         for v in ["0", "off", ""] {

@@ -114,7 +114,7 @@ pub(super) fn clean_label(label: &str) -> String {
 /// Zips `saves` and `storage` of every profile into `backups/saves-<time>[-label].zip`.
 /// Fails when there is nothing to back up or a profile has only one of the two folders.
 pub fn backup(data_dir: &Path, backups: &Path, label: &str, now: u64) -> Result<PathBuf, String> {
-    backup_with(data_dir, backups, label, now, true)
+    backup_with(data_dir, backups, label, now, true, &profiles(data_dir))
 }
 
 /// A name in `backups` that no archive has yet: `saves-<time>[-label][-2].zip`.
@@ -138,6 +138,49 @@ pub(super) fn free_name(backups: &Path, label: &str, now: u64) -> PathBuf {
     dest
 }
 
+// A link to a folder is a valid root. Only a genuinely missing part
+// can be recorded as an empty folder in a safety copy.
+fn part_present(data_dir: &Path, profile: &str, part: &str) -> Result<bool, String> {
+    let dir = data_dir.join(profile).join(part);
+    match fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("Could not check {profile}/{part} before backup: {e}")),
+        Ok(meta) if meta.is_dir() || dir.is_dir() => Ok(true),
+        Ok(_) => Err(format!(
+            "{profile}/{part} is not a folder. Keep that entry in a safe place before trying again."
+        )),
+    }
+}
+
+fn safety_copy(
+    data_dir: &Path,
+    backups: &Path,
+    label: &str,
+    now: u64,
+    incoming: &[String],
+) -> Result<Option<PathBuf>, String> {
+    let found = profiles(data_dir);
+    // The listing omits a profile with a file or broken link in place
+    // of its only part. Such a profile must not count as a new one.
+    for profile in incoming {
+        if found.contains(profile) {
+            continue;
+        }
+        let home = data_dir.join(profile);
+        for part in PARTS {
+            if part_present(data_dir, profile, part)?
+                && !found.iter().any(|p| super::own_folder::same_folder(&home, &data_dir.join(p)))
+            {
+                return Err(format!("Could not include {profile}/{part} in the safety copy. Check the profile folder."));
+            }
+        }
+    }
+    if found.is_empty() {
+        return Ok(None);
+    }
+    backup_with(data_dir, backups, label, now, false, &found).map(Some)
+}
+
 /// `strict`: refuse a profile that has only one of the two folders. The safety copy made
 /// before a restore is not strict: whatever is there is kept, and a folder that is missing
 /// is recorded as an empty one so the copy can itself be restored.
@@ -147,21 +190,21 @@ fn backup_with(
     label: &str,
     now: u64,
     strict: bool,
+    found: &[String],
 ) -> Result<PathBuf, String> {
-    let found = profiles(data_dir);
     if found.is_empty() {
         return Err("There are no saves to back up yet.".into());
     }
-    let mut missing = Vec::new();
-    for profile in &found {
+    let mut missing = std::collections::BTreeSet::new();
+    for profile in found {
         for part in PARTS {
-            if !data_dir.join(profile).join(part).is_dir() {
+            if !part_present(data_dir, profile, part)? {
                 if strict {
                     return Err(format!(
                         "Profile {profile} has no {part} folder. Saves and storage belong together, so no backup was made."
                     ));
                 }
-                missing.push(format!("{profile}/{part}"));
+                missing.insert(format!("{profile}/{part}"));
             }
         }
     }
@@ -169,13 +212,13 @@ fn backup_with(
     let io = |e: std::io::Error| format!("Could not write the backup: {e}");
     let mut zip = ZipBuilder::create(&dest).map_err(io)?;
     let mut write = || -> std::io::Result<()> {
-        for profile in &found {
+        for profile in found {
             for part in PARTS {
-                let dir = data_dir.join(profile).join(part);
-                if dir.is_dir() {
-                    zip.add_dir(&format!("{profile}/{part}"), &dir)?;
+                let name = format!("{profile}/{part}");
+                if missing.contains(&name) {
+                    zip.add_empty_dir(&name)?;
                 } else {
-                    zip.add_empty_dir(&format!("{profile}/{part}"))?;
+                    zip.add_dir(&name, &data_dir.join(profile).join(part))?;
                 }
             }
         }
@@ -209,9 +252,14 @@ pub fn restore(
     data_dir: &Path,
     backups: &Path,
     now: u64,
+    free: Free,
 ) -> Result<Option<PathBuf>, String> {
-    replace_from(archive, data_dir, backups, "before-restore", now, &|_| Ok(()))
+    replace_from(archive, data_dir, backups, "before-restore", now, &|_| Ok(()), free)
 }
+
+/// Asked right before folders of the player's are replaced: an error, as when the game was
+/// started meanwhile, leaves them as they are.
+pub type Free<'a> = &'a dyn Fn() -> Result<(), String>;
 
 /// As `restore`; the backup of what is there is named after `label`. `ready` is given
 /// the unpacked archive before anything of the player's is touched: it may add to it,
@@ -223,6 +271,7 @@ pub(super) fn replace_from(
     label: &str,
     now: u64,
     ready: &dyn Fn(&Path) -> Result<(), String>,
+    free: Free,
 ) -> Result<Option<PathBuf>, String> {
     let io = |e: std::io::Error| format!("Could not restore: {e}");
     let stage = data_dir.join(format!(".restore-{}", std::process::id()));
@@ -249,17 +298,8 @@ pub(super) fn replace_from(
             }
         }
         ready(&stage)?;
-        let safety = if profiles(data_dir).is_empty() {
-            None
-        } else {
-            Some(backup_with(
-                data_dir,
-                backups,
-                label,
-                now,
-                false,
-            )?)
-        };
+        let safety = safety_copy(data_dir, backups, label, now, &incoming)?;
+        free()?;
         swap_in(&stage, data_dir, &incoming, safety.as_deref())?;
         Ok(safety)
     })();
@@ -348,14 +388,14 @@ pub fn unfinished(data_dir: &Path, backups: &Path) -> Option<Before> {
 /// Goes back to the saves from before a replacement that was cut short: from the
 /// backup, after one of what is there now. A profile that had no saves then has none
 /// again; its half ones are set aside, not deleted. Returns whether there was such a one.
-pub fn go_back(data_dir: &Path, backups: &Path, now: u64) -> Result<bool, String> {
+pub fn go_back(data_dir: &Path, backups: &Path, now: u64, free: Free) -> Result<bool, String> {
     match unfinished(data_dir, backups) {
         None => return Ok(false),
         Some(Before::Lost) => {
             return Err("The backup of the saves from before was not found.".into());
         }
         Some(Before::Backup(archive)) => {
-            restore(&archive, data_dir, backups, now)?;
+            restore(&archive, data_dir, backups, now, free)?;
         }
         Some(Before::Nothing) => {}
     }
@@ -363,6 +403,7 @@ pub fn go_back(data_dir: &Path, backups: &Path, now: u64) -> Result<bool, String
         return Ok(false);
     };
     let io = |e: std::io::Error| format!("Could not set the unfinished saves aside: {e}");
+    free()?;
     let held = free_held(data_dir);
     for profile in &note.profiles {
         for part in PARTS {
@@ -698,6 +739,7 @@ pub fn bring_in(
     profile: &str,
     backups: &Path,
     now: u64,
+    free: Free,
 ) -> Result<Option<PathBuf>, String> {
     let io = |e: std::io::Error| format!("Could not copy the saves: {e}");
     let home = data_dir.join(profile);
@@ -735,18 +777,10 @@ pub fn bring_in(
                 }
             }
         }
-        let safety = if profiles(data_dir).is_empty() {
-            None
-        } else {
-            Some(backup_with(
-                data_dir,
-                backups,
-                "before-bringing-in",
-                now,
-                false,
-            )?)
-        };
-        swap_in(&stage, data_dir, &[profile.to_owned()], safety.as_deref())?;
+        let incoming = [profile.to_owned()];
+        let safety = safety_copy(data_dir, backups, "before-bringing-in", now, &incoming)?;
+        free()?;
+        swap_in(&stage, data_dir, &incoming, safety.as_deref())?;
         Ok(safety)
     })();
     let _ = fs::remove_dir_all(&stage);
@@ -765,6 +799,17 @@ mod tests {
     use super::*;
     use crate::core::ziputil::temp_dir;
 
+    // With no game started meanwhile, which has a test of its own.
+    fn restore(archive: &Path, data: &Path, backups: &Path, now: u64) -> Result<Option<PathBuf>, String> {
+        super::restore(archive, data, backups, now, &|| Ok(()))
+    }
+    fn go_back(data: &Path, backups: &Path, now: u64) -> Result<bool, String> {
+        super::go_back(data, backups, now, &|| Ok(()))
+    }
+    fn bring_in(from: &Path, data: &Path, profile: &str, backups: &Path, now: u64) -> Result<Option<PathBuf>, String> {
+        super::bring_in(from, data, profile, backups, now, &|| Ok(()))
+    }
+
     fn seed(data: &Path, profile: &str, slot: &str) {
         fs::create_dir_all(data.join(profile).join("saves/0001")).unwrap();
         fs::create_dir_all(data.join(profile).join("storage/settings")).unwrap();
@@ -778,6 +823,32 @@ mod tests {
     }
     fn read(p: PathBuf) -> String {
         String::from_utf8(fs::read(p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_link_inside_a_save_stops_the_backup_and_the_restore() {
+        let dir = temp_dir("save-nested-link");
+        let (data, backups) = (dir.join("data"), dir.join("backups"));
+        seed(&data, "P", "first");
+        let first = backup(&data, &backups, "first", 1000).unwrap();
+        seed(&data, "P", "second");
+        let other = dir.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("extra"), "outside").unwrap();
+        let nested = data.join("P/saves/0001/linked");
+        if crate::core::disk::tests::link(&other, &nested) {
+            for error in [
+                backup(&data, &backups, "second", 2000).unwrap_err(),
+                restore(&first, &data, &backups, 3000).unwrap_err(),
+            ] {
+                assert!(error.contains("P/saves/0001/linked"), "{error}");
+            }
+            assert_eq!(list(&backups).len(), 1);
+            assert_eq!(read(data.join("P/saves/0001/slot.bin")), "second");
+            assert_eq!(read(data.join("P/storage/settings/cfg")), "cfg second");
+            assert_eq!(read(nested.join("extra")), "outside");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -929,6 +1000,37 @@ mod tests {
     }
 
     #[test]
+    fn a_file_in_place_of_a_save_folder_is_never_replaced_as_missing() {
+        let dir = temp_dir("save-part-file");
+        let (source, backups) = (dir.join("source"), dir.join("backups"));
+        seed(&source, "P", "incoming");
+        let archive = backup(&source, &backups, "good", 10).unwrap();
+        for (name, sibling) in [("alone", false), ("beside-saves", true)] {
+            let data = dir.join(name);
+            fs::create_dir_all(data.join("P")).unwrap();
+            if sibling {
+                fs::create_dir(data.join("P/saves")).unwrap();
+                fs::write(data.join("P/saves/slot"), "mine").unwrap();
+            }
+            fs::write(data.join("P/storage"), "keep").unwrap();
+            for error in [
+                restore(&archive, &data, &backups, 11).unwrap_err(),
+                bring_in(&source.join("P"), &data, "P", &backups, 12).unwrap_err(),
+            ] {
+                assert!(error.contains("P/storage"), "{error}");
+            }
+            assert_eq!(read(data.join("P/storage")), "keep");
+            if sibling {
+                assert_eq!(read(data.join("P/saves/slot")), "mine");
+            } else {
+                assert!(!data.join("P/saves").exists());
+            }
+            assert_eq!(list(&backups).len(), 1);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn restore_works_when_half_of_the_current_state_is_gone() {
         let dir = temp_dir("saves-half");
         let (data, backups) = (dir.join("data"), dir.join("backups"));
@@ -1061,6 +1163,42 @@ mod tests {
         bring(5000).unwrap();
         assert_eq!(read(data.join("AB12/storage/settings/cfg")), "cfg theirs");
         assert_eq!(unfinished(&data, &backups), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_replaced_when_the_game_was_started_meanwhile() {
+        let dir = temp_dir("saves-started");
+        let (data, backups, from) = (dir.join("data"), dir.join("backups"), dir.join("from"));
+        seed(&data, "AB12", "first");
+        let first = backup(&data, &backups, "first", 1).unwrap();
+        seed(&data, "AB12", "played on");
+        seed(&from, "AB12", "theirs");
+        // The backup of what is there is made by then, and the folders are not touched yet.
+        let before = fs::read_dir(&backups).unwrap().count();
+        let made = std::cell::Cell::new(0);
+        let started = || {
+            made.set(fs::read_dir(&backups).unwrap().count());
+            Err("started".to_owned())
+        };
+        let slot = data.join("AB12/saves/0001/slot.bin");
+        for (n, result) in [
+            super::restore(&first, &data, &backups, 1000, &started),
+            super::bring_in(&from.join("AB12"), &data, "AB12", &backups, 2000, &started),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(result, Err("started".to_owned()));
+            assert_eq!(read(slot.clone()), "played on", "{n}");
+        }
+        assert_eq!(made.get(), before + 2);
+        assert_eq!(unfinished(&data, &backups), None);
+        // Half replaced where there was nothing before.
+        fs::write(data.join(NOTE), r#"{"profiles":["AB12"],"backup":null}"#).unwrap();
+        assert_eq!(super::go_back(&data, &backups, 3000, &started), Err("started".to_owned()));
+        assert_eq!(read(slot), "played on");
+        assert!(unfinished(&data, &backups).is_some());
         fs::remove_dir_all(dir).unwrap();
     }
 

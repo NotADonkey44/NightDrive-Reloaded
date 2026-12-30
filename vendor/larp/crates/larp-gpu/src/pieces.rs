@@ -26,13 +26,13 @@
 //!   raw-view directory), told apart by a range test ([`holds`]), and a CPU
 //!   access through one faults at once. Each [`LARGE`] bytes of the range
 //!   is a slot: a large buffer's, or one of an own buffer's.
-//! - **The buffers.** Large buffers: buffers on the card of [`LARGE`]
+//! - **The buffers.** Large buffers use up to [`LARGE`]
 //!   bytes (one raw-view section, `crate::memory`), which shaders may write
 //!   (the compute graph's constants are written by programs), made as they
-//!   are needed; pieces take their first [`LARGE`] - [`TAIL`] bytes, so a
+//!   are needed; pieces leave [`TAIL`] bytes free at the end, so a
 //!   read rounded up past a piece at the end (a constant view's size to
 //!   256, the packed indices' estimate) stays inside the buffer. A piece
-//!   over half of one gets a committed buffer of its own, of its size and
+//!   over [`OWN`] bytes gets a committed buffer of its own, of its size and
 //!   the tail.
 //! - **A large buffer's memory** is where its pieces lie. The buffer is a
 //!   reserved one (`crate::sparse`, class `Geometry`), its memory mapped in
@@ -54,9 +54,16 @@
 //!   to the copy queue ahead of the next host submission, which runs behind
 //!   them (`Host::pieces_send`, [`take`]). Upload bytes waiting are bounded
 //!   ([`MOST`]): a making past the bound waits for a submission or a
-//!   cancellation, at most a second. The table's lock protects the table: upload
-//!   memory is made with no lock held and installed under the lock
-//!   afterwards ([`upload`]).
+//!   cancellation, at most a second; once a wait ran out, the makings behind
+//!   it do not wait for the same submission again ([`State::must_wait`]), and
+//!   past [`LIMIT`] there is no upload memory for them. The table's lock
+//!   protects the table: upload memory is made with no lock held and installed
+//!   under the lock afterwards ([`upload`]).
+//! - **No upload memory.** The title makes a buffer once, so a piece whose
+//!   bytes cannot go up at its making is given back, and the buffer is served
+//!   from title memory as one refused a piece ([`sent_or_given_back`]). A
+//!   vertex copy's bytes that cannot go up at a fill go up at a later flip
+//!   ([`fill_late`]), unless a program was declared to write the piece by then.
 //! - **A piece lives as long as its buffer object.** It is made where the
 //!   title makes the object's resource (`gbuf_create_resource`) and
 //!   released where the title ends it: `gbuf_release`, which every buffer
@@ -125,10 +132,15 @@ use crate::shadow::Shadow;
 
 /// A large buffer's bytes, and a slot of the address range.
 pub(crate) const LARGE: u64 = 256 << 20;
+/// Optional smaller commitment in a full address slot when sparse creation fails
+/// or is disabled. The tail and retirement delay stay the same.
+const SMALL_WHOLE: u64 = 64 << 20;
+/// Leave the last four slots at full capacity even in a short reservation.
+const SMALL_WHOLE_MIN_FREE_SLOTS: usize = 4;
 /// The bytes at the end of every buffer no piece takes.
 const TAIL: u64 = 1 << 20;
 /// How long a large buffer committed whole stays with no piece in it. Its
-/// making is an allocation of [`LARGE`] bytes, so one emptied at the end of
+/// making allocates up to [`LARGE`] bytes, so one emptied at the end of
 /// a scene is there for the next.
 const EMPTY_MS: u64 = 30_000;
 const EARLY_EMPTY_MS: u64 = 5_000;
@@ -172,10 +184,32 @@ impl WholeTrim {
 
 /// A piece's alignment and unit.
 const UNIT: u64 = 256;
-/// The units of a large buffer pieces may take.
-const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
+/// The units of a [`LARGE`] buffer pieces may take.
+#[cfg(test)]
+const UNITS: u32 = units_of(LARGE);
 /// A piece over this many bytes gets a buffer of its own.
 const OWN: u64 = LARGE / 2;
+
+/// Usable [`UNIT`]-byte slots in a large buffer of `bytes`.
+const fn units_of(bytes: u64) -> u32 {
+    // Only the two shared buffer sizes reach this calculation.
+    ((bytes - TAIL) / UNIT) as u32
+}
+
+fn small_whole_in(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_GEOMETRY_SMALL_WHOLE", value).unwrap_or(false)
+}
+
+/// Keep full slots for large pieces and when address space runs low.
+fn whole_large_size_for(card_memory: u64, min_piece_len: u64, free_slots: usize, enabled: bool) -> u64 {
+    let small_card = card_memory != 0 && card_memory < crate::sparse::GEOMETRY_WHOLE_VRAM;
+    let fits_small = min_piece_len <= SMALL_WHOLE - TAIL;
+    if enabled && small_card && fits_small && free_slots > SMALL_WHOLE_MIN_FREE_SLOTS {
+        SMALL_WHOLE
+    } else {
+        LARGE
+    }
+}
 
 /// The size of the own buffer of a piece of `len` bytes.
 fn own_size(len: u64) -> u64 {
@@ -236,6 +270,9 @@ const OWN_UPLOAD: u64 = 8 << 20;
 const UPLOAD_GATE: &str = "pieces upload arenas";
 /// The most upload bytes that wait for a submission before a making waits.
 const MOST: u64 = 256 << 20;
+/// The most bytes that wait for a submission however many waits ran out
+/// (more only as one upload alone).
+const LIMIT: u64 = 4 * MOST;
 /// The arena's bytes one entry of the index by system copy stands for.
 const REACH: usize = 1 << 16;
 
@@ -381,6 +418,9 @@ struct Piece {
     kind: Kind,
     /// A program was declared to write it.
     written: bool,
+    /// How often the title has filled it again ([`filled`]): bytes read for
+    /// a late fill before the last of them are old ([`fill_late`]).
+    fills: u64,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<crate::sparse::Span>,
@@ -402,13 +442,8 @@ struct Buffer {
     slots: u32,
     /// The size it was made with. An own buffer takes less than its slots' addresses.
     bytes: u64,
-    /// A large buffer's free units: first unit → units, apart.
-    free: Option<BTreeMap<u32, u32>>,
-    /// Upper bound on the largest contiguous free run in `free` (0 for own
-    /// buffers): lets [`State::room`] skip full or overly fragmented large
-    /// buffers in O(1) without scanning their `BTreeMap`, while preserving
-    /// exact first-fit placement.
-    max_free: u32,
+    /// Only shared buffers have free runs.
+    free: Option<FreeUnits>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
@@ -512,6 +547,12 @@ struct State {
     bytes: u64,
     /// The part of `bytes` that `copies` holds.
     queued_bytes: u64,
+    /// `bytes` as it was when a wait for room ran out, [`LIMIT`] less
+    /// [`MOST`] at most, until a submission takes copies; 0 if none ran out
+    /// since ([`State::must_wait`]).
+    waited_out: u64,
+    /// Fills that found no upload memory ([`fill_late`]).
+    late: Vec<LateFill>,
     uploads: crate::staging::PinnedStaging,
     next_id: u64,
     large_made: u64,
@@ -535,6 +576,8 @@ impl Default for State {
             copies: Vec::new(),
             bytes: 0,
             queued_bytes: 0,
+            waited_out: 0,
+            late: Vec::new(),
             uploads: crate::staging::PinnedStaging::new(
                 UPLOAD,
                 OWN_UPLOAD,
@@ -833,7 +876,7 @@ impl State {
                     if let Some(b) = self.buffers.get_mut(&slot)
                         && let Some(free) = b.free.as_mut()
                     {
-                        give(free, &mut b.max_free, first, n);
+                        give(free, first, n);
                     }
                     if let Some(span) = span {
                         dropped.push(SettledDrop::Span(span));
@@ -904,7 +947,8 @@ impl State {
         let mut idle = Vec::new();
         let mut early = None;
         for (&slot, b) in &mut self.buffers {
-            let empty = b.sparse.is_none() && b.free.as_ref().is_some_and(|free| free.get(&0) == Some(&UNITS));
+            let empty = b.sparse.is_none()
+                && b.free.as_ref().is_some_and(|free| free.runs.get(&0) == Some(&units_of(b.bytes)));
             b.empty_since = empty.then(|| b.empty_since.unwrap_or(now));
             if let Some(since) = b.empty_since {
                 let age = now.saturating_sub(since);
@@ -931,6 +975,15 @@ impl State {
         (gone, went_early)
     }
 
+    /// Whether an upload of `len` bytes waits for a submission first: past the
+    /// bound, with bytes there that one can take. Where a wait ran out, no
+    /// submission may be coming for a while (a loading burst can fill the
+    /// bound within one frame): another bound's worth goes by without a wait
+    /// then, or each upload behind it would stand its own second.
+    fn must_wait(&self, len: u64) -> bool {
+        self.bytes > 0 && self.bytes + len > MOST + self.waited_out
+    }
+
     /// `copy` waits for the next submission. Its bytes are in `bytes` already
     /// ([`wait_for_room`]).
     fn queue(&mut self, copy: QueuedCopy) {
@@ -945,6 +998,9 @@ impl State {
     fn take_copies(&mut self, number: u64) -> Vec<QueuedCopy> {
         let copies = std::mem::take(&mut self.copies);
         self.bytes -= std::mem::take(&mut self.queued_bytes);
+        if !copies.is_empty() {
+            self.waited_out = 0;
+        }
         let mut marked = None;
         for copy in &copies {
             if copy.arena != marked {
@@ -970,6 +1026,11 @@ impl State {
     /// A buffer of `slots` slots, `size` bytes, its host copy over its
     /// slots' addresses; `large` with all its units free.
     fn new_buffer(&mut self, slots: u32, size: u64, large: bool) -> Option<u32> {
+        self.new_buffer_for(slots, size, large, 0)
+    }
+
+    /// [`Self::new_buffer`] for a piece of at least `min_piece_len` bytes.
+    fn new_buffer_for(&mut self, slots: u32, size: u64, large: bool, min_piece_len: u64) -> Option<u32> {
         if self.taken.is_empty() {
             self.taken = vec![false; (RANGE[1].load(Relaxed) / LARGE) as usize];
         }
@@ -994,6 +1055,33 @@ impl State {
             sparse
         } else {
             None
+        };
+        let size = match &sparse {
+            Some(_) => size,
+            None if large => {
+                static ON: OnceLock<bool> = OnceLock::new();
+                let enabled = *ON.get_or_init(|| small_whole_in(std::env::var_os("LARP_GEOMETRY_SMALL_WHOLE").as_deref()));
+                let card_memory = crate::cardmem::known_card_memory(host);
+                let free_slots = if enabled {
+                    self.taken.iter().filter(|&&t| !t).take(SMALL_WHOLE_MIN_FREE_SLOTS + 1).count()
+                } else {
+                    0
+                };
+                let chosen = whole_large_size_for(card_memory, min_piece_len, free_slots, enabled);
+                if chosen < LARGE {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::info!(
+                            buffer_mb = chosen >> 20,
+                            card_memory_mb = card_memory >> 20,
+                            "pieces: whole geometry buffers sized at {} MB for cards under 14 GiB (sparse unavailable)",
+                            chosen >> 20
+                        );
+                    });
+                }
+                chosen
+            }
+            None => size,
         };
         let resource = match &sparse {
             Some(s) => {
@@ -1025,9 +1113,8 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
-        let max_free = if large { UNITS } else { 0 };
-        self.buffers.insert(slot, Buffer { resource, slots, bytes: size, free, max_free, sparse, empty_since: None });
+        let free = large.then(|| FreeUnits::with_size(size, larp_core::switch::asked("LARP_GEOMETRY_MISSES") != Some(false)));
+        self.buffers.insert(slot, Buffer { resource, slots, bytes: size, free, sparse, empty_since: None });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -1050,11 +1137,8 @@ impl State {
         let n = (len / UNIT) as u32;
         let mut found = None;
         for (&slot, b) in &mut self.buffers {
-            if b.max_free < n {
-                continue;
-            }
             let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = take_units(free, &mut b.max_free, n) {
+            if let Some(first) = take_units(free, n) {
                 b.empty_since = None;
                 found = Some((slot, first));
                 break;
@@ -1063,10 +1147,9 @@ impl State {
         let (slot, first) = match found {
             Some(found) => found,
             None => {
-                let slot = self.new_buffer(1, LARGE, true)?;
-                let b = self.buffers.get_mut(&slot)?;
-                let free = b.free.as_mut()?;
-                (slot, take_units(free, &mut b.max_free, n)?)
+                let slot = self.new_buffer_for(1, LARGE, true, len)?;
+                let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
+                (slot, take_units(free, n)?)
             }
         };
         let offset = u64::from(first) * UNIT;
@@ -1076,7 +1159,7 @@ impl State {
                 Some(span) => Some(span),
                 None => {
                     if let Some(free) = b.free.as_mut() {
-                        give(free, &mut b.max_free, first, n);
+                        give(free, first, n);
                     }
                     add(NO_BUFFER, 1);
                     return None;
@@ -1198,34 +1281,59 @@ fn upload(len: u64) -> Option<crate::staging::PinnedCut> {
     Some(cut)
 }
 
-/// `n` units from the first free run that has them, tightening `max_free` to
-/// the exact maximum run length when no run fits `n`.
-fn take_units(free: &mut BTreeMap<u32, u32>, max_free: &mut u32, n: u32) -> Option<u32> {
-    let mut seen_max = 0u32;
-    let mut found = None;
-    for (&first, &len) in free.iter() {
-        if len >= n {
-            found = Some((first, len));
-            break;
-        }
-        seen_max = seen_max.max(len);
+struct FreeUnits {
+    runs: BTreeMap<u32, u32>,
+    // Taking even a smaller piece can only shrink runs. Only a return can
+    // undo a miss, including the return after sparse backing failed.
+    too_long: Option<u32>,
+    remember: bool,
+    #[cfg(test)]
+    searches: usize,
+}
+
+impl FreeUnits {
+    #[cfg(test)]
+    fn new(remember: bool) -> Self {
+        Self::with_size(LARGE, remember)
     }
-    let Some((first, len)) = found else {
-        *max_free = seen_max;
+
+    fn with_size(bytes: u64, remember: bool) -> Self {
+        Self {
+            runs: BTreeMap::from([(0, units_of(bytes))]),
+            too_long: None,
+            remember,
+            #[cfg(test)]
+            searches: 0,
+        }
+    }
+}
+
+/// `n` units from the first free run that has them.
+fn take_units(units: &mut FreeUnits, n: u32) -> Option<u32> {
+    if units.too_long.is_some_and(|limit| n >= limit) {
+        return None;
+    }
+    #[cfg(test)]
+    {
+        units.searches += 1;
+    }
+    let free = &mut units.runs;
+    let Some((&first, &len)) = free.iter().find(|&(_, &len)| len >= n) else {
+        if units.remember {
+            units.too_long = Some(n);
+        }
         return None;
     };
     free.remove(&first);
     if len > n {
         free.insert(first + n, len - n);
     }
-    if free.is_empty() {
-        *max_free = 0;
-    }
     Some(first)
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, max_free: &mut u32, mut first: u32, mut n: u32) {
+fn give(units: &mut FreeUnits, mut first: u32, mut n: u32) {
+    let free = &mut units.runs;
     if let Some((&a, &len)) = free.range(..first).next_back()
         && a + len == first
     {
@@ -1238,12 +1346,15 @@ fn give(free: &mut BTreeMap<u32, u32>, max_free: &mut u32, mut first: u32, mut n
         n += len;
     }
     free.insert(first, n);
-    *max_free = (*max_free).max(n);
+    if units.too_long.is_some_and(|limit| n >= limit) {
+        units.too_long = None;
+    }
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
 static SAID_BUFFER: std::sync::Once = std::sync::Once::new();
 static SAID_UPLOAD: std::sync::Once = std::sync::Once::new();
+static SAID_LATE: std::sync::Once = std::sync::Once::new();
 
 fn said_once(once: &'static std::sync::Once, text: &'static str) {
     once.call_once(|| tracing::warn!("{text}"));
@@ -1254,8 +1365,9 @@ fn said_once(once: &'static std::sync::Once, text: &'static str) {
 /// replaced by the front end). Memory in the arena gets a piece: its
 /// address, which the object's +0x38 holds from now on, its bytes as they
 /// are now on their way up. None for memory outside the arena, and
-/// (counted) when the card or the range has no room: the buffer is then
-/// served from title memory as any other.
+/// (counted) when the card or the range has no room, or there is no upload
+/// memory for the bytes: the buffer is then served from title memory as any
+/// other.
 pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) -> Option<u64> {
     if RANGE[1].load(Relaxed) == 0 {
         return None;
@@ -1325,6 +1437,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bind,
                 kind,
                 written: false,
+                fills: 0,
                 span,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
@@ -1342,11 +1455,30 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
-    go_up(address, id, system, len, 0);
+    if !sent_or_given_back(address, id, system, len) {
+        add(REFUSED, 1);
+        return None;
+    }
     add(MADE_BYTES, len as u64);
     #[cfg(feature = "diagnostics")]
     add(MADE_US, began.elapsed().as_micros() as u64);
     Some(address)
+}
+
+/// The bytes of the new piece `id` at `address` go up; without upload memory
+/// for them the piece is released again (false). Kept, it would show whatever
+/// its space held before until the title loads the object anew.
+fn sent_or_given_back(address: u64, id: u64, system: usize, len: usize) -> bool {
+    if go_up(address, id, system, len, 0) {
+        return true;
+    }
+    said_once(&SAID_UPLOAD, "pieces: no upload memory; a new buffer is served from title memory (said once; counted)");
+    if let Some(s) = state().as_mut()
+        && s.pieces.get(&address).is_some_and(|p| p.id == id)
+    {
+        s.release(address);
+    }
+    false
 }
 
 /// The piece made at `address` was not used after all (the title's
@@ -1432,17 +1564,48 @@ fn read_system_copy(
 
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`, queued for the next submission; dropped if the
-/// piece is gone by then.
-fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
+/// piece is gone by then. False if there was no upload memory for them
+/// (counted): the piece holds what it held.
+#[must_use]
+fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) -> bool {
     if len == 0 {
-        return;
+        return true;
     }
-    wait_for_room(len as u64);
+    if !wait_for_room(len as u64) {
+        add(NO_UPLOAD, 1);
+        return false;
+    }
+    raise(address, id, system, len, at, None) != Raised::NoMemory
+}
+
+/// What became of the bytes [`raise`] was to queue.
+#[derive(PartialEq, Eq)]
+enum Raised {
+    Queued,
+    /// The piece is released, or for a late fill the card's: dropped.
+    Gone,
+    /// The piece holds what it held.
+    NoMemory,
+    /// For a late fill: the title filled the piece again after the bytes were
+    /// asked for. They may be older than what that fill queued: dropped.
+    Overtaken,
+}
+
+/// Runs once in [`raise`], between the reading of the bytes and the lock they
+/// are queued under. (Set only in a test's own process.)
+#[cfg(test)]
+static BEFORE_QUEUED: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+/// [`go_up`] for bytes whose room is reserved. A late fill gives the piece's
+/// [`Piece::fills`] from before the bytes are read (`late`): whether they may
+/// still go is asked under the lock they are queued under, as the card's
+/// writes and newer fills are stated at any time until then. The title's own
+/// fill, at its own time, goes up whatever wrote the piece before.
+fn raise(address: u64, id: u64, system: usize, len: usize, at: u64, late: Option<u64>) -> Raised {
     let Some(cut) = upload(len as u64) else {
         add(NO_UPLOAD, 1);
-        said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
         release_room(state(), len as u64);
-        return;
+        return Raised::NoMemory;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(cut.data, len) };
@@ -1454,36 +1617,77 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     ) {
         add(UNREADABLE, 1);
     }
+    #[cfg(test)]
+    {
+        let meanwhile = BEFORE_QUEUED.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile();
+        }
+    }
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
-    let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
-    else {
-        release_room(g, len as u64);
-        return;
+    let to = match s.pieces.get(&address).filter(|p| p.id == id) {
+        Some(p) if late.is_some() && p.written => Err(Raised::Gone),
+        Some(p) if late.is_some_and(|fills| fills != p.fills) => Err(Raised::Overtaken),
+        Some(p) => s.buffers.get(&p.slot).map(|b| (b.resource.clone(), p.offset)).ok_or(Raised::Gone),
+        None => Err(Raised::Gone),
     };
-    let (to, offset_in) = to;
+    let (to, offset_in) = match to {
+        Ok(to) => to,
+        Err(why) => {
+            release_room(g, len as u64);
+            return why;
+        }
+    };
     s.queue(QueuedCopy::new(cut, to, offset_in + at, len as u64));
     HAS_COPIES.store(true, Ordering::Release);
+    Raised::Queued
 }
 
 /// Waits up to a second for room, then reserves `len` through preparation
-/// and queueing until the copy is taken or cancelled.
-fn wait_for_room(len: u64) {
+/// and queueing until the copy is taken or cancelled. A wait that ran out
+/// ends the others that wait beside it too ([`State::must_wait`]). False,
+/// with nothing reserved, if a wait ran out and `len` would go past [`LIMIT`].
+#[must_use]
+fn wait_for_room(len: u64) -> bool {
     let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
-    if busy(&g) {
-        add(WAITS, 1);
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while busy(&g) {
-            let left = until.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                add(WAIT_TIMEOUTS, 1);
-                break;
-            }
-            g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+    let mut until = None;
+    loop {
+        let s = g.get_or_insert_with(State::default);
+        if !s.must_wait(len) {
+            s.bytes += len;
+            return true;
         }
+        let fits = s.bytes + len <= LIMIT;
+        if s.waited_out != 0 && !fits {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        let until = *until.get_or_insert_with(|| {
+            add(WAITS, 1);
+            now + std::time::Duration::from_secs(1)
+        });
+        let left = until.saturating_duration_since(now);
+        if left.is_zero() {
+            add(WAIT_TIMEOUTS, 1);
+            let (pending, queued) = (s.bytes, s.queued_bytes);
+            s.waited_out = s.bytes.min(LIMIT - MOST);
+            if fits {
+                s.bytes += len;
+            }
+            drop(g);
+            DRAINED.notify_all();
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    "geometry uploads: waited 1 s for {len} bytes with {pending} bytes pending, \
+                     including {queued} bytes queued (said once)"
+                );
+            });
+            return fits;
+        }
+        g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
     }
-    g.get_or_insert_with(State::default).bytes += len;
 }
 
 fn release_room(mut g: std::sync::MutexGuard<'_, Option<State>>, len: u64) {
@@ -1520,21 +1724,36 @@ pub(crate) fn take(number: u64) -> Vec<QueuedCopy> {
     drop(g);
     // After the arenas were marked under `STATE`: whoever finds an arena
     // without a pin, under that lock, finds the mark too.
-    unpin(&mut copies);
-    if !settled_drop.is_empty() {
-        crate::host::reap_now(0, settled_drop);
-    }
-    if !copies.is_empty() {
-        DRAINED.notify_all();
-    }
+    static EARLY: OnceLock<bool> = OnceLock::new();
+    let early = !settled_drop.is_empty() && !copies.is_empty()
+        && *EARLY.get_or_init(|| larp_core::switch::asked("LARP_GEOMETRY_WAKE") != Some(false));
+    finish_take(&mut copies, early, || DRAINED.notify_all(), || {
+        if !settled_drop.is_empty() {
+            crate::host::reap_now(0, settled_drop);
+        }
+    });
     copies
 }
 
-/// These are committed whole LARGE-byte buffers, not unknown shared references.
+/// Reaping can drop buffers on this thread. The waiting producers need
+/// only the byte reservation back and the upload arenas marked and unpinned.
+fn finish_take(copies: &mut [QueuedCopy], early: bool, wake: impl FnOnce(), reap: impl FnOnce()) {
+    unpin(copies);
+    if copies.is_empty() {
+        reap();
+    } else if early {
+        wake();
+        reap();
+    } else {
+        reap();
+        wake();
+    }
+}
+
+/// These are committed whole buffers, not unknown shared references.
 /// Keep the reaper's actual byte admission limit; an oversized batch falls
 /// back to dropping here, after the caller has released STATE.
-pub(crate) fn reap_empty_whole<T: Send + 'static>(buffers: Vec<T>) {
-    let bytes = buffers.len().saturating_mul(LARGE as usize);
+pub(crate) fn reap_empty_whole<T: Send + 'static>(bytes: usize, buffers: Vec<T>) {
     crate::host::reap_now(bytes, buffers);
 }
 
@@ -1564,13 +1783,15 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
         Err(_) => return,
     };
     if !empty.is_empty() {
+        let total_bytes: u64 = empty.iter().map(|b| b.bytes).sum();
         tracing::info!(
             "pieces: {} large buffer(s) of streamed geometry, {} MB, had no piece for {} s: given back",
             empty.len(),
-            empty.len() as u64 * (LARGE >> 20),
+            total_bytes >> 20,
             (if went_early { EARLY_EMPTY_MS } else { EMPTY_MS }) / 1000,
         );
-        reap_empty_whole(empty.into_iter().map(SettledDrop::Buffer).collect());
+        let reap_bytes = usize::try_from(total_bytes).unwrap_or(usize::MAX);
+        reap_empty_whole(reap_bytes, empty.into_iter().map(SettledDrop::Buffer).collect());
     }
     if !released.is_empty() {
         tracing::debug!(
@@ -1626,7 +1847,12 @@ pub(crate) fn filled(system: usize, len: usize) {
                 }
                 let from = a.max(p.system);
                 let to = b.min(p.system + p.used);
-                (to > from).then(|| (address, p.id, from, to - from, (from - p.system) as u64))
+                (to > from).then(|| {
+                    // Before the bytes are read: a late fill that read older
+                    // ones is not queued behind these.
+                    p.fills += 1;
+                    (address, p.id, from, to - from, (from - p.system) as u64)
+                })
             })
             .collect()
     };
@@ -1634,10 +1860,121 @@ pub(crate) fn filled(system: usize, len: usize) {
         add(FILLS_NO_PIECE, 1);
     }
     for (address, id, from, n, at) in found {
-        go_up(address, id, from, n, at);
+        if !go_up(address, id, from, n, at) {
+            said_once(&SAID_LATE, "pieces: no upload memory; a vertex copy's bytes go up at a later frame (said once; counted)");
+            late([LateFill { address, id, at, len: n }]);
+            continue;
+        }
         add(FILLS, 1);
         add(FILL_BYTES, n as u64);
     }
+}
+
+/// `len` bytes `at` bytes into piece `id` at `address`, which the title has
+/// filled and which are not on the card.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LateFill {
+    address: u64,
+    id: u64,
+    at: u64,
+    len: usize,
+}
+
+impl LateFill {
+    /// Whether the two write some of the same bytes of a piece.
+    fn meets(&self, other: &Self) -> bool {
+        (self.address, self.id) == (other.address, other.id)
+            && self.at < other.at + other.len as u64
+            && other.at < self.at + self.len as u64
+    }
+}
+
+/// Whether [`State::late`] has any: asked with no lock.
+static ANY_LATE: AtomicBool = AtomicBool::new(false);
+
+fn late(fills: impl IntoIterator<Item = LateFill>) {
+    let mut g = state();
+    let late = &mut g.get_or_insert_with(State::default).late;
+    for fill in fills {
+        if !late.contains(&fill) {
+            late.push(fill);
+        }
+        ANY_LATE.store(true, Ordering::Release);
+    }
+}
+
+/// The fills that found no upload memory go up now, with the bytes their
+/// system copies hold now, until [`FAILS_A_FLIP`] of them found none again, or
+/// no room without a wait. Those not tried come first at the next call, so one
+/// that keeps finding none holds no other up; only a fill that meets one put
+/// off goes behind it, as it came behind it. Not into a piece released since,
+/// or one a program writes: its bytes are the card's. One the title fills again
+/// at the same time goes up at the next call: the newer fill may cover a part
+/// of it only.
+/// Called without a lock at [flip](crate::heapfeed::flipped), or at present
+/// when the heap is not fed.
+///
+/// [`FAILS_A_FLIP`]: crate::heapfeed::FAILS_A_FLIP
+pub(crate) fn fill_late() {
+    if !ANY_LATE.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let fills = state().as_mut().map(|s| std::mem::take(&mut s.late)).unwrap_or_default();
+    // Those not tried, and those put off with what meets one of them.
+    let (mut next, mut put_off) = (Vec::new(), Vec::new());
+    let mut fails = 0;
+    for fill in fills {
+        if put_off.iter().any(|before: &LateFill| before.meets(&fill)) {
+            put_off.push(fill);
+            continue;
+        }
+        if fails == crate::heapfeed::FAILS_A_FLIP {
+            next.push(fill);
+            continue;
+        }
+        // The piece's system bytes and fills so far, and whether there is room.
+        let found = state().as_mut().and_then(|s| {
+            let p = s.pieces.get(&fill.address).filter(|p| p.id == fill.id && !p.written)?;
+            let of = (p.system + fill.at as usize, p.fills);
+            let room = !s.must_wait(fill.len as u64);
+            if room {
+                s.bytes += fill.len as u64;
+            }
+            Some((of, room))
+        });
+        let Some(((system, so_far), room)) = found else { continue };
+        let raised = if room {
+            raise(fill.address, fill.id, system, fill.len, fill.at, Some(so_far))
+        } else {
+            Raised::NoMemory
+        };
+        match raised {
+            Raised::Queued => {
+                add(FILLS, 1);
+                add(FILL_BYTES, fill.len as u64);
+            }
+            Raised::Gone => {}
+            Raised::Overtaken => put_off.push(fill),
+            Raised::NoMemory => {
+                fails += 1;
+                put_off.push(fill);
+            }
+        }
+    }
+    next.append(&mut put_off);
+    if next.is_empty() {
+        return;
+    }
+    // Before those that came meanwhile.
+    let mut g = state();
+    let late = &mut g.get_or_insert_with(State::default).late;
+    for newer in late.drain(..) {
+        if !next.contains(&newer) {
+            next.push(newer);
+        }
+    }
+    *late = next;
+    ANY_LATE.store(true, Ordering::Release);
 }
 
 /// The streaming allocator takes the memory `[system, system + len)` back
@@ -2528,81 +2865,7 @@ mod carried_tests {
         worker.join().unwrap();
     }
 
-    #[test]
-    fn take_units_and_give_preserve_first_fit_and_max_free_bound() {
-        let mut free: BTreeMap<u32, u32> = BTreeMap::from([(0, 1024)]);
-        let mut ref_free: BTreeMap<u32, u32> = free.clone();
-        let mut max_free = 1024u32;
-        let mut live: Vec<(u32, u32)> = Vec::new();
 
-        let ref_take = |map: &mut BTreeMap<u32, u32>, n: u32| -> Option<u32> {
-            let (&first, &len) = map.iter().find(|&(_, &len)| len >= n)?;
-            map.remove(&first);
-            if len > n {
-                map.insert(first + n, len - n);
-            }
-            Some(first)
-        };
-        let ref_give = |map: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32| {
-            if let Some((&a, &len)) = map.range(..first).next_back()
-                && a + len == first
-            {
-                map.remove(&a);
-                first = a;
-                n += len;
-            }
-            if let Some(&len) = map.get(&(first + n)) {
-                map.remove(&(first + n));
-                n += len;
-            }
-            map.insert(first, n);
-        };
-
-        let mut rng = 0x9e37_79b9u32;
-        let mut next = || {
-            rng ^= rng << 13;
-            rng ^= rng >> 17;
-            rng ^= rng << 5;
-            rng
-        };
-
-        for _ in 0..2_000 {
-            if !live.is_empty() && next() % 3 == 0 {
-                let idx = (next() as usize) % live.len();
-                let (first, n) = live.swap_remove(idx);
-                give(&mut free, &mut max_free, first, n);
-                ref_give(&mut ref_free, first, n);
-            } else {
-                let n = 1 + (next() % 96);
-                let got = if max_free < n {
-                    None
-                } else {
-                    take_units(&mut free, &mut max_free, n)
-                };
-                let expected = ref_take(&mut ref_free, n);
-                assert_eq!(got, expected);
-                if let Some(first) = got {
-                    live.push((first, n));
-                } else {
-                    // On failure, `max_free` must have been tightened to exact max run (or already < n).
-                    let true_max = free.values().copied().max().unwrap_or(0);
-                    assert!(max_free >= true_max && max_free < n);
-                }
-            }
-            assert_eq!(free, ref_free);
-            let true_max = free.values().copied().max().unwrap_or(0);
-            assert!(max_free >= true_max, "max_free {max_free} fell below true_max {true_max}");
-        }
-
-        // Fill completely -> `max_free` drops to 0 immediately.
-        for (first, n) in live.drain(..) {
-            give(&mut free, &mut max_free, first, n);
-        }
-        assert_eq!(free, BTreeMap::from([(0, 1024)]));
-        assert_eq!(take_units(&mut free, &mut max_free, 1024), Some(0));
-        assert!(free.is_empty());
-        assert_eq!(max_free, 0);
-    }
 }
 
 #[cfg(test)]
@@ -2684,6 +2947,7 @@ pub(crate) mod test_support {
                 bind: 0,
                 kind: Kind::Other,
                 written: false,
+                fills: 0,
                 span: None,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
@@ -2774,6 +3038,53 @@ mod tests {
 
     fn resource() -> ID3D12Resource {
         counted_resource().0
+    }
+
+    #[test]
+    fn a_geometry_miss_lasts_until_a_return_can_fit() {
+        for remember in [false, true] {
+            let mut units = FreeUnits::new(remember);
+            assert_eq!(take_units(&mut units, UNITS), Some(0));
+            give(&mut units, 1, 2);
+            give(&mut units, 4, 2);
+            assert_eq!(take_units(&mut units, 4), None);
+            let before = units.searches;
+            assert_eq!(take_units(&mut units, 4), None);
+            assert_eq!(take_units(&mut units, 5), None);
+            assert_eq!(take_units(&mut units, 1), Some(1));
+            give(&mut units, 12, 1);
+            assert_eq!(take_units(&mut units, 4), None);
+            assert_eq!(units.searches - before, if remember { 1 } else { 4 });
+            // One unit joins both neighbours. A failed backing then
+            // gives the whole reservation back through this same path.
+            give(&mut units, 3, 1);
+            assert_eq!(take_units(&mut units, 4), Some(2));
+            assert_eq!(take_units(&mut units, 2), None);
+            give(&mut units, 2, 4);
+            assert_eq!(take_units(&mut units, 2), Some(2));
+            assert_eq!(take_units(&mut units, 2), Some(4));
+            assert_eq!(take_units(&mut units, 1), Some(12));
+            assert_eq!(take_units(&mut units, 1), None);
+        }
+    }
+
+    /// cargo test --release -p larp-gpu --lib geometry_miss_cost -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn geometry_miss_cost() {
+        use std::hint::black_box;
+        for remember in [false, true, false, true, false, true] {
+            let mut units = FreeUnits::new(remember);
+            assert_eq!(take_units(&mut units, UNITS), Some(0));
+            for i in 0..4096 {
+                give(&mut units, 2 * i, 1);
+            }
+            let start = std::time::Instant::now();
+            for _ in 0..4096 {
+                assert_eq!(take_units(black_box(&mut units), black_box(2)), None);
+            }
+            eprintln!("4096 geometry misses in 4096 holes, remember={remember}: {:?}", start.elapsed());
+        }
     }
 
     /// The bytes of an arena of [`small_table`].
@@ -2872,11 +3183,9 @@ mod tests {
     #[test]
     fn upload_miss_keeps_maker_ticket_when_recheck_still_misses() {
         let gate = crate::ahead::Gate::new();
-        let crate::ahead::Turn::Make(Some(ticket)) = gate.turn_with(
-            "pieces upload test",
-            std::time::Duration::from_secs(1),
-            |_| {},
-        ) else {
+        let crate::ahead::Turn::Make(Some(ticket)) =
+            gate.turn_with("pieces upload test", std::time::Duration::from_secs(1))
+        else {
             panic!("test must acquire the maker ticket");
         };
         let (want, cut, ticket) = recheck_after_upload_turn(
@@ -2888,12 +3197,12 @@ mod tests {
         assert!(cut.is_none());
         let ticket = ticket.expect("maker ticket must stay alive across allocation");
         assert!(
-            gate.try_ticket_with_gen("pieces upload test", None).is_none(),
+            gate.try_ticket("pieces upload test").is_none(),
             "a second maker must not enter while the first allocation is in flight"
         );
         drop(ticket);
         assert!(
-            gate.try_ticket_with_gen("pieces upload test", None).is_some(),
+            gate.try_ticket("pieces upload test").is_some(),
             "the gate must release after the first allocation completes"
         );
     }
@@ -2925,6 +3234,29 @@ mod tests {
         let first = cut(&mut table, 64, 7).expect("an arena submission 7 is done with");
         let second = cut(&mut table, 64, 7).expect("the other arena");
         assert_eq!([first.arena, second.arena], [Some(0), Some(1)]);
+    }
+
+    #[test]
+    fn geometry_producers_can_wake_before_old_buffers_drop() {
+        for early in [false, true] {
+            let mut table = small_table();
+            let mut memory = [0; SMALL];
+            let size = SMALL as u64;
+            let upload = cut_new(&mut table, &mut memory, size);
+            reserve_and_queue(&mut table, QueuedCopy::new(upload, resource(), 0, size));
+            let mut taken = table.take_copies(7);
+            let events = std::cell::RefCell::new(Vec::new());
+            finish_take(&mut taken, early, || {
+                assert_eq!(table.bytes, 0);
+                assert!(cut(&mut table, size, 6).is_none(), "the submission still owns the arena");
+                assert!(cut(&mut table, size, 7).is_some(), "the pin must be gone at wake");
+                events.borrow_mut().push("wake");
+            }, || events.borrow_mut().push("drop"));
+            let expected = if early { ["wake", "drop"] } else { ["drop", "wake"] };
+            assert_eq!(*events.borrow(), expected);
+            finish_take(&mut [], early, || panic!("no bytes returned"), || events.borrow_mut().push("empty"));
+            assert_eq!(events.borrow().last(), Some(&"empty"));
+        }
     }
 
     #[test]
@@ -2991,7 +3323,7 @@ mod tests {
                     take(number).iter().map(|c| c.copy.len).collect::<Vec<_>>()
                 };
                 for len in [19, 11, 7] {
-                    wait_for_room(len);
+                    assert!(wait_for_room(len));
                 }
                 assert_eq!(waiting(), (37, 0));
                 queue(19);
@@ -2999,7 +3331,7 @@ mod tests {
                 release_room(state(), 11);
                 assert_eq!(waiting(), (26, 19));
                 queue(7);
-                wait_for_room(5);
+                assert!(wait_for_room(5));
                 assert_eq!(waiting(), (31, 26));
                 assert_eq!(taken(1), [19, 7]);
                 assert_eq!(waiting(), (5, 0), "one upload is still being prepared");
@@ -3016,8 +3348,8 @@ mod tests {
     fn take_keeps_uploads_still_being_prepared() {
         let _range = PieceRange::new();
         // Reserve directly to simulate two go_up calls before either queues its copy.
-        wait_for_room(37);
-        wait_for_room(19);
+        assert!(wait_for_room(37));
+        assert!(wait_for_room(19));
         // A settled release makes take visit STATE even with no queued copies.
         state().as_mut().unwrap().resting.push_back((0, Rest::Units(0, 0, 1, None)));
         // Release pairs with take's Acquire load of the earliest release.
@@ -3049,14 +3381,14 @@ mod tests {
         let id = {
             let mut g = state();
             let s = g.as_mut().unwrap();
-            s.buffers.insert(0, Buffer { resource, slots: 1, bytes: UNIT, free: None, max_free: 0, sparse: None, empty_since: None });
+            s.buffers.insert(0, Buffer { resource, slots: 1, bytes: UNIT, free: None, sparse: None, empty_since: None });
             s.pieces[&ADDRESS].id
         };
         let from = bytes.as_ptr() as usize;
-        wait_for_room(37);
-        go_up(ADDRESS, id, from, 19, 0);
-        go_up(ADDRESS, id - 1, from, 11, 0);
-        go_up(ADDRESS, id, from + 19, 7, 19);
+        assert!(wait_for_room(37));
+        assert!(go_up(ADDRESS, id, from, 19, 0));
+        assert!(go_up(ADDRESS, id - 1, from, 11, 0));
+        assert!(go_up(ADDRESS, id, from + 19, 7, 19));
         assert_eq!(state().as_ref().unwrap().bytes, 63);
         let copies = take(1);
         assert_eq!(copies.iter().map(|c| c.copy.len).collect::<Vec<_>>(), [19, 7]);
@@ -3066,10 +3398,343 @@ mod tests {
     }
 
     #[test]
+    fn after_a_wait_ran_out_none_waits_until_copies_are_taken_or_as_many_more_came() {
+        let mut table = small_table();
+        assert!(!table.must_wait(MOST + 1), "nothing there that a submission could take");
+        reserve_and_queue(&mut table, own_copy(MOST));
+        assert!(table.must_wait(1));
+        table.waited_out = table.bytes;
+        table.bytes += 1;
+        assert!(!table.must_wait(MOST - 1));
+        assert!(table.must_wait(MOST), "as much again came, and no submission");
+        // A submission that finds nothing queued takes nothing.
+        let copies = std::mem::take(&mut table.copies);
+        assert!(table.take_copies(1).is_empty() && table.waited_out != 0);
+        table.copies = copies;
+        (table.bytes, table.queued_bytes) = (MOST + 1, MOST);
+        assert_eq!(table.take_copies(2).len(), 1);
+        table.bytes = MOST;
+        assert!(table.must_wait(1), "the bound holds again");
+    }
+
+    #[test]
+    fn one_wait_that_ran_out_is_not_waited_again_by_the_uploads_behind_it() {
+        let _range = PieceRange::new();
+        assert!(wait_for_room(MOST));
+        let second = std::time::Duration::from_secs(1);
+        let began = std::time::Instant::now();
+        assert!(wait_for_room(1));
+        assert!(began.elapsed() >= second, "the first waits for a submission");
+        let began = std::time::Instant::now();
+        assert!((0..4).all(|_| wait_for_room(1)));
+        assert!(began.elapsed() < second, "each upload behind it waited too: {:?}", began.elapsed());
+        release_room(state(), MOST + 5);
+    }
+
+    #[test]
+    fn waits_that_run_out_do_not_let_more_than_the_limit_wait() {
+        let _range = PieceRange::new();
+        assert!(wait_for_room(LIMIT - 1), "one upload alone may be of any size");
+        assert!(wait_for_room(1), "up to the limit once its wait ran out");
+        let began = std::time::Instant::now();
+        assert!((0..4).all(|_| !wait_for_room(1)), "past the limit");
+        assert!(began.elapsed() < std::time::Duration::from_secs(1), "waited for a submission again: {:?}", began.elapsed());
+        {
+            let g = state();
+            let s = g.as_ref().unwrap();
+            assert_eq!((s.bytes, s.waited_out), (LIMIT, LIMIT - MOST));
+        }
+        release_room(state(), LIMIT);
+        assert!(wait_for_room(1));
+    }
+
+    /// The bytes of `copy`'s upload memory.
+    fn upload_bytes(copy: &QueuedCopy) -> Vec<u8> {
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: live upload memory with the copy's bytes at its offset; it
+        // stays mapped by its owner.
+        unsafe {
+            copy.copy.from.Map(0, None, Some(&mut mapped)).expect("upload memory is mapped");
+            let bytes = std::slice::from_raw_parts(mapped.cast::<u8>().add(copy.copy.offset as usize), copy.copy.len as usize).to_vec();
+            copy.copy.from.Unmap(0, None);
+            bytes
+        }
+    }
+
+    const LEN: usize = 4096;
+
+    /// Runs `test` in a process of its own, with an arena for the title's bytes:
+    /// its address, and what sets the first [`LEN`] of them.
+    fn with_an_arena(name: &str, test: impl FnOnce(usize, &dyn Fn(u8))) {
+        crate::host::alone_in_process::alone(module_path!(), name, &[], || {
+            if crate::host::host().is_none() {
+                eprintln!("skipped: no compatible D3D12 device");
+                return;
+            }
+            const ARENA: usize = 1 << 20;
+            let arena = vec![0u8; 2 * ARENA].leak().as_mut_ptr();
+            // SAFETY: inside the two arenas' bytes.
+            let arena = unsafe { arena.add(arena.align_offset(ARENA)) };
+            let _range = PieceRange::new();
+            open(ADDRESS as usize, LARGE as usize);
+            crate::pager::range_for_test(arena as usize, ARENA);
+            // SAFETY: the test's own bytes, which nothing else writes.
+            test(arena as usize, &|value| unsafe { std::ptr::write_bytes(arena, value, LEN) });
+        });
+    }
+
+    fn none_left(none: bool) {
+        crate::staging::NONE_LEFT.store(none, Relaxed);
+    }
+
+    /// The upload memory there is is full: the next copy needs new.
+    fn uploads_full() {
+        let empty = PinnedStaging::new(LEN as u64, LEN as u64, 16, false, "test upload", |_, _| {}, None);
+        state().as_mut().unwrap().uploads = empty;
+    }
+
+    fn sent(number: u64) -> Vec<Vec<u8>> {
+        take(number).iter().map(upload_bytes).collect()
+    }
+
+    /// Without upload memory for its bytes a new buffer is served from title memory.
+    #[test]
+    fn a_buffer_whose_bytes_cannot_go_up_is_not_given_a_piece() {
+        with_an_arena("a_buffer_whose_bytes_cannot_go_up_is_not_given_a_piece", |system, title| {
+            title(1);
+            none_left(true);
+            assert_eq!(make(1, 0, system, LEN, 0), None, "a buffer without its bytes was given out");
+            {
+                let g = state();
+                let s = g.as_ref().unwrap();
+                assert!(s.pieces.is_empty() && s.bytes == 0);
+            }
+            none_left(false);
+            make(2, 0, system, LEN, 0).expect("a piece");
+            assert_eq!(sent(1), [vec![1; LEN]]);
+        });
+    }
+
+    /// Upload memory runs out, and is there again: a fill made meanwhile goes up afterwards.
+    #[test]
+    fn a_fill_that_found_no_upload_memory_goes_up_later() {
+        with_an_arena("a_fill_that_found_no_upload_memory_goes_up_later", |system, title| {
+            title(1);
+            let address = make(1, 0, system, LEN, 0).expect("a piece");
+            assert_eq!(sent(1), [vec![1; LEN]]);
+            uploads_full();
+            title(2);
+            none_left(true);
+            filled(system, LEN);
+            filled(system, LEN);
+            fill_late();
+            assert!(sent(2).is_empty());
+            title(3);
+            none_left(false);
+            fill_late();
+            assert_eq!(sent(3), [vec![3; LEN]], "once, with the bytes of now");
+            fill_late();
+            assert!(sent(4).is_empty());
+
+            // A piece gone meanwhile gets nothing.
+            uploads_full();
+            none_left(true);
+            filled(system, LEN);
+            unmade(address);
+            none_left(false);
+            fill_late();
+            assert!(sent(5).is_empty());
+        });
+    }
+
+    /// A piece of [`LEN`] bytes 1 on the card, whose fill with bytes 2 found
+    /// no upload memory; there is some again.
+    fn with_a_late_fill(system: usize, title: &dyn Fn(u8)) -> u64 {
+        title(1);
+        let address = make(1, 0, system, LEN, 0).expect("a piece");
+        assert_eq!(sent(1), [vec![1; LEN]]);
+        uploads_full();
+        title(2);
+        none_left(true);
+        filled(system, LEN);
+        none_left(false);
+        address
+    }
+
+    #[test]
+    fn presents_retry_late_fills_when_the_heap_is_not_fed() {
+        with_an_arena("presents_retry_late_fills_when_the_heap_is_not_fed", |system, title| {
+            crate::heapfeed::hooked();
+            with_a_late_fill(system, title);
+            crate::queue::present_without_planes();
+            assert!(sent(2).is_empty(), "the flip has its own turn");
+            crate::heapfeed::refused(0, 0, "first fill failed");
+            assert!(!crate::heapfeed::on());
+            title(3);
+            crate::queue::present_without_planes();
+            assert_eq!(sent(3), [vec![3; LEN]]);
+            crate::queue::present_without_planes();
+            assert!(sent(4).is_empty(), "once");
+        });
+    }
+
+    fn before_queued(meanwhile: impl FnOnce() + Send + 'static) {
+        *BEFORE_QUEUED.lock().unwrap() = Some(Box::new(meanwhile));
+    }
+
+    /// A program is declared to write the piece after the late fill looked at
+    /// it and before its bytes are queued.
+    #[test]
+    fn a_late_fill_does_not_go_over_what_the_card_was_declared_to_write_meanwhile() {
+        with_an_arena("a_late_fill_does_not_go_over_what_the_card_was_declared_to_write_meanwhile", |system, title| {
+            let address = with_a_late_fill(system, title);
+            before_queued(move || gpu_written(address, LEN as u64));
+            fill_late();
+            assert!(BEFORE_QUEUED.lock().unwrap().is_none(), "the late fill was not tried");
+            assert!(sent(2).is_empty(), "the title's bytes go over the card's");
+            assert_eq!(state().as_ref().unwrap().bytes, 0);
+            fill_late();
+            assert!(sent(3).is_empty(), "the piece stays the card's");
+            // The title's own fill goes up at its own time, as ever.
+            title(3);
+            filled(system, LEN);
+            assert_eq!(sent(4), [vec![3; LEN]]);
+        });
+    }
+
+    /// The title fills a part of the piece again after the late fill read its
+    /// bytes and before they are queued.
+    #[test]
+    fn a_late_fill_does_not_go_over_a_newer_one() {
+        with_an_arena("a_late_fill_does_not_go_over_a_newer_one", |system, title| {
+            const PART: usize = LEN / 2;
+            let address = with_a_late_fill(system, title);
+            let mut card = vec![1u8; LEN];
+            let mut land = |number| {
+                let base = state().as_ref().unwrap().pieces[&address].offset;
+                for copy in take(number) {
+                    let bytes = upload_bytes(&copy);
+                    card[(copy.copy.at - base) as usize..][..bytes.len()].copy_from_slice(&bytes);
+                }
+                (card[..PART].to_vec(), card[PART..].to_vec())
+            };
+            before_queued(move || {
+                // SAFETY: the test's own bytes, which nothing else writes or reads now.
+                unsafe { std::ptr::write_bytes(system as *mut u8, 3, PART) };
+                filled(system, PART);
+            });
+            fill_late();
+            assert!(BEFORE_QUEUED.lock().unwrap().is_none(), "the late fill was not tried");
+            assert_eq!(land(2).0, [3; PART], "old bytes behind the newer fill's");
+            fill_late();
+            assert_eq!(land(3), (vec![3; PART], vec![2; PART]), "the rest of the late fill is lost");
+            fill_late();
+            assert!(sent(4).is_empty());
+        });
+    }
+
+    /// The upload memory there is has room for a few fills of [`LEN`] bytes
+    /// at most each, and no more can be made: a bigger fill finds none.
+    fn little_left() {
+        let little = PinnedStaging::new(16 * LEN as u64, LEN as u64, 16, false, "test upload", |_, _| {}, None);
+        state().as_mut().unwrap().uploads = little;
+        none_left(false);
+        drop(upload(LEN as u64).expect("a shared buffer"));
+        none_left(true);
+    }
+
+    /// The fills that wait, as pieces and lengths.
+    fn waiting() -> Vec<(u64, usize)> {
+        state().as_ref().unwrap().late.iter().map(|f| (f.address, f.len)).collect()
+    }
+
+    /// Big fills keep finding no upload memory, and small ones behind them fit
+    /// what is there.
+    #[test]
+    fn a_late_fill_that_finds_no_upload_memory_keeps_no_other_back() {
+        with_an_arena("a_late_fill_that_finds_no_upload_memory_keeps_no_other_back", |system, _| {
+            const BIG: usize = 2 * LEN;
+            let at = |i: usize| system + i * 4 * LEN;
+            let lens = [BIG, LEN, BIG, BIG, LEN];
+            let pieces: Vec<u64> = (0..5).map(|i| make(1 + i, 0, at(i), lens[i], 0).expect("a piece")).collect();
+            assert_eq!(sent(1).len(), 5);
+            uploads_full();
+            none_left(true);
+            (0..5).for_each(|i| filled(at(i), lens[i]));
+            let of = |which: &[usize]| which.iter().map(|&i| (pieces[i], lens[i])).collect::<Vec<_>>();
+            assert_eq!(waiting(), of(&[0, 1, 2, 3, 4]));
+            little_left();
+            // Two find none, with a small one between them; then the last two get their turn.
+            fill_late();
+            assert_eq!(sent(2).iter().map(Vec::len).collect::<Vec<_>>(), [LEN]);
+            assert_eq!(waiting(), of(&[3, 4, 0, 2]));
+            fill_late();
+            assert_eq!(sent(3).iter().map(Vec::len).collect::<Vec<_>>(), [LEN]);
+            // Each of the three gets its turn from here on, two at a call.
+            for order in [[2, 3, 0], [0, 2, 3], [3, 0, 2]] {
+                assert_eq!(waiting(), of(&order));
+                fill_late();
+                assert!(sent(4).is_empty(), "there is none yet");
+            }
+            none_left(false);
+            fill_late();
+            assert_eq!(sent(5).iter().map(Vec::len).collect::<Vec<_>>(), [BIG; 3], "none is lost");
+            assert!(waiting().is_empty());
+        });
+    }
+
+    /// Fills of the same bytes stay in their order: a small one that would fit
+    /// does not go ahead of the big one it came behind.
+    #[test]
+    fn late_fills_of_the_same_bytes_stay_in_their_order() {
+        with_an_arena("late_fills_of_the_same_bytes_stay_in_their_order", |system, _| {
+            const BIG: usize = 2 * LEN;
+            const PART: usize = LEN / 2;
+            let (one, other) = (system, system + 4 * LEN);
+            let a = make(1, 0, one, BIG, 0).expect("a piece");
+            let b = make(2, 0, other, LEN, 0).expect("a piece");
+            assert_eq!(sent(1).len(), 2);
+            uploads_full();
+            none_left(true);
+            filled(one, BIG);
+            filled(one + LEN, PART);
+            filled(other, LEN);
+            little_left();
+            fill_late();
+            assert_eq!(sent(2).iter().map(Vec::len).collect::<Vec<_>>(), [LEN], "the other piece's");
+            assert_eq!(waiting(), [(a, BIG), (a, PART)]);
+            // A fill that waits since goes behind both.
+            uploads_full();
+            filled(other, LEN);
+            assert_eq!(waiting(), [(a, BIG), (a, PART), (b, LEN)]);
+            little_left();
+            none_left(false);
+            fill_late();
+            assert_eq!(sent(3).iter().map(Vec::len).collect::<Vec<_>>(), [BIG, PART, LEN]);
+            assert!(waiting().is_empty());
+        });
+    }
+
+    #[test]
+    fn a_late_fill_waits_for_no_room() {
+        with_an_arena("a_late_fill_waits_for_no_room", |system, title| {
+            with_a_late_fill(system, title);
+            assert!(wait_for_room(MOST));
+            let began = std::time::Instant::now();
+            fill_late();
+            assert!(began.elapsed() < std::time::Duration::from_secs(1), "waited {:?}", began.elapsed());
+            assert!(sent(2).is_empty());
+            release_room(state(), MOST);
+            fill_late();
+            assert_eq!(sent(3), [vec![2; LEN]]);
+        });
+    }
+
+    #[test]
     fn cancelling_an_upload_wakes_waiters_for_room() {
         let _range = PieceRange::new();
-        wait_for_room(37);
-        wait_for_room(MOST - 37);
+        assert!(wait_for_room(37));
+        assert!(wait_for_room(MOST - 37));
         // Holding STATE until the wait starts prevents a lost notification.
         let mut g = state();
         let cancel = std::thread::spawn(|| release_room(state(), MOST - 37));
@@ -3266,8 +3931,8 @@ mod held_tests {
         RANGE[1].store(LARGE, Relaxed);
         let mut s = State { taken: vec![false; 4], ..State::default() };
         s.taken[0] = true;
-        let free = Some(BTreeMap::from([(0, UNITS)]));
-        s.buffers.insert(0, Buffer { resource: counted_resource().0, slots: 1, bytes: LARGE, free, max_free: UNITS, sparse: None, empty_since: None });
+        let free = Some(FreeUnits::new(true));
+        s.buffers.insert(0, Buffer { resource: counted_resource().0, slots: 1, bytes: LARGE, free, sparse: None, empty_since: None });
         assert!(state().replace(s).is_none());
         range
     }
@@ -3301,6 +3966,7 @@ mod held_tests {
             bind: 0,
             kind: Kind::Other,
             written: false,
+            fills: 0,
             span,
             #[cfg(feature = "diagnostics")]
             bound: false,
@@ -3468,8 +4134,8 @@ mod held_tests {
                 let mut g = state();
                 let s = g.as_mut().unwrap();
                 s.taken[0] = true;
-                let free = Some(BTreeMap::from([(0, UNITS)]));
-                assert!(s.buffers.insert(0, Buffer { resource: counted_resource().0, slots: 1, bytes: LARGE, free, max_free: UNITS, sparse: None, empty_since: None }).is_none());
+                let free = Some(FreeUnits::new(true));
+                assert!(s.buffers.insert(0, Buffer { resource: counted_resource().0, slots: 1, bytes: LARGE, free, sparse: None, empty_since: None }).is_none());
             };
             refill();
             unmade(place().0);
@@ -3560,7 +4226,7 @@ mod held_tests {
         let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes;
         assert_eq!(bytes, LARGE);
         eprintln!("whole-geometry committed_allocation={bytes}");
-        b.free = Some(BTreeMap::from([(0, UNITS)]));
+        b.free = Some(FreeUnits::new(true));
         assert!(state().replace(s).is_none());
         sample("allocated", allocated);
 
@@ -3570,10 +4236,14 @@ mod held_tests {
             let settled = s.settle();
             let (gone, early) = s.take_empty(now, pressure);
             let count = gone.len();
+            let total_bytes: u64 = gone.iter().map(|b| b.bytes).sum();
             drop(g);
             drop(settled);
             crate::perf_flags::with_opt_release_held_override(true, || {
-                reap_empty_whole(gone.into_iter().map(SettledDrop::Buffer).collect());
+                reap_empty_whole(
+                    usize::try_from(total_bytes).unwrap_or(usize::MAX),
+                    gone.into_iter().map(SettledDrop::Buffer).collect(),
+                );
             });
             (count, early)
         };
@@ -3703,7 +4373,7 @@ mod held_tests {
                 let s = g.as_mut().unwrap();
                 s.taken[1] = true;
                 let resource = counted_resource().0;
-                s.buffers.insert(1, Buffer { resource, slots: 1, bytes: own_size(OWN + UNIT), free: None, max_free: 0, sparse: None, empty_since: None });
+                s.buffers.insert(1, Buffer { resource, slots: 1, bytes: own_size(OWN + UNIT), free: None, sparse: None, empty_since: None });
                 put(s, 1, 0, OWN + UNIT, None)
             };
             let mut list = Live::default();
@@ -3733,7 +4403,7 @@ mod held_tests {
                 let s = g.as_mut().unwrap();
                 s.taken[1] = true;
                 let resource = counted_resource().0;
-                s.buffers.insert(1, Buffer { resource, slots: 1, bytes: size, free: None, max_free: 0, sparse: None, empty_since: None });
+                s.buffers.insert(1, Buffer { resource, slots: 1, bytes: size, free: None, sparse: None, empty_since: None });
                 put(s, 1, 0, len, None)
             };
             let bytes = || state().as_ref().unwrap().held_bytes();
@@ -3780,7 +4450,7 @@ mod system_query_tests {
         let p = Piece {
             id: address, slot: 0, offset: 0, len: used as u64,
             system, used, object: 0, bind: 0, kind: Kind::Other,
-            written: false, span: None,
+            written: false, fills: 0, span: None,
             #[cfg(feature = "diagnostics")]
             bound: false,
         };
@@ -3865,5 +4535,53 @@ mod system_query_tests {
         assert!(found.capacity() < 64, "repeated bucket IDs filled the result buffer");
         // Wide direct path must preserve the same sorted release order.
         assert_eq!(s.meeting(0, REACH << 20), reference(&s, 0, REACH << 20));
+    }
+
+    #[test]
+    fn small_whole_needs_an_on_word_and_a_spare_slot() {
+        use std::ffi::OsStr;
+        for raw in [None, Some(""), Some("0"), Some("off"), Some("unknown")] {
+            let enabled = small_whole_in(raw.map(OsStr::new));
+            assert_eq!(whole_large_size_for(8 << 30, UNIT, 64, enabled), LARGE);
+        }
+        let enabled = small_whole_in(Some(OsStr::new(" yes ")));
+        for slots in 1..=4 {
+            assert_eq!(whole_large_size_for(8 << 30, UNIT, slots, enabled), LARGE);
+        }
+        for gib in [8, 12] {
+            assert_eq!(whole_large_size_for(gib << 30, 63 << 20, 5, enabled), SMALL_WHOLE);
+            assert_eq!(whole_large_size_for(gib << 30, (63 << 20) + UNIT, 5, enabled), LARGE);
+        }
+        for gib in [0, 14, 16] {
+            assert_eq!(whole_large_size_for(gib << 30, UNIT, 64, enabled), LARGE);
+        }
+    }
+
+    #[test]
+    fn take_empty_retires_small_whole_buffer_using_its_own_unit_count() {
+        // take_out clears the shared shadow slot and invalidates staged views.
+        let _range = super::test_support::PieceRange::new();
+        let mut s = State::default();
+        s.taken = vec![true];
+        let small_units = units_of(SMALL_WHOLE);
+        assert_eq!(small_units, 258_048);
+        let mut free = FreeUnits::with_size(SMALL_WHOLE, true);
+        assert_eq!(take_units(&mut free, small_units), Some(0));
+        assert_eq!(take_units(&mut free, 1), None);
+        give(&mut free, 0, small_units);
+        s.buffers.insert(0, Buffer {
+            resource: super::test_support::counted_resource().0,
+            slots: 1,
+            bytes: SMALL_WHOLE,
+            free: Some(free),
+            sparse: None,
+            empty_since: None,
+        });
+        assert!(s.take_empty(1_000, None).0.is_empty());
+        let (gone, early) = s.take_empty(1_000 + EMPTY_MS, None);
+        assert!(!early);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].bytes, SMALL_WHOLE);
+        assert!(!s.taken[0]);
     }
 }

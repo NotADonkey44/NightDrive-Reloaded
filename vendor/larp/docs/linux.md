@@ -49,6 +49,8 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
 
 You need Steam, a Proton, and `umu-launcher` from your distribution. Nothing has to be built.
 
+To update to v1.4.2 or later, press **Switch to** in the launcher's **Versions** page. By hand, close the game and launcher and extract the Linux FULL zip into the folder containing `Larp`. Merge the two `Larp` folders and replace the program files. Your saves, cache, `options.ini` and `linux/launch.ini` stay in place.
+
 1. Unpack `larp-<version>-linux-FULL.zip` to a Linux drive and open a terminal in the `Larp` folder.
 2. Run `./linux/setup.sh` once. It makes the Proton prefix and says what is missing (`./linux/setup.sh --check` only looks).
 3. Start the launcher with `./larpcity-launcher`, or the game itself with `./linux/run.sh /path/to/game/game_scarlett_master.exe`. The launcher runs the same script, so both use the same settings and saves. If the launcher cannot open its window (on NixOS: `NoGlutinConfigs`, no OpenGL driver found), `run.sh` works without it.
@@ -87,7 +89,7 @@ NVIDIA's shader heap setting (`larp.exe nv-profile`) and Windows' hardware-accel
 
    Full output is written to `play.log` inside your data directory and streamed to the terminal (`--no-tail` disables streaming; `--dry-run` skips `--execute`).
 
-   The Linux launcher also reads the package's `options.ini`: `frame_rate` (15, 20, 25, 30, 40 or 60) sets the frame cap and `stream_budget` (MB from 1 to 1048576, as `2000`, or `default`) becomes `--stream-budget`; `LARP_FRAME_RATE` and your own `--stream-budget` win over the file.
+   The first start creates `options.ini` from `options.example.ini` if it is missing. The Linux launcher reads two settings from `options.ini`. `frame_rate` (15, 20, 25, 30, 40 or 60) sets the frame cap and `stream_budget` (MB from 1 to 1048576, as `2000`, or `default`) becomes `--stream-budget`; `LARP_FRAME_RATE` and your own `--stream-budget` win over the file.
 
 ---
 
@@ -114,24 +116,20 @@ Once configured, you can start the game simply with:
 
 `linux/run.sh` automatically exposes non-standard directories (and any resolved symlink targets, such as external DLSS DLLs) to Proton's `steamrt4` container via `PRESSURE_VESSEL_FILESYSTEMS_RW`.
 
-`options.ini` in the package folder is read by the Windows launchers (`series-x.cmd` / `series-s.cmd`, through `bin\launch.ps1`) and by `linux/run.sh`, which applies its `frame_rate` and `stream_budget` as above. The file's `stream_budget` becomes `--stream-budget` and so wins over the **Memory for textures** row in `F10` → **Memory** (a tab of the new menu look: `F10` → Picture → **Menu style** → new); `--stream-budget` after `--`, as in `./linux/run.sh -- --stream-budget 3000`, overrides both, and the F10 row applies only when neither names a budget. The frame rate can also be set as `LARP_FRAME_RATE` in `linux.env` (default `60`), which likewise wins over the file.
+`options.ini` in the package folder is read by the Windows launchers (`series-x.cmd` / `series-s.cmd`, through `bin\launch.ps1`) and by `linux/run.sh`, which applies its `frame_rate` and `stream_budget` as above. The file's `stream_budget` becomes `--stream-budget` and so wins over the **Texture and model streaming** row in `F10` → **Memory** (a tab of the new menu look: `F10` → Picture → **Menu style** → new); `--stream-budget` after `--`, as in `./linux/run.sh -- --stream-budget 3000`, overrides both, and the F10 row applies only when neither names a budget. The frame rate can also be set as `LARP_FRAME_RATE` in `linux.env` (default `60`), which likewise wins over the file.
 
 The [environment-variable reference](environment-variables.md) lists accepted values. Use `LARP_RESOLUTION=720p` for 1280×720 output, quote values with spaces such as `LARP_UPSCALER_SCALE="ultra performance"`, use `LARP_FRAME_GENERATION=off` to disable generated frames, and use `LARP_TEXTURE_DETAIL=2` for two levels down. `--print-env` shows what the launcher passes. Check the startup settings summary and the warning for rejected overrides in `play.log` to see what the application used.
 
 ## Tuning Switches (`linux/launch.ini`)
 
-[linux/launch.ini](../linux/launch.ini) holds the `LARP_*` tuning switches, one `key = value` line each, every one explained in a comment above it: upscaler and frame generation, texture detail, the stutter workarounds (`LARP_QUAD_VARIANT_WAIT`, `LARP_PIPELINE_WAIT_MS`, `LARP_KEEP_WORLD_LOAD`), the Proton memory workarounds, and the diagnostic switches. Every line is commented out, so an untouched file changes nothing. A `;` anywhere on a line starts a comment, so a value cannot hold one; a value with spaces in it may be quoted, and the quotes are taken off before the value is passed on. Delete the leading `;` from the switches you want:
+In release packages, copy `linux/launch.example.ini` to `linux/launch.ini` if you do not already have one. Edit the copy. A source checkout already has `linux/launch.ini`. This file holds the `LARP_*` tuning switches, one `key = value` line each, every one explained in a comment above it: upscaler and frame generation, texture detail, the stutter workarounds (`LARP_QUAD_VARIANT_WAIT`, `LARP_PIPELINE_WAIT_MS`, `LARP_KEEP_WORLD_LOAD`), the Proton memory workarounds, and the diagnostic switches. Every line is commented out, so an untouched file changes nothing. A `;` anywhere on a line starts a comment, so a value cannot hold one; a value with spaces in it may be quoted, and the quotes are taken off before the value is passed on. Delete the leading `;` from the switches you want:
 
 ```ini
 ; Render a quarter fewer pixels at a 4K output (2224x1248 -> 1920x1080):
 LARP_UPSCALER_SCALE = performance
 ```
 
-The file is read at each launch. A copy in `~/.config/larp/launch.ini` wins over the one shipped in `linux/` and survives package updates:
-
-```bash
-cp linux/launch.ini ~/.config/larp/launch.ini
-```
+The file is read at each launch. A copy in `~/.config/larp/launch.ini` wins over `linux/launch.ini`. Both survive FULL updates from v1.4.2 onward.
 
 A `LARP_*` variable already in your environment, or set in `linux.env`, wins over both files. A switch named in a file wins over `settings.ini` for the run, and where it is one of `F10`'s rows it fixes that row, so `F10` cannot change it until the next launch. A commented line supplies no override, but the launcher still supplies its own defaults: a 60 FPS cap when nothing sets `LARP_FRAME_RATE`, plus `LARP_REFLEX=boost` when the DLSS library is present and `LARP_FRAME_GENERATION=2x` when both DLSS libraries are present. Only the switches named in `launch.ini` are read: a variable that names a file or folder (`LARP_SDL_PATH`, `LARP_DLSS_PATH`, `LARP_FSR_PATH`, `LARP_DITTOSR_PATH`, `LARP_GAME_EXE`, `LARP_HOME`, `LARP_PIPELINE_CACHE_DIR`, `LARP_CONTROLS_INI`, the `LARP_LINUX_*` folders) is refused with a warning and belongs in `linux.env`, since it says what `larp` opens rather than how it behaves. `linux/run.sh --print-env` prints what a run will actually use: every switch `launch.ini` may set, with the ones nothing set marked `(unset)` so a blank value and an unset one are told apart.
 
@@ -184,7 +182,7 @@ Set `LARP_LINUX_INHIBIT_IDLE=0` (environment or `linux.env`) to turn this off.
 
 ## First-Run Shader Pre-Warming & Controls
 
-- **Two-stage pipeline pre-warming**: on a cold first launch, `larp` pre-warms roughly `~60,000` startup pipelines, with a count at the top of the window. On game build 1.0.2.1 the landing screen takes input meanwhile; press **Cross (`X`) / `A` / `Enter`** to start loading, which triggers a second render-phase batch (`~23,500` pipelines), and the loading screen waits until every queued pipeline is made. On other builds title input is held until the count finishes. In one test on an NVIDIA L4 with Proton Experimental, the cold launch took more than ten minutes to reach the game world. Both batches cache to disk for fast subsequent launches.
+- **Two-stage pipeline pre-warming**: on a cold first launch, `larp` pre-warms roughly `~60,000` startup pipelines, with a count at the top of the window. On game build 1.0.2.1 the landing screen takes input meanwhile; press **Cross (`X`) / `A` / `Enter`** to start loading, which triggers a second render-phase batch (`~23,500` pipelines), and the loading screen normally waits for the queue to finish. Other builds normally hold input at the menu. [Both waits](setup-and-quickstart.md#step-5--wait-for-shader-precompilation-at-startup) can end after ten minutes if an hour or more remains, nothing finished in five minutes, or no useful estimate is available. Otherwise they end by thirty minutes. Once one times out, the other skips the wait. Use `LARP_PRELOAD_LET_GO=0` to wait for all. In one test on an NVIDIA L4 with Proton Experimental, the cold launch took more than ten minutes to reach the game world. Both batches cache to disk for fast subsequent launches.
 - **Overlays & windowing**:
   - `F9`: Toggle performance overlay.
   - `F10`: Toggle live `larp` settings menu (writes to `settings.ini`).

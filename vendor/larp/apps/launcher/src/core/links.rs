@@ -97,6 +97,8 @@ pub enum WindowsPage {
     Storage,
     /// Windows Update.
     Update,
+    /// For developers, with Developer Mode.
+    Developers,
 }
 
 impl WindowsPage {
@@ -106,6 +108,7 @@ impl WindowsPage {
             WindowsPage::Power => POWER_SETTINGS_URI,
             WindowsPage::Storage => "ms-settings:storagesense",
             WindowsPage::Update => "ms-settings:windowsupdate",
+            WindowsPage::Developers => "ms-settings:developers",
         }
     }
     /// What it is called on a button and in a message.
@@ -115,6 +118,7 @@ impl WindowsPage {
             WindowsPage::Power => "Windows Power Settings",
             WindowsPage::Storage => "Windows Storage Settings",
             WindowsPage::Update => "Windows Update",
+            WindowsPage::Developers => "Windows Developer Settings",
         }
     }
 }

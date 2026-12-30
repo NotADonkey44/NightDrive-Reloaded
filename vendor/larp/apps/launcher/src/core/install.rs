@@ -18,6 +18,7 @@
 use super::config::{Unreadable, read_json_strict};
 use super::larp;
 use super::releases::Flavor;
+use super::saves::Free;
 use super::{Os, failpoint, ziputil};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -371,6 +372,12 @@ fn commit_rollback(root: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A game can still run from this folder without the Linux launch script.
+/// Check again before replacing files because the folder can change during download.
+pub(crate) fn has_installation(root: &Path, os: Os) -> bool {
+    larp::is_root(root, os) || root.join("bin/larp.exe").is_file() || interrupted(root)
+}
+
 /// Whether an install or a rollback was cut short and `recover` has work to do.
 pub fn interrupted(root: &Path) -> bool {
     root.join(PENDING_DIR).is_dir()
@@ -433,7 +440,8 @@ pub fn recover(root: &Path) -> Result<bool, String> {
 
 /// Installs or updates `root` from `zip_path` (already verified against its SHA-256).
 /// On any failure the folder, its version record and the rollback of the version
-/// before are returned to the state they were in.
+/// before are returned to the state they were in. `free` is asked before anything is
+/// done and again before the first file moves.
 pub fn install_zip(
     zip_path: &Path,
     root: &Path,
@@ -441,6 +449,7 @@ pub fn install_zip(
     record: InstallRecord,
     progress: &dyn Fn(u64, u64),
     cancel: &AtomicBool,
+    free: Free,
 ) -> Result<InstallReport, String> {
     let io = |e: std::io::Error| format!("Could not install: {e}");
     let name = root
@@ -450,6 +459,7 @@ pub fn install_zip(
     let parent = root
         .parent()
         .ok_or("The install folder has no parent folder.")?;
+    free()?;
     fs::create_dir_all(root).map_err(io)?;
     recover(root)?;
     // The version to return to goes into the plan. A record that is there and cannot
@@ -477,6 +487,7 @@ pub fn install_zip(
             progress,
             cancel,
         )?;
+        free()?;
         let pending = root.join(PENDING_DIR);
         // `recover` settled any earlier try. A folder still here is one it could
         // not delete, and goes only if no file of an earlier version is in it.
@@ -610,6 +621,9 @@ mod tests {
         }
     }
     fn go(zip: &Path, root: &Path, tag: &str) -> Result<InstallReport, String> {
+        go_if(zip, root, tag, &|| Ok(()))
+    }
+    fn go_if(zip: &Path, root: &Path, tag: &str, free: Free) -> Result<InstallReport, String> {
         install_zip(
             zip,
             root,
@@ -617,10 +631,91 @@ mod tests {
             rec(tag),
             &|_, _| {},
             &AtomicBool::new(false),
+            free,
         )
     }
     fn read(p: PathBuf) -> String {
         String::from_utf8(fs::read(p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_game_that_was_started_meanwhile_keeps_its_files() {
+        let dir = ziputil::temp_dir("install-started");
+        let root = dir.join("Larp");
+        let (v1, v2) = (dir.join("v1.zip"), dir.join("v2.zip"));
+        for (zip, exe) in [(&v1, b"exe v1"), (&v2, b"exe v2")] {
+            raw_zip(zip, &[("Larp/bin/larp.exe", exe), ("Larp/series-x.cmd", b"x")]);
+        }
+        go(&v1, &root, "v1").unwrap();
+        // Before anything is read or unpacked, and once more after the unpacking.
+        for looks in [1, 2] {
+            let left = std::cell::Cell::new(looks);
+            let started = || {
+                left.set(left.get() - 1);
+                if left.get() == 0 { Err("started".to_owned()) } else { Ok(()) }
+            };
+            assert_eq!(go_if(&v2, &root, "v2", &started), Err("started".to_owned()), "{looks}");
+            assert_eq!(read(root.join("bin/larp.exe")), "exe v1");
+            assert_eq!(read_record(&root).unwrap().tag, "v1");
+            assert!(!interrupted(&root));
+            assert_eq!(rollback_target(&root).as_deref(), Some("the previous files"));
+            // The archives and the folder: what was unpacked is gone again.
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        }
+        // What a cut-short install left is not moved either.
+        fs::create_dir_all(root.join(PENDING_DIR)).unwrap();
+        assert!(go_if(&v2, &root, "v2", &|| Err("started".to_owned())).is_err());
+        assert!(interrupted(&root));
+        go(&v2, &root, "v2").unwrap();
+        assert_eq!(read(root.join("bin/larp.exe")), "exe v2");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn xess_update_keeps_the_players_dll_until_replaced_and_restores_it_on_rollback() {
+        let dir = ziputil::temp_dir("install-xess");
+        let root = dir.join("Larp");
+        let sr = root.join("bin/xess/libxess.dll");
+        let fg = root.join("bin/xefg/libxess_fg.dll");
+        let bridge = root.join("bin/xefg/dlssg_to_xefg_intel_is_better.dll");
+        fs::create_dir_all(root.join("bin/xess")).unwrap();
+        fs::write(&sr, "player").unwrap();
+        let old = dir.join("old.zip");
+        raw_zip(&old, &[("Larp/bin/larp.exe", b"old")]);
+        go(&old, &root, "v1").unwrap();
+        assert_eq!(fs::read(&sr).unwrap(), b"player");
+
+        let new = dir.join("full.zip");
+        raw_zip(
+            &new,
+            &[
+                ("Larp/bin/larp.exe", b"new"),
+                ("Larp/bin/xess/libxess.dll", b"upscaler"),
+                ("Larp/bin/xefg/libxess_fg.dll", b"generator"),
+                ("Larp/bin/xefg/dlssg_to_xefg_intel_is_better.dll", b"bridge"),
+            ],
+        );
+        failpoint::arm(&["install record"]);
+        let failed = go(&new, &root, "v2");
+        failpoint::disarm();
+        assert!(failed.unwrap_err().contains("Nothing was changed"));
+        assert_eq!(fs::read(&sr).unwrap(), b"player");
+        assert!(!fg.exists() && !bridge.exists());
+
+        go(&new, &root, "v2").unwrap();
+        assert_eq!(fs::read(&sr).unwrap(), b"upscaler");
+        assert_eq!(fs::read(&fg).unwrap(), b"generator");
+        assert_eq!(fs::read(&bridge).unwrap(), b"bridge");
+        rollback(&root).unwrap();
+        assert_eq!(fs::read(&sr).unwrap(), b"player");
+        assert!(!fg.exists() && !bridge.exists());
+
+        go(&new, &root, "v2").unwrap();
+        fs::remove_file(&fg).unwrap();
+        go(&new, &root, "v2").unwrap();
+        assert_eq!(fs::read(&fg).unwrap(), b"generator", "repair");
+        assert_eq!(fs::read(&sr).unwrap(), b"upscaler");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

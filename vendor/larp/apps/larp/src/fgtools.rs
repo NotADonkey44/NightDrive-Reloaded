@@ -382,7 +382,7 @@ pub enum Level {
 /// What larp does about OptiScaler and an unlocker on this card.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plan {
-    /// The Streamline backend is picked (`larp_hle::slfg::prefer`).
+    /// The Streamline backend is picked for OptiScaler (`larp_hle::slfg::prefer`).
     pub streamline: bool,
     /// What is logged, in order.
     pub lines: Vec<(Level, String)>,
@@ -528,7 +528,7 @@ pub fn plan(optiscaler: Option<Option<&OptiScaler>>, run: Run) -> Plan {
                 say(
                     Level::Info,
                     format!(
-                        "OptiScaler: XeSS super resolution requested as its DX12 output; not verified active. For its FidelityFX input, set F10 upscaler to FSR (not a native XeSS option), and confirm the output in OptiScaler's Insert menu ({XESS_GUIDE})"
+                        "OptiScaler: XeSS super resolution requested as its DX12 output; not verified active. For its FidelityFX input, set F10 upscaler to FSR (F10's own XeSS does not go through OptiScaler), and confirm the output in OptiScaler's Insert menu ({XESS_GUIDE})"
                     ),
                 );
                 if ini.enable_ffx_inputs == Some(false) {
@@ -553,7 +553,7 @@ pub fn plan(optiscaler: Option<Option<&OptiScaler>>, run: Run) -> Plan {
                         say(
                             Level::Warn,
                             format!(
-                                "OptiScaler: LARP_UPSCALER=xess is not a native larp upscaler. For the FidelityFX experiment use LARP_UPSCALER=fsr, leaving XeSS selected in OptiScaler.ini ({XESS_GUIDE}) (said once)"
+                                "OptiScaler: LARP_UPSCALER=xess is larp's own XeSS, which gives OptiScaler no FidelityFX dispatch. For the FidelityFX experiment use LARP_UPSCALER=fsr, leaving XeSS selected in OptiScaler.ini ({XESS_GUIDE}) (said once)"
                             ),
                         );
                     } else if upscaler.eq_ignore_ascii_case("off") || upscaler == "0" {
@@ -979,7 +979,7 @@ mod tests {
     fn native_xess_and_off_are_not_fidelityfx_inputs() {
         let ini = parse_ini("[Upscalers]\nDx12Upscaler=xess\n");
         for (requested, expected) in [
-            ("XeSS", Some("not a native larp upscaler")),
+            ("XeSS", Some("larp's own XeSS")),
             (" off ", Some("no FidelityFX input")),
             ("0", Some("no FidelityFX input")),
             ("fsr", None),

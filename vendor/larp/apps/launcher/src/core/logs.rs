@@ -2,6 +2,9 @@
 //! One-click report bundle: the logs and settings a bug report needs, zipped,
 //! with personal paths replaced before anything is written.
 
+#[path = "../../../../crates/larp-core/src/xess_files.rs"]
+mod xess_files;
+
 use super::endreason::{path_start, web_scheme};
 use super::timefmt;
 use super::ziputil::ZipBuilder;
@@ -580,6 +583,11 @@ pub fn bundle(req: &BundleRequest) -> Result<Bundle, String> {
                 &path,
             )?;
         }
+        // The Windows launch script keeps stderr separate if the append fails.
+        let stderr = dir.join("play.log.err");
+        if stderr.is_file() {
+            add_text(&mut zip, format!("{folder}/play.log.err"), &stderr)?;
+        }
     }
     for name in ["BUILD.txt", "options.ini", "controls.ini", "user.env"] {
         add_text(&mut zip, name.to_owned(), &req.larp_root.join(name))?;
@@ -632,6 +640,12 @@ pub fn bundle(req: &BundleRequest) -> Result<Bundle, String> {
             files.push(name);
         }
     }
+    zip.add_bytes(
+        "xess-files.txt",
+        xess_files::report(&req.larp_root.join("bin")).as_bytes(),
+    )
+    .map_err(io)?;
+    files.push("xess-files.txt".into());
     zip.add_bytes(
         "system-info.txt",
         req.redactor.apply(req.system_info).as_bytes(),
@@ -894,7 +908,14 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("logs/old.txt"), "old").unwrap();
         std::fs::write(root.join("logs/skip.bin"), "bin").unwrap();
+        std::fs::write(root.join("logs/play.log.err"), "failure C:\\Users\\Alex Doe\\x").unwrap();
+        std::fs::write(root.join("logs/private.err"), "not a play log").unwrap();
         std::fs::write(root.join("BUILD.txt"), "LarpCity v1").unwrap();
+        std::fs::create_dir_all(root.join("bin/xess")).unwrap();
+        std::fs::create_dir_all(root.join("bin/xefg")).unwrap();
+        std::fs::write(root.join("bin/xess/libxess.dll"), "private bytes").unwrap();
+        std::fs::write(root.join("bin/xefg/libxess_fg.dll"), b"").unwrap();
+        std::fs::write(root.join("bin/dlssg_to_xefg_intel_is_better.dll"), "mod").unwrap();
         std::fs::write(
             root.join("user.env"),
             "LARP_DLSS_PATH=C:\\Users\\Alex Doe\\dlss\r\n",
@@ -948,10 +969,12 @@ mod tests {
             [
                 "logs/old.txt",
                 "logs/play.log",
+                "logs/play.log.err",
                 "BUILD.txt",
                 "user.env",
                 "linux/play.log",
                 "profile-P1/crashes.log",
+                "xess-files.txt",
                 "system-info.txt",
                 "launcher-console.txt"
             ]
@@ -970,6 +993,15 @@ mod tests {
         assert!(
             all.contains("<game-folder>\\title.exe") && all.contains("LARP_DLSS_PATH=<home>\\dlss")
         );
+        assert_eq!(
+            std::fs::read_to_string(out.join("logs/play.log.err")).unwrap(),
+            "failure <home>\\x"
+        );
+        let files = std::fs::read_to_string(out.join("xess-files.txt")).unwrap();
+        assert!(files.contains("bin/xess/libxess.dll (present)"), "{files}");
+        assert!(files.contains("bin/xefg/libxess_fg.dll (empty or not a file)"), "{files}");
+        assert!(files.contains("bin/xefg/dlssg_to_xefg_intel_is_better.dll (missing)"), "{files}");
+        assert!(!all.contains("private bytes"));
         assert!(!all.contains("SAVE"));
         assert!(all.contains("prefix <home>\\pfx on <computer>"), "{all}");
         assert!(all.contains("file:///mnt/<user>/a.ini: denied"), "{all}");

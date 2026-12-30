@@ -405,6 +405,8 @@ extern "system" fn window_proc(
         position.flags = (position.flags & !wm::SWP_SHOWWINDOW) | wm::SWP_NOACTIVATE;
         return 0;
     }
+    #[cfg(test)]
+    held_window_tests::note_message(hwnd, message);
     // Both direct `WM_CLOSE` (`Process.CloseMainWindow`, `taskkill` without
     // `/F`) and system close commands can arrive for any hooked window. Only
     // a close addressed to the title's presentation window ends the title.
@@ -1584,6 +1586,18 @@ mod held_window_tests {
         &BEAT
     }
 
+    /// The held window, the messages it got (a failure then says what ended the loop), and whether
+    /// the mouse knew at a `WM_NULL` that it is held.
+    static SEEN: std::sync::Mutex<(usize, Vec<u32>, bool)> = std::sync::Mutex::new((0, Vec::new(), false));
+
+    pub(super) fn note_message(hwnd: HWND, message: u32) {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.0 == hwnd as usize && seen.0 != 0 {
+            seen.1.push(message);
+            seen.2 |= message == wm::WM_NULL && crate::modules::gameinput::mouse::os_window_is_held(hwnd);
+        }
+    }
+
     fn title_window(style: u32) -> HWND {
         CreateWindowExW(
             0,
@@ -1647,11 +1661,16 @@ mod held_window_tests {
     }
 
     /// Windows' own loop, as holding the title bar starts it: it keeps the
-    /// window's thread, and the heartbeat goes on. On a desktop of its own, so
-    /// that it takes neither the mouse nor the keyboard.
+    /// window's thread, and the heartbeat goes on. Even on a desktop of its
+    /// own the loop puts the real pointer on the title bar, and somebody
+    /// moving the mouse can end it early. So it only runs where `CI` is set.
     #[test]
     fn windows_own_loop_keeps_the_thread_and_the_heartbeat_goes_on() {
         if larp_core::wine::on_wine() {
+            return;
+        }
+        if std::env::var_os("CI").is_none() {
+            eprintln!("skipped: it would move the mouse pointer; set CI to run it");
             return;
         }
         let _mouse_guard = crate::modules::gameinput::mouse::test_lock();
@@ -1669,6 +1688,7 @@ mod held_window_tests {
                     return;
                 }
                 let hwnd = title_window(wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE);
+                *SEEN.lock().unwrap() = (hwnd as usize, Vec::new(), false);
                 let _ = made.send((!hwnd.is_null()).then_some(hwnd as usize));
                 // Returns when the loop ends.
                 wm::SendMessageW(hwnd, wm::WM_SYSCOMMAND, wm::SC_MOVE as usize, 0);
@@ -1688,10 +1708,16 @@ mod held_window_tests {
         }
         let beats = beat.load(Ordering::Relaxed) - before;
         let kept = !held.is_finished();
-        // SAFETY: ends the loop; the window is alive while its thread is in it.
-        unsafe { wm::PostMessageW(hwnd as HWND, wm::WM_CANCELMODE, 0, 0) };
+        let after = since.elapsed();
+        // SAFETY: the mouse's nudge, then the end of the loop; the window is alive while its thread is in it.
+        unsafe {
+            wm::PostMessageW(hwnd as HWND, wm::WM_NULL, 0, 0);
+            wm::PostMessageW(hwnd as HWND, wm::WM_CANCELMODE, 0, 0);
+        }
         held.join().unwrap();
-        assert!(kept, "the loop did not keep the thread");
+        let (_, seen, known_held) = std::mem::take(&mut *SEEN.lock().unwrap());
+        assert!(kept, "the loop did not keep the thread: {beats} beats in {after:?}, messages {seen:x?}");
+        assert!(known_held, "the mouse would be taken from the player's hand");
         assert!(beats >= 3, "{beats} beats");
         println!("{beats} beats in {} ms, the thread kept in Windows' loop", since.elapsed().as_millis());
     }

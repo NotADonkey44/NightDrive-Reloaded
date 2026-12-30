@@ -175,8 +175,8 @@ const RESOLUTION_NAMES: &[(&str, &str)] = &[
     ("936p", "1664x936"),
     ("720p", "1280x720"),
 ];
-fn stream_budget(v: &str) -> bool {
-    v == "default" || number_in(v, 1, 9_999_999)
+fn memory_budget(v: &str) -> bool {
+    v == "default" || number_in(v, 1, 1_048_576)
 }
 fn folder(v: &str) -> bool {
     !v.trim().is_empty() && !v.contains(['\n', '\r', '"'])
@@ -250,6 +250,15 @@ pub const SETTINGS: &[Setting] = &[
         ]),
         "windowed",
         "Borderless covers the monitor without a frame. Alt+Enter switches while playing.",
+    ),
+    s(
+        "LARP_TEARING",
+        "Allow tearing",
+        GROUP_DISPLAY,
+        Target::Env,
+        Kind::Choice(ON_OFF),
+        "on",
+        "On shows each frame at once, which is what G-SYNC and FreeSync need. Off keeps frames from changing in the middle of the screen. Needs LARP v1.4.1 or newer.",
     ),
     s(
         "LARP_HDR",
@@ -340,10 +349,11 @@ pub const SETTINGS: &[Setting] = &[
             ("dlss", "NVIDIA DLSS"),
             ("fsr", "AMD FSR"),
             ("dittosr", "DittoSR"),
+            ("xess", "Intel XeSS"),
             ("off", "Off (the game's own)"),
         ]),
         "DLSS where it is ready, else FSR",
-        "What answers the game's upscaler. Can also be changed while playing (F10).",
+        "Choose an upscaler here or in F10. Intel XeSS is included. If bin/xess/libxess.dll is missing, unzip the FULL package again.",
     ),
     s(
         "LARP_UPSCALER_SCALE",
@@ -387,9 +397,10 @@ pub const SETTINGS: &[Setting] = &[
             ("fsr", "AMD FSR"),
             ("mvfg", "MVFG"),
             ("ditto", "Ditto"),
+            ("xess", "XeSS"),
         ]),
         "DLSS where it can run, else FSR",
-        "What generates the extra frames.",
+        "What generates the extra frames. XeSS is included and takes effect after a restart.",
     ),
     s(
         "LARP_FG_BACKEND",
@@ -400,7 +411,7 @@ pub const SETTINGS: &[Setting] = &[
             ("ngx", "NGX (LARP's own)"),
             ("streamline", "NVIDIA Streamline"),
         ]),
-        "ngx",
+        "Streamline when MFG Unlocker or OptiScaler needs it, else NGX",
         "Streamline needs the Streamline files in bin\\streamline.",
     ),
     s(
@@ -418,8 +429,17 @@ pub const SETTINGS: &[Setting] = &[
         GROUP_UPSCALING,
         Target::Env,
         Kind::Choice(ON_OFF),
+        "On when MFG Unlocker is in LARP's folder, else off",
+        "LARP's built-in unlocker for 2x to 6x on supported NVIDIA cards. Off also keeps an MFG Unlocker file out that is in LARP's folder.",
+    ),
+    s(
+        "LARP_LAMP_SHADOW_REACH",
+        "Lamp shadow distance",
+        GROUP_PERFORMANCE,
+        Target::Env,
+        Kind::Choice(&[("1", "Off"), ("1.5", "1.5x"), ("2", "2x"), ("2.5", "2.5x")]),
         "off",
-        "LARP's built-in unlocker for 2x to 6x on supported NVIDIA cards.",
+        "How far away lamps keep their sharp shadows. Higher values cost some frame rate where many lamps are near, and no graphics memory.",
     ),
     s(
         super::gamesettings::SMALL_CARD,
@@ -432,15 +452,27 @@ pub const SETTINGS: &[Setting] = &[
     ),
     s(
         "stream_budget",
-        "Streaming budget (MB)",
+        "Texture and model streaming (MiB)",
         GROUP_PERFORMANCE,
         Target::Options,
         Kind::Text {
-            hint: "default, or MB such as 2000",
-            validate: stream_budget,
+            hint: "default, or MiB such as 2000",
+            validate: memory_budget,
         },
         "default",
-        "Memory the game may use for streamed textures and geometry. Lower it when the card's memory fills up.",
+        "Only limits streamed textures and models. A manual value replaces automatic sizing and cannot increase the game's original pool. Use Total VRAM budget for the whole card.",
+    ),
+    s(
+        "card_budget",
+        "Total VRAM budget (MiB)",
+        GROUP_PERFORMANCE,
+        Target::Options,
+        Kind::Text {
+            hint: "default, or MiB such as 12288",
+            validate: memory_budget,
+        },
+        "default",
+        "In LARP 1.4.1 and newer, lowers the overall VRAM budget if below the system budget. Use 12288 for 12 GiB. Required resources may exceed it. Default leaves the choice to F10 or the system.",
     ),
     x(s(
         "LARP_VRAM_RESERVE",
@@ -551,8 +583,8 @@ pub const SETTINGS: &[Setting] = &[
         GROUP_MODS,
         Target::Env,
         Kind::Choice(ON_OFF),
-        "off",
-        "No mods, no frame generation, windowed. For finding what makes a start fail.",
+        "ask after a crash",
+        "On starts in a window without mods or frame generation. Off skips the recovery prompt after a crash.",
     ),
     s(
         "LARP_CRASH_DUMP",
@@ -741,6 +773,42 @@ impl Setting {
             .find(|(short, _)| short.eq_ignore_ascii_case(v.trim()))
             .map_or(v, |(_, full)| *full)
     }
+    /// For the output size: said when `value` has another shape than the `screen` and a size
+    /// in the list has the screen's own. Without a `value` the picture is 16:9.
+    pub fn other_shape(&self, value: Option<&str>, screen: Option<(u32, u32)>) -> Option<String> {
+        if self.key != "LARP_RESOLUTION" {
+            return None;
+        }
+        let size = |v: &str| {
+            let (w, h) = v.split_once('x')?;
+            Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
+        };
+        // Within 3 in 100: 2560 x 1080 and 3840 x 1600 are 3440 x 1440's shape.
+        let same = |a: (u32, u32), b: (u32, u32)| {
+            let (a, b) = (
+                f64::from(a.0) * f64::from(b.1),
+                f64::from(b.0) * f64::from(a.1),
+            );
+            (a - b).abs() <= 0.03 * b
+        };
+        let screen = screen.filter(|&(w, h)| w > 0 && h > 0)?;
+        // A size set by hand is the player's own choice.
+        let listed = |v| Some(self.full_name(v)).filter(|v| self.accepts(v));
+        let picture = value.map_or(Some((16, 9)), |v| listed(v).and_then(size))?;
+        if same(picture, screen) {
+            return None;
+        }
+        let pixels = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+        let (w, h) = RESOLUTIONS
+            .iter()
+            .filter_map(|(v, _)| size(v))
+            .filter(|&s| same(s, screen))
+            .min_by_key(|&s| pixels(s).abs_diff(pixels(screen)))?;
+        Some(format!(
+            "This size does not have the shape of your screen ({} x {}). {w} x {h} does.",
+            screen.0, screen.1
+        ))
+    }
     /// Writes `value`, or removes the line for `None`. Refuses values LARP would reject.
     pub fn write(&self, file: &mut KeyValueFile, value: Option<&str>) -> Result<(), String> {
         if let Some(v) = value {
@@ -768,6 +836,20 @@ mod tests {
     use super::*;
     use crate::core::inifile::Dialect;
     use std::collections::HashSet;
+
+    #[test]
+    fn the_card_budget_is_separate_from_the_stream_budget() {
+        let card = Setting::by_key("card_budget").expect("card memory row");
+        for os in [Os::Windows, Os::Linux] {
+            assert_eq!(card.file_on(os), Some(Target::Options));
+        }
+        let mut ini = KeyValueFile::parse("stream_budget = 4000\n", Dialect::Ini);
+        card.write(&mut ini, Some("12288")).unwrap();
+        assert_eq!(ini.get("card_budget").as_deref(), Some("12288"));
+        assert_eq!(ini.get("stream_budget").as_deref(), Some("4000"));
+        assert!(card.accepts("default") && !card.accepts("0") && !card.accepts("1048577"));
+        assert_eq!(reset(&mut ini, Target::Options), 2);
+    }
 
     #[test]
     fn the_table_is_consistent() {
@@ -802,7 +884,7 @@ mod tests {
             }
         }
         assert_eq!(groups().len(), 7);
-        assert_eq!(SETTINGS.len(), 42);
+        assert_eq!(SETTINGS.len(), 45);
         for key in [
             "LARP_UPSCALER",
             "LARP_FRAME_GENERATION",
@@ -840,6 +922,7 @@ mod tests {
         assert_eq!(
             unused,
             [
+                "LARP_TEARING",
                 "LARP_HDR_MAX_NITS",
                 "LARP_HDR_PAPER_WHITE",
                 "LARP_DEPTH_OF_FIELD",
@@ -847,6 +930,7 @@ mod tests {
                 "LARP_PANEL_COLOR",
                 "LARP_FG_BACKEND",
                 "LARP_MFG_UNLOCKER",
+                "LARP_LAMP_SHADOW_REACH",
                 "LARP_SMALL_CARD",
                 "LARP_VRAM_RESERVE",
                 "LARP_CONTROLS",
@@ -870,6 +954,14 @@ mod tests {
             assert_eq!(on_linux(key), OnLinux::NotUsed, "{key}");
         }
         assert_eq!(on_linux("LARP_PROMPTS"), OnLinux::Used);
+    }
+
+    #[test]
+    fn xess_is_a_packaged_choice_and_the_default_stays_with_dlss_or_fsr() {
+        let upscaler = Setting::by_key("LARP_UPSCALER").unwrap();
+        assert!(upscaler.accepts("xess"));
+        assert!(upscaler.help.contains("bin/xess/libxess.dll"));
+        assert_eq!(upscaler.default, "DLSS where it is ready, else FSR");
     }
 
     #[test]
@@ -925,6 +1017,18 @@ mod tests {
     }
 
     #[test]
+    fn safe_mode_distinguishes_asking_after_a_crash_from_off() {
+        let safe = Setting::by_key("LARP_SAFE_MODE").unwrap();
+        let mut file = KeyValueFile::parse("", Dialect::Env);
+        safe.write(&mut file, Some("0")).unwrap();
+        assert_eq!(file.get(safe.key).as_deref(), Some("0"));
+        assert_eq!(safe.describe(file.get(safe.key).as_deref()), "Off");
+        safe.write(&mut file, None).unwrap();
+        assert_eq!(file.get(safe.key), None);
+        assert!(safe.describe(None).contains("ask after a crash"));
+    }
+
+    #[test]
     fn describes_values_and_resets_only_what_it_manages() {
         let up = Setting::by_key("LARP_UPSCALER").unwrap();
         assert_eq!(
@@ -956,5 +1060,46 @@ mod tests {
         );
         assert_eq!(reset(&mut controls, Target::Controls), 2);
         assert_eq!(controls.to_string(), "move_up = W, UP\r\n");
+    }
+
+    #[test]
+    fn a_size_of_another_shape_than_the_screen_names_one_that_fits() {
+        let res = Setting::by_key("LARP_RESOLUTION").unwrap();
+        let names = |value, screen| {
+            let said = res.other_shape(value, Some(screen))?;
+            let fits = said.split(").").nth(1).unwrap().trim();
+            Some(fits.trim_end_matches(" does.").replace(' ', ""))
+        };
+        for (value, screen, fits) in [
+            (None, (3440, 1440), "3440x1440"),
+            (Some("1440p"), (2560, 1080), "3440x1440"),
+            (Some("2560x1440"), (3840, 1600), "3440x1440"),
+            (Some("3440x1440"), (5120, 1440), "5120x1440"),
+            (None, (3840, 1080), "5120x1440"),
+            (Some("1920x1080"), (2560, 1600), "2560x1600"),
+            (None, (1920, 1200), "1920x1200"),
+            // A wide picture on an ordinary screen.
+            (Some("5120x1440"), (2560, 1440), "2560x1440"),
+        ] {
+            assert_eq!(names(value, screen).as_deref(), Some(fits), "{value:?} on {screen:?}");
+        }
+        for (value, screen) in [
+            (None, (3840, 2160)),
+            (None, (1366, 768)),
+            (Some("3440x1440"), (3440, 1440)),
+            (Some("3440x1440"), (2560, 1080)),
+            (Some("1920x1200"), (2560, 1600)),
+            // No size of the list has these shapes.
+            (None, (1024, 768)),
+            (None, (1080, 1920)),
+            (Some("set by hand"), (3440, 1440)),
+            (Some("2560x1080"), (1920, 1080)),
+            (Some("1920x0"), (3440, 1440)),
+        ] {
+            assert_eq!(names(value, screen), None, "{value:?} on {screen:?}");
+        }
+        assert_eq!(res.other_shape(None, None), None);
+        let mode = Setting::by_key("LARP_DISPLAY_MODE").unwrap();
+        assert_eq!(mode.other_shape(None, Some((3440, 1440))), None);
     }
 }

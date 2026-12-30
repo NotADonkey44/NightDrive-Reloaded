@@ -17,8 +17,9 @@ import subprocess
 import sys
 
 TARGET = "x86_64-pc-windows-msvc"
-CPU = "x86-64-v3"
-SCHEMA = 2
+CPU_DEFAULT = "x86-64-v3"
+CPU_CHOICES = ("x86-64-v3", "znver5")
+SCHEMA = 3
 ROOT = Path(__file__).resolve().parents[1]
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}\Z")
 
@@ -63,7 +64,7 @@ def run(argv, *, env=None, capture=True):
     return p.stdout.strip() if capture else ""
 
 
-def isolated_env(base, target_dir, lto, units, profile_flag=None, rustc=None):
+def isolated_env(base, target_dir, lto, units, profile_flag=None, rustc=None, cpu=CPU_DEFAULT):
     """Match the two release arms; never alter caller environment."""
     env = dict(base)
     for k in list(env):
@@ -74,7 +75,9 @@ def isolated_env(base, target_dir, lto, units, profile_flag=None, rustc=None):
                 or name.startswith("CARGO_PROFILE_RELEASE_")
                 or (name.startswith("CARGO_TARGET_") and name.endswith("_RUSTFLAGS"))):
             del env[k]
-    flags = ["-C", f"target-cpu={CPU}"]
+    if cpu not in CPU_CHOICES:
+        fail("unsupported CPU target")
+    flags = ["-C", f"target-cpu={cpu}"]
     if profile_flag:
         if "\x1f" in profile_flag:
             fail("profile path contains rustflags separator")
@@ -119,7 +122,7 @@ def toolchain(tool):
                             "llvm_profdata_sha256": digest(profdata)}
 
 
-def build_context(base, root, cargo_home):
+def build_context(base, root, cargo_home, cpu=CPU_DEFAULT):
     """Fingerprint inherited inputs, not their potentially sensitive values.
 
     Relative source and Cargo-home config locations are included even when
@@ -127,7 +130,7 @@ def build_context(base, root, cargo_home):
     inputs remain a cooperative machine prerequisite, not a hermetic proof.
     """
     effective = isolated_env(base, "<session-target>", "thin", 1,
-                             rustc="<selected-rustc>")
+                             rustc="<selected-rustc>", cpu=cpu)
     canonical = sorted((k.upper(), v) for k, v in effective.items())
     env_sha = hashlib.sha256(json.dumps(canonical, ensure_ascii=True,
                                        separators=(",", ":")).encode()).hexdigest()
@@ -146,14 +149,14 @@ def build_context(base, root, cargo_home):
     return {"environment_sha256": env_sha, "cargo_configs": configs}
 
 
-def current_build_context():
+def current_build_context(cpu=CPU_DEFAULT):
     home = Path(os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")))
     home = Path(os.path.abspath(ROOT / home))
-    return build_context(os.environ, ROOT, home)
+    return build_context(os.environ, ROOT, home, cpu)
 
 
-def identity(tool, lto, units):
-    if lto not in {"thin", "fat"} or type(units) is not int or not 1 <= units <= 256:
+def identity(tool, lto, units, cpu=CPU_DEFAULT):
+    if lto not in {"thin", "fat"} or type(units) is not int or not 1 <= units <= 256 or cpu not in CPU_CHOICES:
         fail("invalid release profile")
     if run(["git", "status", "--porcelain", "--untracked-files=normal"]):
         fail("PGO requires a clean committed source tree")
@@ -161,10 +164,10 @@ def identity(tool, lto, units):
     spec = {"schema": SCHEMA, "source": run(["git", "rev-parse", "HEAD"]),
             "tree": run(["git", "rev-parse", "HEAD^{tree}"]),
             "cargo_lock_sha256": digest(ROOT / "Cargo.lock"),
-            "compiler": compiler, "target": TARGET, "cpu": CPU,
+            "compiler": compiler, "target": TARGET, "cpu": cpu,
             "lto": lto, "codegen_units": units, "package": "larp",
             "features": "default", "build": "release,locked,offline",
-            "build_context": current_build_context()}
+            "build_context": current_build_context(cpu)}
     return cargo, profdata, spec
 
 
@@ -223,14 +226,14 @@ def build_binary(cargo, spec, session, mode, profile_flag, verify_inputs=lambda:
     if target.exists():
         fail("private Cargo target already exists; start a fresh session after failed build")
     env = isolated_env(os.environ, target, spec["lto"], spec["codegen_units"], profile_flag,
-                       rustc=spec["compiler"]["rustc_path"])
+                       rustc=spec["compiler"]["rustc_path"], cpu=spec["cpu"])
     if cargo != [spec["compiler"]["cargo_path"]]:
         fail("Cargo command differs from recorded executable")
     log = session / (mode + "-build.log")
     run_build([*cargo, "build", "--release", "--locked", "--offline", "-p", "larp",
                "--target", TARGET], env, log, mode)
     # Verify source and compiler again before publishing a candidate.
-    _, _, current = identity(spec["compiler"]["toolchain"], spec["lto"], spec["codegen_units"])
+    _, _, current = identity(spec["compiler"]["toolchain"], spec["lto"], spec["codegen_units"], spec.get("cpu", CPU_DEFAULT))
     expect_identity(spec, current)
     verify_inputs()
     exe = plain(target / TARGET / "release" / "larp.exe")
@@ -256,7 +259,7 @@ def open_session(path):
     receipt = read_json(path / "training.json")
     spec = receipt["spec"]
     cargo, profdata, current = identity(spec["compiler"]["toolchain"],
-                                      spec["lto"], spec["codegen_units"])
+                                      spec["lto"], spec["codegen_units"], spec.get("cpu", CPU_DEFAULT))
     expect_identity(spec, current)
     if digest(plain(path / "generate" / "larp.exe")) != receipt["binary_sha256"]:
         fail("training executable changed")
@@ -266,7 +269,7 @@ def open_session(path):
 def generate(args):
     session = session_path(args.session)
     plain(session.parent, directory=True)
-    cargo, _, spec = identity(args.toolchain, args.lto, args.codegen_units)
+    cargo, _, spec = identity(args.toolchain, args.lto, args.codegen_units, args.cpu)
     session.mkdir()
     raw = session / "raw"
     raw.mkdir()
@@ -370,6 +373,7 @@ def main():
     g.add_argument("--toolchain", required=True)
     g.add_argument("--lto", choices=["thin", "fat"], default="thin")
     g.add_argument("--codegen-units", type=int, default=1, choices=range(1, 257))
+    g.add_argument("--cpu", choices=CPU_CHOICES, default=CPU_DEFAULT)
     m = commands.add_parser("merge")
     m.add_argument("--session", required=True)
     m.add_argument("--workloads", type=Path, required=True)

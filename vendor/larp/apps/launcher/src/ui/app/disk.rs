@@ -4,15 +4,17 @@
 
 use super::{App, Msg, NoticeKind, Page, Task};
 use crate::core::disk::{self, Folders, Leftovers, Usage};
+use crate::core::driverstore::{Driver, Emptied, Store, Stores};
 use crate::core::{Os, carry, download, gpu, timefmt};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub enum Done {
     /// The count that was asked for with this number.
     Counted(u64, Usage),
     Cleared(Result<Option<u64>, String>),
+    StoreEmptied(Emptied),
 }
 
 #[derive(Default)]
@@ -37,7 +39,7 @@ impl State {
     }
 }
 
-const GAME_RUNS: &str = "The game is open. Close it before clearing its old shaders.";
+const GAME_RUNS: &str = "The game is open. Close it before clearing shaders.";
 
 impl App {
     fn grown_folders(&self) -> Folders {
@@ -49,7 +51,9 @@ impl App {
             self.gpu.clone()
         };
         let drivers = cards.adapters.into_iter().map(|a| a.driver).collect();
-        Folders::of(&self.places(), self.cache_now(), &self.dirs, self.os, drivers)
+        let places = self.places();
+        let stores = Stores::of(&self.user, self.os, &places.cache);
+        Folders::of(&places, self.cache_now(), &self.dirs, self.os, drivers, stores)
     }
 
     /// Counts once Settings is open, and never beside the game or another job: that would
@@ -89,6 +93,36 @@ impl App {
     }
 
     pub(super) fn clear_leftovers(&mut self, approved: Leftovers) {
+        self.clear("Clearing old shaders", move |folders, free, progress, cancel| {
+            Done::Cleared(disk::clear(folders, &approved, free, progress, cancel))
+        });
+    }
+
+    pub(super) fn empty_driver_stores(&mut self, confirmed: Vec<Store>) {
+        let processes = self.processes.clone();
+        self.clear("Emptying the graphics driver's shader store", move |folders, free, progress, cancel| {
+            // The driver's store is that of any LARP on this PC, also of one the launcher does
+            // not know.
+            let free = || {
+                free()?;
+                match carry::any_game_runs(&processes) {
+                    Ok(false) => Ok(()),
+                    Ok(true) => Err(GAME_RUNS.to_owned()),
+                    Err(e) => Err(format!("Windows does not say whether the game is open, so no more is deleted: {e}.")),
+                }
+            };
+            Done::StoreEmptied(folders.stores.empty(&confirmed, &free, progress, cancel))
+        });
+    }
+
+    /// Runs `work` as the current job, unless the game or another job runs.
+    fn clear(
+        &mut self,
+        label: &str,
+        work: impl FnOnce(&Folders, &dyn Fn() -> Result<(), String>, &dyn Fn(u64, u64), &AtomicBool) -> Done
+        + Send
+        + 'static,
+    ) {
         // The cache can be shared with a Larp folder used before.
         let programs: Vec<PathBuf> = std::iter::once(self.larp_root())
             .chain(self.cfg.earlier_roots.iter().map(PathBuf::from))
@@ -96,13 +130,13 @@ impl App {
             .collect();
         let why = self
             .cannot_clear()
-            .or_else(|| carry::game_runs(&programs).then_some(GAME_RUNS));
+            .or_else(|| carry::game_runs(&programs, &self.processes).then_some(GAME_RUNS));
         if let Some(why) = why {
             self.notify(NoticeKind::Error, why);
             return;
         }
         let task = Task {
-            label: "Clearing old shaders".into(),
+            label: label.into(),
             done: Default::default(),
             total: Arc::new(AtomicU64::new(0)),
             cancel: Default::default(),
@@ -110,19 +144,18 @@ impl App {
         let (done, total, cancel) = (task.done.clone(), task.total.clone(), task.cancel.clone());
         let (tx, wake) = (self.tx.clone(), self.wake.clone());
         self.task = Some(task);
-        let folders = self.grown_folders();
+        let (folders, processes) = (self.grown_folders(), self.processes.clone());
         std::thread::spawn(move || {
             let progress = |d: u64, t: u64| {
                 done.store(d, Ordering::Relaxed);
                 total.store(t, Ordering::Relaxed);
                 wake();
             };
-            let free = || match carry::game_runs(&programs) {
+            let free = || match carry::game_runs(&programs, &processes) {
                 true => Err(GAME_RUNS.to_owned()),
                 false => Ok(()),
             };
-            let result = disk::clear(&folders, &approved, &free, &progress, &cancel);
-            let _ = tx.send(Msg::Disk(Done::Cleared(result)));
+            let _ = tx.send(Msg::Disk(work(&folders, &free, &progress, &cancel)));
             wake();
         });
     }
@@ -152,8 +185,80 @@ impl App {
                     Err(e) => self.notify(NoticeKind::Error, e),
                 }
             }
+            Done::StoreEmptied(result) => {
+                self.task = None;
+                self.disk.forget();
+                let (kind, text) = store_emptied(&result);
+                self.notify(kind, text);
+            }
         }
     }
+}
+
+/// What is said once the driver's store was emptied.
+fn store_emptied(done: &Emptied) -> (NoticeKind, String) {
+    let files = |n: usize, one: &str, more: &str| if n == 1 { format!("One file {one}") } else { format!("{n} files {more}") };
+    let stopped = done.ended.as_deref() == Some(download::CANCELLED);
+    let mut said = Vec::new();
+    match &done.ended {
+        Some(_) if stopped => said.push("Stopped.".to_owned()),
+        Some(why) => said.push(why.clone()),
+        None => {}
+    }
+    if done.deleted > 0 {
+        said.push(format!("{} of the graphics driver's shaders were deleted.", timefmt::size(done.bytes)));
+    } else if done.uncertain == 0 {
+        said.push("Nothing was deleted.".to_owned());
+    }
+    if done.uncertain > 0 {
+        said.push(files(
+            done.uncertain,
+            "may be deleted or still there: Windows did not confirm either.",
+            "may be deleted or still there: Windows did not confirm either.",
+        ));
+    }
+    for folder in &done.unread {
+        let what = if folder.driver == Driver::Amd { "AMD's files in it all stay" } else { "more files can be left in it" };
+        said.push(format!("{} could not be read whole, so {what}.", folder.dir.display()));
+    }
+    if done.kept > 0 && done.ended.is_some() {
+        // Some of them can have been free to go.
+        said.push(files(done.kept, "stays.", "stay."));
+    } else if done.kept > 0 {
+        said.push(files(
+            done.kept,
+            "stays: another program has it open, or Windows does not let it be deleted.",
+            "stay: other programs have them open, or Windows does not let them be deleted.",
+        ));
+        if done.deleted == 0 {
+            said.push("Close games and browsers, or try again right after a restart of the PC.".to_owned());
+        }
+    }
+    if stopped {
+        said.push("What is still there can be deleted later.".to_owned());
+    }
+    let kind = if done.uncertain > 0 || (done.ended.is_some() && !stopped) {
+        NoticeKind::Error
+    } else if stopped || done.deleted == 0 || !done.unread.is_empty() {
+        NoticeKind::Info
+    } else {
+        NoticeKind::Success
+    };
+    (kind, said.join(" "))
+}
+
+/// What the dialog says before the driver's store is emptied.
+pub fn store_question(stores: &[Store]) -> String {
+    let folders: Vec<String> = stores
+        .iter()
+        .map(|s| format!("{} in {}", timefmt::size(s.bytes), s.dir.display()))
+        .collect();
+    let others = stores.iter().any(|s| s.driver == Driver::Nvidia { only_ours: false });
+    format!(
+        "The graphics driver keeps its own compiled shaders beside LARP's. These are deleted: {}.\nThe driver makes them again when they are needed, so the next start{} takes longer and can stutter at first. This helps when that store has grown very large or holds something damaged; emptying it often only costs time. LARP's own shader cache, saves and settings stay.",
+        folders.join(", "),
+        if others { " of LARP and of every other game" } else { "" },
+    )
 }
 
 /// What the dialog says before anything is deleted.
@@ -213,6 +318,59 @@ mod tests {
         assert!(other.is_file(), "the replacement was never approved");
         assert_eq!(app.disk.usage, Some(app.grown_folders().count()));
         fs::remove_dir_all(demo.home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_drivers_store_is_emptied_once_confirmed_and_counted_again() {
+        let demo = crate::demo::build(&temp_dir("disk-driver-store"));
+        let mut app = App::new(demo.dirs.clone(), Net::new(true), gpu::GpuInfo::default());
+        app.os = Os::Windows;
+        app.user = crate::core::userenv::UserEnv::sandbox(&demo.home);
+        let store = demo.home.join("AppData/Local/NVIDIA/DXCache");
+        fs::create_dir_all(&store).unwrap();
+        fs::write(store.join("0002a9db001caae5.nvph"), "shader").unwrap();
+        let found = app.grown_folders().count().stores;
+        assert_eq!(found.iter().map(|s| s.bytes).collect::<Vec<_>>(), [6]);
+        app.confirmed(Confirm::EmptyDriverStores(found));
+        assert!(app.task.is_some());
+        while app.task.is_some() {
+            if let Msg::Disk(done) = app.rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                app.disk_done(done);
+            }
+        }
+        assert_eq!(app.grown_folders().count().stores, []);
+        assert!(!app.disk.fresh, "Settings counts again");
+        fs::remove_dir_all(demo.home).unwrap();
+    }
+
+    #[test]
+    fn what_was_deleted_and_what_stays_is_said() {
+        let went = Emptied { bytes: 6 << 30, deleted: 2, ..Default::default() };
+        let said = |done: Emptied| {
+            let (kind, text) = store_emptied(&done);
+            (kind, text.replace("6.0 GB of the graphics driver's shaders were deleted.", "WENT"))
+        };
+        let holds = |done: Emptied, kind: NoticeKind, words: &[&str], never: &str| {
+            let (is, text) = said(done);
+            assert_eq!(is, kind, "{text}");
+            assert!(words.iter().all(|word| text.contains(word)) && !text.contains(never), "{text}");
+        };
+        assert_eq!(said(went.clone()), (NoticeKind::Success, "WENT".to_owned()));
+        holds(Emptied { kept: 1, ..went.clone() }, NoticeKind::Success, &["WENT One file stays: "], "restart");
+        holds(Emptied { kept: 4, ..Default::default() }, NoticeKind::Info, &["Nothing was deleted. 4 files stay: ", "restart"], "WENT");
+        // Neither deleted nor kept, and nothing says that all stayed.
+        let uncertain = Emptied { uncertain: 1, ..Default::default() };
+        holds(uncertain, NoticeKind::Error, &["One file may be deleted or still there"], "Nothing was deleted");
+        for (driver, words) in [(Driver::Amd, "AMD's files in it all stay"), (Driver::Nvidia { only_ours: false }, "more files can be left")] {
+            let unread = vec![crate::core::driverstore::Unread { driver, dir: "C:/driver".into(), stay: 0 }];
+            holds(Emptied { unread, ..went.clone() }, NoticeKind::Info, &["WENT C:/driver could not be read whole", words], "stays");
+        }
+        // What went before a stop or a started game is said, too.
+        let ended = |why: &str| Emptied { ended: Some(why.to_owned()), ..went.clone() };
+        holds(ended(download::CANCELLED), NoticeKind::Info, &["Stopped. WENT", "later"], "Cancelled");
+        holds(ended(GAME_RUNS), NoticeKind::Error, &[GAME_RUNS, "WENT"], "Stopped");
+        holds(Emptied { kept: 1, ..ended(GAME_RUNS) }, NoticeKind::Error, &["WENT One file stays."], "another program");
     }
 
     #[test]

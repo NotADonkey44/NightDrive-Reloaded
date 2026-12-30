@@ -131,9 +131,12 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         host_f32tof16: false,
         plain_wave_counter: false,
         row_groups: false,
+        graphics_wave_halves: false,
         barycentrics_emulated: false,
         host_is_intel: false,
+        host_is_intel_xe2: false,
         intel_forms: 0,
+        asks_quad_by_lane: false,
         user_data_dense: false,
         user_table_words: false,
         promote_srvs: 0,
@@ -259,8 +262,10 @@ fn translations_with_plain_bindings_are_entries_of_their_own() {
     assert_eq!(entry_id(Form::Triangles, false, false), "shader-triangles.dxil");
     assert_eq!(entry_id(Form::Triangles, true, false), "shader-triangles-quad-mask.dxil");
     assert_eq!(entry_id(Form::ConsoleLayout, false, false), "shader-console-layout.dxil");
+    assert_eq!(entry_id(Form::KillsByDepth, false, false), "shader-kills-by-depth.dxil");
+    assert_eq!(entry_id(Form::KillsByDepth, true, false), "shader-kills-by-depth-quad-mask.dxil");
     let mut ids = vec![entry_id(Form::ConsoleLayout, false, false)];
-    for form in [Form::Own, Form::Triangles] {
+    for form in [Form::Own, Form::Triangles, Form::KillsByDepth] {
         for (quad_masked, plain) in [(false, false), (true, false), (false, true), (true, true)] {
             ids.push(entry_id(form, quad_masked, plain));
         }
@@ -279,6 +284,20 @@ fn shader_cache_source_contains_no_inline_tests() {
         !source.contains("#[test]"),
         "inline #[test] items in shader_cache.rs would perturb sources_digest() on test edits"
     );
+}
+
+#[test]
+fn disabling_gather_addressing_changes_both_keys() {
+    let base = base_inputs();
+    let off = collect_extra_switches(larp_shader::SWITCHES, |name| {
+        (name == "LARP_GATHER_ADDRESS").then(|| OsString::from("0"))
+    });
+    let old = BuildKeyInputs {
+        settings: SettingsKeyInputs { extra_switches: &off, ..base.settings },
+        ..base
+    };
+    assert_ne!(settings_digest_from(&old.settings), settings_digest_from(&base.settings));
+    assert_ne!(build_digest(&old), build_digest(&base));
 }
 
 #[test]
@@ -471,6 +490,16 @@ fn switch_order_and_duplicates_preserve_build_digest() {
 }
 
 #[test]
+fn gi_ultra_reports_replacements_only_after_translation_succeeds() {
+    assert_eq!(gi_ultra_report(Some(7), false), None);
+    assert_eq!(gi_ultra_report(Some(7), true), Some(7));
+    for translated in [false, true] {
+        assert_eq!(gi_ultra_report(Some(0), translated), Some(0));
+        assert_eq!(gi_ultra_report(None, translated), None);
+    }
+}
+
+#[test]
 fn typed_switches_are_skipped_by_extra_switch_collection() {
     let base = base_inputs();
     let baseline = build_digest(&base);
@@ -495,12 +524,14 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         "LARP_SHADER_OPT",
         "LARP_SHADER_D2",
         "LARP_SHADER_STRUCT_LIFT",
+        "LARP_LOOP_FOLD",
         "LARP_LOOP_REPORT",
         "LARP_MESH_EDGE_FLAGS",
         "LARP_LEGACY_MUL_ONE_COMPARE",
         "LARP_MESH_OUTPUTS_ONCE",
         "LARP_PLAIN_WAVE_COUNTER",
         "LARP_ROW_GROUPS",
+        "LARP_GRAPHICS_WAVE_HALVES",
         "LARP_HOST_NATIVE16",
         "LARP_HOST_F32TOF16",
         "LARP_USER_DATA_DENSE",
@@ -585,11 +616,15 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
 
     // The per-program rules must not invalidate unrelated translations.
     let scoped = [
+        "LARP_SUMMED_ADDS",
         "LARP_WIDE_JOINS_ANY_GROUP",
+        "LARP_GI_ULTRA_PROBES",
         "LARP_HEAT_HAZE",
         "LARP_LAMP_CONTACT_SHADOWS",
         "LARP_LOW_LIGHT_HISTORY",
         "LARP_DEPTH_OF_FIELD",
+        "LARP_SOUND_RAYS",
+        "LARP_KILLS_BY_DEPTH",
     ];
     assert!(scoped.iter().all(|sw| larp_shader::SWITCHES.contains(sw)));
     let all_set = collect_extra_switches(larp_shader::SWITCHES, |_| Some(OsString::from("1")));
@@ -1764,6 +1799,67 @@ fn native_f16_changes_both_translation_digests() {
 }
 
 #[test]
+fn summed_adds_leave_the_global_shader_and_manifest_keys_alone() {
+    let base = base_inputs();
+    for forms in [0, emit::INTEL_TABLE_ATOMICS] {
+        let off = SettingsKeyInputs { intel_forms: forms, ..base.settings };
+        let on = SettingsKeyInputs { intel_forms: forms | emit::INTEL_SUMMED_ADDS, ..off };
+        assert_eq!(settings_digest_from(&on), settings_digest_from(&off));
+        assert_eq!(
+            build_digest(&BuildKeyInputs { settings: on, ..base }),
+            build_digest(&BuildKeyInputs { settings: off, ..base })
+        );
+    }
+}
+
+#[test]
+fn the_quad_read_changes_both_keys_even_with_matching_intel_overrides() {
+    let base = base_inputs();
+    // Same Xe2 card and depth_only on both hosts. The other Intel forms
+    // can all be set by hand, but only native Windows reads by lane.
+    let across = SettingsKeyInputs {
+        host_nvidia: false,
+        host_is_intel: true,
+        host_is_intel_xe2: true,
+        no_live_quads: Some("depth_only"),
+        intel_forms: emit::INTEL_COMMITTED_GUARD | emit::INTEL_MED3_BITS,
+        ..base.settings
+    };
+    let by_lane = SettingsKeyInputs { asks_quad_by_lane: true, ..across };
+    let build = |settings| build_digest(&BuildKeyInputs { settings, ..base });
+    assert_ne!(settings_digest_from(&across), settings_digest_from(&by_lane));
+    assert_ne!(build(across), build(by_lane));
+    assert_key_reuse(&build(across), &build(by_lane), false);
+
+    // The old settings record for this fixture ends at intel_forms. Even
+    // a zero byte for the absent form would discard the old key.
+    let previous = |domain: &[u8], sources: Option<&[u8; 32]>| {
+        let mut old = blake3::Hasher::new();
+        hash_bytes(&mut old, domain);
+        if let Some(sources) = sources {
+            hash_bytes(&mut old, sources);
+        }
+        for limit in [across.loop_limit, across.view_heap_limit, across.view_title_limit] {
+            hash_bytes(&mut old, &limit.to_le_bytes());
+        }
+        hash_bytes(&mut old, &[1]); // wave32
+        hash_bytes(&mut old, &[0; 7]);
+        hash_tagged(&mut old, b"opt", b"no_live_quads", b"depth_only");
+        hash_bytes(&mut old, &0u32.to_le_bytes()); // host float modes
+        hash_bytes(&mut old, &[0]); // NVIDIA
+        hash_bytes(&mut old, &across.shader_opt.to_le_bytes());
+        hash_tagged(&mut old, b"opt", b"host_intel", &[1]);
+        hash_tagged(&mut old, b"opt", b"host_intel_xe2", &[1]);
+        hash_tagged(&mut old, b"opt", b"intel_forms", &[across.intel_forms]);
+        *old.finalize().as_bytes()
+    };
+    assert_eq!(settings_digest_from(&across), previous(SETTINGS_KEY_DOMAIN, None));
+    let old_build = previous(BUILD_KEY_DOMAIN, Some(&base.sources_digest));
+    assert_eq!(build(across), old_build);
+    assert_key_reuse(&old_build, &build(across), true);
+}
+
+#[test]
 fn resolved_host_settings_change_both_keys() {
     let base = base_inputs();
     let check = |settings| {
@@ -1789,10 +1885,13 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { folds_count_test: true, ..base.settings });
     check(SettingsKeyInputs { barycentrics_emulated: true, ..base.settings });
     check(SettingsKeyInputs { host_is_intel: true, ..base.settings });
+    check(SettingsKeyInputs { host_is_intel_xe2: true, ..base.settings });
+    check(SettingsKeyInputs { no_live_quads: Some("depth_only"), ..base.settings });
     check(SettingsKeyInputs { legacy_mul_one_compare: true, ..base.settings });
     check(SettingsKeyInputs { mesh_outputs_once: true, ..base.settings });
     check(SettingsKeyInputs { plain_wave_counter: true, ..base.settings });
     check(SettingsKeyInputs { row_groups: true, ..base.settings });
+    check(SettingsKeyInputs { graphics_wave_halves: true, ..base.settings });
     check(SettingsKeyInputs { intel_forms: 1, ..base.settings });
     check(SettingsKeyInputs { host_f32tof16: true, ..base.settings });
     check(SettingsKeyInputs { host_f16_conversion: true, ..base.settings });

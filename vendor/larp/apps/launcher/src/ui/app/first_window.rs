@@ -74,13 +74,14 @@ impl App {
                 .any(|(key, _)| *key == DISPLAY_MODE)
     }
 
-    /// Writes the answers of the setup into LARP's settings, as soon as there is a LARP.
-    /// Until then the launcher keeps them.
+    /// Writes the answers of the setup into LARP's settings, as soon as there is a LARP
+    /// and no game runs. Until then the launcher keeps them. While there are any it reads
+    /// every process: for a press, not every frame.
     pub(super) fn write_first_answers(&mut self) {
         if self.cfg.first_full_screen.is_none() && self.cfg.first_recommended.is_none() {
             return;
         }
-        if !self.larp_installed() || self.profile().is_none() || self.game_open() {
+        if !self.larp_installed() || self.profile().is_none() || self.game_runs() {
             return;
         }
         // A LARP folder chosen since then may have been played from.

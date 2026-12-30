@@ -158,7 +158,15 @@ fn ask_with(list: &HostList, history: &HistoryToken) -> Result<Guides, Fallback>
 fn ask_at_with(list: &HostList, size: [u32; 2], history: &HistoryToken) -> Result<Guides, Fallback> {
     let mut state = Box::<crate::draw::State>::default();
     let sources = preflight(list, Some(0), size, FRAME, None)?;
-    gather(list, &mut state, &sources, None, history)
+    gather(list, &mut state, &sources, None, None, false, history)
+}
+
+/// As [`ask_with`], for a dispatch that carries the title's reset, a camera
+/// cut.
+fn ask_cut(list: &HostList, history: &HistoryToken) -> Result<Guides, Fallback> {
+    let mut state = Box::<crate::draw::State>::default();
+    let sources = preflight(list, Some(0), RENDER, FRAME, None)?;
+    gather(list, &mut state, &sources, None, None, true, history)
 }
 
 /// The G-buffer's targets (albedo, normals, specular), each drawn to in
@@ -332,7 +340,7 @@ fn the_guides_are_the_titles_targets_decoded_and_leave_their_layouts_alone() {
             sources.reads.views[ALBEDO].Format = DXGI_FORMAT(RGBA8 as i32);
             sources.reads.decode_srgb = true;
         }
-        let guides = gather(&list, &mut state, &sources, None, &HistoryToken::new())
+        let guides = gather(&list, &mut state, &sources, None, None, false, &HistoryToken::new())
             .unwrap_or_else(|why| panic!("{case}: {why:?}"));
         albedo.move_to(&list, TARGET, 0);
         normals.move_to(&list, normals_in, 0);
@@ -551,6 +559,176 @@ fn a_pass_not_submitted_ahead_of_the_dispatch_feeds_no_guides() {
     host.execute(&[&dispatch, &draws]);
     layer.assert_clean();
     assert_converted("the pass before", landed, first);
+}
+
+/// What a dispatch that knows no pass is given where a list drew one
+/// ([`late`], as `crate::dlss` asks it), for a camera cut or not.
+fn ask_late(list: &HostList, history: &HistoryToken, cut: bool) -> Result<Guides, Fallback> {
+    let left = late(list, Some(0), Fallback::NoGbuffer, RENDER, FRAME, cut, None)?;
+    gather_late(list, &left, None, None, history)
+}
+
+/// A dispatch recorded while its frame's pass is in a list not submitted yet
+/// (the first frame after the map, a pause or a load; a camera cut) knows no
+/// pass to read, and leaves its guides to its submission: they hold that
+/// pass where its list is submitted ahead, and their defaults, with the
+/// history started again, where none is. At a camera cut only the pass
+/// submitted behind the dispatch before is read, also where the cut's
+/// recording picked one: one ahead of that shows the view before the cut.
+#[test]
+#[ignore = "requires hardware D3D12 enhanced barriers and LARP_D3D12_DEBUG=1; run in isolation"]
+fn a_dispatch_recorded_ahead_of_its_frames_pass_reads_it_at_its_submission() {
+    let alone = Alone::new();
+    alone.active();
+    let host = crate::host::host().expect("D3D12 host with enhanced barriers");
+    static ERROR: AtomicI32 = AtomicI32::new(-1);
+    let layer = Callback::listen(host, &ERROR)
+        .expect("LARP_D3D12_DEBUG=1 with Windows Graphics Tools installed");
+    let targets: [TitleTarget; 3] = std::array::from_fn(|_| TitleTarget::new());
+    let history = HistoryToken::new();
+    let left = || Counts::now().left_late;
+    let skipped = || Counts::now().preludes_skipped;
+    let (left_before, skipped_before) = (left(), skipped());
+
+    // No list drew the pass: the frame goes as it did.
+    let dispatch = title_list(host);
+    assert_eq!(ask_late(&dispatch, &history, false).err(), Some(Fallback::NoGbuffer), "nothing drawn");
+    drop(dispatch);
+
+    // The frame's pass is recorded beside the dispatch and submitted ahead of it.
+    let first = [0.5, 0.25, 0.0, 1.0];
+    let [draws, dispatch] = std::array::from_fn(|_| title_list(host));
+    draw_gbuffer(&draws, &targets, first, 0, [READABLE; 3]);
+    assert_eq!(ask(&dispatch).err(), Some(Fallback::NoGbuffer), "positive control: none is submitted");
+    let guides = ask_late(&dispatch, &history, false).unwrap_or_else(|why| panic!("drawn beside it: {why:?}"));
+    assert_eq!(dispatch.rr.prelude().map(|prelude| prelude.waits()), Some(Waits::Late));
+    assert!(!history.evaluates(Some(Waits::Late), false), "its own evaluation goes on");
+    assert!(history.evaluates(None, false), "one recorded beside it starts again: it may find no pass");
+    assert_eq!(ask_late(&dispatch, &history, false).err(), Some(Fallback::NoGbuffer), "one conversion a list");
+    dispatch.rr.note_dispatch();
+    let landed = read_back(host, &dispatch, &guides);
+    for list in [&draws, &dispatch] {
+        list.close();
+    }
+    host.execute(&[&draws, &dispatch]);
+    layer.assert_clean();
+    assert_converted("the pass submitted ahead", landed, first);
+    assert!(!history.take_dirty(), "it had its guides");
+    assert!(!history.evaluates(None, false), "submitted: the history goes on");
+    assert_eq!((left(), skipped()), (left_before + 1, skipped_before));
+
+    // A camera cut whose frame has no pass submitted ahead of its dispatch:
+    // the one there is of the view before, and is not read.
+    let [dispatch, draws] = std::array::from_fn(|_| title_list(host));
+    let second = [0.0, 0.5, 0.25, 1.0];
+    draw_gbuffer(&draws, &targets, second, READABLE, [READABLE; 3]);
+    let guides = ask_late(&dispatch, &history, true).unwrap_or_else(|why| panic!("a cut: {why:?}"));
+    dispatch.rr.note_dispatch();
+    let landed = read_back(host, &dispatch, &guides);
+    for list in [&dispatch, &draws] {
+        list.close();
+    }
+    host.execute(&[&dispatch, &draws]);
+    layer.assert_clean();
+    assert_neutral("a cut with the view before alone", &landed, RENDER);
+    assert!(history.take_dirty(), "the history starts again behind it");
+    assert_eq!((left(), skipped()), (left_before + 2, skipped_before + 1));
+
+    // Positive control: not a cut, the same order reads the pass that is
+    // there (the cut's, submitted behind its dispatch).
+    let dispatch = title_list(host);
+    let guides = ask_late(&dispatch, &history, false).unwrap_or_else(|why| panic!("no cut: {why:?}"));
+    dispatch.rr.note_dispatch();
+    let landed = read_back(host, &dispatch, &guides);
+    dispatch.close();
+    host.execute(&[&dispatch]);
+    layer.assert_clean();
+    assert_converted("no cut", landed, second);
+
+    // A cut with its own pass submitted ahead of its dispatch reads it.
+    let [draws, dispatch] = std::array::from_fn(|_| title_list(host));
+    let third = [0.25, 0.0, 0.5, 1.0];
+    draw_gbuffer(&draws, &targets, third, READABLE, [READABLE; 3]);
+    let guides = ask_late(&dispatch, &history, true).unwrap_or_else(|why| panic!("a cut with its pass: {why:?}"));
+    dispatch.rr.note_dispatch();
+    let landed = read_back(host, &dispatch, &guides);
+    for list in [&draws, &dispatch] {
+        list.close();
+    }
+    host.execute(&[&draws, &dispatch]);
+    layer.assert_clean();
+    assert_converted("a cut with its pass", landed, third);
+    assert!(!history.take_dirty());
+
+    // The device is removed between the recording and the submission: the
+    // submission records no conversion, neither of the pass nor the defaults.
+    let [draws, dispatch] = std::array::from_fn(|_| title_list(host));
+    let fourth = [0.5, 0.5, 0.0, 1.0];
+    draw_gbuffer(&draws, &targets, fourth, READABLE, [READABLE; 3]);
+    let guides = ask_late(&dispatch, &history, false).unwrap_or_else(|why| panic!("before the removal: {why:?}"));
+    dispatch.rr.note_dispatch();
+    let landed = read_back(host, &dispatch, &guides);
+    for list in [&draws, &dispatch] {
+        list.close();
+    }
+    let skipped_so_far = skipped();
+    crate::fsrfg::REMOVED_FOR_TEST.set(true);
+    host.execute(&[&draws, &dispatch]);
+    crate::fsrfg::REMOVED_FOR_TEST.set(false);
+    layer.assert_clean();
+    assert_converted("a removed device: what the guides held before", landed, third);
+    assert_eq!(skipped(), skipped_so_far, "nothing was recorded, not the defaults either");
+    // Its wait and its claim on the guides ended with the submission: an
+    // evaluation recorded now keeps the history, and no later frame finds
+    // the guides taken.
+    assert!(!history.evaluates(None, false), "the wait is over");
+    // (On a full card: a read that a waiting write keeps out is refused there.)
+    assert!(convert::admit(RENDER, Some(0), FRAME, convert::Use::Read).is_ok(), "the claim is over");
+
+    // A cut whose recording picks a pass: the view before's, submitted while
+    // that view's dispatch, recorded ahead of the cut, still waits (so the
+    // pass's frame alone spoke for it). At the cut's submission that dispatch
+    // has run, and the order tells the pass is not the cut's: it is not read.
+    let [draws, before, dispatch] = std::array::from_fn(|_| title_list(host));
+    let fifth = [0.0, 0.25, 0.5, 1.0];
+    draw_gbuffer(&draws, &targets, fifth, READABLE, [READABLE; 3]);
+    draws.close();
+    host.execute(&[&draws]);
+    before.rr.note_dispatch();
+    let guides = ask_cut(&dispatch, &history).unwrap_or_else(|why| panic!("a cut that picks a pass: {why:?}"));
+    assert_eq!(
+        dispatch.rr.prelude().map(|prelude| prelude.waits()),
+        Some(Waits::Picked),
+        "positive control: its recording picked the pass"
+    );
+    dispatch.rr.note_dispatch();
+    let landed = read_back(host, &dispatch, &guides);
+    let skipped_so_far = skipped();
+    for list in [&before, &dispatch] {
+        list.close();
+    }
+    host.execute(&[&before, &dispatch]);
+    layer.assert_clean();
+    assert_neutral("a cut that picked the view before's pass", &landed, RENDER);
+    assert!(history.take_dirty(), "the history starts again behind it");
+    assert_eq!(skipped(), skipped_so_far + 1);
+
+    // Positive control: a cut that picks its own pass, submitted behind the
+    // dispatch before it, reads it.
+    let [draws, dispatch] = std::array::from_fn(|_| title_list(host));
+    let sixth = [0.25, 0.5, 0.0, 1.0];
+    draw_gbuffer(&draws, &targets, sixth, READABLE, [READABLE; 3]);
+    draws.close();
+    host.execute(&[&draws]);
+    let guides = ask_cut(&dispatch, &history).unwrap_or_else(|why| panic!("a cut that picks its own pass: {why:?}"));
+    assert_eq!(dispatch.rr.prelude().map(|prelude| prelude.waits()), Some(Waits::Picked));
+    dispatch.rr.note_dispatch();
+    let landed = read_back(host, &dispatch, &guides);
+    dispatch.close();
+    host.execute(&[&dispatch]);
+    layer.assert_clean();
+    assert_converted("a cut that picked its own pass", landed, sixth);
+    assert!(!history.take_dirty());
 }
 
 /// A list recorded beside the dispatch's gives up what a target holds, and is
@@ -1354,14 +1532,15 @@ fn a_skipped_conversion_never_clears_the_guides_another_list_was_given() {
     // the other list goes without, as it could only find what that leaves.
     let (list, _) = converts();
     host.execute(&[&list]);
-    assert!(!history.evaluates(false, false), "submitted, with its G-buffer");
+    assert!(!history.evaluates(None, false), "submitted, with its G-buffer");
     let (list, _) = converts();
     assert!(stand_in().is_err(), "a conversion waits that may write the defaults");
-    assert!(!history.evaluates(true, false), "its own evaluation goes on");
-    assert!(history.evaluates(false, false), "one recorded beside it starts again");
+    assert_eq!(list.rr.prelude().map(|prelude| prelude.waits()), Some(Waits::Picked));
+    assert!(!history.evaluates(Some(Waits::Picked), false), "its own evaluation goes on");
+    assert!(!history.evaluates(None, false), "one recorded beside it goes on: the conversion holds its pass");
     skip(&list);
-    assert!(history.evaluates(false, false), "it skipped");
-    assert!(!history.evaluates(false, false), "told once");
+    assert!(history.evaluates(None, false), "it skipped");
+    assert!(!history.evaluates(None, false), "told once");
     assert!(stand_in().is_err(), "they hold the defaults");
 
     // The read is recorded first: the conversion has guides of its own.

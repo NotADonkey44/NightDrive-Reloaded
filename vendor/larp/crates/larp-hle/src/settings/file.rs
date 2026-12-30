@@ -254,7 +254,7 @@ fn start_reason_key(why: &str) -> Option<&'static str> {
         },
         larp_game::settings::MADE_AT_THE_START => "setting.start_reason.rt_local_shadows",
         "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
-        "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
+        "no upscaler available or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
         super::LOSES_THE_DEVICE => "setting.start_reason.loses_device",
         super::GI_DOWN => "setting.start_reason.global_illumination",
         "host GPU upload buffers are chosen once at device startup" => "setting.start_reason.upload_buffers",
@@ -483,7 +483,7 @@ mod tests {
         let mapped = [
             ("the title makes its window and back buffers at this size once, at start", "setting.start_reason.resolution"),
             ("no hook of the condition of the settings manager's update", "setting.start_reason.no_update_hook"),
-            ("neither DLSS nor FSR is there, or no hook of the title's frame reset", "setting.start_reason.no_upscaler_or_reset"),
+            ("no upscaler available or no hook of the title's frame reset", "setting.start_reason.no_upscaler_or_reset"),
         ];
         for (why, key) in mapped {
             let expected = larp_core::i18n::format("menu.effect.start", &[&larp_core::i18n::text(key)]);

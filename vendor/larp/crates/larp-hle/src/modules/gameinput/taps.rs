@@ -156,6 +156,14 @@ fn trigger_bit(trigger: usize) -> u16 {
 }
 
 impl PadTaps {
+    /// Make the next poll handle a new pad in the same slot like a change
+    /// of source. The title still remembers the last state it read.
+    pub(super) fn reset_replaced(&mut self, replaced: &[bool; super::PADS]) {
+        if self.source.is_some_and(|slot| replaced[slot]) {
+            self.source = None;
+        }
+    }
+
     /// The state to show for `pad`, the pad in host slot `source`. While not
     /// `active` it shows as it is and what waited is dropped, as it is when
     /// another pad takes the device over.

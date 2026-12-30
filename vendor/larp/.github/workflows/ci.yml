@@ -320,6 +320,15 @@ jobs:
           # No incremental data: the folder is kept, and it would only grow.
           echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
 
+      # The tests write their files into the job's own folder, which the runner
+      # empties before each job. New files in the user's temp folder were held by
+      # another program for longer than the 30 s the tests wait for one.
+      - name: Use the job's own folder for temporary files
+        shell: bash
+        run: |
+          echo "TMP=${RUNNER_TEMP:?}" >> "$GITHUB_ENV"
+          echo "TEMP=${RUNNER_TEMP:?}" >> "$GITHUB_ENV"
+
       - name: Run workspace unit tests (includes PSO blob scoping regression)
         if: matrix.part == 'tests' && steps.filter.outputs.code_changed == 'true' && steps.filter.outputs.tests == 'true'
         run: cargo test --locked --workspace
@@ -364,13 +373,8 @@ jobs:
           echo "Windows parts: $RESULT"
           [ "$RESULT" = success ]
 
-  # The launcher (apps/launcher) is a package of its own, outside the workspace,
-  # so the jobs above never build it, and a change only under apps/launcher/
-  # skips their Rust steps. These two jobs test it instead, and only when it, the
-  # crates it shares with larp.exe (crates/larp-archives, crates/larp-pccheck), the table
-  # and texts it takes from LARP (including the shared game setting aliases and values) or this file changes:
-  # the check runs on a small Linux runner so that other
-  # pull requests do not take a Windows runner for it.
+  # The launcher has its own Cargo workspace. Both Windows and Linux test it
+  # when it or its inputs change, including the shared game setting aliases and values.
   launcher-changes:
     name: Launcher change check
     if: github.event_name != 'push' || github.ref != 'refs/heads/main'
@@ -431,9 +435,37 @@ jobs:
           dir="C:/cargo-target/${RUNNER_NAME:?}-launcher"
           mkdir -p "$dir"
           echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
+          # No incremental data: the folder is kept, and it would only grow.
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+
+      # As for the workspace's tests above.
+      - name: Use the job's own folder for temporary files
+        shell: bash
+        run: |
+          echo "TMP=${RUNNER_TEMP:?}" >> "$GITHUB_ENV"
+          echo "TEMP=${RUNNER_TEMP:?}" >> "$GITHUB_ENV"
 
       - name: Run the launcher's tests
         run: cargo test --locked --manifest-path apps/launcher/Cargo.toml
+
+  launcher-linux:
+    name: Launcher Build & Tests (Linux)
+    needs: launcher-changes
+    if: needs.launcher-changes.outputs.run == 'true'
+    runs-on: [self-hosted, "${{ github.event_name == 'merge_group' && 'larp-linux-mq' || 'larp-linux' }}"]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Keep the test homes and build artifacts local to this job.
+      - name: Run native launcher tests without a display
+        run: |
+          TMPDIR="$(mktemp -d "${RUNNER_TEMP:?}/launcher.XXXXXXXX")"
+          export TMPDIR CARGO_TARGET_DIR="$TMPDIR/target"
+          unset DISPLAY WAYLAND_DISPLAY
+          cargo test --locked --manifest-path apps/launcher/Cargo.toml
 
   # Builds the workspace's Windows test binaries on Linux (cargo-xwin) and runs
   # them under Wine. Runs beside the Windows job, not after it (no `needs:`).

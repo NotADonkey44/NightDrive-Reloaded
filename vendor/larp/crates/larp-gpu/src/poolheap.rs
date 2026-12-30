@@ -36,7 +36,8 @@
 //! from the device, the physical pages under it from `larp_hle`
 //! (`crate::regions::pool_pages`), the members packed largest first at the
 //! lowest offset where everything they would overlap shares a page with
-//! them, and a heap of what that comes to. A host whose heaps hold one kind
+//! them. Inside each heap a second order can save whole pages ([`smaller_order`]).
+//! A host whose heaps hold one kind
 //! of resource gets a heap for targets, one for other textures and one for
 //! buffers. A member made after the layout, or whose description is not
 //! the one laid out, gets memory of its own as before (counted).
@@ -61,8 +62,25 @@
 //! would not be resident: the eviction waits for the lists live then
 //! (`crate::host::retire_after_lists`).
 //!
-//! The heap is cut into heaps of at most [`heap_most`] bytes where no member
-//! lies across the cut ([`in_parts`]).
+//! The next layout asks for its heaps while the title records with it, and
+//! the lists live then hold that eviction back until they have run, though
+//! they were begun after the title let go of the old members: the new heaps
+//! were made with the old ones still on the card, and where it has no room
+//! for both Windows makes them in the PC's memory. So such heaps are evicted
+//! on request right before ([`State::over`], [`evict_first`]) where no list begun by
+//! the last release is live, no submission is running or being prepared, and
+//! the next one looks at the slots before it is sent. Nothing waits for that:
+//! otherwise they go as above.
+//!
+//! Early eviction needs a list to be live before the
+//! first of its commands that names something in these heaps, whatever the
+//! command is (`crate::host::HostList::names_pool`; a draw or dispatch, which
+//! may find a buffer by its address or in the view heap, from its bind on).
+//! The title lets go of a member after it recorded that command: the list is
+//! one begun by the last release, also where its first draw comes later.
+//!
+//! Only gaps between members can divide the heap. On a discrete card under
+//! Windows, smaller parts let the system move less at a time ([`heap_parts`]).
 //!
 //! Sharing is for a card that has no room for a host copy each
 //! (`crate::cardmem::share_pool`). Where that hangs on what the members
@@ -89,7 +107,8 @@
 //! Lock order: [`STATE`] is taken under a texture's own lock
 //! (`crate::resource` `hosted`); a buffer's copy asks for its place with no
 //! lock of `crate::shadow`'s held. Under it only the reservations' lock
-//! (`crate::regions`) and the card's figures' (`crate::cardmem`) are taken,
+//! (`crate::regions`), the list order's (`crate::descriptor::stage`) and
+//! the card's figures' (`crate::cardmem`) are taken,
 //! and `larp_hle`'s table of pages is asked without waiting for it. A place
 //! is fixed per member and nothing is reserved by asking: a copy made and
 //! let go unused (another thread's was stored first) leaves nothing behind.
@@ -99,7 +118,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -140,11 +159,44 @@ struct Layout {
     placement: u64,
     heaps: Vec<ID3D12Heap>,
     places: HashMap<usize, Place>,
+    /// The last list made live when the title let go of an object of it, or
+    /// when it was made (`crate::descriptor::stage::last_live`): only that
+    /// one and those before it can name the object, as a list is made live
+    /// before it names one (`crate::host::HostList::names_pool`).
+    let_go: u64,
 }
 
 /// Share the layout's one COM reference with retirement so that [`left`]
 /// does not count the retirement itself as a placed resource.
-type Heaps = Arc<[ID3D12Heap]>;
+#[derive(Clone)]
+struct Heaps {
+    items: Arc<[ID3D12Heap]>,
+    // Only early eviction competes with retirement. A refusal also counts
+    // as a decision. No data is published through this flag.
+    decision: Option<Arc<AtomicBool>>,
+}
+
+impl Heaps {
+    fn new(heaps: Vec<ID3D12Heap>) -> Self {
+        Self { items: heaps.into(), decision: early_eviction().then(|| Arc::new(AtomicBool::new(false))) }
+    }
+
+    fn decided(&self) -> bool {
+        self.decision.as_ref().is_some_and(|flag| flag.load(Relaxed))
+    }
+}
+
+fn claim(decision: Option<&AtomicBool>) -> bool {
+    decision.is_none_or(|flag| !flag.swap(true, Relaxed))
+}
+
+impl std::ops::Deref for Heaps {
+    type Target = [ID3D12Heap];
+
+    fn deref(&self) -> &[ID3D12Heap] {
+        &self.items
+    }
+}
 
 /// A layout the title replaced: it placed the pool again, or freed the
 /// reservation. Nothing is placed in its heaps any more.
@@ -164,6 +216,8 @@ struct Replaced {
     looks: u64,
     due: u64,
     eviction: Eviction,
+    /// As [`Layout::let_go`].
+    let_go: u64,
 }
 
 impl Replaced {
@@ -251,14 +305,15 @@ impl State {
                     (since <= l.placement && l.places.contains_key(&address)).then_some(object)
                 })
                 .collect();
-            let heaps: Heaps = l.heaps.into();
+            let heaps = Heaps::new(l.heaps);
             let eviction = if owners.is_empty() {
                 due.push(heaps.clone());
                 Eviction::Handed
             } else {
                 Eviction::Owners(owners)
             };
-            self.replaced.push(Replaced { placement: l.placement, heaps, own: None, slots: 0, looks: 0, due: 0, eviction });
+            let (placement, let_go) = (l.placement, l.let_go);
+            self.replaced.push(Replaced { placement, heaps, own: None, slots: 0, looks: 0, due: 0, eviction, let_go });
         }
         let since = self.own.split_off(&placement);
         for (placement, bytes) in std::mem::replace(&mut self.own, since) {
@@ -275,10 +330,27 @@ impl State {
                 (r.looks, r.due, r.eviction) = (0, 0, eviction);
                 continue;
             }
-            let (heaps, own) = (Heaps::from([]), Some(bytes));
-            self.replaced.push(Replaced { placement, heaps, own, slots: 0, looks: 0, due: 0, eviction });
+            let (heaps, own) = (Heaps::new(Vec::new()), Some(bytes));
+            self.replaced.push(Replaced { placement, heaps, own, slots: 0, looks: 0, due: 0, eviction, let_go: 0 });
         }
         due
+    }
+
+    /// The heaps handed to retirement for eviction that no live list can
+    /// name a resource in: all of them were begun after the title let go of
+    /// the last object there.
+    fn over(&self) -> Vec<Heaps> {
+        // A counted list has no serial to compare with the last release.
+        if crate::listgate::holds_evictions() {
+            return Vec::new();
+        }
+        self.replaced
+            .iter()
+            .filter(|r| r.own.is_none() && matches!(r.eviction, Eviction::Handed)
+                && r.heaps.decision.is_some() && !r.heaps.decided()
+                && crate::descriptor::stage::none_live_from(r.let_go))
+            .map(|r| r.heaps.clone())
+            .collect()
     }
 
     /// `object` at `address` ended. A layout it was the last live title
@@ -288,8 +360,11 @@ impl State {
         if self.members.get(&address).is_some_and(|m| m.object == object) {
             self.members.remove(&address);
         }
-        if self.objects.remove(&object).is_none() {
-            return false;
+        let Some((_, since)) = self.objects.remove(&object) else { return false };
+        if early_eviction() {
+            for l in self.layouts.iter_mut().filter(|l| since <= l.placement && l.places.contains_key(&address)) {
+                l.let_go = crate::descriptor::stage::last_live();
+            }
         }
         let mut due = false;
         for r in &mut self.replaced {
@@ -298,6 +373,9 @@ impl State {
                 && owners.is_empty()
             {
                 r.eviction = Eviction::Released;
+                if r.heaps.decision.is_some() {
+                    r.let_go = crate::descriptor::stage::last_live();
+                }
                 r.due = 0;
                 due = true;
             }
@@ -434,6 +512,14 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
     let s = g.get_or_insert_with(State::default);
     s.objects.insert(object, (address, placement));
     s.members.insert(address, Member { object, end, desc, casts });
+}
+
+/// Checks the title range and its host copy before registration. The returned
+/// function adds the member once the resource has an identity.
+pub(crate) fn buffer_member(address: usize, width: u64) -> Option<impl FnOnce(usize)> {
+    let end = address.checked_add(usize::try_from(width).ok()?)?;
+    let size = crate::shadow::copy_width(width)?;
+    Some(move |object| member(object, address, end, buffer_desc(size), Box::default()))
 }
 
 #[cfg(test)]
@@ -741,10 +827,22 @@ fn raw(heap: &ID3D12Heap) -> usize {
 
 fn retire(due: Vec<Heaps>) {
     for heaps in due {
-        crate::host::retire_after_lists(Evicted(heaps), |heaps| {
-            #[cfg(test)]
-            HANDED.fetch_add(1, Relaxed);
-            crate::host::retire(heaps);
+        crate::host::retire_after_lists(Evicted(Some(heaps)), |heaps| {
+            // The lists that bind tables have ended. Those that only copy or
+            // clear are told of apart where the order does not have them.
+            if crate::listgate::direct_lists() {
+                heaps.stay("the title's lists are not written down (LARP_DEFER_LISTS)");
+                return;
+            }
+            crate::listgate::after(move |waited| {
+                if waited == crate::listgate::Waited::GivenUp {
+                    heaps.stay("a list the title recorded before was neither submitted nor reset");
+                    return;
+                }
+                #[cfg(test)]
+                HANDED.fetch_add(1, Relaxed);
+                crate::host::retire(heaps);
+            });
         });
     }
 }
@@ -764,42 +862,102 @@ pub(crate) fn evictions() -> (u64, u64) {
 /// Dropped after the last submission that could use these heaps. An idle
 /// retire can drop inline under a texture lock, and synchronous completion
 /// under the submission lock. Only the worker makes the driver call.
-struct Evicted(Heaps);
+struct Evicted(Option<Heaps>);
+
+// SAFETY: D3D12 heaps are free-threaded, and held here by their count.
+unsafe impl Send for Evicted {}
+
+impl Evicted {
+    /// They are not evicted: a list may still name what lies in them. Each goes
+    /// with its last resource.
+    fn stay(mut self, why: &str) {
+        // The layout can still be in State::replaced at another placement.
+        if let Some(heaps) = self.0.take()
+            && claim(heaps.decision.as_deref()) && !heaps.is_empty()
+        {
+            COUNT[NOT_EVICTED].fetch_add(1, Relaxed);
+            tracing::info!("alias pool: the heaps of a replaced layout are not evicted: {why}; they go with their last resource");
+        }
+    }
+}
 
 impl Drop for Evicted {
     fn drop(&mut self) {
-        if self.0.is_empty() {
+        let Some(heaps) = &self.0 else { return };
+        if heaps.is_empty() || heaps.decided() {
             return;
         }
         static WORKER: OnceLock<Option<Arc<crate::work_queue::WorkQueue<Heaps>>>> = OnceLock::new();
         let worker = WORKER.get_or_init(|| {
             crate::work_queue::spawn_pool("larp-pool-evict", 1, None, 0, || {}, |heaps: Heaps| {
                 let Some(host) = crate::host::host_if_initialized() else { return };
-                if evict(&heaps, |heaps| {
-                    let pageables: Vec<_> = heaps.iter().cloned().map(|h| Some(ID3D12Pageable::from(h))).collect();
-                    // SAFETY: the host created these heaps, held through the
-                    // call, so the call itself is sound. GPU work that reads
-                    // a resource in them after this is not, and of that only
-                    // part is ruled out (module docs): the layout was
-                    // replaced; no title object of it lives, or none did at
-                    // the replacement; a look begun after that ran over the
-                    // slots that showed a resource in them and made them
-                    // again from their records, before the next submission
-                    // was sent; and host::retire waited out the submissions
-                    // running or being prepared then, after the lists live
-                    // when the heaps were handed over had ended
-                    // (host::retire_after_lists). A slot that look left
-                    // unchanged can still name such a resource.
-                    unsafe { host.device.Evict(&pageables) }
-                }) {
-                    COUNT[EVICTED].fetch_add(1, Relaxed);
-                }
+                // The layout was replaced; no title object of it lives, or
+                // none did at the replacement; a look begun after that ran
+                // over the slots that showed a resource in them and made
+                // them again from their records, before the next submission
+                // was sent; and host::retire waited out the submissions
+                // running or being prepared then, after the lists live when
+                // the heaps were handed over had ended
+                // (host::retire_after_lists), those that only copy or
+                // clear among them (crate::listgate).
+                off_the_card(host, &heaps);
             })
         });
-        if !worker.as_ref().is_some_and(|q| q.push(self.0.clone())) {
+        if !worker.as_ref().is_some_and(|q| q.push(heaps.clone())) && claim(heaps.decision.as_deref()) {
             COUNT[NOT_EVICTED].fetch_add(1, Relaxed);
         }
     }
+}
+
+/// Evicts a replaced layout's heaps, unless they were already. The caller
+/// sees to it that no GPU work reads a resource in them after this, as far
+/// as that can be ruled out (module docs): a slot the look at the slots left
+/// unchanged can still name such a resource.
+fn off_the_card(host: &crate::host::Host, heaps: &Heaps) -> bool {
+    let done = evict_once(heaps.decision.as_deref(), &heaps.items, |heaps| {
+        let pageables: Vec<_> = heaps.iter().cloned().map(|h| Some(ID3D12Pageable::from(h))).collect();
+        // SAFETY: the host created these heaps, held through the call, so
+        // the call itself is sound; what reads them after is the caller's.
+        unsafe { host.device.Evict(&pageables) }
+    });
+    if done {
+        COUNT[EVICTED].fetch_add(1, Relaxed);
+    }
+    done
+}
+
+/// Whether replaced heaps may leave before ordinary retirement.
+pub(crate) fn early_eviction() -> bool {
+    static EARLY: OnceLock<bool> = OnceLock::new();
+    *EARLY.get_or_init(|| early_eviction_enabled(std::env::var_os("LARP_ALIAS_EVICT_FIRST").as_deref()))
+}
+
+fn early_eviction_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    // A deferred recording can hold evictions without a serial in the list order.
+    larp_core::switch::asked_in("LARP_ALIAS_EVICT_FIRST", value) == Some(true)
+}
+
+/// Right before the heaps of the next layout are made: what of `over`
+/// ([`State::over`]) can go off the card goes now. With no submission
+/// running or in preparation nothing on the card reads them, and none begins
+/// before the calls are done; the next looks at the slots first, as every
+/// layout in `over` has been replaced. The snapshot owns the heaps, so
+/// [`STATE`] need not be held across the driver call.
+fn evict_first(over: Vec<Heaps>) {
+    let Some(host) = crate::host::host_if_initialized() else { return };
+    let gone = crate::host::while_idle(|| {
+        over.iter().filter(|heaps| off_the_card(host, heaps)).fold((0, 0), |(n, bytes), heaps| {
+            // SAFETY: plain queries of live heaps.
+            (n + 1, bytes + heaps.iter().map(|heap| unsafe { heap.GetDesc() }.SizeInBytes).sum::<u64>())
+        })
+    });
+    if let Some((n @ 1.., bytes)) = gone {
+        tracing::info!("alias pool: {} MiB of {n} replaced placement(s) went off the card ahead of the next one's heaps", bytes >> 20);
+    }
+}
+
+fn evict_once<T>(decision: Option<&AtomicBool>, heaps: &[T], driver: impl FnOnce(&[T]) -> windows::core::Result<()>) -> bool {
+    claim(decision) && evict(heaps, driver)
 }
 
 fn evict<T>(heaps: &[T], driver: impl FnOnce(&[T]) -> windows::core::Result<()>) -> bool {
@@ -1215,7 +1373,7 @@ mod replaced_tests {
 
     /// A state with a layout per (range, placement); no heaps.
     fn laid_out(layouts: &[((usize, usize), u64)]) -> State {
-        let layout = |&(range, placement): &_| Layout { range, placement, heaps: Vec::new(), places: HashMap::new() };
+        let layout = |&(range, placement): &_| Layout { range, placement, heaps: Vec::new(), places: HashMap::new(), let_go: 0 };
         State { layouts: layouts.iter().map(layout).collect(), ..Default::default() }
     }
 
@@ -1263,14 +1421,264 @@ mod replaced_tests {
             || {
                 let mut list = crate::descriptor::stage::Live::default();
                 list.begin();
-                super::retire(vec![Heaps::from([])]);
+                super::retire(vec![Heaps::new(Vec::new())]);
                 assert_eq!(evictions().0, 0, "a recorded list is live");
                 list.end();
                 assert_eq!(evictions().0, 1);
-                super::retire(vec![Heaps::from([])]);
+                super::retire(vec![Heaps::new(Vec::new())]);
                 assert_eq!(evictions().0, 2, "no list is live: at once, as before");
+
+                // One that only copies, where the order does not have it.
+                list.hold_evictions();
+                super::retire(vec![Heaps::new(Vec::new())]);
+                assert_eq!(evictions().0, 2, "a list that only copies is recorded");
+                list.end();
+                assert_eq!(evictions().0, 3);
+
+                // One whose calls are not counted: never, not only later.
+                let direct = crate::listgate::Direct::new();
+                super::retire(vec![Heaps::new(Vec::new())]);
+                drop(direct);
+                assert_eq!(evictions().0, 3);
             },
         );
+    }
+
+    /// The next layout's heaps wait for no list begun after the title let go
+    /// of the old members, but for each begun before.
+    #[test]
+    fn heaps_are_over_once_no_list_begun_by_the_last_release_is_live() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "heaps_are_over_once_no_list_begun_by_the_last_release_is_live",
+            &[("LARP_ALIAS_EVICT_FIRST", "1")],
+            || {
+                use crate::descriptor::stage::Live;
+                let (mut before, mut after) = (Live::default(), Live::default());
+                before.begin();
+                let mut s = with_owner();
+                assert!(!s.gone(10, POOL.0), "nothing is replaced yet");
+                after.begin();
+                assert!(s.over().is_empty(), "the layout stands");
+                assert_eq!(s.replace(2, &[POOL]).len(), 1);
+                assert!(s.over().is_empty(), "a list begun before the release is live");
+                before.end();
+                let over = s.over();
+                assert_eq!(over.len(), 1, "only a list begun after it is");
+                assert!(Arc::ptr_eq(&over[0].items, &s.replaced[0].heaps.items));
+                after.end();
+
+                // An object that outlives the placement: not before the look after its release.
+                let mut s = with_owner();
+                s.replace(2, &[POOL]);
+                assert!(s.over().is_empty(), "the owner lives");
+                let mut late = Live::default();
+                late.begin();
+                assert!(s.gone(10, POOL.0));
+                assert!(s.over().is_empty(), "no look has begun since");
+                let begun = begin(&mut s, 0);
+                assert_eq!(end(&mut s, 0, &begun, 1).1.len(), 1);
+                assert!(s.over().is_empty(), "a list begun before the release is live");
+                late.end();
+                assert_eq!(s.over().len(), 1);
+            },
+        );
+    }
+
+    /// A list may name old members with commands that bind nothing, before
+    /// the title lets go of them, and be bound for its first draw only after:
+    /// their heaps stay until it has run, whichever command named them.
+    #[test]
+    fn heaps_stay_for_a_list_that_named_them_before_its_first_bind() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "heaps_stay_for_a_list_that_named_them_before_its_first_bind",
+            &[("LARP_ALIAS_EVICT_FIRST", "1")],
+            || {
+                use crate::barriers::{ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE, WHOLE, around};
+                use crate::host::{HostList, pix_test_support::mock_host_list};
+                use crate::resource::copyback_tests::{host_texture, pooled_host_texture};
+                const COPY_SOURCE: u32 = 0x800;
+                let commands: [(&str, fn(&HostList)); 6] = [
+                    ("a copy, clear or resolve", |list| {
+                        list.uses(std::ptr::null(), &pooled_host_texture(), COPY_SOURCE);
+                    }),
+                    ("a barrier", |list| {
+                        let copy = pooled_host_texture();
+                        let [mut barrier, _] = around(&copy.texture, WHOLE, LAYOUT_COPY_SOURCE, ACCESS_COPY_SOURCE);
+                        let says = [(0, false, false)];
+                        list.stated_batch(&[copy], std::slice::from_mut(&mut barrier), &says, &mut Vec::new());
+                    }),
+                    ("a move of the layer's", |list| list.note_bracket(&pooled_host_texture())),
+                    ("a copy into an alias", |list| {
+                        list.alias_write_epoch(&pooled_host_texture(), &host_texture());
+                    }),
+                    ("targets replaced before a draw", |list| {
+                        let copies = [pooled_host_texture(), pooled_host_texture()];
+                        let held = copies.each_ref().map(Arc::downgrade);
+                        list.hold_pool_targets(copies.into_iter());
+                        list.hold_pool_targets(std::iter::once(pooled_host_texture()));
+                        assert!(held.iter().all(|copy| copy.upgrade().is_some()));
+                        assert!(list.untouched(), "setting targets alone does no work");
+                    }),
+                    ("a copy of a buffer", |list| {
+                        list.hold_copy(&crate::shadow::Shadow::test_pooled(0x1_0000, 0x1_0000));
+                    }),
+                ];
+                for (what, name) in commands {
+                    let (list, _log) = mock_host_list();
+                    name(&list);
+                    let mut s = with_owner();
+                    assert!(!s.gone(10, POOL.0), "nothing is replaced yet");
+                    // Its first draw or dispatch.
+                    let mut bound = crate::descriptor::stage::Live::default();
+                    bound.begin();
+                    assert_eq!(s.replace(2, &[POOL]).len(), 1);
+                    assert!(s.over().is_empty(), "{what}: the list has not run");
+                    drop(list.take_live());
+                    assert_eq!(s.over().len(), 1, "{what}: only what was begun after the release is live");
+                }
+
+                // Nothing waits for a list that names none of the pool.
+                let (list, _log) = mock_host_list();
+                list.uses(std::ptr::null(), &host_texture(), COPY_SOURCE);
+                list.hold_copy(&crate::shadow::Shadow::test_owned(0x1_0000, 0x1_0000, false));
+                assert_eq!(list.order_place(), 0);
+            },
+        );
+    }
+
+    #[test]
+    fn replacing_the_pool_during_eviction_cancels_only_the_stale_placement() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "replacing_the_pool_during_eviction_cancels_only_the_stale_placement",
+            &[("LARP_ALIAS_EVICT_FIRST", "1")],
+            || {
+                let reserve = || {
+                    let (kind, flags, protect) = crate::regions::POOL;
+                    crate::regions::reserved(POOL.0, POOL.1 - POOL.0, kind, flags, protect, false);
+                };
+                reserve();
+                let first = crate::regions::pool_placements();
+                *state() = Some(laid_out(&[(POOL, first)]));
+                reserve();
+                let second = crate::regions::pool_placements();
+                let mut due = Vec::new();
+                let stale = before_layout(POOL.0, POOL, second, &mut due, || true, |heaps| {
+                    assert_eq!(heaps.len(), 1);
+                    assert!(STATE.try_lock().is_ok(), "Evict must not hold the pool lock");
+                    reserve();
+                });
+                assert!(stale.is_none());
+                drop(stale);
+                assert_eq!(due.len(), 1, "retirement still gets the old layout");
+                let latest = crate::regions::pool_placements();
+                assert!(latest > second);
+                let mut due = Vec::new();
+                let disabled = || false;
+                fn no_call(_: Vec<Heaps>) {
+                    panic!("early eviction disabled");
+                }
+                let (mut guard, found) = before_layout(POOL.0, POOL, latest, &mut due, disabled, no_call).unwrap();
+                assert_eq!(found, None);
+                *guard = Some(laid_out(&[(ELSEWHERE, latest), (POOL, latest)]));
+                drop(guard);
+                let hit = before_layout(POOL.0, POOL, latest, &mut due, || panic!("checked on hit"), no_call);
+                assert_eq!(hit.unwrap().1, Some(1));
+
+                // A competing maker installs this placement while the pool lock is released.
+                *state() = Some(laid_out(&[(POOL, first)]));
+                let raced = before_layout(POOL.0, POOL, latest, &mut due, || true, |_| {
+                    *state() = Some(laid_out(&[(POOL, latest)]));
+                });
+                assert_eq!(raced.unwrap().1, Some(0));
+            },
+        );
+    }
+
+    #[test]
+    fn a_refused_eviction_stays_refused_at_the_next_placement() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "a_refused_eviction_stays_refused_at_the_next_placement",
+            &[("LARP_ALIAS_EVICT_FIRST", "1")],
+            || {
+                let mut s = with_owner();
+                s.gone(10, POOL.0);
+                let due = s.replace(2, &[POOL]);
+                let candidates = s.over();
+                assert_eq!(candidates.len(), 1);
+                let direct = crate::listgate::Direct::new();
+                super::retire(due);
+                drop(direct);
+                assert!(s.over().is_empty(), "retirement left these heaps with their resources");
+                // A placement might have taken its snapshot before retirement refused.
+                assert!(!evict_once(candidates[0].decision.as_deref(), &[1], |_| panic!("late driver call")));
+            },
+        );
+    }
+
+    #[test]
+    fn early_eviction_waits_for_a_recording_without_a_serial() {
+        crate::host::alone_in_process::alone(
+            module_path!(), "early_eviction_waits_for_a_recording_without_a_serial", &[("LARP_ALIAS_EVICT_FIRST", "1")], || {
+                let mut recorded = crate::descriptor::stage::Live::default();
+                recorded.hold_evictions();
+                assert_eq!(recorded.serial(), 0);
+                let mut s = with_owner();
+                s.gone(10, POOL.0);
+                assert_eq!(s.replace(2, &[POOL]).len(), 1);
+                assert!(s.over().is_empty());
+                recorded.end();
+                assert_eq!(s.over().len(), 1);
+            },
+        );
+    }
+
+    #[test]
+    fn early_eviction_requires_an_explicit_request() {
+        use std::ffi::OsStr;
+        for word in [None, Some(""), Some("0"), Some("off"), Some("typo")] {
+            assert!(!early_eviction_enabled(word.map(OsStr::new)), "{word:?}");
+        }
+        for word in ["1", "on", " TRUE ", "yes"] {
+            assert!(early_eviction_enabled(Some(OsStr::new(word))), "{word:?}");
+        }
+    }
+
+    #[test]
+    fn ordinary_retirement_needs_no_shared_decision() {
+        crate::host::alone_in_process::alone(
+            module_path!(), "ordinary_retirement_needs_no_shared_decision", &[("LARP_ALIAS_EVICT_FIRST", "0")], || {
+                let mut s = with_owner();
+                s.gone(10, POOL.0);
+                let due = s.replace(2, &[POOL]);
+                assert_eq!(due.len(), 1);
+                assert!(due[0].decision.is_none());
+                assert!(s.over().is_empty());
+                let mut calls = Vec::new();
+                assert!(evict_once(due[0].decision.as_deref(), &[7], |heaps| {
+                    calls.extend_from_slice(heaps);
+                    Ok(())
+                }));
+                assert_eq!(calls, [7]);
+            },
+        );
+    }
+
+    /// What [`evict_first`] took off the card the worker leaves alone.
+    #[test]
+    fn heaps_are_evicted_once() {
+        let claimed = AtomicBool::new(false);
+        let mut calls = Vec::new();
+        let mut driver = |heaps: &[u32]| {
+            calls.push(heaps.to_vec());
+            Ok(())
+        };
+        assert!(evict_once(Some(&claimed), &[1, 2], &mut driver));
+        assert!(!evict_once(Some(&claimed), &[1, 2], &mut driver));
+        assert_eq!(calls, [vec![1, 2]]);
     }
 
     /// While a title object of a replaced layout lives, its slot may show it:
@@ -1295,7 +1703,7 @@ mod replaced_tests {
         let (ended, evicted) = end(&mut s, now, &begun, 1);
         assert!(ended.is_empty(), "a resource is still placed in it");
         assert_eq!(evicted.len(), 1);
-        assert!(Arc::ptr_eq(&evicted[0], &heaps));
+        assert!(Arc::ptr_eq(&evicted[0].items, &heaps.items));
 
         let now = s.replaced[0].due;
         let begun = begin(&mut s, now);
@@ -1320,7 +1728,7 @@ mod replaced_tests {
         assert_eq!(begun, [1], "a look is still due at once");
         let evicted = end(&mut s, 0, &begun, 1).1;
         assert_eq!(evicted.len(), 1);
-        assert!(Arc::ptr_eq(&evicted[0], &heaps));
+        assert!(Arc::ptr_eq(&evicted[0].items, &heaps.items));
     }
 
     /// A layout no title object outlived is handed to retirement at its
@@ -1330,7 +1738,7 @@ mod replaced_tests {
         let mut s = laid_out(&[(POOL, 1)]);
         let due = s.replace(2, &[POOL]);
         assert_eq!(due.len(), 1);
-        assert!(Arc::ptr_eq(&due[0], &s.replaced[0].heaps));
+        assert!(Arc::ptr_eq(&due[0].items, &s.replaced[0].heaps.items));
         let mut now = 0;
         for _ in 0..LOOKS {
             let begun = begin(&mut s, now);
@@ -1347,8 +1755,8 @@ mod replaced_tests {
         let due = s.replace(2, &[POOL]);
         assert_eq!(placements(&s), (vec![2, 3], vec![1, 2]));
         assert_eq!(due.len(), 2);
-        assert!(Arc::ptr_eq(&due[0], &s.replaced[0].heaps));
-        assert!(Arc::ptr_eq(&due[1], &s.replaced[1].heaps));
+        assert!(Arc::ptr_eq(&due[0].items, &s.replaced[0].heaps.items));
+        assert!(Arc::ptr_eq(&due[1].items, &s.replaced[1].heaps.items));
         assert!(s.replace(2, &[POOL]).is_empty());
     }
 
@@ -1366,10 +1774,35 @@ mod replaced_tests {
         let begun = begin(&mut s, 0);
         let due = end(&mut s, 0, &begun, 1).1;
         assert_eq!(due.len(), 1);
-        assert!(Arc::ptr_eq(&due[0], &s.replaced[0].heaps));
+        assert!(Arc::ptr_eq(&due[0].items, &s.replaced[0].heaps.items));
         // Object 12 is of the new placement.
         assert!(!s.gone(12, POOL.0));
         assert_eq!(placements(&s), (vec![2], vec![1]));
+    }
+
+    /// A pool buffer's copy is placed only at the size laid out for it, so
+    /// both take the tail that root views need.
+    #[test]
+    fn a_pool_buffer_is_laid_out_at_the_size_its_copy_is_made_with() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "a_pool_buffer_is_laid_out_at_the_size_its_copy_is_made_with",
+            &[("LARP_PROMOTE_SRVS", "1")],
+            || {
+                let (kind, flags, protect) = crate::regions::POOL;
+                crate::regions::reserved(POOL.0, PAGE, kind, flags, protect, true);
+                let last_page = u64::MAX - (PAGE as u64 - 1);
+                assert!(buffer_member(1, last_page).is_none(), "only the padded width overflows");
+                assert!(buffer_member(usize::MAX, 1).is_none(), "the title range wraps");
+                let join = buffer_member(POOL.0, PAGE as u64).expect("a valid range");
+                join(10);
+                let state = state();
+                let member = &state.as_ref().expect("a member").members[&POOL.0];
+                assert_eq!(member.end, POOL.0 + PAGE, "the title's bytes stay its own");
+                assert_eq!(member.desc.Width, 2 * PAGE as u64, "with room past them");
+                assert!(same(&member.desc, &buffer_desc(crate::shadow::copy_width(PAGE as u64).unwrap())));
+            },
+        );
     }
 
     #[test]
@@ -1405,7 +1838,7 @@ mod replaced_tests {
         assert_eq!(begun, [1], "the release brings a look");
         let (ended, evicted) = end(&mut s, now, &begun, 1);
         assert_eq!(evicted.len(), 1);
-        assert!(Arc::ptr_eq(&evicted[0], &heaps));
+        assert!(Arc::ptr_eq(&evicted[0].items, &heaps.items));
         assert_eq!(ended.iter().map(|e| (e.layout.placement, e.layout.looks)).collect::<Vec<_>>(), [(1, LOOKS + 1)]);
         assert!(s.replaced.is_empty());
     }
@@ -1619,37 +2052,70 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC, of: Option<u64>) -> Option<
     let one_heap = crate::host::host()?
         .options()
         .is_some_and(|options| options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0);
+    let mut due = Vec::new();
+    let placed = before_layout(address, range, placement, &mut due, early_eviction, evict_first)
+        .and_then(|(mut guard, found)| {
+            place_in(guard.as_mut()?, address, desc, (range, placement), found, one_heap, &mut due)
+        });
+    // Even a placement overtaken during Evict must hand off its old heaps.
+    retire(due);
+    placed
+}
+
+/// The index stays valid while the caller holds the returned lock. Only an
+/// early eviction can let another thread install the layout in between.
+fn before_layout(
+    address: usize,
+    range: (usize, usize),
+    placement: u64,
+    due: &mut Vec<Heaps>,
+    early: impl FnOnce() -> bool,
+    evict: impl FnOnce(Vec<Heaps>),
+) -> Option<(std::sync::MutexGuard<'static, Option<State>>, Option<usize>)> {
+    let current = || crate::regions::pool_at(address) == Some((range, placement));
     let mut g = state();
-    // The title placed its pool again meanwhile: the members are the next
-    // placement's by now, and its layout must not go for one of the last.
-    if crate::regions::pool_at(address) != Some((range, placement)) {
+    if !current() {
         COUNT[LATE].fetch_add(1, Relaxed);
         return None;
     }
     let s = g.as_mut()?;
-    let mut due = Vec::new();
-    let placed = place_in(s, address, desc, range, placement, one_heap, &mut due);
-    drop(g);
-    retire(due);
-    placed
+    let find = |s: &State| s.layouts.iter().position(|l| l.range == range && l.placement == placement);
+    let mut found = find(s);
+    if found.is_none() {
+        let live = crate::regions::pool_ranges();
+        *due = s.replace(placement, &live);
+        s.publish();
+        s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+        if !early() {
+            return Some((g, None));
+        }
+        let over = s.over();
+        if !over.is_empty() {
+            drop(g);
+            evict(over);
+            g = state();
+            if !current() {
+                COUNT[LATE].fetch_add(1, Relaxed);
+                return None;
+            }
+            found = find(g.as_ref()?);
+        }
+    }
+    Some((g, found))
 }
 
 fn place_in(
     s: &mut State,
     address: usize,
     desc: &D3D12_RESOURCE_DESC,
-    range: (usize, usize),
-    placement: u64,
+    (range, placement): ((usize, usize), u64),
+    found: Option<usize>,
     one_heap: bool,
     due: &mut Vec<Heaps>,
 ) -> Option<(ID3D12Heap, u64)> {
-    if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
-        // The layouts of placements before this one, and of reservations the
-        // title freed, are replaced: a submission has their heaps let go.
-        let live = crate::regions::pool_ranges();
-        *due = s.replace(placement, &live);
-        s.publish();
-        s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+    let layout = if let Some(index) = found {
+        s.layouts.get(index)?
+    } else {
         if s.refused.contains(&(range.0, range.1, placement)) {
             return None;
         }
@@ -1669,7 +2135,7 @@ fn place_in(
                 });
                 if stands.is_none() {
                     // Nothing is placed in its heaps: they go outside the lock.
-                    due.extend(layout.map(|l| l.heaps.into()));
+                    due.extend(layout.map(|l| Heaps::new(l.heaps)));
                     COUNT[LATE].fetch_add(1, Relaxed);
                     return None;
                 }
@@ -1688,8 +2154,8 @@ fn place_in(
                 return None;
             }
         }
-    }
-    let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
+        s.layouts.last()?
+    };
     let Some(place) = layout.places.get(&address) else {
         COUNT[LATE].fetch_add(1, Relaxed);
         return None;
@@ -1773,6 +2239,10 @@ struct PackedHeap {
     ranges: Vec<PackedRange>,
 }
 
+fn shares_page(row: &[u64], member: usize) -> bool {
+    row[member / SHARE_WORD_BITS] & (1u64 << (member % SHARE_WORD_BITS)) != 0
+}
+
 impl PackedHeap {
     /// Places a member at the lowest aligned offset where every intersected
     /// range shares a title page with it. An incompatible intersection
@@ -1793,9 +2263,7 @@ impl PackedHeap {
                 // All remaining starts are at or past the candidate's end.
                 break;
             }
-            if range.to <= at
-                || share_row[range.member / SHARE_WORD_BITS] & (1u64 << (range.member % SHARE_WORD_BITS)) != 0
-            {
+            if range.to <= at || shares_page(share_row, range.member) {
                 continue;
             }
             at = range.to.checked_next_multiple_of(alignment)?;
@@ -1821,6 +2289,32 @@ fn packed_heap_size(top: u64, page: u64, alignment: u64) -> Option<u64> {
         return None;
     }
     top.max(page).checked_next_multiple_of(page)?.checked_next_multiple_of(alignment)
+}
+
+// Try the members that take room away from the most others first, weighted
+// by size. Stay inside one finished part so neither the heap count nor any
+// member's heap changes. Keep the original offsets on a tie or overflow.
+fn smaller_order<'a>(
+    part: &[(u64, u64, usize)],
+    alignment: impl Fn(usize) -> u64,
+    row: impl Fn(usize) -> &'a [u64],
+) -> Option<Vec<PackedRange>> {
+    let unit = part.iter().map(|&(_, _, i)| alignment(i)).max()?;
+    let bytes = |top| packed_heap_size(top, PAGE as u64, unit);
+    let before = bytes(part.iter().map(|r| r.1).max()?)?;
+    let mut order = part.to_vec();
+    order.sort_by_cached_key(|&(from, to, i)| {
+        let shares = row(i);
+        let apart = part.iter().filter(|&&(_, _, j)| i != j && !shares_page(shares, j)).count();
+        let size = to - from;
+        (std::cmp::Reverse((u128::from(size) * apart as u128, size)), i)
+    });
+    let mut heap = PackedHeap::default();
+    for (from, to, i) in order {
+        heap.place(i, to - from, alignment(i), row(i))?;
+    }
+    let after = bytes(heap.ranges.iter().map(|r| r.to).max()?)?;
+    (after < before).then_some(heap.ranges)
 }
 
 /// A member's nonempty span within the immutable, address-ordered page
@@ -2015,26 +2509,26 @@ fn lay_out(
     let heaps_n = if one_heap { 1 } else { 3 };
     let mut placed: Vec<PackedHeap> = (0..heaps_n).map(|_| PackedHeap::default()).collect();
     let mut offsets = vec![0u64; ones.len()];
+    let row = |i: usize| &share_bits[i * words_per_row..(i + 1) * words_per_row];
     for &i in &order {
         let one = &ones[i];
-        let share_row = &share_bits[i * words_per_row..(i + 1) * words_per_row];
-        offsets[i] = placed[one.heap].place(i, one.size, one.alignment, share_row).ok_or(Why::NoHeap)?;
+        placed[one.heap].place(i, one.size, one.alignment, row(i)).ok_or(Why::NoHeap)?;
     }
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
-    // Each kind's heap in parts of at most [`heap_most`]; what a member
-    // overlaps stays as it was laid out.
-    let most = heap_most();
+    // Tune for Windows paging. Under Wine the translation layer owns placement.
+    let paged = host.uma_classification() == Some(false) && !crate::host::on_wine();
+    let limit = heap_limit();
     let mut kinds: Vec<usize> = Vec::new();
     let mut parts: Vec<Vec<(u64, u64, usize)>> = Vec::new();
     // The heap each member ends up in; `One::heap` stays its kind, of which there are three.
     let mut part_of = vec![0usize; ones.len()];
     for (kind, packed) in placed.into_iter().enumerate() {
         let there = packed.ranges.iter().map(|p| (p.from, p.to, p.member)).collect();
-        for part in in_parts(there, |i| ones[i].alignment, most) {
+        for part in heap_parts(there, |i| ones[i].alignment, paged, limit) {
             for &(from, _, i) in &part {
                 offsets[i] = from;
                 part_of[i] = parts.len();
@@ -2043,13 +2537,22 @@ fn lay_out(
             parts.push(part);
         }
     }
+    if larp_core::switch::asked("LARP_ALIAS_REPACK").unwrap_or(true) {
+        for part in &mut parts {
+            if let Some(smaller) = smaller_order(part, |i| ones[i].alignment, row) {
+                for (entry, r) in part.iter_mut().zip(smaller) {
+                    *entry = (r.from, r.to, r.member);
+                    offsets[r.member] = r.from;
+                }
+            }
+        }
+    }
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
     let mut held = 0u64;
     for (n, there) in parts.iter().enumerate() {
-        let top = there.iter().map(|p| p.1).max().unwrap_or(0);
-        let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
+        let (bytes, alignment) = part_size(there, |i| ones[i].alignment).ok_or(Why::NoHeap)?;
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: packed_heap_size(top, PAGE as u64, alignment).ok_or(Why::NoHeap)?,
+            SizeInBytes: bytes,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: alignment,
             Flags: flags[kinds[n]],
@@ -2097,39 +2600,79 @@ fn lay_out(
         .enumerate()
         .map(|(i, o)| (o.address, Place { heap: part_of[i], offset: offsets[i], desc: o.desc }))
         .collect();
-    Ok(Layout { range, placement, heaps, places })
+    let let_go = if early_eviction() { crate::descriptor::stage::last_live() } else { 0 };
+    Ok(Layout { range, placement, heaps, places, let_go })
 }
 
-/// The most bytes of one heap of the pool where members can be told apart
-/// into several (`LARP_ALIAS_HEAP_MAX_MB`): [`HEAP_MOST_MB`] unless said
-/// otherwise, `u64::MAX` for one heap of any size.
-fn heap_most() -> u64 {
-    static MOST: OnceLock<u64> = OnceLock::new();
-    *MOST.get_or_init(|| heap_most_of(std::env::var("LARP_ALIAS_HEAP_MAX_MB").ok().as_deref()))
+/// An explicit limit takes precedence over both automatic layouts.
+fn heap_limit() -> Option<u64> {
+    static LIMIT: OnceLock<Option<u64>> = OnceLock::new();
+    *LIMIT.get_or_init(|| heap_limit_of(std::env::var("LARP_ALIAS_HEAP_MAX_MB").ok().as_deref()))
 }
 
-/// Windows moves a heap off the card whole or not at all, and one of the
-/// pool's size may find no place on a card whose memory is in pieces.
 const HEAP_MOST_MB: u64 = 512;
+const PAGED_MB: u64 = 64;
 
 /// The largest alignment a heap has (multisampled targets, 4 MiB). A heap's
 /// size is rounded up to its alignment, so the limit is a multiple of it.
 const HEAP_ALIGNMENT_MOST: u64 = 4 << 20;
 const _: () = assert!((HEAP_MOST_MB << 20).is_multiple_of(HEAP_ALIGNMENT_MOST));
+const _: () = assert!((PAGED_MB << 20).is_multiple_of(HEAP_ALIGNMENT_MOST));
 
-/// [`heap_most`] for the variable's value.
-fn heap_most_of(value: Option<&str>) -> u64 {
-    match value.map(str::trim).filter(|v| !v.is_empty()) {
-        None => HEAP_MOST_MB << 20,
-        Some(v) => match v.parse::<u64>() {
-            Ok(0) => u64::MAX,
-            Ok(mb) => (mb.clamp(64, 1 << 20) << 20) & !(HEAP_ALIGNMENT_MOST - 1),
-            Err(_) => {
-                tracing::warn!(value = v, "LARP_ALIAS_HEAP_MAX_MB is no number of megabytes: {HEAP_MOST_MB} stands");
-                HEAP_MOST_MB << 20
-            }
-        },
+fn heap_limit_of(value: Option<&str>) -> Option<u64> {
+    let v = value.map(str::trim).filter(|v| !v.is_empty())?;
+    match v.parse::<u64>() {
+        Ok(0) => Some(u64::MAX),
+        Ok(mb) => Some((mb.clamp(PAGED_MB, 1 << 20) << 20) & !(HEAP_ALIGNMENT_MOST - 1)),
+        Err(_) => {
+            tracing::warn!(
+                value = v,
+                "alias pool: LARP_ALIAS_HEAP_MAX_MB needs a number of MiB, using automatic sizes (said once)"
+            );
+            None
+        }
     }
+}
+
+/// The size and alignment that CreateHeap will see, including trailing padding.
+fn part_size(part: &[(u64, u64, usize)], alignment: impl Fn(usize) -> u64) -> Option<(u64, u64)> {
+    let top = part.iter().map(|p| p.1).max().unwrap_or(0);
+    let unit = part.iter().map(|p| alignment(p.2)).max().unwrap_or(PAGE as u64);
+    Some((packed_heap_size(top, PAGE as u64, unit)?, unit))
+}
+
+fn heap_parts(
+    there: Vec<(u64, u64, usize)>,
+    alignment: impl Fn(usize) -> u64 + Copy,
+    paged: bool,
+    limit: Option<u64>,
+) -> Vec<Vec<(u64, u64, usize)>> {
+    if let Some(most) = limit {
+        return in_parts(there, alignment, most);
+    }
+    let ordinary = in_parts(there, alignment, HEAP_MOST_MB << 20);
+    if !paged {
+        return ordinary;
+    }
+    // Windows moves a whole heap at a time. Split only where the extra
+    // alignment at the cuts costs no memory, even for multisampled targets.
+    let mut parts = Vec::new();
+    for part in ordinary {
+        if part.len() > 1 && part.iter().any(|p| p.1 > PAGED_MB << 20) {
+            let smaller = in_parts(part.clone(), alignment, PAGED_MB << 20);
+            let total = smaller.iter().try_fold(0u64, |sum, p| {
+                sum.checked_add(part_size(p, alignment)?.0)
+            });
+            if let (Some(bytes), Some((before, _))) = (total, part_size(&part, alignment))
+                && bytes <= before
+            {
+                parts.extend(smaller);
+                continue;
+            }
+        }
+        parts.push(part);
+    }
+    parts
 }
 
 /// `there`, the members of one heap (from, to, member), in as many heaps as
@@ -2269,20 +2812,38 @@ mod kind_tests {
 
 #[cfg(test)]
 mod heap_parts_tests {
-    use super::{HEAP_ALIGNMENT_MOST, heap_most_of, in_parts};
+    use super::{HEAP_ALIGNMENT_MOST, heap_limit_of, heap_parts, in_parts};
 
     const MB: u64 = 1 << 20;
     const KB64: u64 = 64 << 10;
 
     #[test]
-    fn the_largest_heap_is_512_mb_unless_said_otherwise() {
+    fn a_discrete_card_can_page_one_target_without_its_neighbour() {
+        let there = vec![(0, 64 * MB, 0), (16 * MB, 48 * MB, 1), (64 * MB, 96 * MB, 2)];
         for unset in [None, Some(""), Some("  "), Some("many"), Some("-1")] {
-            assert_eq!(heap_most_of(unset), 512 * MB, "{unset:?}");
+            let limit = heap_limit_of(unset);
+            let parts = heap_parts(there.clone(), |_| KB64, true, limit);
+            assert_eq!(parts, [there[..2].to_vec(), vec![(0, 32 * MB, 2)]], "{unset:?}");
+            assert_eq!(heap_parts(there.clone(), |_| KB64, false, limit), [there.clone()]);
         }
-        assert_eq!(heap_most_of(Some("0")), u64::MAX);
-        assert_eq!(heap_most_of(Some(" 1024 ")), 1024 * MB);
-        assert_eq!(heap_most_of(Some("1")), 64 * MB);
-        assert!(heap_most_of(Some("18446744073709551615")) < u64::MAX);
+        for value in ["0", "512", " 1024 "] {
+            let limit = heap_limit_of(Some(value));
+            assert_eq!(heap_parts(there.clone(), |_| KB64, true, limit), [there.clone()]);
+        }
+        assert_eq!(heap_limit_of(Some("0")), Some(u64::MAX));
+        assert_eq!(heap_limit_of(Some(" 1024 ")), Some(1024 * MB));
+        assert_eq!(heap_limit_of(Some("1")), Some(64 * MB));
+        assert!(heap_limit_of(Some("18446744073709551615")).is_some_and(|v| v < u64::MAX));
+    }
+
+    #[test]
+    fn smaller_heaps_must_not_charge_extra_padding() {
+        // The second run starts 1 MiB into a 4 MiB unit. On its own it
+        // needs 8 MiB, while the two together occupy exactly 68 MiB.
+        let there = vec![(0, 61 * MB, 0), (61 * MB, 66 * MB, 1), (64 * MB, 68 * MB, 2)];
+        let alignment = |i| if i == 2 { 4 * MB } else { KB64 };
+        assert_eq!(heap_parts(there.clone(), alignment, true, Some(64 * MB)).len(), 2);
+        assert_eq!(heap_parts(there.clone(), alignment, true, None), [there]);
     }
 
     /// The size a heap is made with, rounded up to its alignment, keeps the
@@ -2290,7 +2851,7 @@ mod heap_parts_tests {
     #[test]
     fn a_limit_between_alignments_holds_for_the_rounded_heap() {
         for mb in [64, 65, 66, 67, 68, 1023] {
-            let most = heap_most_of(Some(&mb.to_string()));
+            let most = heap_limit_of(Some(&mb.to_string())).expect("numeric limit");
             assert!(most <= mb * MB && most > (mb - 4) * MB, "{mb}");
             // Members of 1 MB that do not overlap: the parts are filled up to the limit.
             let there: Vec<_> = (0..200).map(|i| (i as u64 * 4 * MB, i as u64 * 4 * MB + MB, i)).collect();
@@ -2329,7 +2890,7 @@ mod heap_parts_tests {
         }
         // One larger than any heap may be.
         there.push((end.next_multiple_of(4 * MB), end.next_multiple_of(4 * MB) + 700 * MB, 60));
-        let parts = in_parts(there.clone(), alignment, 512 * MB);
+        let parts = heap_parts(there.clone(), alignment, true, None);
         assert!(parts.len() > 2);
         let mut found = vec![None; there.len()];
         for (heap, part) in parts.iter().enumerate() {
@@ -2489,6 +3050,32 @@ mod packing_tests {
                         "unrelated members {i} and {j} overlap");
             }
         }
+    }
+
+    #[test]
+    fn a_constrained_member_first_saves_a_page_without_indirect_sharing() {
+        // A shares with B and D, but B and D cannot share. C must stand alone.
+        let p = super::PAGE as u64;
+        let groups = [[0, 1], [0, 3]];
+        let bits = page_share_bits(4, groups.iter().map(|g| g.as_slice()));
+        let row = |i: usize| &bits[i..=i];
+        let first = [(0, 5 * p, 0), (0, 4 * p, 1), (5 * p, 8 * p, 2), (8 * p, 10 * p, 3)];
+        let smaller = super::smaller_order(&first, |_| p, row).expect("the last member fits beside B");
+        let mut spans = smaller.iter().map(|r| (r.member, r.from, r.to)).collect::<Vec<_>>();
+        spans.sort_unstable();
+        assert_eq!(spans, [(0, 3 * p, 8 * p), (1, 3 * p, 7 * p), (2, 0, 3 * p), (3, 7 * p, 9 * p)]);
+    }
+
+    #[test]
+    fn a_tie_after_heap_rounding_keeps_the_original_offsets() {
+        let p = super::PAGE as u64;
+        let bits = page_share_bits(4, [[0, 1], [0, 3]].iter().map(|g| g.as_slice()));
+        let first = [(0, 5 * p, 0), (0, 4 * p, 1), (5 * p, 8 * p, 2), (8 * p, 10 * p, 3)];
+        // A moves to page four and ends at nine. The heap still needs ten
+        // pages because its alignment is two pages.
+        let unit = |i| if i == 0 { 2 * p } else { p };
+        assert!(super::smaller_order(&first, unit, |i| &bits[i..=i]).is_none());
+        assert!(super::smaller_order(&first, |_| p, |i| &bits[i..=i]).is_some());
     }
 
     #[test]

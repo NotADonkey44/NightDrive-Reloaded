@@ -177,7 +177,7 @@ fn hash_file(path: &Path) -> Option<(u64, [u8; 32])> {
 }
 
 /// SHA-256 for a reader. Its only input buffer is 64 KiB, independent of file size.
-fn hash_reader(mut reader: impl Read) -> Option<(u64, [u8; 32])> {
+pub(crate) fn hash_reader(mut reader: impl Read) -> Option<(u64, [u8; 32])> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     let mut bytes = 0u64;
@@ -198,6 +198,7 @@ fn hash_reader(mut reader: impl Read) -> Option<(u64, [u8; 32])> {
 
 /// SHA-256 (FIPS 180-4), for the program's own file only: the published
 /// releases are listed by this hash, and the workspace has no crate for it.
+#[cfg(test)]
 fn sha256(data: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(data);

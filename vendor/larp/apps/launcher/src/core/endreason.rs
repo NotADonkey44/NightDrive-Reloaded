@@ -20,8 +20,15 @@ const TAIL: u64 = 1 << 20;
 const LONGEST: usize = 240;
 
 const UNSUPPORTED_GPU: &str = "host device: unsupported GPU: ";
+const ACCESS_DENIED: &str = "0x887A002B";
 const GPU_FAILURE: &str = "larp: host GPU failure: ";
 const EXCEPTION: &str = "larp: unhandled exception ";
+/// Under a later exception, which is not the cause: the crash, as its own report names
+/// it. That report is missing when the crash's thread never came to write it.
+const FIRST_CRASH: &str = "  first crash: exception ";
+/// Where the title's own crash reporter breaks while it works on a crash. LARP up to
+/// v1.4.0 logs that as another unhandled exception, after the one that is the crash.
+const REPORTER_BREAK: &str = "0x80000003 at larp-image-b99f876b74d4a77f.dll+0x22106e0";
 
 /// Why the run that was started at `since` ended, by its log. `None` when the log names
 /// no error. `build` is the first line of BUILD.txt.
@@ -85,14 +92,24 @@ fn explain(log: &str, build: &str, redactor: &Redactor) -> Option<String> {
         // Windows' own words in it can go on in the next line.
         let said: Vec<&str> = lines[at..].iter().take(3).map(|l| &**l).collect();
         return Some(match removal_code(&said.join(" ")) {
+            Some(code) if code.eq_ignore_ascii_case(ACCESS_DENIED) => format!(
+                "Windows denied access to a graphics resource ({code}). Wake the display and restart the game."
+            ),
             Some(code) => {
                 format!("The graphics driver stopped working while the game ran ({code}).")
             }
             None => shown(&lines[at]["larp: ".len()..]),
         });
     }
-    let last = lines.iter().rposition(|l| {
-        l.starts_with(EXCEPTION)
+    // A run can continue after a previous exception. An explicit first-crash
+    // note takes precedence over the guess we make for older logs.
+    let reporter = |s: &str| s.trim_end().eq_ignore_ascii_case(REPORTER_BREAK);
+    let named = lines.iter().any(|l| l.strip_prefix(FIRST_CRASH).is_some_and(reporter));
+    let crash = lines.iter().position(|l| crash_in(l, &lines).is_some());
+    let last = (0..lines.len()).rev().find(|&at| {
+        let l = &lines[at];
+        crash_in(l, &lines).is_some()
+            && (named || !l.strip_prefix(EXCEPTION).is_some_and(reporter) || crash == Some(at))
             || l.starts_with("Error: ")
             || l.starts_with("error: ")
             || is_panic(l)
@@ -103,10 +120,9 @@ fn explain(log: &str, build: &str, redactor: &Redactor) -> Option<String> {
         return Some(shown(&format!("The last error in the log: {message}")));
     };
     let line = &lines[at];
-    if line.starts_with(EXCEPTION) {
+    if let Some(crash) = crash_in(line, &lines) {
         return Some(shown(&format!(
-            "The game crashed: {}",
-            &line["larp: ".len()..]
+            "The game crashed: unhandled exception {crash}"
         )));
     }
     if is_panic(line) {
@@ -134,7 +150,7 @@ fn missing_shaders(build: &str, how: &str) -> String {
         _ => String::new(),
     };
     format!(
-        "The folder shader-replace {how}. Unpack the UPDATE zip of the version and platform you have{yours} over your Larp folder again. An empty folder with that name is not enough."
+        "The folder shader-replace {how}. Use Repair in Versions or restore bin/shader-replace from the matching FULL zip{yours}."
     )
 }
 
@@ -143,10 +159,25 @@ fn is_panic(line: &str) -> bool {
     line.starts_with("thread '") && line.contains(" panicked at ")
 }
 
+/// The crash `line` names, from its code on: in the crash's own report, or, if none of
+/// `lines` is the head of that, in the note under a later exception.
+fn crash_in<'a>(line: &'a str, lines: &[std::borrow::Cow<'_, str>]) -> Option<&'a str> {
+    if let Some(crash) = line.strip_prefix(EXCEPTION) {
+        return Some(crash);
+    }
+    let crash = line.strip_prefix(FIRST_CRASH)?.trim_end();
+    let reported = lines
+        .iter()
+        .filter_map(|l| l.strip_prefix(EXCEPTION)?.strip_prefix(crash))
+        // What was read or written can follow, but not more of the address.
+        .any(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+    (!reported).then_some(crash)
+}
+
 /// The code Windows gives for a lost graphics device: the reason of the removal where
 /// the line has one, else the first code in it.
 fn removal_code(text: &str) -> Option<&str> {
-    fn code(text: &str) -> Option<&str> {
+    fn code(text: &str, reason: bool) -> Option<&str> {
         text.match_indices("0x").find_map(|(at, _)| {
             let end = at + "0x887A0005".len();
             let candidate = text.get(at..end)?;
@@ -154,7 +185,8 @@ fn removal_code(text: &str) -> Option<&str> {
             // describe failures too, but do not say the device was lost.
             let removed = ["0x887A0005", "0x887A0006", "0x887A0007", "0x887A0020"]
                 .iter()
-                .any(|known| candidate.eq_ignore_ascii_case(known));
+                .any(|known| candidate.eq_ignore_ascii_case(known))
+                || (reason && candidate.eq_ignore_ascii_case(ACCESS_DENIED));
             (removed && !text.as_bytes().get(end).is_some_and(u8::is_ascii_hexdigit))
                 .then_some(candidate)
         })
@@ -163,9 +195,12 @@ fn removal_code(text: &str) -> Option<&str> {
         .split_once("; debug layer: ")
         .map_or(text, |(first, _)| first);
     if let Some((before, reason)) = failure.split_once("device removed: ") {
-        code(reason).or_else(|| code(before))
+        // Access denied alone does not mean device loss. Only accept it
+        // in the reason from GetDeviceRemovedReason, before later diagnostics.
+        let reason = reason.split(';').next().unwrap_or_default();
+        code(reason, true).or_else(|| code(before, false))
     } else {
-        code(failure)
+        code(failure, false)
     }
 }
 
@@ -546,27 +581,38 @@ mod tests {
         let said = why(log).unwrap();
         assert!(said.contains("shader-replace is missing"), "{said}");
         assert!(
-            said.contains("UPDATE zip") && said.contains("(v1.4-rc.4, Windows, AMD)"),
+            said.contains("FULL zip") && said.contains("(v1.4-rc.4, Windows, AMD)"),
             "{said}"
         );
         assert!(!said.contains("Alex") && !said.contains('\\'), "{said}");
         // The same as the cause of another error, and without a BUILD.txt.
         let deeper = "Error: could not start\n\nCaused by:\n    0: the shaders\n    1: no replacement shaders: none of these folders exists: /opt/larp\n";
         let said = explain(deeper, "", &alex()).unwrap();
-        assert!(said.contains("platform you have over your Larp"), "{said}");
+        assert!(said.contains("matching FULL zip."), "{said}");
     }
 
-    /// The line as `emptied_folder` in `crates/larp-gpu/src/shader_replace.rs` writes it.
+    /// An older build can still recommend its old archive in the log.
     #[test]
     fn an_empty_shader_folder_says_which_zip_to_unpack() {
         let log = "larp           build v1.4-rc.4\r\nError: no replacement shaders: this folder holds none of them: C:\\Users\\Alex Doe\\Larp\\bin\\shader-replace (unpack the UPDATE zip of this version over the Larp folder again)\r\n";
         let said = why(log).unwrap();
         assert!(said.contains("shader-replace in LARP's bin folder is empty"), "{said}");
         assert!(
-            said.contains("UPDATE zip") && said.contains("(v1.4-rc.4, Windows, AMD)"),
+            said.contains("FULL zip") && said.contains("(v1.4-rc.4, Windows, AMD)"),
             "{said}"
         );
         assert!(!said.contains("Alex") && !said.contains('\\'), "{said}");
+    }
+
+    #[test]
+    fn screen_off_access_denied_beats_the_reset_wrapper_only_as_a_removal_reason() {
+        for what in ["device removed after 1 submission", "a host command list did not reset (0x887A0005)"] {
+            let log = format!("larp: host GPU failure: {what}; device removed: access denied\r\n(0x887a002b); no breadcrumbs");
+            let message = why(&log).expect("reason for the player");
+            assert!(message.contains("0x887a002b") && message.contains("Wake the display"));
+        }
+        assert_eq!(removal_code("access denied (0x887A002B)"), None);
+        assert_eq!(removal_code("device removed: unknown; debug layer: denied (0x887A002B)"), None);
     }
 
     #[test]
@@ -610,6 +656,71 @@ mod tests {
             why("2026-12-24T17:14:59.5Z  INFO x: no ERROR y: here\n"),
             None
         );
+    }
+
+    #[test]
+    fn a_break_in_the_games_crash_reporter_does_not_hide_the_crash() {
+        let crash = "larp: unhandled exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+0x29e0880 (write 0x0: nothing mapped there)\n  rax 0x0\nlarp: memory dump written: E:\\Larp\\crash-1.dmp (243 MB)\n";
+        let want = "The game crashed: unhandled exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+0x29e0880 (write 0x0: nothing mapped there).";
+        let at = "0x80000003 at larp-image-b99f876b74d4a77f.dll+0x22106e0\r\n  rax 0x1\n";
+        let after = "larp: no memory dump: one already written by this process\n";
+        for said in ["unhandled", "later"] {
+            let log = format!("{crash}larp: {said} exception {at}{after}");
+            assert_eq!(why(&log).as_deref(), Some(want), "{said}");
+        }
+        // Alone it is all there is, and another crash after one the game went on from counts.
+        let alone = why(&format!("larp: unhandled exception {at}")).unwrap();
+        assert!(alone.contains("+0x22106e0"), "{alone}");
+        let next = format!("{crash}larp: unhandled exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+0x10\n");
+        assert!(why(&next).unwrap().contains("+0x10"));
+    }
+
+    #[test]
+    fn the_reporter_break_can_itself_be_the_first_crash_after_recovery() {
+        let old = "larp: unhandled exception 0xc0000005 at 0x10\n";
+        let at = "0x80000003 at larp-image-b99f876b74d4a77f.dll+0x22106e0";
+        let own = format!("larp: unhandled exception {at}\n");
+        let later = format!("larp: later exception 0xc0000005 at 0x20\n  first crash: exception {at}\n");
+        for log in [format!("{old}{later}"), format!("{old}{own}{later}"), format!("{old}{later}{own}")] {
+            assert!(why(&log).unwrap().contains(at), "{log}");
+        }
+        let other = own.replace("0x80000003", "0xc0000094");
+        assert!(why(&format!("{old}{other}")).unwrap().contains("0xc0000094"));
+    }
+
+    /// The lines as `later_note` in `crates/larp-loader/src/crash.rs` writes them.
+    #[test]
+    fn a_crash_without_a_report_of_its_own_is_named_by_the_later_one() {
+        let game = "larp-image-b99f876b74d4a77f.dll";
+        let later = format!(
+            "larp: later exception 0x80000003 at {game}+0x3e42541\r\n  not the cause: it came while the process was already ending from the first crash\r\n  first crash: exception 0xc0000005 at {game}+0x29e0880\r\n  rax 0x1\r\nlarp: memory dump written: E:\\Larp\\crash-1.dmp (243 MB)\r\n"
+        );
+        let named =
+            format!("The game crashed: unhandled exception 0xc0000005 at {game}+0x29e0880.");
+        assert_eq!(why(&later).as_deref(), Some(&*named));
+        // Not an older error, nor an older crash the game went on from: not even one whose
+        // address begins like this one's.
+        for old in [
+            "Error: an old one\n".to_owned(),
+            format!("larp: unhandled exception 0xc0000005 at {game}+0x10 (read 0x0)\n  rax 0x0\n"),
+            format!("larp: unhandled exception 0xc0000005 at {game}+0x29e08801 (read 0x0)\n"),
+        ] {
+            assert_eq!(
+                why(&format!("{old}{later}")).as_deref(),
+                Some(&*named),
+                "{old}"
+            );
+        }
+        // Its own report says more, before the later one or after it.
+        let own = format!(
+            "larp: unhandled exception 0xc0000005 at {game}+0x29e0880 (write 0x0: nothing mapped there)\n  rax 0x0\n"
+        );
+        let full = format!(
+            "The game crashed: unhandled exception 0xc0000005 at {game}+0x29e0880 (write 0x0: nothing mapped there)."
+        );
+        for log in [format!("{own}{later}"), format!("{later}{own}")] {
+            assert_eq!(why(&log).as_deref(), Some(&*full), "{log}");
+        }
     }
 
     #[test]

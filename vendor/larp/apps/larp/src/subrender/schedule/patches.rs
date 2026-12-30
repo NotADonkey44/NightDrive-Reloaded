@@ -20,12 +20,14 @@ const LOCK: usize = 0x04E9_B640;
 const EVENT: usize = 0x5930;
 const EXEC: usize = 0x043C_4370;
 const HISTORY: usize = 0x0329_8510;
+const MIRROR_LIGHT_SITE: usize = 0x025E_8459;
 const MIRROR_SITE: usize = 0x025E_852E;
 const MIRROR_UPLOAD: usize = 0x04E3_D460;
 const NOTIFY: usize = 0x04DA_8E20;
 const CBV_TABLE: usize = 0x5540;
 const CBV_FLAGS: usize = 0x70C0;
 const GRAPHICS_CONTEXT: usize = 0x12A8;
+const MIRROR_LIGHT_BYTES: usize = 16;
 const MIRROR_BYTES: usize = 48;
 const SET_VIEWPORT: usize = 0x0500_3EE0;
 const VIEWPORT_BYTES: usize = 0x730;
@@ -37,9 +39,20 @@ const VIEWPORT_CODE: (usize, &[u8]) = (
     &[0x48, 0x8D, 0x8B, 0x80, 0x07, 0x00, 0x00, 0x48, 0x89, 0x8C, 0x24, 0x98, 0x00, 0x00, 0x00],
 );
 
-// Check the stack source and length, upload call, notify and slot clear, plus
-// both wrappers through their tail jumps. call_site rechecks the call at install.
-const MIRROR_CODE: [(usize, &[u8]); 3] = [
+// Check both mirror inline CBV uploads in 0x025E_83D0 (the 16-byte PBR lighting
+// CBV at 0x025E_8459 and the 48-byte filter-weights CBV at 0x025E_852E) through
+// their notify and slot clears, plus both wrappers through their tail jumps.
+// call_site rechecks each call at install.
+const MIRROR_CODE: [(usize, &[u8]); 4] = [
+    (
+        0x025E_8445,
+        &[
+            0x4C, 0x8D, 0x44, 0x24, 0x20, 0x41, 0xB9, 0x10, 0x00, 0x00, 0x00, 0x89, 0xF2, 0x41,
+            0xC1, 0xEE, 0x02, 0x48, 0x89, 0xF9, 0xE8, 0x02, 0x50, 0x85, 0x02, 0x48, 0x89, 0xF9,
+            0x89, 0xF2, 0x49, 0x89, 0xC0, 0xE8, 0xB5, 0x09, 0x7C, 0x02, 0x66, 0x42, 0xC7, 0x84,
+            0x77, 0xC0, 0x70, 0x00, 0x00, 0x00, 0x00,
+        ],
+    ),
     (
         0x025E_851B,
         &[
@@ -110,6 +123,7 @@ fn calls(
         (0x015B_4CE2, LOCK_RT, first_rt as *const ()),
         (0x015B_4E0F, DIL_CALL, larp_light_dil as *const ()),
         (0x015B_5120, DEPTH, larp_light_depth as *const ()),
+        (MIRROR_LIGHT_SITE, MIRROR_UPLOAD, mirror_upload as *const ()),
         (MIRROR_SITE, MIRROR_UPLOAD, mirror_upload as *const ()),
         (0x015B_5787, LOCK_RT, first_rt as *const ()),
         (0x015B_58AE, MARKER, past_46 as *const ()),
@@ -342,41 +356,15 @@ unsafe fn notify_cbv(ctx: usize, id: u32, data: usize, notify: Notify) {
     unsafe { ((ctx + CBV_FLAGS + slot * 2) as *mut u16).write(0) };
 }
 
-/// The setup at 0x015B_5532 and resolve at 0x015B_621B use different
-/// contexts. Only the constants can cross workers, never the upload pointer.
-#[derive(Debug)]
-pub(super) struct MirrorWeights {
+/// One inline CBV captured in A2 (`0x025E_83D0`) for rebind on B's context.
+/// Only the constants can cross workers, never the upload pointer.
+#[derive(Debug, PartialEq, Eq)]
+struct MirrorCbv<const N: usize> {
     id: u32,
-    bytes: [u8; MIRROR_BYTES],
+    bytes: [u8; N],
 }
 
-impl MirrorWeights {
-    fn capture(active: Active, id: u32, src: &[u8]) {
-        if !matches!(active.part, Part::A1 | Part::A2)
-            || id == 0
-            || (id >> 2) as usize >= (CBV_FLAGS - CBV_TABLE) / size_of::<usize>()
-        {
-            return;
-        }
-        let Ok(bytes) = src.try_into() else { return };
-        let mut s = state();
-        if active.generation == s.generation && !s.frame.past_46 {
-            s.frame.mirror = Some(Self { id, bytes });
-        }
-    }
-
-    fn take(active: Active) -> Option<Self> {
-        if active.part != Part::B {
-            return None;
-        }
-        let mut s = state();
-        if active.generation == s.generation {
-            s.frame.mirror.take()
-        } else {
-            None
-        }
-    }
-
+impl<const N: usize> MirrorCbv<N> {
     /// # Safety
     /// ctx is B's live graphics context. upload and notify implement the
     /// checked retail ABI and copy the constants before returning.
@@ -387,11 +375,77 @@ impl MirrorWeights {
     }
 }
 
+/// The setup at `0x015B_5532` (`0x025E_83D0`) uploads two inline mirror CBVs on
+/// A2's context (`0x0765_8A00` for PBR mirror lighting and `0x0765_8A02` for
+/// mirror TAA/filter weights) that B consumes from `0x015B_620C..0x015B_621B`.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(super) struct MirrorConstants {
+    lighting: Option<MirrorCbv<MIRROR_LIGHT_BYTES>>,
+    weights: Option<MirrorCbv<MIRROR_BYTES>>,
+}
+
+impl MirrorConstants {
+    fn is_empty(&self) -> bool {
+        self.lighting.is_none() && self.weights.is_none()
+    }
+
+    fn capture(active: Active, id: u32, src: &[u8]) {
+        if !matches!(active.part, Part::A1 | Part::A2)
+            || id == 0
+            || (id >> 2) as usize >= (CBV_FLAGS - CBV_TABLE) / size_of::<usize>()
+        {
+            return;
+        }
+        let lighting: Option<[u8; MIRROR_LIGHT_BYTES]> = src.try_into().ok();
+        let weights: Option<[u8; MIRROR_BYTES]> = src.try_into().ok();
+        if lighting.is_none() && weights.is_none() {
+            return;
+        }
+        let mut s = state();
+        if active.generation == s.generation && !s.frame.past_46 {
+            if let Some(bytes) = lighting {
+                s.frame.mirror.lighting = Some(MirrorCbv { id, bytes });
+            } else if let Some(bytes) = weights {
+                s.frame.mirror.weights = Some(MirrorCbv { id, bytes });
+            }
+        }
+    }
+
+    fn take(active: Active) -> Option<Self> {
+        if active.part != Part::B {
+            return None;
+        }
+        let mut s = state();
+        if active.generation == s.generation && !s.frame.mirror.is_empty() {
+            Some(std::mem::take(&mut s.frame.mirror))
+        } else {
+            None
+        }
+    }
+
+    /// # Safety
+    /// ctx is B's live graphics context. upload and notify implement the
+    /// checked retail ABI and copy each constant block before returning.
+    unsafe fn bind(self, ctx: usize, upload: Upload, notify: Notify) {
+        if let Some(lighting) = self.lighting {
+            // SAFETY: caller guarantees ctx and checked retail callbacks.
+            unsafe { lighting.bind(ctx, upload, notify) };
+        }
+        if let Some(weights) = self.weights {
+            // SAFETY: caller guarantees ctx and checked retail callbacks.
+            unsafe { weights.bind(ctx, upload, notify) };
+        }
+    }
+}
+
 extern "system" fn mirror_upload(ctx: usize, id: u32, src: *const u8, len: usize) -> usize {
     let active = ACTIVE.get();
-    if active.part != Part::Whole && len == MIRROR_BYTES && !src.is_null() {
-        // SAFETY: the verified caller supplies the initialized block at rsp + 0x20.
-        MirrorWeights::capture(active, id, unsafe { std::slice::from_raw_parts(src, len) });
+    if active.part != Part::Whole
+        && matches!(len, MIRROR_LIGHT_BYTES | MIRROR_BYTES)
+        && !src.is_null()
+    {
+        // SAFETY: both verified callers supply an initialized block at rsp + 0x20.
+        MirrorConstants::capture(active, id, unsafe { std::slice::from_raw_parts(src, len) });
     }
     // SAFETY: call_site verified this target and we forward the original arguments.
     let original: Upload = unsafe { std::mem::transmute(image() + MIRROR_UPLOAD) };
@@ -409,7 +463,7 @@ extern "system" fn past_46(ctx: usize, id: u32) -> u64 {
 }
 
 extern "system" fn history(a: usize, b: usize, c: usize, d: usize) -> u64 {
-    if let Some(weights) = MirrorWeights::take(ACTIVE.get())
+    if let Some(mirror) = MirrorConstants::take(ACTIVE.get())
         && let Some(block) = larp_loader::title_tls_block()
     {
         // SAFETY: B runs with the same live worker TLS layout as bind_part.
@@ -417,7 +471,7 @@ extern "system" fn history(a: usize, b: usize, c: usize, d: usize) -> u64 {
         unsafe {
             let ctx = *((block + GRAPHICS_CONTEXT) as *const usize);
             if ctx != 0 {
-                weights.bind(
+                mirror.bind(
                     ctx,
                     std::mem::transmute(image() + MIRROR_UPLOAD),
                     std::mem::transmute(image() + NOTIFY),
@@ -810,21 +864,37 @@ mod tests {
 
     #[test]
     fn mirror_preflight_rejects_each_changed_byte() {
-        let [(start, caller), (upload, _), (notify, _)] = MIRROR_CODE;
+        let [
+            (light_start, light_caller),
+            (start, caller),
+            (upload, _),
+            (notify, _),
+        ] = MIRROR_CODE;
         assert_eq!(
-            (start, upload, notify),
-            (0x025E_851B, 0x04E3_D460, 0x04DA_8E20)
+            (light_start, start, upload, notify),
+            (0x025E_8445, 0x025E_851B, 0x04E3_D460, 0x04DA_8E20)
         );
+        assert_eq!(light_start + light_caller.len(), 0x025E_8476);
         assert_eq!(start + caller.len(), 0x025E_854A);
-        let site = 0x025E_852E - start;
+        let light_site = MIRROR_LIGHT_SITE - light_start;
+        assert_eq!(
+            &light_caller[light_site..light_site + 5],
+            &[0xE8, 0x02, 0x50, 0x85, 0x02]
+        );
+        let site = MIRROR_SITE - start;
         assert_eq!(&caller[site..site + 5], &[0xE8, 0x2D, 0x4F, 0x85, 0x02]);
-        for (offset, target) in [(site, upload), (site + 13, notify)] {
-            assert_eq!(caller[offset], 0xE8);
-            let rel = i32::from_le_bytes(caller[offset + 1..offset + 5].try_into().unwrap());
-            assert_eq!(
-                (start + offset + 5).wrapping_add_signed(rel as isize),
-                target
-            );
+        for (base_rva, bytes, call_off) in [
+            (light_start, light_caller, light_site),
+            (start, caller, site),
+        ] {
+            for (offset, target) in [(call_off, upload), (call_off + 13, notify)] {
+                assert_eq!(bytes[offset], 0xE8);
+                let rel = i32::from_le_bytes(bytes[offset + 1..offset + 5].try_into().unwrap());
+                assert_eq!(
+                    (base_rva + offset + 5).wrapping_add_signed(rel as isize),
+                    target
+                );
+            }
         }
         for (site, bytes) in MIRROR_CODE {
             let verify = |data: &[u8]| {
@@ -857,24 +927,34 @@ mod tests {
                 generation,
                 dil: None,
             };
+            let mut light_src = std::array::from_fn::<_, 16, _>(|i| (i + 1) as u8);
+            let light_original = light_src;
             let mut src = std::array::from_fn::<_, 48, _>(|i| i as u8);
             let original = src;
-            MirrorWeights::capture(active(producer), 9, &src);
+            MirrorConstants::capture(active(producer), 5, &light_src);
+            MirrorConstants::capture(active(producer), 9, &src);
+            light_src.fill(0);
             src.fill(0);
             for other in [Part::Whole, Part::B, Part::C, Part::WaterA, Part::WaterB] {
-                MirrorWeights::capture(active(other), 10, &src);
+                MirrorConstants::capture(active(other), 6, &light_src);
+                MirrorConstants::capture(active(other), 10, &src);
             }
             for id in [0, 3520, u32::MAX] {
-                MirrorWeights::capture(active(producer), id, &src);
+                MirrorConstants::capture(active(producer), id, &light_src);
+                MirrorConstants::capture(active(producer), id, &src);
             }
-            MirrorWeights::capture(active(producer), 11, &src[..47]);
+            MirrorConstants::capture(active(producer), 7, &light_src[..15]);
+            MirrorConstants::capture(active(producer), 11, &src[..47]);
             active(Part::A2).publish(|f| f.past_46 = true);
-            MirrorWeights::capture(active(producer), 12, &src);
-            assert!(MirrorWeights::take(active(producer)).is_none());
-            let weights = MirrorWeights::take(active(Part::B)).unwrap();
-            assert_eq!(weights.id, 9);
-            assert_eq!(weights.bytes, original);
-            assert!(MirrorWeights::take(active(Part::B)).is_none());
+            MirrorConstants::capture(active(producer), 8, &light_src);
+            MirrorConstants::capture(active(producer), 12, &src);
+            assert!(MirrorConstants::take(active(producer)).is_none());
+            let mirror = MirrorConstants::take(active(Part::B)).unwrap();
+            let lighting = mirror.lighting.unwrap();
+            assert_eq!((lighting.id, lighting.bytes), (5, light_original));
+            let weights = mirror.weights.unwrap();
+            assert_eq!((weights.id, weights.bytes), (9, original));
+            assert!(MirrorConstants::take(active(Part::B)).is_none());
         }
         reset_frame(Frame::default(), false);
     }
@@ -892,19 +972,24 @@ mod tests {
             })
         };
         let [old_a, old_b] = next();
-        MirrorWeights::capture(old_a, 9, &[1; 48]);
+        MirrorConstants::capture(old_a, 5, &[1; 16]);
+        MirrorConstants::capture(old_a, 9, &[1; 48]);
         old_a.publish(|f| f.past_46 = true);
         // B skipped the resolve, and no mirror was visible in the next frame.
         let [a, b] = next();
         a.publish(|f| f.past_46 = true);
-        assert!(MirrorWeights::take(b).is_none());
+        assert!(MirrorConstants::take(b).is_none());
 
         let [a, b] = next();
-        MirrorWeights::capture(a, 10, &[2; 48]);
-        MirrorWeights::capture(old_a, 11, &[3; 48]);
+        MirrorConstants::capture(a, 6, &[2; 16]);
+        MirrorConstants::capture(a, 10, &[2; 48]);
+        MirrorConstants::capture(old_a, 7, &[3; 16]);
+        MirrorConstants::capture(old_a, 11, &[3; 48]);
         a.publish(|f| f.past_46 = true);
-        assert!(MirrorWeights::take(old_b).is_none());
-        assert_eq!(MirrorWeights::take(b).unwrap().bytes, [2; 48]);
+        assert!(MirrorConstants::take(old_b).is_none());
+        let mirror = MirrorConstants::take(b).unwrap();
+        assert_eq!(mirror.lighting.unwrap().bytes, [2; 16]);
+        assert_eq!(mirror.weights.unwrap().bytes, [2; 48]);
         reset_frame(Frame::default(), false);
     }
 
@@ -929,11 +1014,12 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             let _exit = b.enter();
-            let weights = MirrorWeights::take(b);
-            assert!(MirrorWeights::take(b).is_none());
-            tx.send(weights).unwrap();
+            let mirror = MirrorConstants::take(b);
+            assert!(MirrorConstants::take(b).is_none());
+            tx.send(mirror).unwrap();
         });
-        MirrorWeights::capture(a2, 9, &[7; 48]);
+        MirrorConstants::capture(a2, 5, &[3; 16]);
+        MirrorConstants::capture(a2, 9, &[7; 48]);
         let mut exit = Some(exit);
         if fallback {
             drop(exit.take());
@@ -944,7 +1030,10 @@ mod tests {
         drop(exit);
         reset_frame(Frame::default(), false);
         worker.join().unwrap();
-        let weights = result.expect("B completes after publication").unwrap();
+        let mirror = result.expect("B completes after publication").unwrap();
+        let lighting = mirror.lighting.unwrap();
+        let weights = mirror.weights.unwrap();
+        assert_eq!((lighting.id, lighting.bytes), (5, [3; 16]));
         assert_eq!((weights.id, weights.bytes), (9, [7; 48]));
     }
 
@@ -961,34 +1050,52 @@ mod tests {
     #[test]
     fn mirror_rebind_notifies_with_the_new_pointer_and_clears_only_its_slot() {
         extern "system" fn upload(ctx: usize, id: u32, src: *const u8, len: usize) -> usize {
-            // SAFETY: the fixture reserves 64 aligned bytes for the trace and payload.
+            // SAFETY: the fixture reserves aligned slots for both payloads (16B + 48B).
             unsafe {
-                (ctx as *mut u32).write(id);
-                if len == 48 {
-                    std::ptr::copy_nonoverlapping(src, (ctx + 16) as *mut u8, len);
-                }
+                let offset = match len {
+                    MIRROR_LIGHT_BYTES => {
+                        (ctx as *mut u32).write(id);
+                        32
+                    }
+                    MIRROR_BYTES => {
+                        ((ctx + 16) as *mut u32).write(id);
+                        48
+                    }
+                    _ => return 0,
+                };
+                std::ptr::copy_nonoverlapping(src, (ctx + offset) as *mut u8, len);
+                ctx + offset
             }
-            ctx + 16
         }
         extern "system" fn notify(ctx: usize, id: u32, data: usize) {
             // SAFETY: these aligned trace fields belong to the fixture below.
             unsafe {
-                ((ctx + 4) as *mut u32).write(id);
-                ((ctx + 8) as *mut usize).write(data);
+                let trace = if data == ctx + 32 { ctx } else { ctx + 16 };
+                ((trace + 4) as *mut u32).write(id);
+                ((trace + 8) as *mut usize).write(data);
             }
         }
         let mut context = vec![u64::MAX; 0x7100 / 8];
         let ctx = context.as_mut_ptr() as usize;
-        let weights = MirrorWeights {
-            id: 9,
-            bytes: [0xAB; 48],
+        let mirror = MirrorConstants {
+            lighting: Some(MirrorCbv {
+                id: 5,
+                bytes: [0xCD; MIRROR_LIGHT_BYTES],
+            }),
+            weights: Some(MirrorCbv {
+                id: 9,
+                bytes: [0xAB; MIRROR_BYTES],
+            }),
         };
-        // SAFETY: context covers the trace and slot 2, and both callbacks are synchronous.
-        unsafe { weights.bind(ctx, upload, notify) };
-        assert_eq!(context[0], 9 | (9 << 32));
-        assert_eq!(context[1], (ctx + 16) as u64);
-        assert_eq!(&context[2..8], &[0xABAB_ABAB_ABAB_ABAB; 6]);
-        assert_eq!(context[0x70C0 / 8], 0xFFFF_0000_FFFF_FFFF);
+        // SAFETY: context covers both trace slots, payloads, and flag slots 1 and 2.
+        unsafe { mirror.bind(ctx, upload, notify) };
+        assert_eq!(context[0], 5 | (5 << 32));
+        assert_eq!(context[1], (ctx + 32) as u64);
+        assert_eq!(context[2], 9 | (9 << 32));
+        assert_eq!(context[3], (ctx + 48) as u64);
+        assert_eq!(&context[4..6], &[0xCDCD_CDCD_CDCD_CDCD; 2]);
+        assert_eq!(&context[6..12], &[0xABAB_ABAB_ABAB_ABAB; 6]);
+        assert_eq!(context[0x70C0 / 8], 0xFFFF_0000_0000_FFFF);
     }
 
     #[test]
@@ -1202,6 +1309,7 @@ mod tests {
             (0x015B_4CE2, 0x03D1_D5F9),
             (0x015B_4E0F, 0x03A2_373C),
             (0x015B_5120, 0x03B1_7A4B),
+            (0x025E_8459, 0x0285_5002),
             (0x025E_852E, 0x0285_4F2D),
             (0x015B_5787, 0x03D1_CB54),
             (0x015B_58AE, 0xFEDB_419D),

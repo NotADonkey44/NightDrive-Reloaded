@@ -130,11 +130,22 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("1", "menu.choice.on"), ("auto", "menu.choice.auto"), ("0", "menu.choice.off")],
         first: Some("LARP_LAMP_CONTACT_SHADOWS"),
     },
-    Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
+    Start {
+        key: "lamp_shadow_reach",
+        store: Store::Menu,
+        values: &[("1", "menu.choice.off"), ("1.5", "1.5x"), ("2", "2x"), ("2.5", "2.5x")],
+        first: Some("LARP_LAMP_SHADOW_REACH"),
+    },
+    Start {
+        key: "mfg_unlocker",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: Some("LARP_MFG_UNLOCKER"),
+    },
     Start {
         key: "fg_backend",
         store: Store::Menu,
-        values: &[("ngx", "look.fg_backend.larp"), ("streamline", "Streamline")],
+        values: &[("auto", "menu.choice.auto"), ("ngx", "look.fg_backend.larp"), ("streamline", "Streamline")],
         first: Some("LARP_FG_BACKEND"),
     },
     Start {
@@ -204,6 +215,7 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("windowed", "look.display.windowed"), ("borderless", "look.display.borderless")],
         first: Some("LARP_DISPLAY_MODE"),
     },
+    Start { key: "tearing", store: Store::Menu, values: ON_OFF, first: Some("LARP_TEARING") },
     Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("LARP_STRETCH") },
     Start {
         key: "game_language",
@@ -230,13 +242,13 @@ pub(super) const STARTS: &[Start] = &[
         key: "stream_budget",
         store: Store::Menu,
         values: &[
-            ("", "menu.choice.auto"), ("1500", "1500 MB"), ("1750", "1750 MB"), ("2000", "2000 MB"),
-            ("2250", "2250 MB"), ("2500", "2500 MB"), ("2750", "2750 MB"), ("3000", "3000 MB"),
-            ("3250", "3250 MB"), ("3500", "3500 MB"), ("3750", "3750 MB"), ("4000", "4000 MB"),
-            ("4250", "4250 MB"), ("4500", "4500 MB"), ("4750", "4750 MB"), ("5000", "5000 MB"),
-            ("5250", "5250 MB"), ("5500", "5500 MB"), ("5750", "5750 MB"), ("6000", "6000 MB"),
-            ("6250", "6250 MB"), ("6500", "6500 MB"), ("6750", "6750 MB"), ("7000", "7000 MB"),
-            ("7250", "7250 MB"), ("7500", "7500 MB"), ("7750", "7750 MB"), ("8000", "8000 MB"),
+            ("", "menu.choice.auto"), ("1500", "1500 MiB"), ("1750", "1750 MiB"), ("2000", "2000 MiB"),
+            ("2250", "2250 MiB"), ("2500", "2500 MiB"), ("2750", "2750 MiB"), ("3000", "3000 MiB"),
+            ("3250", "3250 MiB"), ("3500", "3500 MiB"), ("3750", "3750 MiB"), ("4000", "4000 MiB"),
+            ("4250", "4250 MiB"), ("4500", "4500 MiB"), ("4750", "4750 MiB"), ("5000", "5000 MiB"),
+            ("5250", "5250 MiB"), ("5500", "5500 MiB"), ("5750", "5750 MiB"), ("6000", "6000 MiB"),
+            ("6250", "6250 MiB"), ("6500", "6500 MiB"), ("6750", "6750 MiB"), ("7000", "7000 MiB"),
+            ("7250", "7250 MiB"), ("7500", "7500 MiB"), ("7750", "7750 MiB"), ("8000", "8000 MiB"),
         ],
         first: Some("--stream-budget"),
     },
@@ -244,17 +256,17 @@ pub(super) const STARTS: &[Start] = &[
         key: "card_budget",
         store: Store::Menu,
         values: &[
-            ("", "menu.choice.auto"), ("3072", "3072 MB"), ("3584", "3584 MB"), ("4096", "4096 MB"),
-            ("4608", "4608 MB"), ("5120", "5120 MB"), ("5632", "5632 MB"), ("6144", "6144 MB"),
-            ("6656", "6656 MB"), ("7168", "7168 MB"), ("7680", "7680 MB"), ("8192", "8192 MB"),
-            ("8704", "8704 MB"), ("9216", "9216 MB"), ("9728", "9728 MB"), ("10240", "10240 MB"),
-            ("10752", "10752 MB"), ("11264", "11264 MB"), ("11776", "11776 MB"), ("12288", "12288 MB"),
-            ("12800", "12800 MB"), ("13312", "13312 MB"), ("13824", "13824 MB"), ("14336", "14336 MB"),
-            ("14848", "14848 MB"), ("15360", "15360 MB"), ("15872", "15872 MB"), ("16384", "16384 MB"),
-            ("16896", "16896 MB"), ("17408", "17408 MB"), ("17920", "17920 MB"), ("18432", "18432 MB"),
-            ("18944", "18944 MB"), ("19456", "19456 MB"), ("19968", "19968 MB"), ("20480", "20480 MB"),
-            ("20992", "20992 MB"), ("21504", "21504 MB"), ("22016", "22016 MB"), ("22528", "22528 MB"),
-            ("23040", "23040 MB"), ("23552", "23552 MB"), ("24064", "24064 MB"), ("24576", "24576 MB"),
+            ("", "menu.choice.auto"), ("3072", "3072 MiB"), ("3584", "3584 MiB"), ("4096", "4096 MiB"),
+            ("4608", "4608 MiB"), ("5120", "5120 MiB"), ("5632", "5632 MiB"), ("6144", "6144 MiB"),
+            ("6656", "6656 MiB"), ("7168", "7168 MiB"), ("7680", "7680 MiB"), ("8192", "8192 MiB"),
+            ("8704", "8704 MiB"), ("9216", "9216 MiB"), ("9728", "9728 MiB"), ("10240", "10240 MiB"),
+            ("10752", "10752 MiB"), ("11264", "11264 MiB"), ("11776", "11776 MiB"), ("12288", "12288 MiB"),
+            ("12800", "12800 MiB"), ("13312", "13312 MiB"), ("13824", "13824 MiB"), ("14336", "14336 MiB"),
+            ("14848", "14848 MiB"), ("15360", "15360 MiB"), ("15872", "15872 MiB"), ("16384", "16384 MiB"),
+            ("16896", "16896 MiB"), ("17408", "17408 MiB"), ("17920", "17920 MiB"), ("18432", "18432 MiB"),
+            ("18944", "18944 MiB"), ("19456", "19456 MiB"), ("19968", "19968 MiB"), ("20480", "20480 MiB"),
+            ("20992", "20992 MiB"), ("21504", "21504 MiB"), ("22016", "22016 MiB"), ("22528", "22528 MiB"),
+            ("23040", "23040 MiB"), ("23552", "23552 MiB"), ("24064", "24064 MiB"), ("24576", "24576 MiB"),
         ],
         first: Some("--card-budget"),
     },
@@ -294,10 +306,79 @@ pub(super) fn live_now(o: &Start) -> bool {
         Store::Sensitivity | Store::InvertY | Store::WheelInvert | Store::AnalogTriggers => true,
         Store::Menu => matches!(
             o.key,
-            "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
+            "display_mode" | "tearing" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
         ) || preset(o.key).is_some()
             || o.key.starts_with("panel_")
             || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live()),
+    }
+}
+
+/// What this run does about an option whose `auto` picks by what is there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct InForce {
+    /// The value at work, as an index of the option's values.
+    pub(super) value: usize,
+    /// Why `auto` took it, where it was not the plain case.
+    pub(super) why: Option<Why>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Why {
+    /// Streamline picked for this tool.
+    PickedFor(&'static str),
+    /// The unlocker was found in larp's folder.
+    Found,
+}
+
+/// [`InForce`] of the options that have one, once the run has decided.
+pub(super) fn in_force(o: &Start) -> Option<InForce> {
+    match o.key {
+        "fg_backend" => larp_gpu::slfg::in_force().and_then(|now| backend_in_force(o, now)),
+        "mfg_unlocker" => {
+            let found = larp_gpu::mfg::external_loaded()
+                && started_with(o) == Some(0)
+                && larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL").is_none();
+            unlocker_in_force(o, larp_gpu::mfg::in_force(), found)
+        }
+        _ => None,
+    }
+}
+
+fn backend_in_force(o: &Start, now: larp_gpu::slfg::InForce) -> Option<InForce> {
+    let value = value_index(o, if now.streamline { "streamline" } else { "ngx" })?;
+    Some(InForce { value, why: now.picked_for.map(Why::PickedFor) })
+}
+
+fn unlocker_in_force(o: &Start, on: bool, found: bool) -> Option<InForce> {
+    let value = value_index(o, if on { "1" } else { "0" })?;
+    Some(InForce { value, why: found.then_some(Why::Found) })
+}
+
+fn value_index(o: &Start, value: &str) -> Option<usize> {
+    o.values.iter().position(|(v, _)| *v == value)
+}
+
+/// The value this run was started with: `larp run` puts the menu's into the
+/// option's variable, and nothing changes it later.
+fn started_with(o: &Start) -> Option<usize> {
+    let raw = o.first.filter(|first| !first.starts_with("--")).and_then(first_raw);
+    raw.map_or(Some(0), |raw| match_first_value(o, &raw))
+}
+
+/// Whether the option was changed since the start and waits for the next one.
+/// Of the options with [`in_force`] only.
+pub(super) fn waits(s: &State, i: usize) -> bool {
+    let o = &STARTS[i];
+    in_force(o).is_some() && !fixed(i) && started_with(o).is_some_and(|then| then != current(s, i))
+}
+
+/// Show the outcome of auto or a fallback alongside the choice, unless
+/// the choice waits for the next start.
+pub(super) fn shown_value(o: &Start, value: usize, now: Option<InForce>, waits: bool) -> String {
+    let text = name(o.values[value].1);
+    match now.filter(|now| !waits && now.value != value) {
+        Some(now) => format!("{text} ({})", name(o.values[now.value].1)),
+        None => text.to_owned(),
     }
 }
 
@@ -342,6 +423,9 @@ fn advisor_selection_index(o: &Start, raw: &std::ffi::OsStr) -> Option<usize> {
 /// Read the active value once for both the label and the chooser.
 pub(super) fn selection(s: &State, i: usize) -> Selection {
     let o = &STARTS[i];
+    if super::small_card::leaves_out(o.key) && !super::safe_mode() {
+        return Selection { index: default_of(o), custom: None };
+    }
     // The advisor row follows the runtime switch exactly, blank values
     // included: a blank `LARP_NO_ADVISOR` reads as unset (the advisor
     // runs) even when the menu files says off, and an unknown word reads
@@ -362,18 +446,17 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
     }
     let index = match o.store {
         Store::Sensitivity => {
-            let sens = mouse::look_sensitivity();
+            let sens = super::draft::sensitivity(s);
             let (index, distance) = o.values.iter().enumerate()
                 .map(|(i, (value, _))| (i, (value.parse::<f32>().expect("numeric sensitivity choice") - sens).abs()))
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .expect("sensitivity presets");
             return Selection { index, custom: (distance != 0.0).then(|| sens.to_string()) };
         }
-        Store::InvertY => usize::from(mouse::look_invert_y()),
-        Store::WheelInvert => usize::from(mouse::wheel_invert()),
+        Store::InvertY | Store::WheelInvert => usize::from(super::draft::control(s, o.key) == "1"),
         Store::AnalogTriggers => usize::from(mouse::analog_triggers()),
         Store::VehicleAutoCenter => {
-            let value = mouse::vehicle_auto_center_mode().ini_value();
+            let value = super::draft::control(s, o.key);
             o.values.iter().position(|&(v, _)| v == value).unwrap_or(0)
         }
         Store::Menu if preset(o.key).is_some() => usize::from(preset(o.key).is_some_and(|p| p.backup_available(s))),
@@ -395,7 +478,9 @@ pub(super) fn current(s: &State, i: usize) -> usize {
 /// The raw value supplied by the command line or environment for `first`, if any.
 fn first_raw(first: &str) -> Option<String> {
     if first.starts_with("--") {
-        cli_arg_value(std::env::args(), first)
+        cli_arg_value(std::env::args(), first).or_else(|| {
+            super::OPTIONS_CARD_BUDGET.get().filter(|_| first == "--card-budget").map(u64::to_string)
+        })
     } else {
         std::env::var(first).ok().filter(|v| !v.trim().is_empty())
     }
@@ -406,6 +491,9 @@ fn cli_arg_value<I: IntoIterator<Item = String>>(args: I, flag: &str) -> Option<
     let prefix = format!("{flag}=");
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
+        if arg == "--" {
+            break;
+        }
         if let Some(rest) = arg.strip_prefix(&prefix) {
             return Some(rest.to_owned());
         }
@@ -522,6 +610,8 @@ pub(super) fn fixed(i: usize) -> bool {
 pub(super) fn fixed_by(i: usize) -> &'static str {
     if super::small_card::leaves_out(STARTS[i].key) {
         larp_core::i18n::text("setting.small_card.label")
+    } else if STARTS[i].key == "card_budget" && super::OPTIONS_CARD_BUDGET.get().is_some() {
+        "options.ini"
     } else {
         STARTS[i].first.unwrap_or_default()
     }
@@ -532,14 +622,15 @@ pub(super) fn fixed_note(i: usize) -> String {
     if super::small_card::leaves_out(STARTS[i].key) {
         larp_core::i18n::text("menu.note.fixed_by_small_card").to_owned()
     } else {
-        super::fixed_note(fixed_by(i))
+        // Both package and command-line budgets use the launch settings note.
+        super::fixed_note(STARTS[i].first.unwrap_or_default())
     }
 }
 
 /// Whether the environment or the command line fixes the option.
 fn first_fixes(i: usize) -> bool {
     match STARTS[i].first {
-        Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
+        Some(first) if first.starts_with("--") => first_raw(first).is_some(),
         Some(var) => env_chooses(std::env::var_os(var).as_deref()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
         None => false,
     }
@@ -581,6 +672,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         println!("settings       menu: analog_triggers -> {}", name(o.values[to].1));
         return;
     }
+    if s.menu.draft.on && o.store != Store::Menu {
+        super::draft::set_control(s, o.key, value);
+        return;
+    }
     let saved = match o.store {
         Store::Sensitivity => Some(mouse::set_sensitivity(value.parse().expect("numeric sensitivity choice"))),
         Store::InvertY => Some(mouse::set_invert_y(value == "1")),
@@ -606,27 +701,48 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         return;
     }
     menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value));
+    // The window waits with the rest: a preview would switch it under the player.
+    if s.menu.draft.on && o.key == "display_mode" {
+        return;
+    }
+    if !at_once(s, o.key) && !s.menu.draft.on {
+        println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
+    }
+}
+
+/// Gives the value shown of the start option `key` to what takes it while
+/// the title runs. False if nothing does.
+pub(super) fn at_once(s: &State, key: &str) -> bool {
+    let Some(i) = start(key) else { return false };
+    let (o, to) = (&STARTS[i], current(s, i));
+    let value = o.values[to].0;
     if o.key.starts_with("panel_") {
         // At once: the panels read it at their next painting.
         larp_gpu::overlay::panels::set(o.key, value);
         println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
-        return;
+        return true;
     }
     if o.key == "display_mode" {
         // Also at once, as Alt+Enter does.
         let now = larp_gpu::set_borderless(value == "borderless");
         println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
-        return;
+        return true;
+    }
+    if o.key == "tearing" {
+        // At the next present; the variable stands for the next start.
+        larp_gpu::set_tearing(value == "1");
+        println!("settings       menu: tearing -> {}", name(o.values[to].1));
+        return true;
     }
     if o.key == "ds_trigger_strength" {
         crate::modules::gameinput::set_dualsense_trigger_intensity(value);
         println!("settings       menu: ds_trigger_strength -> {}", name(o.values[to].1));
-        return;
+        return true;
     }
     if o.key == "ds_lightbar" {
         crate::modules::gameinput::set_dualsense_lightbar((value != "dynamic").then_some(value));
         println!("settings       menu: ds_lightbar -> {}", name(o.values[to].1));
-        return;
+        return true;
     }
     if o.key == "ds_haptics" {
         let now = crate::modules::gameinput::set_dualsense_haptics(value);
@@ -635,16 +751,16 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
             name(o.values[to].1),
             if now { "" } else { " at the next start" }
         );
-        return;
+        return true;
     }
     if o.key == "haptics_gain" {
         if let Ok(db) = value.parse::<f32>() {
             crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
         }
         println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
-        return;
+        return true;
     }
-    println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
+    false
 }
 
 /// Alt+Enter switched the window (`larp_gpu::on_alt_enter`): the display
@@ -662,7 +778,8 @@ pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
     let o = &STARTS[i];
     let wanted = if borderless { "borderless" } else { "windowed" };
     let to = o.values.iter().position(|(v, _)| *v == wanted).unwrap_or(0);
-    if current(s, i) == to {
+    // One that waits is only shown so far: the file still has the other.
+    if current(s, i) == to && !super::draft::has(s, o.key) {
         return;
     }
     menu::set_value(s, o.key, (to != 0).then_some(o.values[to].0));
@@ -1667,6 +1784,8 @@ mod tests {
         if fixed(STARTS.iter().position(|o| o.key == "display_mode").expect("display_mode")) {
             return; // LARP_DISPLAY_MODE set where the tests run: the option is fixed
         }
+        // It shows the menu, which other tests look at.
+        let _globals = super::super::test_globals();
         let dir = std::env::temp_dir().join(format!("larp-extra-alt-enter-open-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a scratch folder");
         let mut s = State {
@@ -1687,6 +1806,17 @@ mod tests {
         let counts = [shown(false, true), shown(true, false), shown(true, true)];
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(counts, [0, 1, 1]);
+    }
+
+    #[test]
+    fn memory_choices_show_the_mib_passed_to_the_runtime() {
+        for key in ["stream_budget", "card_budget"] {
+            let choices = STARTS[start(key).expect("memory row")].values;
+            assert!(choices.len() > 1);
+            for &(value, label) in &choices[1..] {
+                assert_eq!(name(label), format!("{value} MiB"), "{key}");
+            }
+        }
     }
 
     #[test]
@@ -1821,6 +1951,8 @@ mod tests {
 
         assert_eq!(val("mfg_unlocker", "1"), Some("1"));
         assert_eq!(val("mfg_unlocker", "true"), Some("1"));
+        assert_eq!(val("mfg_unlocker", "off"), Some("0"));
+        assert_eq!(val("fg_backend", "auto"), Some("auto"));
         assert_eq!(val("perf_overlay", "medium"), Some("1"));
         assert_eq!(val("perf_overlay", "small"), Some("mini"));
         assert_eq!(val("perf_overlay", "large"), Some("full"));
@@ -1838,10 +1970,39 @@ mod tests {
             cli_arg_value(args(&["larp", "run", "--stream-budget=4000"]), "--stream-budget").as_deref(),
             Some("4000")
         );
+        assert_eq!(cli_arg_value(args(&["larp", "run", "--", "--card-budget=4096"]), "--card-budget"), None);
         assert_eq!(
             cli_arg_value(args(&["larp", "run", "--card-budget", "8192"]), "--card-budget").as_deref(),
             Some("8192")
         );
+    }
+
+    /// The two rows that said "larp" and "off" while Streamline and an
+    /// external unlocker were at work: untouched they say auto and what it
+    /// came to, and each other value is a choice of its own.
+    #[test]
+    fn a_row_left_on_auto_says_what_this_run_does() {
+        use larp_gpu::slfg::InForce as Backend;
+        let row = |key: &str| &STARTS[start(key).expect("a row")];
+        let (backend, unlocker) = (row("fg_backend"), row("mfg_unlocker"));
+        for o in [backend, unlocker] {
+            assert_eq!(o.values[default_of(o)].0, "auto", "{}", o.key);
+            assert_eq!(o.values.len(), 3, "{}", o.key);
+        }
+        let picked = backend_in_force(backend, Backend { streamline: true, picked_for: Some("MFG Unlocker") });
+        assert_eq!(picked.map(|now| now.why), Some(Some(Why::PickedFor("MFG Unlocker"))));
+        assert!(shown_value(backend, 0, picked, false).ends_with(" (Streamline)"));
+        let own = backend_in_force(backend, Backend { streamline: false, picked_for: None });
+        assert_eq!(own.map(|now| backend.values[now.value].0), Some("ngx"));
+        // A new choice says itself, not what the run before it does.
+        assert_eq!(shown_value(backend, 0, picked, true), name("menu.choice.auto"));
+        assert_eq!(shown_value(backend, 2, own, true), "Streamline");
+        assert_eq!(shown_value(backend, 2, picked, false), "Streamline");
+        assert_eq!(shown_value(backend, 2, own, false), format!("Streamline ({})", name(backend.values[1].1)));
+        let found = unlocker_in_force(unlocker, true, true).expect("on");
+        assert_eq!((unlocker.values[found.value].0, found.why), ("1", Some(Why::Found)));
+        assert!(shown_value(unlocker, 0, Some(found), false).ends_with(&format!(" ({})", name("menu.choice.on"))));
+        assert_eq!(unlocker_in_force(unlocker, false, false).map(|now| unlocker.values[now.value].0), Some("0"));
     }
 
     /// The saved words keep the panels they were saved for, and the row for the panel shown now
@@ -1854,6 +2015,33 @@ mod tests {
         for (place, &(word, size)) in words.iter().enumerate() {
             assert_eq!((size as usize, Size::of(place as u32)), (place, size), "{word}");
         }
+    }
+
+    #[test]
+    fn card_budget_shows_the_package_source_and_auto_when_the_profile_ignores_it() {
+        // Keep the once-only launch state out of neighbouring tests.
+        const CHILD: &str = "TEST_PACKAGE_CARD_BUDGET_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let test = thread.name().expect("named test");
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, "1")
+                .output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+        let i = start("card_budget").expect("card budget row");
+        let s = batch_test_state_from_disk("settings.ini".into(), "");
+        super::super::set_options_card_budget(8192);
+        assert!(fixed(i));
+        assert_eq!(fixed_by(i), "options.ini");
+        assert_eq!(STARTS[i].values[current(&s, i)].0, "8192");
+        super::super::small_card::set(true);
+        assert!(selection(&s, i).selected(default_of(&STARTS[i])));
+        super::super::set_by_safe_mode(Vec::new());
+        assert_eq!(STARTS[i].values[current(&s, i)].0, "8192");
     }
 
     #[test]

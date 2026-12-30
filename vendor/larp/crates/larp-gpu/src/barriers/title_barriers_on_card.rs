@@ -260,6 +260,32 @@ fn the_titles_barriers_hold_back_what_follows_on_hardware() {
     crate::host::alone_in_process::alone(module_path!(), NAME, &[], barriers_hold);
 }
 
+/// Wrong orders with nothing between that a case needs before it says anything.
+const REQUIRED_CONTROL: u32 = 24;
+
+/// A quiet control cannot distinguish a working wait from an idle card that
+/// happened to execute the two operations in order without one.
+fn case_failure(early: u32, without: u32) -> Option<&'static str> {
+    if early != 0 {
+        Some("too early")
+    } else if without < REQUIRED_CONTROL {
+        Some("INCONCLUSIVE: with nothing between, the card kept the order")
+    } else {
+        None
+    }
+}
+
+#[test]
+fn no_barrier_control_must_be_sensitive_before_a_case_passes() {
+    for without in 0..REQUIRED_CONTROL {
+        assert!(case_failure(0, without).unwrap().starts_with("INCONCLUSIVE"));
+        assert_eq!(case_failure(1, without), Some("too early"));
+    }
+    assert_eq!(case_failure(0, REQUIRED_CONTROL), None);
+    assert_eq!(case_failure(0, REQUIRED_CONTROL + 1), None);
+    assert_eq!(case_failure(1, REQUIRED_CONTROL), Some("too early"));
+}
+
 fn barriers_hold() {
     let Some(host) = host() else {
         eprintln!("skipped: no host GPU here");
@@ -332,26 +358,22 @@ fn barriers_hold() {
         Box::new(move |list| call(list, &[], &[entry(image, shaders, source), given])),
         Box::new(move |list| call(list, &[], &[entry(image, source, common), entry(depth, shaders, draws)])),
     ]));
-    let (mut failed, mut inconclusive) = (Vec::new(), Vec::new());
+    let mut failed = Vec::new();
     for (behind, name, [ahead, between, after]) in &cases {
         // (Nothing between is no choice for a texture that has to change its layout.)
         let control = if *behind == Behind::CopyOutOfTexture { Behind::Copy } else { *behind };
         let (mut tries, mut without, mut early) = (0, 0, 0);
-        while tries < 1000 && without < 24 {
+        while tries < 1000 && without < REQUIRED_CONTROL {
             tries += 1;
             without += u32::from(rig.early(control, [nothing; 3]));
             early += u32::from(rig.early(*behind, [&**ahead, &**between, &**after]));
         }
         eprintln!("{behind:?}, {name}: {early} of {tries} too early; with nothing between {without} ({control:?})");
-        if early > 0 {
-            failed.push((behind, name));
-        }
-        if without < 24 {
-            inconclusive.push((behind, name));
+        if let Some(reason) = case_failure(early, without) {
+            failed.push((reason, behind, name));
         }
     }
-    assert!(failed.is_empty(), "too early: {failed:?}");
-    assert!(inconclusive.is_empty(), "INCONCLUSIVE: with nothing between, the card kept the order: {inconclusive:?}");
+    assert!(failed.is_empty(), "{failed:?}");
     if let Some(debug) = &debug {
         debug.assert_no_warnings();
     }

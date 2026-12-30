@@ -12,12 +12,14 @@
 //!
 //! The rest of the cache stays: a compiled shader does not say which version made it. On
 //! Linux nothing is left over in this sense, as the names there do not give the driver.
+//! What the graphics driver keeps by itself (`driverstore`) is counted with it.
 //! Links are neither followed nor removed. Counting reads every folder, so it is never
 //! done on the UI thread.
 
 use super::carry::{CacheAt, Held};
 use super::config::AppDirs;
 use super::download::CANCELLED;
+use super::driverstore::{Store, Stores};
 use super::{Os, failpoint, larp};
 use std::fs;
 use std::io;
@@ -93,6 +95,7 @@ pub struct Folders {
     own: AppDirs,
     /// The versions of the installed graphics drivers, as Windows writes them.
     drivers: Vec<String>,
+    pub stores: Stores,
 }
 
 /// What one line of the page says.
@@ -115,10 +118,12 @@ pub struct Leftovers {
 pub struct Usage {
     pub lines: Vec<Line>,
     pub leftovers: Leftovers,
+    /// The graphics drivers' own stores that have something in them.
+    pub stores: Vec<Store>,
 }
 
 impl Folders {
-    pub fn of(places: &larp::Places, shaders: CacheAt, own: &AppDirs, os: Os, drivers: Vec<String>) -> Self {
+    pub fn of(places: &larp::Places, shaders: CacheAt, own: &AppDirs, os: Os, drivers: Vec<String>, stores: Stores) -> Self {
         let logs = places.logs_dir();
         Self {
             os,
@@ -127,6 +132,7 @@ impl Folders {
             logs: (logs.file_name() == Some("logs".as_ref())).then_some(logs),
             own: own.clone(),
             drivers,
+            stores,
         }
     }
 
@@ -173,6 +179,7 @@ impl Folders {
                 bytes: found.iter().map(|dir| size_of(dir).bytes).sum(),
                 paths: found,
             },
+            stores: self.stores.count(),
         }
     }
 
@@ -328,7 +335,7 @@ pub fn clear(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::ziputil::temp_dir;
     use super::*;
     use std::cell::Cell;
@@ -357,6 +364,7 @@ mod tests {
             logs: Some(root.join("Larp/logs")),
             own: AppDirs { root: root.join("own") },
             drivers: vec!["32.0.15.7270".into()],
+            stores: Stores::default(),
         }
     }
 
@@ -606,7 +614,7 @@ mod tests {
     }
 
     /// A folder link that needs no administrator. False under Wine, which makes none.
-    fn link(to: &Path, at: &Path) -> bool {
+    pub(crate) fn link(to: &Path, at: &Path) -> bool {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

@@ -45,6 +45,12 @@ pub(super) use fp16::host_rtz_half;
 /// `v_dot4_i32_i8` and `v_dot4c_i32_i8` lowering, a child module likewise.
 #[path = "lower/dot.rs"]
 mod dot;
+/// The two console waves in a host wave of 64 lanes, a child module likewise.
+#[path = "lower/wave_halves.rs"]
+mod wave_halves;
+pub use wave_halves::graphics_wave_halves;
+#[cfg(test)]
+pub(super) use wave_halves::TEST_GRAPHICS_WAVE_HALVES;
 
 type Why = &'static str;
 
@@ -2074,6 +2080,8 @@ struct Fixed<'a> {
     /// [`UniformJoins`], made at the first descriptor join whose predecessors are not all in
     /// [`Fixed::whole_blocks`] ([`Fixed::uniform_joins`]).
     uniform_joins: std::cell::OnceCell<Option<UniformJoins>>,
+    /// What can differ between the console waves of a host wave ([`Lower::wave_halves`]).
+    wave_halves: std::cell::OnceCell<wave_halves::Halves>,
     /// Unsatisfiable condition sets of `x.st.bools`, shared across [`Lower::live_edges`] runs.
     meets: std::cell::RefCell<crate::structure::Meets>,
     every: Option<Vec<bool>>,
@@ -2228,6 +2236,7 @@ impl<'a> Fixed<'a> {
             },
             whole_blocks,
             uniform_joins: std::cell::OnceCell::new(),
+            wave_halves: std::cell::OnceCell::new(),
             meets: std::cell::RefCell::new(crate::structure::Meets::default()),
             left: if crate::ir::gone_on() { left } else { Vec::new() },
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -3070,8 +3079,9 @@ enum MaskData {
     /// are host lanes (`s_ff1`, then `v_readlane` at a computed lane). The
     /// lane's own number (`v_mbcnt` of all lanes) stays in the console's wave:
     /// a wave32 program counts 0 to 31, and the host may run it in waves of 64
-    /// (RADV does with pixel programs, and neither a pixel nor a vertex
+    /// (AMD's drivers do with pixel programs, and neither a pixel nor a vertex
     /// program can declare its wave size), which are then two of its waves.
+    /// There each half takes its own dword of a ballot ([`wave_halves`]).
     Host,
     /// Mesh programs: their lanes and waves (LDS per console wave) are the
     /// console's but no host wave size can be declared.
@@ -7121,6 +7131,45 @@ pub fn host_is_intel() -> bool {
     HOST_IS_INTEL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static HOST_IS_INTEL_XE2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether an adapter of `vendor` and `device_id` is an Intel Xe2 one: the Arc B-series cards
+/// (`0xe2xx`: B570, B580) and Lunar Lake's integrated Arc (`0x64xx`).
+pub fn is_intel_xe2_device(vendor: u32, device_id: u32) -> bool {
+    vendor == 0x8086 && matches!(device_id & 0xff00, 0xe200 | 0x6400)
+}
+
+/// Tells the translator whether the host GPU is an Intel Xe2 one ([`is_intel_xe2_device`]), for
+/// the Windows quad policy (`super::depth_only_quads_host`). Xe2 still uses the Intel default.
+pub fn set_host_intel_xe2(on: bool) {
+    HOST_IS_INTEL_XE2.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: override [`host_is_intel_xe2`].
+    pub(crate) static TEST_HOST_INTEL_XE2: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether [`set_host_intel_xe2`] said the host GPU is an Intel Xe2 one.
+pub fn host_is_intel_xe2() -> bool {
+    #[cfg(test)]
+    if let Some(xe2) = TEST_HOST_INTEL_XE2.get() {
+        return xe2;
+    }
+    HOST_IS_INTEL_XE2.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a kill asks its quad lane by lane (four `QuadReadLaneAt`) and not across it (two
+/// `QuadReadAcross`, `Lower::quad_live`): on an Intel card under Windows. Both give the same
+/// answer. The first is the code Battlemage Unified (Fuad, `402c9eca`) has had Arc B-series
+/// cards compile for every pixel program that writes a target since 12 December 2026; Intel's
+/// compiler (`igc-default64`) ends the process on code it cannot take (#2246), and it has not
+/// been given the second.
+pub fn asks_quad_by_lane() -> bool {
+    host_is_intel() && !super::on_wine()
+}
+
 /// The forms of a translation that are for an Intel card under Windows (Intel's driver
 /// and its compiler `igc-default64.dll`; #2246), one bit each. Every other host (NVIDIA, AMD,
 /// and Intel under Wine, where the programs go to vkd3d-proton and ANV) has none, and its
@@ -7137,6 +7186,8 @@ pub const INTEL_LIGHT_FORMS: u8 = 8;
 pub const INTEL_LDS_ANY_WIDTH: u8 = 16;
 /// See [`med3_bits`].
 pub const INTEL_MED3_BITS: u8 = 32;
+/// See [`summed_adds`].
+pub const INTEL_SUMMED_ADDS: u8 = 64;
 
 /// What is asked of an Intel form by its variable: `1` on whatever the host, `0` off, unset
 /// by the host (an Intel card, not under Wine).
@@ -7154,14 +7205,14 @@ fn intel_form_for(asked: Option<bool>, intel: bool, wine: bool) -> bool {
 }
 
 /// [`intel_forms`] of a host: `asked` for the committed guard, the table atomics, the LDS
-/// wave fence, the light forms, the free lane width (these two no card's by default) and the
-/// median chosen by its bits, in that order; whether its card is Intel's; whether it is an AMD card in a build with
+/// wave fence, the light forms, the free lane width (these two no card's by default), the
+/// median chosen by its bits and the summed adds, in that order; whether its card is Intel's; whether it is an AMD card in a build with
 /// AMD's Windows defaults
 /// ([`super::WINDOWS_AMD_DEFAULTS`]), which takes the committed guard and none of the others:
 /// AMD's Windows driver hangs the device at an unguarded read of the committed instance after
 /// a miss (#6320).
-fn forms_for(asked: [Option<bool>; 6], intel: bool, amd_defaults: bool, wine: bool) -> u8 {
-    let hosts = [intel || amd_defaults, intel, intel, false, false, intel];
+fn forms_for(asked: [Option<bool>; 7], intel: bool, amd_defaults: bool, wine: bool) -> u8 {
+    let hosts = [intel || amd_defaults, intel, intel, false, false, intel, intel];
     let bits = [
         INTEL_COMMITTED_GUARD,
         INTEL_TABLE_ATOMICS,
@@ -7169,6 +7220,7 @@ fn forms_for(asked: [Option<bool>; 6], intel: bool, amd_defaults: bool, wine: bo
         INTEL_LIGHT_FORMS,
         INTEL_LDS_ANY_WIDTH,
         INTEL_MED3_BITS,
+        INTEL_SUMMED_ADDS,
     ];
     bits.into_iter()
         .zip(asked.into_iter().zip(hosts))
@@ -7213,7 +7265,7 @@ pub fn intel_forms() -> u8 {
     if let Some(forms) = TEST_INTEL_FORMS.get() {
         return forms;
     }
-    static ASKED: std::sync::OnceLock<[Option<bool>; 6]> = std::sync::OnceLock::new();
+    static ASKED: std::sync::OnceLock<[Option<bool>; 7]> = std::sync::OnceLock::new();
     let asked = ASKED.get_or_init(|| {
         [
             intel_form_asked("LARP_COMMITTED_GUARD"),
@@ -7223,6 +7275,7 @@ pub fn intel_forms() -> u8 {
             Some(intel_form_asked("LARP_LIGHT_WAVE_FORMS") == Some(true)),
             Some(intel_form_asked("LARP_LDS_ANY_WIDTH") == Some(true)),
             intel_form_asked("LARP_MED3_BITS"),
+            intel_form_asked("LARP_SUMMED_ADDS"),
         ]
     });
     forms_for(*asked, host_is_intel(), super::WINDOWS_AMD_DEFAULTS && host_is_amd(), super::on_wine())
@@ -7251,6 +7304,18 @@ pub(super) fn committed_guard() -> bool {
 /// Intel card under Windows, or as the variable asks.
 pub(crate) fn med3_bits() -> bool {
     intel_forms() & INTEL_MED3_BITS != 0
+}
+
+/// `LARP_SUMMED_ADDS` ([`INTEL_SUMMED_ADDS`]): in the programs of `by_hash::SUMMED_ADDS` a
+/// `buffer_atomic_add` whose old value the program does not take is done once for all lanes of
+/// the wave that add to the same dword, with the sum of what they add ([`Lower::one_add`]).
+/// The memory ends up the same on every host. Where the lanes of a dispatch count into a few
+/// dwords, each add of its own waits for the one before it in the card's cache; ArcVI found
+/// that on Arc cards, and Battlemage Unified (iSan4eZ) measured 0.67 ms a frame as 0.19 ms on
+/// an Arc B580 with its adds joined. Here it is one of [`intel_forms`]: an Intel card under
+/// Windows, or as the variable asks.
+pub(super) fn summed_adds() -> bool {
+    intel_forms() & INTEL_SUMMED_ADDS != 0
 }
 
 /// `LARP_TABLE_ATOMICS` ([`INTEL_TABLE_ATOMICS`]): a `buffer_atomic_*` through a view bound
@@ -7332,6 +7397,21 @@ fn any_width_meetings(x: &Parts, all: &[bool], fence_only: &HashSet<usize>) -> O
 pub fn group_sync_reached_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::asked("LARP_GROUP_SYNC").unwrap_or(false))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_GATHER_ADDRESS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether repeated axes of explicit-level gathers use the sampler's address mode.
+fn gather_address() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_GATHER_ADDRESS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_GATHER_ADDRESS").unwrap_or(true))
 }
 
 #[cfg(test)]
@@ -7753,7 +7833,30 @@ pub(crate) fn resolve_host_float_bits(asked: Option<u32>, is_nvidia: bool) -> u3
 
 #[cfg(test)]
 thread_local! {
+    static TEST_SHORT_NORM: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_FAST_MED3: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn short_norm() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SHORT_NORM.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_SHORT_NORM").unwrap_or(true))
+}
+
+/// Translate with the short normalized buffer conversion on or off on this thread.
+#[cfg(test)]
+pub(super) fn with_short_norm<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SHORT_NORM.set(self.0);
+        }
+    }
+    let _reset = Reset(TEST_SHORT_NORM.replace(Some(on)));
+    f()
 }
 
 /// Whether a float median of three not in MODE.IEEE takes the short form (`LARP_FAST_MED3`, a
@@ -10144,7 +10247,13 @@ impl<'a> Lower<'a> {
         let arg = if float { self.as_float(x) } else { x };
         let ty = if float { f32t } else { i32t };
         let sfx = if float { "f32" } else { "i32" };
+        let halved = self.wave_halves().is_some_and(|h| h.contains(result));
         let r = match (op, prefix) {
+            // each console wave of the host wave by itself
+            _ if halved => {
+                let ident = if float { self.as_float(id) } else { id };
+                self.half_wave_op(op, prefix, arg, ident, ty, sfx)?
+            }
             (Op::AddU | Op::AddF, Some(inclusive)) => {
                 let (k0, k1) = (self.s.m.i8(0), self.s.m.i8(1));
                 let r = self.s.op(
@@ -10518,8 +10627,11 @@ impl<'a> Lower<'a> {
             }
         }
         // Not while lowered as lane pairs: the stuck flag is a store, which makes the pairing refuse the program.
-        if !LANE_PAIRS.get() && super::loop_fold().takes(self.s.pixel, p) {
-            self.fold_ways = self.ways_out(&order);
+        if super::loop_fold().takes(self.s.pixel, p) {
+            if !LANE_PAIRS.get() {
+                self.fold_ways = self.ways_out(&order);
+            }
+            super::FOLDED_LOOPS.set(Some(self.fold_ways.len()));
         }
         if !self.left.is_empty() {
             // the innermost region around each block is that of the branch lowered last
@@ -12245,6 +12357,7 @@ impl<'a> Lower<'a> {
                         }
                         xy = self.exchange_halves(at, xy.0);
                     }
+                    xy.0 = self.own_half_dword(at, xy.0, xy.1);
                     xy
                 };
                 self.ballots.insert(lo, xy);
@@ -15280,12 +15393,22 @@ impl<'a> Lower<'a> {
         let not_helper = self.s.m.bin(c, Bin::Xor, helper, t);
         let own = self.s.m.bin(c, Bin::And, own, not_helper);
         let own = self.s.m.cast(c, Cast::ZExt, own, self.s.t.i32);
-        let op_x = self.s.m.i8(0);
-        let rx = self.s.op(c, "quadOp.i32", Attr::NoUnwind, self.s.t.i32, 123, &[own, op_x]);
-        let xy = self.s.m.bin(c, Bin::Or, own, rx);
-        let op_y = self.s.m.i8(1);
-        let ry = self.s.op(c, "quadOp.i32", Attr::NoUnwind, self.s.t.i32, 123, &[xy, op_y]);
-        let any = self.s.m.bin(c, Bin::Or, xy, ry);
+        let any = if asks_quad_by_lane() {
+            let mut any = own;
+            for lane in 0..4 {
+                let lane = self.s.m.i32(lane);
+                let read = self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, self.s.t.i32, 122, &[own, lane]);
+                any = self.s.m.bin(c, Bin::Or, any, read);
+            }
+            any
+        } else {
+            let op_x = self.s.m.i8(0);
+            let rx = self.s.op(c, "quadOp.i32", Attr::NoUnwind, self.s.t.i32, 123, &[own, op_x]);
+            let xy = self.s.m.bin(c, Bin::Or, own, rx);
+            let op_y = self.s.m.i8(1);
+            let ry = self.s.op(c, "quadOp.i32", Attr::NoUnwind, self.s.t.i32, 123, &[xy, op_y]);
+            self.s.m.bin(c, Bin::Or, xy, ry)
+        };
         let z = self.s.m.i32(0);
         let q = self.s.m.cmp(c, pred::NE, any, z);
         LIVE_QUADS.with(|n| n.set([n.get()[0] + 1, n.get()[1]]));
@@ -17616,7 +17739,9 @@ impl<'a> Lower<'a> {
                     .alike
                     .as_ref()
                     .is_some_and(|al| al.holds(value, self.cur_ir));
-            if per_lane && !is_alike {
+            if per_lane && self.wave_halves().is_some_and(|h| h.contains(value)) {
+                d = self.half_first_lane(d, None);
+            } else if per_lane && !is_alike {
                 self.s.flags |= flags::WAVE_OPS;
                 let i32t = self.s.t.i32;
                 d = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[d]);
@@ -17685,6 +17810,11 @@ impl<'a> Lower<'a> {
         proven_in_bounds: bool,
     ) -> Result<Vec<V>, Why> {
         let (bits, numeric) = buffer_format(format).ok_or("a buffer format")?;
+        // The split quotient rounds even the top code to exactly one. A relaxed
+        // correction multiply or a wider channel using division lacks that proof.
+        let short = matches!(numeric, Numeric::Unorm | Numeric::Snorm)
+            && !self.s.m.allow_fast_math
+            && short_norm();
         let c = self.cur;
         let total: u32 = bits.iter().sum();
         let load = |l: &mut Self, at: V, n: u32| -> Vec<V> {
@@ -17743,14 +17873,27 @@ impl<'a> Lower<'a> {
                         let max = self.s.m.f32((top as f32).to_bits());
                         self.s.m.bin(c, Bin::SDiv, f, max)
                     };
-                    let (high, one) = (self.s.m.i32(top as u32), self.s.m.f32(1.0f32.to_bits()));
-                    let at_top = self.s.m.cmp(c, pred::EQ, field, high);
-                    let q = self.s.m.select(c, at_top, one, q);
-                    float(self, q)
+                    if short && w <= 16 {
+                        float(self, q)
+                    } else {
+                        let (high, one) = (self.s.m.i32(top as u32), self.s.m.f32(1.0f32.to_bits()));
+                        let at_top = self.s.m.cmp(c, pred::EQ, field, high);
+                        let q = self.s.m.select(c, at_top, one, q);
+                        float(self, q)
+                    }
                 }
                 Numeric::Snorm => {
                     let s = signed(self);
                     let top = (1u32 << (w - 1)) - 1;
+                    let short = short && w <= 17;
+                    let s = if short {
+                        // Only the most negative code lies outside [-top, top].
+                        // IMax maps it to its neighbour before the exact conversion.
+                        let low = self.s.m.i32(top.wrapping_neg());
+                        self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 37, &[s, low])
+                    } else {
+                        s
+                    };
                     let f = self.s.m.cast(c, Cast::SiToFp, s, f32t);
                     let q = if w <= 17 {
                         self.norm_quotient_f32(f, w - 1)
@@ -17758,15 +17901,19 @@ impl<'a> Lower<'a> {
                         let max = self.s.m.f32((top as f32).to_bits());
                         self.s.m.bin(c, Bin::SDiv, f, max)
                     };
-                    // The lowest value is -1.0 too, as is the one above it.
-                    let (high, one) = (self.s.m.i32(top), self.s.m.f32(1.0f32.to_bits()));
-                    let at_top = self.s.m.cmp(c, pred::SGE, s, high);
-                    let q = self.s.m.select(c, at_top, one, q);
-                    let low = self.s.m.i32(top.wrapping_neg());
-                    let minus_one = self.s.m.f32((-1.0f32).to_bits());
-                    let at_bottom = self.s.m.cmp(c, pred::SLE, s, low);
-                    let q = self.s.m.select(c, at_bottom, minus_one, q);
-                    float(self, q)
+                    if short {
+                        float(self, q)
+                    } else {
+                        // The lowest value is -1.0 too, as is the one above it.
+                        let (high, one) = (self.s.m.i32(top), self.s.m.f32(1.0f32.to_bits()));
+                        let at_top = self.s.m.cmp(c, pred::SGE, s, high);
+                        let q = self.s.m.select(c, at_top, one, q);
+                        let low = self.s.m.i32(top.wrapping_neg());
+                        let minus_one = self.s.m.f32((-1.0f32).to_bits());
+                        let at_bottom = self.s.m.cmp(c, pred::SLE, s, low);
+                        let q = self.s.m.select(c, at_bottom, minus_one, q);
+                        float(self, q)
+                    }
                 }
                 Numeric::Uscaled => {
                     let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
@@ -17806,7 +17953,7 @@ impl<'a> Lower<'a> {
     }
 
     /// The f32 nearest to `fa / (2^w - 1)` for `w <= 16` and integer `|fa| < 2^w`,
-    /// using an exact-product split `FMad(fa, hi, fa * lo)` (no fast-math flags):
+    /// using an exact-product split `FMad(fa, hi, fa * lo)` under strict arithmetic:
     /// `hi` drops the low `w` mantissa bits of `1 / d`, so `fa * hi` has at most
     /// `w + (24 - w) = 24` significand bits and is exact (0 rounding error),
     /// yielding 0-bit error across all 131,068 codes of `w = 2..=16` on both
@@ -17958,7 +18105,7 @@ impl<'a> Lower<'a> {
                 let (index, bounded) = self.listed(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
-                let per_lane = self.x.res.waterfall.loads.contains(load);
+                let per_lane = self.x.res.waterfall.loads.contains(load) || self.halves_differ(src);
                 let h = self.heap_handle(self.cur, index, sampler, per_lane, props, bounded);
                 self.handles.insert(key, h);
                 Ok(h)
@@ -18068,6 +18215,9 @@ impl<'a> Lower<'a> {
     /// not known), or where the retry failed ([`with_split_joins`]), each lane keeps its own
     /// descriptor and the handle is non-uniform (`NonUniformResourceIndex`).
     fn split_join(&self, src: &Source) -> bool {
+        if self.halves_differ(src) {
+            return true;
+        }
         if self.joined_alike_at(src, self.cur_ir) {
             return false;
         }
@@ -18399,7 +18549,7 @@ impl<'a> Lower<'a> {
                 let entry = self.heap_index(*load, *first, false)?;
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
-                (entry, self.x.res.waterfall.loads.contains(load))
+                (entry, self.x.res.waterfall.loads.contains(load) || self.halves_differ(src))
             }
             Source::Phi { block, args } => {
                 let per_lane = self.split_join(src);
@@ -20858,7 +21008,13 @@ impl<'a> Lower<'a> {
                     self.group_sync(c2);
                     return int(self, r);
                 }
-                let r = self.read_lane(a, lane);
+                let r = if self.wave_halves().is_some() && !matches!(lane, V::Const(_)) {
+                    // the lane of that number in this lane's console wave
+                    let r = self.half_lane(a, lane);
+                    self.helper_reads_own(a, r)
+                } else {
+                    self.read_lane(a, lane)
+                };
                 int(self, r)
             }
             "v_writelane_b32" => {
@@ -21037,6 +21193,9 @@ impl<'a> Lower<'a> {
                         let use_hi = self.s.m.bin(c, Bin::And, in_hi, lo_none);
                         self.s.m.select(c, use_hi, hi, lo)
                     }
+                } else if inst.reads.iter().any(|r| self.wave_halves().is_some_and(|h| h.contains(r.1))) {
+                    // the console waves of this host wave hold different numbers in it
+                    self.half_first_lane(a, guard)
                 } else {
                     let (mine, _, _) = self.first_lane(a, guard);
                     mine
@@ -22283,7 +22442,8 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 let mut lane = self.console_lane();
-                if every_lane && !self.x.native.wave64 {
+                // (and the count below it in a mask whose dword is its half's, `own_half_dword`)
+                if (every_lane || self.wave_halves().is_some()) && !self.x.native.wave64 {
                     // The lane's own number in a wave32 program is 0 to 31, and a
                     // host wave of 64 is two of its waves: lanes 32 to 63 are 0 to
                     // 31 of the second. Left as the host's lane, the count below
@@ -22990,6 +23150,48 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, old, x)
     }
 
+    /// Two adjacent taps of a repeated axis in a gather made with textureLoad.
+    /// MIRROR repeats after two copies, with the second copy in reverse.
+    fn repeating_gather(&mut self, u: V, size: V, offset: V, mirror: bool) -> [V; 2] {
+        let c = self.cur;
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+        let half = self.s.m.f32(0.5f32.to_bits());
+        // A null view can report zero. Never take a remainder by zero.
+        let n = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[size, one]);
+        let period = if mirror { self.s.m.bin(c, Bin::Add, n, n) } else { n };
+        let turns = if mirror { self.s.m.bin(c, Bin::Mul, u, half) } else { u };
+        // Remove whole periods before converting to integer. Truncate towards zero
+        // so a small negative coordinate keeps its precision near the seam.
+        let whole = self.unary(29, turns);
+        let part = self.s.m.bin(c, Bin::Sub, turns, whole);
+        let width = self.s.m.cast(c, Cast::UiToFp, period, f32t);
+        let t = self.s.m.bin(c, Bin::Mul, part, width);
+        let t = self.s.m.bin(c, Bin::Sub, t, half);
+        let first = self.unary(27, t);
+        // The first tap can be one period plus one texel below zero, and
+        // the signed six-bit offset can take off 32 more, even at width 1.
+        let padding = self.s.m.f32(34.0f32.to_bits());
+        let pad = self.s.m.bin(c, Bin::Mul, width, padding);
+        let padded = self.s.m.bin(c, Bin::Add, first, pad);
+        let z = self.s.m.f32(0);
+        let padded = self.binary(35, padded, z); // NaN to zero
+        let index = self.s.m.cast(c, Cast::FpToUi, padded, i32t);
+        let index = self.s.m.bin(c, Bin::Add, index, offset);
+        let lo = self.s.m.bin(c, Bin::URem, index, period);
+        let next = self.s.m.bin(c, Bin::Add, lo, one);
+        let end = self.s.m.cmp(c, pred::EQ, next, period);
+        let hi = self.s.m.select(c, end, zero, next);
+        if !mirror {
+            return [lo, hi];
+        }
+        let last = self.s.m.bin(c, Bin::Sub, period, one);
+        [lo, hi].map(|x| {
+            let back = self.s.m.bin(c, Bin::Sub, last, x);
+            self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[x, back])
+        })
+    }
+
     fn image(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Image {
             data,
@@ -23489,17 +23691,18 @@ impl<'a> Lower<'a> {
             // ULPs above an edge reads the texel before it, where the console rounds to the one
             // after.
             //
-            // For the programs `by_hash::ROUNDED_POINT_SAMPLES` names (each entry says which of its
-            // samples read at edges and what the texel before breaks), the coordinates move up by
-            // 1/512 of a texel of the level the host reads, half that grid step. That moves only
+            // In compute programs on NVIDIA ([`round_point_samples`]), and on every host in the
+            // programs `by_hash::ROUNDED_POINT_SAMPLES` names, the coordinates move up by 1/512 of
+            // a texel of the level the host reads, half that grid step. That moves only
             // coordinates within 1/512 of a texel below an edge, which a rounding grid of 1/256 or
             // coarser sends to the texel after it; a coordinate further below reads what it read
-            // before. Every other program truncates as the host does: the grid of the console's own
-            // part is not measured. Unnormalised coordinates, implicit levels, cubes, gathers,
-            // samplers with a linear mip filter, and samplers from the heap or chosen by control
-            // flow are left alone.
+            // before. Pixel programs truncate as the host does (their coordinates are texel
+            // centres as a rule), and so do unnormalised coordinates, implicit levels, cubes,
+            // gathers, samplers with a linear mip filter, and samplers from the heap or chosen by
+            // control flow.
             if op == 62
-                && super::by_hash::current_lowering().rounded_points
+                && (super::by_hash::current_lowering().rounded_points
+                    || self.s.threads.is_some() && self.s.mesh.is_none() && round_point_samples())
                 && !*unorm
                 && !cube
                 && let Source::Constant(w) = ss
@@ -23787,15 +23990,16 @@ impl<'a> Lower<'a> {
                             .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
                         let half = self.s.m.f32(0.5f32.to_bits());
                         let one = self.s.m.f32(1.0f32.to_bits());
-                        let is_border = [
-                            sampler.is_some_and(|s| s.address[0] == 4),
-                            sampler.is_some_and(|s| s.address[1] == 4),
-                        ];
                         let (mut lo, mut hi) = ([iu; 2], [iu; 2]);
                         let (mut in_lo, mut in_hi): ([Option<V>; 2], [Option<V>; 2]) =
                             ([None, None], [None, None]);
                         for k in 0..2 {
                             let n_i = self.s.m.extract(c, d, k as u32);
+                            let address = sampler.map(|s| s.address[k]).filter(|&mode| mode == 4 || gather_address());
+                            if let Some(mode @ (1 | 2)) = address {
+                                [lo[k], hi[k]] = self.repeating_gather(cs[k], n_i, os[k], mode == 2);
+                                continue;
+                            }
                             let n = self.s.m.cast(c, Cast::UiToFp, n_i, f32t);
                             let last = self.s.m.bin(c, Bin::Sub, n, one);
                             let t = self.s.m.bin(c, Bin::Mul, cs[k], n);
@@ -23805,7 +24009,7 @@ impl<'a> Lower<'a> {
                             let by = self.s.m.cast(c, Cast::SiToFp, os[k], f32t);
                             let first = self.s.m.bin(c, Bin::Add, first, by);
                             let next = self.s.m.bin(c, Bin::Add, first, one);
-                            if is_border[k] {
+                            if address == Some(4) {
                                 let ge0_lo = self.s.m.cmp(c, pred::OGE, first, zero);
                                 let ltn_lo = self.s.m.cmp(c, pred::OLT, first, n);
                                 in_lo[k] = Some(self.s.m.bin(c, Bin::And, ge0_lo, ltn_lo));
@@ -23814,6 +24018,14 @@ impl<'a> Lower<'a> {
                                 in_hi[k] = Some(self.s.m.bin(c, Bin::And, ge0_hi, ltn_hi));
                             }
                             for (slot, x) in [(&mut lo[k], first), (&mut hi[k], next)] {
+                                // MIRROR_ONCE reflects negative texels before clamping.
+                                let x = if address == Some(5) {
+                                    let neg_one = self.s.m.f32((-1.0f32).to_bits());
+                                    let back = self.s.m.bin(c, Bin::Sub, neg_one, x);
+                                    self.binary(35, x, back)
+                                } else {
+                                    x
+                                };
                                 let x = self.binary(35, x, zero); // maximum
                                 let x = self.binary(36, x, last); // minimum
                                 *slot = self.s.m.cast(c, Cast::FpToSi, x, i32t);
@@ -24241,6 +24453,27 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// The adds of the lanes that run here, joined ([`summed_adds`]): whether this lane is the
+    /// one that adds for all the lanes with its `at`, and the sum of their `v`. Each pass of the
+    /// loop serves the lanes with the first lane's `at`, which then leave it.
+    fn one_add(&mut self, at: V, v: V) -> (V, V) {
+        let (i32t, i1t) = (self.s.t.i32, self.s.t.i1);
+        self.s.flags |= flags::WAVE_OPS;
+        let (pass, done) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(self.cur, Term::Br(pass));
+        let first_at = self.s.op(pass, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[at]);
+        let served = self.s.m.cmp(pass, pred::EQ, at, first_at);
+        let zero = self.s.m.i32(0);
+        let mine = self.s.m.select(pass, served, v, zero);
+        let (sum, unsigned) = (self.s.m.i8(0), self.s.m.i8(1));
+        let total = self.s.op(pass, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[mine, sum, unsigned]);
+        // (the lane it was read from is the first one here)
+        let first = self.s.op(pass, "waveIsFirstLane", Attr::ReadOnly, i1t, 110, &[]);
+        self.s.m.terminate(pass, Term::CondBr(served, done, pass));
+        self.cur = done;
+        (first, total)
+    }
+
     fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Buffer {
             data,
@@ -24639,6 +24872,22 @@ impl<'a> Lower<'a> {
               }
             };
             let at = self.begin_guarded(guard);
+            // The program adds and does not look at what was there: one add for all lanes with
+            // the same dword ([`summed_adds`]). Every lane reaches the resource through the same
+            // scalar registers, so the same offset is the same dword.
+            let joined = op == 0
+                && !returns
+                && self.x.native.stage == HwStage::Cs
+                && !LANE_PAIRS.get()
+                && super::by_hash::current_lowering().summed_adds;
+            let mut vals = vals;
+            let adds = if joined {
+                let (first, total) = self.one_add(coords[0], vals[0]);
+                vals[0] = total;
+                self.begin_guarded(Some(first))
+            } else {
+                None
+            };
             let r = match typed_view {
                 None => self.buffer_atomic(op, h, coords, &vals),
                 Some((typed, signed, element)) => {
@@ -24667,6 +24916,7 @@ impl<'a> Lower<'a> {
                     phi
                 }
             };
+            let r = self.end_guarded(adds, &[(r, old)])[0];
             let r = self.end_guarded(at, &[(r, old)])[0];
             if returns {
                 self.write(inst, Reg::V(reg), r, None);
@@ -26631,6 +26881,26 @@ fn array_kind(inst: &Inst) -> u32 {
     if cubes { 9 } else { 7 }
 }
 
+/// Whether point samples of compute programs through an immediate sampler that rounds
+/// ([`point_rounds`]) read the texel the console's rounding gives: on NVIDIA, whose cards cut the
+/// scaled coordinate off, so that a texel named by its corner, `n * (1 / width)`, is often the one
+/// before it. On a card that rounds by itself the move would send coordinates up to 1/256 of a
+/// texel below an edge over it. `LARP_ROUND_POINT_SAMPLES=0|1` decides instead, for any card.
+fn round_point_samples() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ROUND_POINT_SAMPLES.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| larp_core::switch::asked("LARP_ROUND_POINT_SAMPLES")).unwrap_or_else(host_nvidia)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: override [`round_point_samples`].
+    pub(super) static TEST_ROUND_POINT_SAMPLES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether the console's immediate sampler with words 0 and 2 (`SQ_IMG_SAMP_WORD0-3`) takes a
 /// point sample by rounding its scaled coordinate, from one level: its truncation bit (word 0,
 /// bit 27) clear, point magnification and minification (word 2, bits 20-23), and a point mip
@@ -27655,13 +27925,26 @@ pub(in crate::emit) mod int_image_load_tests {
 
     /// An `image_sample_lz` (2D) through an immediate sampler is lowered with one division per
     /// spatial coordinate (the move toward the texel after an edge) only in a program
-    /// `by_hash::ROUNDED_POINT_SAMPLES` names and only when the sampler rounds its point samples,
+    /// `by_hash::ROUNDED_POINT_SAMPLES` names, or in every one where the host's samples are
+    /// rounded ([`super::round_point_samples`]), and only when the sampler rounds its point samples,
     /// so on any host, without a GPU.
     #[test]
     fn only_rounding_point_samplers_move_both_coordinates() {
         use super::super::by_hash::{Lowering, enter_lowering};
 
-        let divisions = |listed: bool, word0, word2| {
+        struct General(Option<bool>);
+        impl General {
+            fn set(on: bool) -> Self {
+                General(super::TEST_ROUND_POINT_SAMPLES.replace(Some(on)))
+            }
+        }
+        impl Drop for General {
+            fn drop(&mut self) {
+                super::TEST_ROUND_POINT_SAMPLES.set(self.0);
+            }
+        }
+        let divisions = |listed: bool, general: bool, word0, word2| {
+            let _general = General::set(general);
             let lowering = Lowering { rounded_points: listed, ..Lowering::default() };
             let _lowering = enter_lowering(lowering);
             let mut sampler = Vec::new();
@@ -27681,12 +27964,15 @@ pub(in crate::emit) mod int_image_load_tests {
             count
         };
         let clamp = 2 | 2 << 3 | 2 << 6;
-        assert_eq!(divisions(true, clamp, 0), 2);
-        assert_eq!(divisions(false, clamp, 0), 0, "program not listed");
-        assert_eq!(divisions(true, clamp | 1 << 27, 0), 0, "truncating sampler");
-        assert_eq!(divisions(true, clamp, 1 << 20), 0, "linear magnification");
-        assert_eq!(divisions(true, clamp, 1 << 22), 0, "linear minification");
-        assert_eq!(divisions(true, clamp, 2 << 26), 0, "linear mip filter");
+        assert_eq!(divisions(false, false, clamp, 0), 0, "program not listed, host that rounds");
+        for (listed, general) in [(true, false), (false, true), (true, true)] {
+            let divisions = |word0, word2| divisions(listed, general, word0, word2);
+            assert_eq!(divisions(clamp, 0), 2);
+            assert_eq!(divisions(clamp | 1 << 27, 0), 0, "truncating sampler");
+            assert_eq!(divisions(clamp, 1 << 20), 0, "linear magnification");
+            assert_eq!(divisions(clamp, 1 << 22), 0, "linear minification");
+            assert_eq!(divisions(clamp, 2 << 26), 0, "linear mip filter");
+        }
     }
 
     /// The program's user data and DXIL, lowered with user-data rows adding the host's zero
@@ -32024,7 +32310,7 @@ mod post_dominators_tests {
 mod intel_form_tests {
     use super::{
         INTEL_COMMITTED_GUARD, INTEL_LDS_ANY_WIDTH, INTEL_LDS_WAVE_FENCE, INTEL_LIGHT_FORMS, INTEL_MED3_BITS,
-        INTEL_TABLE_ATOMICS, TEST_INTEL_FORMS, committed_guard, forms_for, intel_form_for,
+        INTEL_SUMMED_ADDS, INTEL_TABLE_ATOMICS, TEST_INTEL_FORMS, committed_guard, forms_for, intel_form_for,
     };
 
     /// A build with AMD's Windows defaults takes the committed guard on an AMD card under
@@ -32032,21 +32318,21 @@ mod intel_form_tests {
     /// forms do not depend on it, and a variable decides on any host.
     #[test]
     fn amd_windows_defaults_take_the_committed_guard_alone() {
-        const UNSET: [Option<bool>; 6] = [None; 6];
-        let all = INTEL_COMMITTED_GUARD | INTEL_TABLE_ATOMICS | INTEL_LDS_WAVE_FENCE | INTEL_MED3_BITS;
+        const UNSET: [Option<bool>; 7] = [None; 7];
+        let all = INTEL_COMMITTED_GUARD | INTEL_TABLE_ATOMICS | INTEL_LDS_WAVE_FENCE | INTEL_MED3_BITS | INTEL_SUMMED_ADDS;
         assert_eq!(forms_for(UNSET, false, true, false), INTEL_COMMITTED_GUARD);
         assert_eq!(forms_for(UNSET, false, true, true), 0, "not under Wine");
         assert_eq!(forms_for(UNSET, false, false, false), 0, "not without the defaults");
         assert_eq!(forms_for(UNSET, true, false, false), all);
         assert_eq!(forms_for(UNSET, true, false, true), 0);
-        assert_eq!(forms_for([Some(false), None, None, None, None, None], false, true, false), 0);
-        assert_eq!(forms_for([Some(true), None, None, None, None, None], false, false, true), INTEL_COMMITTED_GUARD);
+        assert_eq!(forms_for([Some(false), None, None, None, None, None, None], false, true, false), 0);
+        assert_eq!(forms_for([Some(true), None, None, None, None, None, None], false, false, true), INTEL_COMMITTED_GUARD);
         let light = INTEL_COMMITTED_GUARD | INTEL_LIGHT_FORMS;
-        assert_eq!(forms_for([None, None, None, Some(true), None, None], false, true, false), light);
+        assert_eq!(forms_for([None, None, None, Some(true), None, None, None], false, true, false), light);
         let any_width = INTEL_COMMITTED_GUARD | INTEL_LDS_ANY_WIDTH;
-        assert_eq!(forms_for([None, None, None, None, Some(true), None], false, true, false), any_width);
+        assert_eq!(forms_for([None, None, None, None, Some(true), None, None], false, true, false), any_width);
         // (asked for, the free lane width comes beside an Intel card's own forms, and alone elsewhere)
-        const WIDTH: [Option<bool>; 6] = [None, None, None, None, Some(true), None];
+        const WIDTH: [Option<bool>; 7] = [None, None, None, None, Some(true), None, None];
         assert_eq!(forms_for(WIDTH, true, false, false), all | INTEL_LDS_ANY_WIDTH);
         assert_eq!(forms_for(WIDTH, false, false, false), INTEL_LDS_ANY_WIDTH);
         for (intel, amd_defaults) in [(true, false), (false, true), (false, false)] {
@@ -32054,12 +32340,18 @@ mod intel_form_tests {
         }
         // The median by its bits: an Intel card's under Windows, not AMD's with its defaults,
         // not under Wine; its variable turns it off there and on anywhere.
-        const MED3_OFF: [Option<bool>; 6] = [None, None, None, None, None, Some(false)];
-        const MED3_ON: [Option<bool>; 6] = [None, None, None, None, None, Some(true)];
+        const MED3_OFF: [Option<bool>; 7] = [None, None, None, None, None, Some(false), None];
+        const MED3_ON: [Option<bool>; 7] = [None, None, None, None, None, Some(true), None];
         assert_eq!(forms_for(MED3_OFF, true, false, false), all & !INTEL_MED3_BITS);
         assert_eq!(forms_for(MED3_ON, false, false, false), INTEL_MED3_BITS);
         assert_eq!(forms_for(MED3_ON, false, false, true), INTEL_MED3_BITS, "asked for under Wine");
         assert_eq!(forms_for(MED3_ON, false, true, false), INTEL_COMMITTED_GUARD | INTEL_MED3_BITS);
+        // The summed adds likewise.
+        const SUMS_OFF: [Option<bool>; 7] = [None, None, None, None, None, None, Some(false)];
+        const SUMS_ON: [Option<bool>; 7] = [None, None, None, None, None, None, Some(true)];
+        assert_eq!(forms_for(SUMS_OFF, true, false, false), all & !INTEL_SUMMED_ADDS);
+        assert_eq!(forms_for(SUMS_ON, false, false, false), INTEL_SUMMED_ADDS);
+        assert_eq!(forms_for(SUMS_ON, false, true, false), INTEL_COMMITTED_GUARD | INTEL_SUMMED_ADDS);
     }
 
     /// An Intel form is on by default on an Intel card under Windows only, and its variable

@@ -458,7 +458,7 @@ fn waits_before_joining(
 /// the one behind the other. So they join only where one side records no
 /// work at all, as a part between two waits of the title's often does.
 fn may_join(ahead: &[crate::list::Detached], behind: &[crate::list::Detached]) -> bool {
-    let idle = |lists: &[crate::list::Detached]| lists.iter().all(|l| l.host().untouched());
+    let idle = |lists: &[crate::list::Detached]| lists.iter().all(|l| !l.host().has_recorded_work());
     idle(behind) || idle(ahead)
 }
 
@@ -1675,6 +1675,11 @@ extern "system" fn present(
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);
+    // Without the heap feed the flip hook does no work or is absent.
+    // Streamed pieces can still have fills waiting for upload memory.
+    if !crate::heapfeed::on() {
+        crate::pieces::fill_late();
+    }
     crate::ab::presented();
     crate::descriptor::stage::frame();
     if let Some(hook) = ON_PRESENT.get() {
@@ -1684,6 +1689,13 @@ extern "system" fn present(
     larp_tracy::present_frame_mark(frame);
     S_OK
 }
+
+/// Runs the present path without a picture in an isolated test.
+#[cfg(test)]
+pub(crate) fn present_without_planes() {
+    assert_eq!(present(std::ptr::null(), 0, std::ptr::null(), std::ptr::null()), S_OK);
+}
+
 /// Diagnostics: logs a presented frame that is black after one that was
 /// not, with what was presented and how many draws ran since.
 #[cfg(feature = "diagnostics")]
@@ -2366,6 +2378,43 @@ mod tests {
         join_ready(&mut held, &mut batch);
         assert_eq!((batch.lists.len(), batch.order, batch.after), (2, vec![0, 1], [0, 8]));
         assert!(matches!(held.make_contiguous(), [Held::Value(_), Held::Run(_, _, [5, 0])]));
+    }
+
+    #[test]
+    fn held_barrier_and_query_lists_count_as_recorded_work() {
+        use crate::list::Detached;
+        let part = |kind| {
+            let (host, _) = crate::host::pix_test_support::mock_host_list();
+            match kind {
+                1 => host.defer(|| ()),
+                2 => host.noted_barrier(),
+                3 => host.queries().mark_touched_for_test(),
+                _ => {}
+            }
+            if kind >= 2 {
+                assert!(host.untouched(), "the list-cut predicate ignores this work");
+            }
+            Detached::for_test(host)
+        };
+        for ahead in 0..4 {
+            for behind in 0..4 {
+                assert_eq!(
+                    may_join(&[part(ahead)], &[part(behind)]),
+                    ahead == 0 || behind == 0,
+                    "work ahead {ahead}, behind {behind}"
+                );
+            }
+        }
+        let met = AtomicU64::new(1);
+        for kind in [2, 3] {
+            for (ahead, behind) in [(1, kind), (kind, 1)] {
+                let mut held = VecDeque::from([value(&met), Held::Run(vec![part(behind)], vec![0], [5, 8])]);
+                let mut batch = Batch { lists: vec![part(ahead)], order: vec![0], after: [2, 3] };
+                join_ready(&mut held, &mut batch);
+                assert_eq!((batch.lists.len(), batch.order, batch.after), (1, vec![0], [2, 3]));
+                assert!(matches!(held.make_contiguous(), [Held::Value(_), Held::Run(_, _, [5, 8])]));
+            }
+        }
     }
 
     #[test]
@@ -3189,6 +3238,10 @@ mod tests {
         entered_rx.recv().unwrap();
         assert!(crate::submitahead::has_pending());
 
+        // Invalid calls must return before the pending submission drains.
+        assert_eq!(signal(q, std::ptr::null(), 7), E_INVALIDARG);
+        assert_eq!(wait(q, std::ptr::null(), 1), E_INVALIDARG);
+
         // Forwarded PIX marker, Signal, and Wait all queue behind the blocked submission.
         {
             let events = Arc::clone(&events);
@@ -3278,6 +3331,38 @@ mod tests {
         for fence in [at_call, since, never] {
             assert_eq!(release_com(fence), 0);
         }
+    }
+
+    /// The call `ExecuteCommandLists` makes, for a submission of no lists. No
+    /// other test asks the worker for `HIGHEST`, so it cannot be there before.
+    #[test]
+    fn a_submission_takes_its_threads_priority_to_the_worker() {
+        use std::time::Duration;
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        let _serial = crate::submitahead::test_guard();
+        let worker = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            crate::submitahead::push_to_worker(move || {
+                // SAFETY: the pseudo-handle of this thread.
+                let _ = tx.send(unsafe { GetThreadPriority(GetCurrentThread()) });
+            });
+            rx.recv_timeout(Duration::from_secs(60)).expect("the worker's priority")
+        };
+        assert!(worker() < THREAD_PRIORITY_HIGHEST.0, "raised by something else before");
+        let q = make_queue();
+        let queue = q as usize;
+        std::thread::spawn(move || {
+            // SAFETY: the pseudo-handle of this thread.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) }.expect("the title thread's priority");
+            crate::submitahead::push_lists(|| Ahead::take(queue as This, &[]), std::time::Instant::now());
+        })
+        .join()
+        .expect("the title thread");
+        assert_eq!(worker(), THREAD_PRIORITY_HIGHEST.0);
+        // The worker is behind that submission now, so the queue may go.
+        assert_eq!(release_com(q), 0);
     }
 
     #[test]

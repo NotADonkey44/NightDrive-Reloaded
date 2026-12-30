@@ -715,6 +715,41 @@ fn app_with_card(tag: &str, mib: u64, version: &str) -> App {
     app
 }
 
+/// After an update Home names the player's own old switches, plays without them on a
+/// click, and puts them back.
+#[test]
+fn home_plays_without_old_switches_and_puts_them_back() {
+    let mut app = demo_app("ui-old-switches");
+    let env = app.places().env_file;
+    let mine = "LARP_GUARD_HOT=0\nLARP_REFLEX=boost\n";
+    std::fs::write(&env, mine).unwrap();
+    std::fs::write(
+        app.larp_root().join("BUILD.txt"),
+        "LarpCity v1.4.1 - Windows NVIDIA (UPDATE)\r\n",
+    )
+    .unwrap();
+    app.reload_files();
+    let mut h = harness(app, [760.0, 560.0]);
+    assert!(has(&h, "1 switch from before LARP v1.4.1") && !has(&h, "LARP_GUARD_HOT = 0"));
+    click_in_view(&mut h, "Show them");
+    assert!(has(&h, "LARP_GUARD_HOT = 0") && has(&h, "Not counted: folders"));
+
+    click_in_view(&mut h, "Play without them");
+    assert_eq!(std::fs::read_to_string(&env).unwrap(), "LARP_REFLEX=boost\n");
+    let app = &mut h.state_mut().app;
+    assert!(app.running.is_some(), "{:?}", app.notices.last().map(|n| &n.text));
+    let end = Instant::now() + Duration::from_secs(30);
+    while h.state().app.running.is_some() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+        h.run_steps(1);
+    }
+    h.run_steps(3);
+    assert!(has(&h, "1 switch from your"));
+    click_in_view(&mut h, "Put them back");
+    assert_eq!(std::fs::read_to_string(&env).unwrap(), mine);
+    assert!(!has(&h, "Put them back") && !has(&h, "Play without them"));
+}
+
 const PROFILE_OFFER: &str = "The small graphics card profile helps";
 
 #[test]
@@ -749,6 +784,147 @@ fn a_card_with_6_gb_is_offered_the_small_card_profile_and_one_click_uses_it() {
     h.run_steps(3);
     assert_eq!(h.state().app.console_profile(), ConsoleProfile::SeriesX);
     assert!(!has(&h, PROFILE_OFFER));
+}
+
+const HELD: &str = "Series X is chosen, but the small graphics card profile is on";
+
+/// A demo with the profile on in `settings.ini`, between other lines of the player's.
+fn app_with_profile_on(tag: &str, mib: u64) -> (App, std::path::PathBuf) {
+    profile_on_for(tag, mib, larpcity_launcher::core::Os::current())
+}
+
+fn profile_on_for(tag: &str, mib: u64, os: larpcity_launcher::core::Os) -> (App, std::path::PathBuf) {
+    let mut app = app_with_card(tag, mib, "v1.4");
+    app.os = os;
+    app.reload_files();
+    let own = app.saves_folder().join("settings.ini");
+    std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+    std::fs::write(&own, PROFILE_ON).unwrap();
+    app.reload_files();
+    (app, own)
+}
+
+const PROFILE_ON: &str = "# mine\r\nresolution = 2560x1440\r\nsmall_card = on\r\n\r\nno_such_key = 7\r\ngamma = 2.4\r\n";
+
+#[test]
+fn series_x_held_by_the_small_card_profile_is_said_and_one_click_frees_it() {
+    let (app, own) = app_with_profile_on("ui-console-held", 16_304);
+    let dirs = app.dirs.clone();
+    let mut h = harness(app, [1400.0, 800.0]);
+    assert!(has(&h, HELD) && has(&h, "not meant for this graphics card, which has 16 GB"));
+    assert!(has(&h, "profile is on in settings.ini,"));
+    h.set_size(egui::vec2(760.0, 560.0));
+    h.run_steps(3);
+    assert!(has(&h, HELD));
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), PROFILE_ON, "saying so changes nothing");
+    assert_eq!(h.state().app.console_profile(), ConsoleProfile::SeriesS);
+
+    click_in_view(&mut h, "Switch the profile off");
+    h.run_steps(3);
+    assert!(!has(&h, HELD));
+    assert_eq!(
+        std::fs::read_to_string(&own).unwrap(),
+        PROFILE_ON.replace("small_card = on", "small_card = off"),
+        "only that line"
+    );
+    let app = &h.state().app;
+    assert_eq!(app.console_profile(), ConsoleProfile::SeriesX);
+    assert!(app.notices.last().unwrap().text.contains("next start is Series X"));
+    assert_eq!(app.cfg.profile, ConsoleProfile::SeriesX);
+    assert_eq!(Config::load(&dirs).profile, ConsoleProfile::SeriesX);
+}
+
+#[test]
+fn a_held_console_is_said_only_for_series_x_and_the_card_only_if_it_is_large() {
+    for (tag, mib, too_large) in [
+        ("ui-console-held-6", 5_994, false),
+        ("ui-console-held-8", 7_956, false),
+        ("ui-console-held-unknown", 0, false),
+        ("ui-console-held-12", 12_010, true),
+    ] {
+        let (mut app, own) = app_with_profile_on(tag, mib);
+        let said = app.console_held().expect("Series X is chosen");
+        assert!(said.starts_with(HELD), "{tag}: {said}");
+        assert_eq!(said.contains("not meant"), too_large, "{tag}: {said}");
+        app.cfg.profile = ConsoleProfile::SeriesS;
+        assert_eq!(app.console_held(), None, "{tag}: it starts as the player chose");
+        app.cfg.profile = ConsoleProfile::SeriesX;
+        std::fs::write(&own, PROFILE_ON.replace("= on", "= off")).unwrap();
+        app.reload_files();
+        assert_eq!(app.console_held(), None, "{tag}: off");
+    }
+}
+
+#[test]
+fn home_does_not_promise_720p_when_a_variable_sets_the_size() {
+    let (mut app, _) = app_with_profile_on("ui-console-held-size", 5_994);
+    std::fs::write(app.places().env_file, "LARP_RESOLUTION=1920x1080\n").unwrap();
+    app.reload_files();
+    let size = larpcity_launcher::core::settings_schema::Setting::by_key("LARP_RESOLUTION").unwrap();
+    assert_eq!(app.setting_value(size).as_deref(), Some("1920x1080"));
+    let said = app.console_held().unwrap();
+    assert!(said.contains("Series S") && !said.contains("1280x720"), "{said}");
+}
+
+/// Linux skips this variable in launch.ini. The profile in settings.ini still counts.
+#[test]
+fn linux_ignores_a_small_card_override_in_launch_ini() {
+    let (mut app, own) = profile_on_for("ui-linux-small-card", 16_304, larpcity_launcher::core::Os::Linux);
+    let variables = app.places().env_file;
+    std::fs::create_dir_all(variables.parent().unwrap()).unwrap();
+    std::fs::write(&variables, "LARP_SMALL_CARD=0\nLARP_HDR=1\n").unwrap();
+    app.reload_files();
+    assert!(app.console_held().unwrap().contains("settings.ini"));
+    app.switch_small_card_off();
+    assert!(!app.small_card_on());
+    assert_ne!(std::fs::read_to_string(own).unwrap(), PROFILE_ON);
+    // An explicit edit clears the old variable and leaves unrelated choices alone.
+    assert_eq!(std::fs::read_to_string(variables).unwrap(), "LARP_HDR=1\n");
+}
+
+/// The press takes the line out of the launcher's variables, which go before the file.
+#[test]
+fn a_profile_among_the_launchers_variables_is_named_there_and_switched_off() {
+    let (mut app, own) = profile_on_for("ui-console-held-variable", 16_304, larpcity_launcher::core::Os::Windows);
+    std::fs::write(&own, PROFILE_ON.replace("= on", "= off")).unwrap();
+    let variables = app.places().env_file;
+    std::fs::write(&variables, "LARP_SMALL_CARD=1\nLARP_HDR=1\n").unwrap();
+    app.reload_files();
+    let place = variables.file_name().unwrap().to_string_lossy().into_owned();
+    let said = app.console_held().expect("the variable goes before the file");
+    assert!(said.contains(&format!("profile is on in {place},")), "{said}");
+    app.switch_small_card_off();
+    assert_eq!(app.console_held(), None);
+    assert_eq!(app.console_profile(), ConsoleProfile::SeriesX);
+    let left = std::fs::read_to_string(&variables).unwrap();
+    assert!(!left.contains("LARP_SMALL_CARD") && left.contains("LARP_HDR=1"), "{left}");
+}
+
+#[test]
+fn a_late_script_override_prevents_the_press_from_editing_the_file() {
+    let (mut app, own) = profile_on_for("ui-profile-late-script", 12_010, larpcity_launcher::core::Os::Windows);
+    let text = "small_card = 1.0\nsmall_card = no\n";
+    std::fs::write(&own, text).unwrap();
+    app.reload_files();
+    assert!(app.console_held().is_some());
+    let script: Vec<u8> = "\u{feff}$env:LARP_SMALL_CARD = '1'\r\n"
+        .encode_utf16().flat_map(u16::to_le_bytes).collect();
+    std::fs::write(app.larp_root().join("user.ps1"), script).unwrap();
+    app.switch_small_card_off();
+    assert!(app.small_card_overruled().is_some());
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), text);
+}
+
+/// The press would not free it: the script goes before the file.
+#[test]
+fn a_profile_that_user_ps1_sets_too_has_no_button() {
+    let (mut app, own) = profile_on_for("ui-console-held-script", 16_304, larpcity_launcher::core::Os::Windows);
+    std::fs::write(app.larp_root().join("user.ps1"), "$env:LARP_SMALL_CARD = '1'\r\n").unwrap();
+    app.reload_files();
+    let h = harness(app, [1400.0, 800.0]);
+    assert!(has(&h, HELD) && has(&h, "Set in user.ps1"));
+    assert!(!has(&h, "Switch the profile off"));
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), PROFILE_ON);
 }
 
 #[test]
@@ -1077,6 +1253,7 @@ fn an_automatic_save_copy_can_be_kept_for_good() {
         profile: larpcity_launcher::demo::PROFILE.into(),
         backups: app.dirs.save_backups(),
         larp_exe: app.larp_root().join("bin/larp.exe"),
+        processes: app.processes.clone(),
         when: When::BeforePlay,
         now: 1_766_700_000,
     };
@@ -1135,7 +1312,7 @@ fn a_failed_run_says_why_and_offers_the_logs() {
         }
     };
     wait(&mut h, "The game ended with code 1.");
-    assert!(has(&h, "shader-replace is missing") && has(&h, "UPDATE zip"));
+    assert!(has(&h, "shader-replace is missing") && has(&h, "FULL zip"));
     let console = h.state().app.console.snapshot();
     assert!(
         console.iter().any(|l| l.contains("shader-replace is missing")),
@@ -1621,7 +1798,16 @@ fn home_offers_an_old_shader_cache_until_told_no() {
     press(&mut h, Key::Enter);
     let until = Instant::now() + Duration::from_secs(60);
     while h.state().app.confirm.is_none() {
-        assert!(Instant::now() < until, "the size was not counted");
+        // (A drive with under 1 GB to spare says so in a notice, and there is no question then.)
+        let told: Vec<_> = h
+            .state()
+            .app
+            .notices
+            .iter()
+            .filter(|n| matches!(n.kind, larpcity_launcher::ui::app::NoticeKind::Error))
+            .map(|n| &n.text)
+            .collect();
+        assert!(told.is_empty() && Instant::now() < until, "the size was not counted: {told:?}");
         std::thread::sleep(Duration::from_millis(10));
         h.run_steps(1);
     }
@@ -1647,6 +1833,7 @@ fn home_offers_an_old_shader_cache_until_told_no() {
 #[test]
 fn settings_says_what_the_folders_take_and_asks_before_clearing() {
     use larpcity_launcher::core::disk::{Leftovers, Line, Size, Usage};
+    use larpcity_launcher::core::driverstore::{Driver, Store};
     use larpcity_launcher::ui::app::{Confirm, FOLDERS_SECTION};
     let mut app = demo_app("ui-disk");
     app.go_to_section(FOLDERS_SECTION);
@@ -1660,18 +1847,31 @@ fn settings_says_what_the_folders_take_and_asks_before_clearing() {
     h.run_steps(2);
     assert!(has(&h, "Compiled shaders: ") && has(&h, "Nothing is left over"));
     assert!(!has(&h, "of leftovers…"), "nothing to clear, so no button for it");
+    assert!(!has(&h, "Empty the graphics driver's store…"));
     h.state_mut().app.disk.usage = Some(Usage {
         lines: vec![Line {
             name: "Compiled shaders",
             size: Size { bytes: 9 << 30, at_least: true },
         }],
         leftovers: Leftovers { folders: 2, bytes: 6 << 30, ..Default::default() },
+        stores: vec![Store {
+            driver: Driver::Nvidia { only_ours: false },
+            dir: "C:/driver".into(),
+            bytes: 13 << 30,
+        }],
     });
     h.run_steps(3);
     assert!(has(&h, "Compiled shaders: at least 9.0 GB"));
     click_in_view(&mut h, "Clear 6.0 GB of leftovers…");
     assert!(matches!(h.state().app.confirm, Some(Confirm::ClearLeftovers(_))));
     assert!(has(&h, "its next start takes longer") && has(&h, "Saves, settings and the shaders in use stay"));
+    h.get_by_label("Cancel").click();
+    h.run_steps(3);
+    assert!(h.state().app.confirm.is_none() && h.state().app.task.is_none());
+    assert!(has(&h, "Kept by the NVIDIA driver for all games: 13.0 GB"));
+    click_in_view(&mut h, "Empty the graphics driver's store…");
+    assert!(matches!(h.state().app.confirm, Some(Confirm::EmptyDriverStores(_))));
+    assert!(has(&h, "13.0 GB in C:/driver") && has(&h, "of LARP and of every other game takes longer"));
     h.get_by_label("Cancel").click();
     h.run_steps(3);
     assert!(h.state().app.confirm.is_none() && h.state().app.task.is_none());
@@ -2519,6 +2719,7 @@ fn benchmark_button_and_cards_render_in_all_states() {
         capture(&h);
         assert!(has(&h, "Benchmark complete: downtown"));
         assert!(has(&h, "game is still running"));
+        assert!(has(&h, "380 slowest game frames"));
         assert!(has(&h, "dev / 0123456"));
         assert!(has(&h, "Frame generation (laps 2-3): not shown."));
         assert!(has(&h, "Copy result"));
@@ -2539,6 +2740,7 @@ fn benchmark_button_and_cards_render_in_all_states() {
             capture(&h);
             assert!(has(&h, "Benchmark complete: downtown"));
             assert!(has(&h, "59.38"));
+            assert!(has(&h, "380 slowest game frames"));
             assert!(has(&h, expected));
             assert!(has(&h, "Copy result"));
             assert!(has(&h, "bench-ui.log"));
@@ -2559,6 +2761,7 @@ fn benchmark_button_and_cards_render_in_all_states() {
         h.run_steps(3);
         capture(&h);
         assert!(has(&h, "Benchmark: no result (downtown)"));
+        assert!(!has(&h, "slowest game frames"));
         assert!(has(&h, "a lap boundary was skipped."));
         click_in_view(&mut h, "Dismiss");
 
@@ -2622,6 +2825,8 @@ fn made_up_pc(app: &mut App, left_gb: u64, kind: larp_pccheck::DriveKind) {
         driver_date: None,
         power_saver: Some(false),
         drives: vec![(Role::Game, drive.clone()), (Role::Saves, drive)],
+        card_window: Some(8 * GIB),
+        developer_mode: Some(false),
     });
 }
 
@@ -2737,6 +2942,37 @@ fn setup_at_pc(dirs: &AppDirs, d: &demo::Demo) -> H {
     click(&mut h, "Continue");
     assert!(has(&h, PC_STEP));
     h
+}
+
+/// A game started without the launcher keeps the recommended settings from being looked
+/// at. Once it is closed they are there when the step is shown the next time.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_setup_looks_again_after_a_game_started_elsewhere_was_closed() {
+    let (d, dirs, _) = new_player("ui-setup-game-elsewhere");
+    let mut h = first_start(&dirs, &d);
+    h.state_mut().app.gpu = rtx_3070();
+    let game = h.state().app.processes.join("4242");
+    std::fs::create_dir_all(&game).unwrap();
+    std::fs::write(game.join("cmdline"), "Z:\\Larp\\bin\\larp.exe\0run\0").unwrap();
+    click(&mut h, "Use this folder");
+    click(&mut h, "Continue");
+    assert!(has(&h, PC_STEP) && has(&h, "The game is open."));
+    // With the game still there it is the same after another look.
+    click(&mut h, "Back");
+    click(&mut h, "Continue");
+    assert!(has(&h, PC_STEP) && has(&h, "The game is open."));
+
+    std::fs::remove_dir_all(&game).unwrap();
+    h.run_steps(3);
+    assert!(
+        has(&h, "The game is open."),
+        "the processes are not read every frame"
+    );
+    click(&mut h, "Continue");
+    click(&mut h, "Back");
+    assert!(has(&h, PC_STEP) && !has(&h, "The game is open."));
+    assert!(has(&h, "Use these settings"));
 }
 
 /// Every file under `dir` with what is in it.

@@ -291,9 +291,10 @@ fn owner_of(at: usize) -> Option<Owner> {
 /// The unwind data of the stubs at `block` (`STUB` bytes apart, the `n`th
 /// for `owners[n]`; false in `placed` for a slot left empty), with their
 /// UNWIND_INFOs at `infos` (`INFO` bytes a stub), for a table whose offsets
-/// count from `image`, the title image's base, which every owner must have:
-/// the UNWIND_INFOs' bytes and the table's entries in address order. None
-/// when an offset does not fit in 32 bits (the block lies above the image).
+/// count from `image`, the title image's base, which every owner must have
+/// (without one, any address the block does not lie below): the UNWIND_INFOs'
+/// bytes and the table's entries in address order. None when an offset does
+/// not fit in 32 bits.
 ///
 /// A stub is entered by a jump from inside a title function, never called,
 /// so a walk that meets it must go on as if in that function at the loop.
@@ -376,20 +377,24 @@ struct Outcome {
 
 /// Patches the zeroing loops in `ranges` (address, bytes) of the image at
 /// `base` of `size` bytes: each a jump to a stub of ours, in a block above
-/// the image.
+/// the image, or below it where there is no room above: Windows may place an
+/// image at the very end of the address space.
 ///
 /// # Safety
 /// The ranges are mapped title code that no thread runs yet.
 unsafe fn patch(base: usize, size: usize, ranges: &[(usize, usize)]) -> Result<Outcome> {
-    let above = |len: usize| -> Result<usize> {
-        Ok(crate::tls::near_block_above(base, size, len)? as usize)
-    };
     // SAFETY: the caller's promise; the block is fresh and ours.
-    unsafe { patch_into(base, ranges, above) }
+    unsafe { patch_into(base, ranges, |len| block_beside(base, size, len)) }
+}
+
+/// A block of `len` bytes for [`patch`].
+fn block_beside(base: usize, size: usize, len: usize) -> Result<usize> {
+    let block = crate::tls::near_block_above(base, size, len).or_else(|_| crate::tls::near_block(base, size, len))?;
+    Ok(block as usize)
 }
 
 /// [`patch`], with the block of `len` bytes for the stubs from `allocate`:
-/// writable, zeroed, ours alone, and above the image within reach of its
+/// writable, zeroed, ours alone, and outside the image within reach of its
 /// code.
 ///
 /// # Safety
@@ -414,20 +419,23 @@ unsafe fn patch_into(
     refused += found.len().saturating_sub(MOST);
     found.truncate(MOST);
     let owners: Vec<Option<Owner>> = found.iter().map(|f| owner_of(f.at)).collect();
-    // Above the image, so that the table's offsets count from the image's
-    // base, as the owners' own (and those they chain to) do.
     // The stubs, then their UNWIND_INFOs, then the table of their entries
     // (two a stub at most), all in one block that is never freed.
     let infos = found.len() * STUB;
     let table_at = infos + found.len() * INFO;
     let block_len = (table_at + found.len() * 2 * size_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>()).next_multiple_of(4096);
     let block = allocate(block_len)?;
+    // What the table's offsets, which have no sign, count from: the image's
+    // base, as the owners' own (and those they chain to) do, or a block below
+    // it. A loop with an owner is then left to the handler: its data cannot
+    // be named from there.
+    let counts_from = base.min(block);
     let mut placed = vec![false; found.len()];
     for (n, f) in found.iter().enumerate() {
         // A loop whose unwind data is another image's is left to the
         // handler: the table counts from this one's base.
-        if owners[n].is_some_and(|o| o.image != base) {
-            tracing::debug!("zero loop at {:#x} left to the handler: its unwind data is another image's", f.at);
+        if owners[n].is_some_and(|o| o.image != counts_from) {
+            tracing::debug!("zero loop at {:#x} left to the handler: its unwind data is out of the stubs' reach", f.at);
             continue;
         }
         let Some(code) = stub(f.limit, block + n * STUB, f.end) else {
@@ -437,7 +445,7 @@ unsafe fn patch_into(
         // SAFETY: our fresh writable block, `STUB` bytes a loop.
         unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), (block + n * STUB) as *mut u8, code.len()) };
     }
-    let Some((info_bytes, table)) = unwind_data(base, block, block + infos, &owners, &placed) else {
+    let Some((info_bytes, table)) = unwind_data(counts_from, block, block + infos, &owners, &placed) else {
         bail!("the stubs' unwind data is out of 32-bit reach of the title's");
     };
     let functions = (block + table_at) as *mut IMAGE_RUNTIME_FUNCTION_ENTRY;
@@ -460,8 +468,8 @@ unsafe fn patch_into(
     // image (whose code is found by its module first) and anything between
     // the image and the block.
     // SAFETY: `table.len()` entries at `functions`, in address order, whose
-    // offsets count from the image's base.
-    if !table.is_empty() && !unsafe { RtlAddFunctionTable(functions, table.len() as u32, base as u64) } {
+    // offsets count from `counts_from`.
+    if !table.is_empty() && !unsafe { RtlAddFunctionTable(functions, table.len() as u32, counts_from as u64) } {
         bail!("the stubs' unwind data was refused");
     }
     let _ = STUBS.set(Stubs { block, sites: found.iter().map(|f| f.at).collect() });
@@ -850,6 +858,62 @@ mod tests {
         unsafe {
             assert!(RtlLookupFunctionEntry((stub + POPPED) as u64, &mut image, null_mut()).is_null());
             assert!(!RtlLookupFunctionEntry((stub + 1) as u64, &mut image, null_mut()).is_null());
+        }
+    }
+
+    #[test]
+    fn a_block_lies_below_an_image_that_ends_with_the_address_space() {
+        // The end of a process's addresses, and 1 MiB before it as the image. (Only its place is
+        // asked about: nothing of it is touched.)
+        const END: usize = 0x7FFF_FFFF_0000;
+        const SIZE: usize = 1 << 20;
+        let base = END - SIZE;
+        assert!(crate::tls::near_block_above(base, SIZE, 4096).is_err(), "there is room above");
+        let block = block_beside(base, SIZE, 4096).expect("a block below");
+        assert!(block + 4096 <= base && base - block <= 1 << 30, "{block:#x}");
+    }
+
+    /// An image with nothing free above it: the stubs lie below. A leaf's
+    /// loop is patched there and a walk inside its stub finds the caller; a
+    /// loop in a function with unwind data is left as it was.
+    #[test]
+    fn with_no_room_above_the_image_the_stubs_lie_below_it() {
+        let (code, at) = looped([0x48, 0x39, 0xD0]);
+        let room = crate::tls::near_block(image_page as *const () as usize, 0, ROOM).unwrap() as usize;
+        let page = room + ROOM / 2;
+        // A leaf at 0, and the same bytes at 40h in a function with unwind
+        // data at 100h (no prolog, no codes) and its entry at 200h.
+        const OWNED: usize = 0x40;
+        let mut image = vec![0xCC; 0x20C];
+        image[..code.len()].copy_from_slice(&code);
+        image[OWNED..OWNED + code.len()].copy_from_slice(&code);
+        image[0x100..0x104].copy_from_slice(&[UNWIND_V1, 0, 0, 0]);
+        for (k, offset) in [OWNED, OWNED + code.len(), 0x100].into_iter().enumerate() {
+            image[0x200 + 4 * k..][..4].copy_from_slice(&(offset as u32).to_le_bytes());
+        }
+        code_in(page, &image);
+        // SAFETY: one entry at 200h of our page, never freed.
+        assert!(unsafe { RtlAddFunctionTable((page + 0x200) as *mut _, 1, page as u64) });
+        let below = |len: usize| -> Result<usize> {
+            assert!(len <= ROOM / 2, "the stubs fit the lower half");
+            Ok(room)
+        };
+        // SAFETY: our page, not running; the lower half is ours, zeroed and writable.
+        let outcome = unsafe { patch_into(page, &[(page, OWNED + code.len())], below) }.unwrap();
+        assert_eq!(outcome, Outcome { patched: 1, refused: 1 });
+        // SAFETY: our page: the owned loop as it was, the jump over the other.
+        let (owned, rel) = unsafe {
+            let owned = std::slice::from_raw_parts((page + OWNED) as *const u8, code.len());
+            (owned, ((page + at + 1) as *const i32).read_unaligned())
+        };
+        assert_eq!(owned, code);
+        let stub = (page + at + JMP_LEN).wrapping_add_signed(rel as isize);
+        assert_eq!(stub, room);
+        for offset in PUSHED {
+            assert_eq!(walk(stub + offset, &[SAVED_RCX, CALLER])[..2], [(stub + offset) as u64, CALLER], "+{offset}");
+        }
+        for offset in TAIL.into_iter().chain([AT_PUSH]) {
+            assert_eq!(walk(stub + offset, &[CALLER])[..2], [(stub + offset) as u64, CALLER], "+{offset}");
         }
     }
 

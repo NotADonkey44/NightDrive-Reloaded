@@ -1620,6 +1620,92 @@ mod tests {
         body
     }
 
+    /// A program of this name, with no container.
+    fn named(stage: &'static str, hash: u64) -> Arc<Shader> {
+        use std::sync::OnceLock;
+        Arc::new(Shader {
+            stage,
+            hash: format!("{hash:016x}"),
+            cull: false,
+            blake3: [0; 32],
+            container: Arc::from([]),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            rules_digest: OnceLock::new(),
+            replace_identity: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            builder: OnceLock::new(),
+            unreplaced_quad: OnceLock::new(),
+        })
+    }
+
+    /// A record of a mesh and a pixel program with a G-buffer material's
+    /// state, drawn into `targets` with depth format `depth`. The bytes the
+    /// blend description has no field for hold `padding`.
+    fn material(programs: [u64; 2], targets: &[u32], depth: u32, padding: u8) -> Vec<u8> {
+        let words = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let mut blend = words(&[0, 1]);
+        for _ in 0..8 {
+            blend.extend(words(&[0, 0, 2, 1, 1, 2, 1, 1, 4]));
+            blend.extend([15, padding, padding, padding]);
+        }
+        let mut formats = targets.to_vec();
+        formats.resize(8, 0);
+        formats.push(targets.len() as u32);
+        let mut body = recipe(&[(7, programs[0]), (1, programs[1])]);
+        *body.last_mut().unwrap() = 1;
+        for (kind, data) in [
+            (8, blend),
+            (9, words(&[u32::MAX])),
+            (10, words(&[3, 3, 1, 0, 0, 0, 1, 0, 0, 0, 0])),
+            (14, words(&[3])),
+            (15, words(&formats)),
+            (16, words(&[depth])),
+            (17, words(&[1, 0])),
+        ] {
+            body.extend(words(&[kind, data.len() as u32]));
+            body.extend(data);
+        }
+        body
+    }
+
+    /// The variant prepared for a listed material has the key of the title's
+    /// own creation of it, whatever that leaves in the padding, and only a
+    /// known material's G-buffer pipeline gets one.
+    #[test]
+    fn a_known_material_has_the_key_of_the_titles_one_target_variant() {
+        super::super::isolated_pipeline_test(&[("LARP_INTEL_DEPTH16_AS_32", "0")], || variant_has_the_titles_key(55));
+    }
+
+    /// The same where 16-bit depth is made 32-bit for the card: both
+    /// recipes take the format the host is given.
+    #[test]
+    fn a_known_material_has_the_key_of_the_titles_variant_with_depth16_as_32() {
+        super::super::isolated_pipeline_test(&[("LARP_INTEL_DEPTH16_AS_32", "1")], || variant_has_the_titles_key(40));
+    }
+
+    /// `depth`: the host's format of the title's 16-bit depth.
+    fn variant_has_the_titles_key(depth: u32) {
+        use super::super::make::Pending;
+        const KNOWN: [u64; 2] = [0x6247aa7ae70687a2, 0x3a1cd80df864ce0f];
+        const G_BUFFER: [u32; 6] = [29, 28, 28, 28, 34, 28];
+        let variant = |body: &[u8]| {
+            let listed = listed(body).unwrap();
+            let shaders = listed.shaders().iter().map(|&(stage, hash)| named(stage, hash));
+            Pending::new(shaders.collect(), listed.graphics()).play_variant().map(|p| p.key().to_owned())
+        };
+        assert_eq!(crate::resource::depth_format(55), depth, "the switch is not read");
+        let titles = listed(&material(KNOWN, &[29], 55, 0xcd)).unwrap().key();
+        assert_eq!(variant(&material(KNOWN, &G_BUFFER, 20, 0)), Some(titles.clone()));
+
+        let other_depth = listed(&material(KNOWN, &[29], 20, 0)).unwrap().key();
+        assert_ne!(other_depth, titles, "the key tells the depth format apart");
+        assert_eq!(variant(&material([KNOWN[0], 7], &G_BUFFER, 20, 0)), None, "another material");
+        assert_eq!(variant(&material(KNOWN, &[29], 55, 0)), None, "the variant itself");
+        assert_eq!(variant(&material(KNOWN, &G_BUFFER, 40, 0)), None, "another depth format");
+        assert_eq!(variant(&material(KNOWN, &G_BUFFER[..5], 20, 0)), None, "another count of targets");
+    }
+
     #[test]
     fn mapped_catalogs_parse_in_place_and_share_containers() {
         let dir = temp_dir("mapped");

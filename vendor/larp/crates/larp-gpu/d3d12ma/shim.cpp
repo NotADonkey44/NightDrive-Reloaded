@@ -20,6 +20,7 @@
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
+#include <new>
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
@@ -37,8 +38,42 @@ static D3D12_HEAP_FLAGS holds(int target) {
     return target ? D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
 }
 
-// The allocator and its pools of heaps of `block` bytes.
-extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, Heaps** heaps) {
+// The caller owns the pools only once their handle has been allocated.
+template<class Group, class Save>
+static constexpr HRESULT finish_heaps(HRESULT hr, Group& made, Group** heaps, Save save) {
+    if (SUCCEEDED(hr)) {
+        *heaps = save(made);
+        if (*heaps) return S_OK;
+        hr = E_OUTOFMEMORY;
+    }
+    for (auto* pool : made.pools)
+        if (pool) pool->Release();
+    if (made.allocator) made.allocator->Release();
+    return hr;
+}
+
+// Fail just the last allocation, with all three pools live.
+static_assert([] {
+    struct Ref {
+        int& count;
+        int released = 0;
+        constexpr void Release() { released = ++count; }
+    };
+    int count = 0;
+    Ref allocator{count}, a{count}, b{count}, c{count};
+    struct Group { Ref* allocator; Ref* pools[3]; } made = { &allocator, { &a, &b, &c } };
+    Group* out = nullptr;
+    if (finish_heaps(S_OK, made, &out, [](Group& g) { return &g; }) != S_OK || out != &made || count != 0)
+        return false;
+    const HRESULT hr = finish_heaps(S_OK, made, &out, [](Group&) -> Group* { return nullptr; });
+    return hr == E_OUTOFMEMORY && !out && count == 4 && allocator.released == 4 &&
+        a.released && b.released && c.released;
+}());
+
+// The allocator and its pools of heaps of `block` bytes. The heaps of textures that are no targets
+// are made with the residency `priority` (0: Windows' own).
+extern "C" HRESULT larp_d3d12ma_create_ranked(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
+                                              INT32 priority, Heaps** heaps) {
     *heaps = nullptr;
     D3D12MA::ALLOCATOR_DESC desc = {};
     desc.pDevice = device;
@@ -53,17 +88,22 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = block;
+        if (i != 1) pool.ResidencyPriority = static_cast<D3D12_RESIDENCY_PRIORITY>(priority);
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
         if (SUCCEEDED(hr)) made.pools[i]->LarpSetPoolIndex(static_cast<UINT32>(i));
     }
-    if (FAILED(hr)) {
-        for (D3D12MA::Pool* pool : made.pools)
-            if (pool) pool->Release();
-        if (made.allocator) made.allocator->Release();
-        return hr;
-    }
-    *heaps = new Heaps(made);
-    return S_OK;
+    return finish_heaps(hr, made, heaps, [](const Heaps& ready) {
+        return new (std::nothrow) Heaps(ready);
+    });
+}
+
+extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, Heaps** heaps) {
+    return larp_d3d12ma_create_ranked(device, adapter, block, 0, heaps);
+}
+
+// The residency priority the heaps of `pool` are made with (0: Windows' own).
+extern "C" INT32 larp_d3d12ma_pool_priority(Heaps* heaps, UINT32 pool) {
+    return static_cast<INT32>(heaps->pools[pool]->GetDesc().ResidencyPriority);
 }
 
 // Shared with the Rust placed-resource path. Counts rounded mip0 tiles

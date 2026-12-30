@@ -514,6 +514,23 @@ pub(super) struct Pass<'a> {
     pub(super) camera: Option<Camera>,
 }
 
+/// What a pass is whatever it reads ([`reserve`]): a [`Pass`] without its
+/// targets, for one that knows them only at its submission ([`ahead_late`]).
+#[derive(Clone, Copy)]
+pub(super) struct Frame {
+    pub(super) hit_room: Option<u64>,
+    pub(super) render: [u32; 2],
+    /// As [`Pass`]'s.
+    pub(super) frame: u64,
+    pub(super) camera: Option<Camera>,
+}
+
+impl Pass<'_> {
+    fn frame(&self) -> Frame {
+        Frame { hit_room: self.hit_room, render: self.render, frame: self.frame, camera: self.camera }
+    }
+}
+
 /// The texels' bytes of the three guides for `width` x `height` pixels: None
 /// for an empty size, one past the host's largest 2D texture, or one whose
 /// bytes overflow.
@@ -1596,6 +1613,13 @@ fn note_submitted(guides: &Arc<GuideSet>, frame: Option<u64>, claim: &Claim) {
     claim.submitted();
 }
 
+/// No cut is known any more ([`GuidesState::cut`]): a test starts as a run
+/// does, whatever frames the tests before it in the process cut at.
+#[cfg(test)]
+pub(super) fn forget_cut_for_test() {
+    kept().stand_in_from = 0;
+}
+
 /// Guides of stand-in textures, for tests that need no device.
 #[cfg(test)]
 fn test_guide_set() -> Arc<GuideSet> {
@@ -1841,14 +1865,15 @@ struct Reserved {
     camera: Option<Camera>,
 }
 
-/// Reserves what `pass` needs for `list`, which holds the guides and our
-/// heaps from here on until it is reset, after it has run. Err: the list
-/// holds nothing new.
-fn reserve(list: &HostList, pass: &Pass<'_>, want_hit: bool, as_: Use) -> Result<Reserved, Fallback> {
+/// Reserves what `pass` needs for `list`, with the hit distance guide where
+/// it is wanted (`want_hit`): the list holds the guides and our heaps from
+/// here on until it is reset, after it has run. Err: the list holds nothing
+/// new.
+fn reserve(list: &HostList, pass: &Frame, want_hit: bool, as_: Use) -> Result<Reserved, Fallback> {
     let device = &crate::host::host().ok_or(Fallback::Conversion)?.device;
     let made = made(device)?;
     let (guides, claim) = guides(device, pass.render, pass.frame, as_)?;
-    let hit_guide = if want_hit || pass.reads.hit.is_some() {
+    let hit_guide = if want_hit {
         guides.ensure_hit_distance(device, pass.render, pass.hit_room)
     } else {
         None
@@ -2077,7 +2102,7 @@ pub(super) fn record(
     pass: &Pass<'_>,
     brackets: &Brackets,
 ) -> Result<([ID3D12Resource; 3], Option<ID3D12Resource>, Conversion), Fallback> {
-    let reserved = reserve(list, pass, pass.reads.hit.is_some(), Use::Convert)?;
+    let reserved = reserve(list, &pass.frame(), pass.reads.hit.is_some(), Use::Convert)?;
     crate::cardzones::own(list, ZONE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "Ray Reconstruction guides (ours): the title's G-buffer converted".to_owned());
@@ -2131,10 +2156,14 @@ pub(crate) struct Prelude {
     pub(crate) pending_water: super::water::Pending,
     /// The frame the dispatch was recorded in.
     pub(super) frame: u64,
-    /// The pass that was the latest submitted at the recording, and its
-    /// targets.
-    pub(super) picked: super::gbuffer::Bound,
-    pub(super) reads: Reads,
+    /// The evaluation depth's host texture ID, or none with the check off.
+    pub(super) depth: Option<u64>,
+    pub(super) picked: Picked,
+    /// The dispatch carries the title's reset, a camera cut: whatever pass
+    /// the submission reads, the one its recording picked too, has to be one
+    /// submitted behind the dispatch before this one, as a pass of the frame
+    /// before shows another view ([`super::settle`]).
+    pub(super) cut: bool,
     /// Per-RR-feature history invalidation token marked when this prelude
     /// cannot read a G-buffer at submission and writes neutral defaults.
     pub(crate) history: super::HistoryToken,
@@ -2148,6 +2177,16 @@ pub(crate) struct Prelude {
     /// replacement pass (`Latest::Another`) cannot bypass local-write or
     /// local-transition exclusion.
     interfered_before_eval: Vec<usize>,
+}
+
+/// What a [`Prelude`]'s recording knew of the pass it reads.
+pub(super) enum Picked {
+    /// The pass that was the latest submitted then, and how its targets are
+    /// read.
+    Known(super::gbuffer::Bound, Reads),
+    /// None: a list not submitted yet drew the frame's ([`super::Late`]),
+    /// and the submission reads whichever is the latest there.
+    Late,
 }
 
 /// What a [`Prelude`] reads, at its submission.
@@ -2210,13 +2249,44 @@ impl Source {
 }
 
 /// Leaves `pass`, which reads the targets of `picked`, to the submission of
-/// `list`. Err: the list holds nothing new.
+/// `list`; `cut`: the dispatch carries a camera cut ([`Prelude::cut`]). Err:
+/// the list holds nothing new.
 pub(super) fn ahead(
     list: &HostList,
     pass: &Pass<'_>,
     picked: super::gbuffer::Bound,
+    cut: bool,
     history: super::HistoryToken,
     want_hit: bool,
+    depth: Option<u64>,
+) -> Result<Prelude, Fallback> {
+    let want_hit = want_hit || pass.reads.hit.is_some();
+    let reserved = reserve(list, &pass.frame(), want_hit, Use::ConvertOrClear)?;
+    Ok(Prelude {
+        reserved,
+        water: OnceLock::new(),
+        pending_water: Default::default(),
+        frame: pass.frame,
+        depth,
+        picked: Picked::Known(picked, pass.reads.clone()),
+        cut,
+        waits: history.wait(super::Waits::Picked),
+        history,
+        interfered_before_eval: list.rr_interfered_before_now(),
+    })
+}
+
+/// Leaves a pass to the submission of `list` that knows no targets yet
+/// ([`Picked::Late`]): it converts the latest pass submitted by then, on a
+/// camera cut (`cut`) its own frame's only, or writes the guides' defaults.
+/// Err: the list holds nothing new.
+pub(super) fn ahead_late(
+    list: &HostList,
+    pass: &Frame,
+    cut: bool,
+    history: super::HistoryToken,
+    want_hit: bool,
+    depth: Option<u64>,
 ) -> Result<Prelude, Fallback> {
     let reserved = reserve(list, pass, want_hit, Use::ConvertOrClear)?;
     Ok(Prelude {
@@ -2224,15 +2294,30 @@ pub(super) fn ahead(
         water: OnceLock::new(),
         pending_water: Default::default(),
         frame: pass.frame,
-        picked,
-        reads: pass.reads.clone(),
-        waits: history.wait(),
+        depth,
+        picked: Picked::Late,
+        cut,
+        waits: history.wait(super::Waits::Late),
         history,
         interfered_before_eval: list.rr_interfered_before_now(),
     })
 }
 
 impl Prelude {
+    /// What it knows of its G-buffer while it waits, for the evaluation
+    /// recorded behind it ([`super::HistoryToken::evaluates`]).
+    pub(crate) fn waits(&self) -> super::Waits {
+        self.waits.as_()
+    }
+
+    /// The pass its recording picked, if it knew one ([`Picked::Known`]).
+    pub(super) fn picked(&self) -> Option<&super::gbuffer::Bound> {
+        match &self.picked {
+            Picked::Known(bound, _) => Some(bound),
+            Picked::Late => None,
+        }
+    }
+
     /// The pass goes to the card just ahead of its list's submission, with a
     /// G-buffer to read (`read`) or writing the guides' defaults
     /// ([`Conversion::submitted`]).

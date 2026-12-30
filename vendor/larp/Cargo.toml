@@ -14,6 +14,7 @@ publish = false
 # Internal crates
 larp-core = { path = "crates/larp-core" }
 larp-archives = { path = "crates/larp-archives" }
+larp-i18n = { path = "crates/larp-i18n" }
 larp-pccheck = { path = "crates/larp-pccheck" }
 larp-pe = { path = "crates/larp-pe" }
 larp-recommend = { path = "crates/larp-recommend" }
@@ -77,6 +78,17 @@ debug = "line-tables-only"
 # Across crates: every title call enters `larp-hle` and crosses into
 # `larp-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
+
+# Opt-in build with fat LTO (`cargo build --profile fast -p larp`, in its
+# own `target/fast/` folder). It optimizes across all crates at once: a
+# smaller executable, but more than twice the release build time, and its
+# runtime effect varies by CPU, so measure it on the target machine.
+# CI does not build it; release stays the default. Its `lto` moves to release
+# once alternating flights over the same route show more frames and no worse
+# 1 % lows on two different processors; if they don't, the profile goes.
+[profile.fast]
+inherits = "release"
+lto = "fat"
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),

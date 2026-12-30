@@ -62,13 +62,12 @@ pub fn of_run(play_log: &Path, since: SystemTime) -> Option<SafeMode> {
         .read_to_end(&mut head)
         .ok()?;
     let text = String::from_utf8_lossy(&head);
-    let mut lines = text.split_inclusive('\n').skip_while(|l| {
-        !(l.contains("SAFE MODE") && l.contains("crash-recovery overrides"))
-    });
-    lines.next()?;
-    // The line after the title tells the reason, when it is a crash. The game may be
-    // about to write it: without a whole line there, nothing is said yet.
-    let reason = lines.next().filter(|l| l.ends_with('\n'))?;
+    let heading = |line: &str| line.contains("SAFE MODE") && line.contains("crash-recovery overrides");
+    let mut lines = text.split_inclusive('\n');
+    lines.find(|line| heading(line))?;
+    // A benchmark writes stdout and stderr to one file. At info level both
+    // carry the heading. Wait for a complete line after the last copy.
+    let reason = lines.find(|line| !heading(line)).filter(|l| l.ends_with('\n'))?;
     Some(if reason.contains("(crash marker)") {
         SafeMode::AfterCrash
     } else {
@@ -164,6 +163,14 @@ mod tests {
         std::fs::write(&log, crash).unwrap();
         assert_eq!(of_run(&log, now - 5 * SECOND), Some(SafeMode::AfterCrash));
         assert_eq!(of_run(&log, now + 60 * SECOND), None, "the log of an earlier run");
+        let title = "SAFE MODE: crash-recovery overrides for this run only";
+        let both = format!("{title}\r\nINFO larp::safe_mode: {title}\r\n  reason  (crash marker)\r\n");
+        for cut in [both.find("  reason").unwrap(), both.len() - 3] {
+            std::fs::write(&log, &both[..cut]).unwrap();
+            assert_eq!(of_run(&log, now - 5 * SECOND), None, "still being written");
+        }
+        std::fs::write(&log, both).unwrap();
+        assert_eq!(of_run(&log, now - 5 * SECOND), Some(SafeMode::AfterCrash));
         std::fs::write(
             &log,
             "SAFE MODE (strict): crash-recovery overrides for this run only\n  LARP_NO_MODS=1  no mods\n",

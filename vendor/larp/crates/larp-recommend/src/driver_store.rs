@@ -67,7 +67,18 @@ pub fn tell_emptied(cache: &Path, driver: Driver) -> io::Result<()> {
     let number = if last_emptied(cache, driver).is_ok_and(|last| last == now) { now + 1 } else { now };
     let file = driver.word_file(cache);
     let new = file.with_extension("new");
-    std::fs::write(&new, number.to_string())?;
+    // Never write into a file that is there: it can be a link to another one. What a stopped run
+    // left goes first, by its name alone.
+    use std::io::Write;
+    let mut file_new = match std::fs::File::create_new(&new) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(&new)?;
+            std::fs::File::create_new(&new)?
+        }
+        made => made?,
+    };
+    file_new.write_all(number.to_string().as_bytes())?;
+    drop(file_new);
     std::fs::rename(&new, &file)
 }
 

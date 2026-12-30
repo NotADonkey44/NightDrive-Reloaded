@@ -21,8 +21,11 @@
 //! [`Adapt`] tries each way for a [`WINDOW`] in turn, [`PAIRS`] times, then
 //! keeps the faster for [`HOLD`] and tries again ([`RETRY`] after a trial
 //! that could compare too few pairs, up to [`AGAIN_MOST`] doublings of the hold
-//! where the same way was clearly the faster trial after trial). A trial after a clear
-//! one ends after its first [`CONFIRM`] pairs if they all say the same again.
+//! where the same way clearly wins, or with `LARP_DEFER_TIE_BACKOFF=1`
+//! where consecutive decided trials keep the same side). A trial after a clear
+//! win ends after its first [`CONFIRM`] pairs if they all say the same again;
+//! near ties still run all [`PAIRS`] pairs so a later shift in load is not cut
+//! short. Extending the hold after ties can delay adapting to a new scene.
 //! A window is scored by its
 //! mean frame time, plus half the mean change from one frame to the next
 //! (uneven frames count against a way even when the mean is shorter), plus a
@@ -45,11 +48,11 @@ const SETTLE: Duration = Duration::from_millis(200);
 pub(super) const PAIRS: usize = 6;
 /// How long the better way is kept before the next trial.
 pub(super) const HOLD: Duration = Duration::from_secs(60);
-/// Where one way is clearly the faster, each trial is half a dozen seconds of
-/// worse frames: the hold doubles with each trial in a row that says the same, this
-/// often at most (8 minutes). For either way: with our threads the faster (an 8 GB
-/// card, 35.8 fps in the holds) a trial of 12 s in every 72 s cost 15% of the frame
-/// rate while it ran, in 42 of 44 trials, for as long as the title ran.
+/// Where consecutive decided trials keep the same side (including ties
+/// only by request), the hold doubles each time up to
+/// this many doublings (8 minutes). For either way: with our threads the faster
+/// (an 8 GB card, 35.8 fps in the holds) a trial of 12 s in every 72 s cost 15%
+/// of the frame rate while it ran, in 42 of 44 trials, for as long as the title ran.
 const AGAIN_MOST: u32 = 3;
 /// The pairs that are enough to keep a way the trial before clearly found the faster,
 /// where every one of them finds it so again: 4 s of trial for 12.
@@ -127,8 +130,7 @@ pub(super) struct Verdict {
     pub(super) ratio: f64,
     /// Whether the pairs were enough to say something about the two ways.
     decided: bool,
-    /// The trials in a row before this one that clearly found the same way the faster,
-    /// if this one did too.
+    /// Previous trials counted toward this hold, before the cap.
     again: u32,
 }
 
@@ -201,15 +203,19 @@ pub(super) struct Adapt {
     last: Option<Instant>,
     last_ms: Option<f64>,
     drawn: Option<u64>,
-    /// The way the last deciding trial clearly found the faster (deferring or not).
+    /// The way the last deciding trial clearly found the faster (deferring or not);
+    /// controls [`CONFIRM`] early termination on the next trial.
     faster: Option<bool>,
-    /// The trials in a row that clearly found [`Self::faster`] so.
+    back_off_ties: bool,
+    /// The side that counts toward the hold. A tie normally clears it.
+    last_defer: Option<bool>,
+    /// The deciding trials in a row that chose [`Self::last_defer`].
     again: u32,
 }
 
 impl Adapt {
     /// Starts trying at `now`, deferring first.
-    pub(super) fn new(now: Instant) -> Self {
+    pub(super) fn new(now: Instant, back_off_ties: Option<bool>) -> Self {
         Adapt {
             defer: true,
             phase: Phase::Trying { since: now, defer: true, window: Window::default(), waiting: None, pairs: Vec::new() },
@@ -217,6 +223,8 @@ impl Adapt {
             last_ms: None,
             drawn: None,
             faster: None,
+            back_off_ties: back_off_ties.unwrap_or(false),
+            last_defer: None,
             again: 0,
         }
     }
@@ -280,8 +288,10 @@ impl Adapt {
                 // (A trial of too few pairs says nothing about either way.)
                 if v.decided {
                     let clear = v.clear();
-                    v.again = if clear.is_some() && clear == self.faster { self.again } else { 0 };
-                    self.again = if clear.is_some() { v.again.saturating_add(1) } else { 0 };
+                    let side = if self.back_off_ties { Some(v.defer) } else { clear };
+                    v.again = if side.is_some() && side == self.last_defer { self.again } else { 0 };
+                    self.again = if side.is_some() { v.again.saturating_add(1) } else { 0 };
+                    self.last_defer = side;
                     self.faster = clear;
                 }
                 let next = v.duration();
@@ -315,7 +325,7 @@ mod tests {
     #[test]
     fn deferring_is_kept_where_it_makes_frames_shorter() {
         let (mut at, mut drawn) = (Instant::now(), 0);
-        let mut a = Adapt::new(at);
+        let mut a = Adapt::new(at, None);
         let v = run(&mut a, &mut at, &mut drawn, 14.0, |defer, _| (if defer { 25.0 } else { 33.0 }, 6000));
         assert_eq!(v.len(), 1, "{v:?}");
         assert!(v[0].defer, "{v:?}");
@@ -326,7 +336,7 @@ mod tests {
     #[test]
     fn the_titles_threads_are_kept_where_deferring_is_slower() {
         let (mut at, mut drawn) = (Instant::now(), 0);
-        let mut a = Adapt::new(at);
+        let mut a = Adapt::new(at, None);
         let v = run(&mut a, &mut at, &mut drawn, 14.0, |defer, _| (if defer { 52.0 } else { 48.0 }, 11_700));
         assert_eq!(v.len(), 1, "{v:?}");
         assert!(!v[0].defer, "{v:?}");
@@ -336,7 +346,7 @@ mod tests {
     #[test]
     fn a_way_that_loses_trial_after_trial_is_tried_less_often() {
         let (mut at, mut drawn) = (Instant::now(), 0);
-        let mut a = Adapt::new(at);
+        let mut a = Adapt::new(at, None);
         let v = run(&mut a, &mut at, &mut drawn, 1200.0, |defer, _| (if defer { 52.0 } else { 48.0 }, 11_700));
         let holds: Vec<u64> = v.iter().map(|v| v.duration().as_secs()).collect();
         assert_eq!(holds, [60, 120, 240, 480, 480], "{v:?}");
@@ -351,7 +361,7 @@ mod tests {
     #[test]
     fn a_way_that_wins_trial_after_trial_is_tried_less_often_and_shorter() {
         let (mut at, mut drawn) = (Instant::now(), 0);
-        let mut a = Adapt::new(at);
+        let mut a = Adapt::new(at, None);
         let slow = std::cell::Cell::new(0.0);
         let v = run(&mut a, &mut at, &mut drawn, 1200.0, |defer, _| {
             if !defer {
@@ -374,7 +384,7 @@ mod tests {
         // Then the other way is the faster, or neither is.
         for (other, defers) in [((40.0, 33.0), false), ((33.0, 33.0), false)] {
             let (mut at, mut drawn) = (Instant::now(), 0);
-            let mut a = Adapt::new(at);
+            let mut a = Adapt::new(at, None);
             let v = run(&mut a, &mut at, &mut drawn, 14.0, ours);
             assert!(v[0].defer, "{v:?}");
             let v = run(&mut a, &mut at, &mut drawn, 76.0, |defer, _| (if defer { other.0 } else { other.1 }, 6000));
@@ -383,20 +393,56 @@ mod tests {
         }
     }
 
-    /// Near ties cost nothing to try, and the load may soon tell the ways apart.
     #[test]
     fn a_tie_trial_after_trial_keeps_the_plain_hold() {
+        for setting in [None, Some(false)] {
+            let (mut at, mut drawn) = (Instant::now(), 0);
+            let mut a = Adapt::new(at, setting);
+            let v = run(&mut a, &mut at, &mut drawn, 300.0, |_, _| (16.7, 7000));
+            assert!(v.len() >= 4 && v.iter().all(|v| v.duration() == HOLD && v.pairs == PAIRS), "{v:?}");
+        }
+    }
+
+    /// Repeated ties (GPU-bound or frame-capped runs) back off the hold instead of
+    /// toggling translation workers every minute, while still running full trials
+    /// and switching back as soon as deferring wins.
+    #[test]
+    fn a_tie_trial_after_trial_backs_off_while_running_full_trials() {
         let (mut at, mut drawn) = (Instant::now(), 0);
-        let mut a = Adapt::new(at);
-        let v = run(&mut a, &mut at, &mut drawn, 300.0, |_, _| (16.7, 7000));
-        assert!(v.len() >= 4 && v.iter().all(|v| v.duration() == HOLD && v.pairs == PAIRS), "{v:?}");
+        let mut a = Adapt::new(at, Some(true));
+        let v = run(&mut a, &mut at, &mut drawn, 1200.0, |_, _| (16.7, 7000));
+        let holds: Vec<u64> = v.iter().map(|v| v.duration().as_secs()).collect();
+        assert_eq!(holds, [60, 120, 240, 480, 480], "{v:?}");
+        assert!(v.iter().all(|v| !v.defer && v.pairs == PAIRS), "{v:?}");
+        // Once the load shifts and deferring wins, backoff resets and deferring turns on.
+        let v = run(&mut a, &mut at, &mut drawn, 600.0, |defer, _| (if defer { 25.0 } else { 33.0 }, 6000));
+        assert!(v[0].defer && v[0].pairs == PAIRS, "{v:?}");
+        assert_eq!(v[0].duration(), HOLD, "{v:?}");
+    }
+
+    /// A clear loss followed by a tie keeps the same side (`ours=false`), so hold
+    /// backoff continues while `CONFIRM` early-stop resets for the next trial.
+    #[test]
+    fn a_tie_after_a_clear_loss_keeps_hold_backoff_without_early_confirm() {
+        let (mut at, mut drawn) = (Instant::now(), 0);
+        let mut a = Adapt::new(at, Some(true));
+        let v = run(&mut a, &mut at, &mut drawn, 14.0, |defer, _| (if defer { 52.0 } else { 48.0 }, 11_700));
+        assert_eq!((v[0].defer, v[0].duration()), (false, HOLD), "{v:?}");
+        // Next trial ties: keeps backing off to 120s, runs full PAIRS, clears `faster`.
+        let v = run(&mut a, &mut at, &mut drawn, 80.0, |_, _| (33.3, 7000));
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!((v[0].defer, v[0].pairs, v[0].duration()), (false, PAIRS, HOLD * 2), "{v:?}");
+        // Following trial is a clear loss again: runs full PAIRS (no stale `faster`) and backs off to 240s.
+        let v = run(&mut a, &mut at, &mut drawn, 140.0, |defer, _| (if defer { 52.0 } else { 48.0 }, 11_700));
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!((v[0].defer, v[0].pairs, v[0].duration()), (false, PAIRS, HOLD * 4), "{v:?}");
     }
 
     /// Loading screens in between decide nothing, so they do not forget what was found.
     #[test]
     fn a_trial_that_decides_nothing_keeps_the_count() {
         let (mut at, mut drawn) = (Instant::now(), 0);
-        let mut a = Adapt::new(at);
+        let mut a = Adapt::new(at, None);
         let ours = |defer: bool, _: u64| (if defer { 25.0 } else { 33.0 }, 6000);
         let v = run(&mut a, &mut at, &mut drawn, 14.0, ours);
         assert_eq!(v[0].duration(), HOLD);
@@ -412,7 +458,7 @@ mod tests {
         // The 5900X + RTX 4090 report: deferring a little shorter on average
         // but each frame 35 ms off the one before.
         let (mut at, mut drawn) = (Instant::now(), 0);
-        let mut a = Adapt::new(at);
+        let mut a = Adapt::new(at, None);
         let v = run(&mut a, &mut at, &mut drawn, 16.0, |defer, n| {
             if defer { (if n % 2 == 0 { 30.0 } else { 62.0 }, 12_000) } else { (47.0, 11_800) }
         });
@@ -424,7 +470,7 @@ mod tests {
         // jfm1894 on #3863: a mean ~19% shorter, but one 80 ms frame in each
         // window; without the tail in the score deferring would win.
         let (mut at, mut drawn) = (Instant::now(), 0);
-        let mut a = Adapt::new(at);
+        let mut a = Adapt::new(at, None);
         let v = run(&mut a, &mut at, &mut drawn, 16.0, |defer, n| {
             if defer { (if n % 30 == 0 { 80.0 } else { 25.0 }, 6000) } else { (33.0, 6000) }
         });
@@ -435,7 +481,7 @@ mod tests {
     fn a_tie_keeps_the_titles_threads() {
         // At a frame-rate cap both ways give the same frames.
         let (mut at, mut drawn) = (Instant::now(), 0);
-        let mut a = Adapt::new(at);
+        let mut a = Adapt::new(at, None);
         let v = run(&mut a, &mut at, &mut drawn, 14.0, |_, _| (16.7, 7000));
         assert!(!v[0].defer, "{v:?}");
     }
@@ -443,7 +489,7 @@ mod tests {
     #[test]
     fn menus_and_loading_screens_decide_nothing() {
         let (mut at, mut drawn) = (Instant::now(), 0);
-        let mut a = Adapt::new(at);
+        let mut a = Adapt::new(at, None);
         let v = run(&mut a, &mut at, &mut drawn, 14.0, |defer, _| (if defer { 10.0 } else { 16.0 }, 120));
         assert_eq!(v[0].pairs, 0, "{v:?}");
         assert!(!v[0].defer);
@@ -454,7 +500,7 @@ mod tests {
         // JokieDev on #3863: the menus' trial (no usable pairs) held the
         // title's threads for HOLD, about 33 s into the world.
         let (mut at, mut drawn) = (Instant::now(), 0);
-        let mut a = Adapt::new(at);
+        let mut a = Adapt::new(at, None);
         let menus = run(&mut a, &mut at, &mut drawn, 14.0, |defer, _| (if defer { 10.0 } else { 16.0 }, 120));
         assert_eq!(menus[0].pairs, 0, "{menus:?}");
         assert_eq!(menus[0].duration(), RETRY);
@@ -479,7 +525,7 @@ mod tests {
     #[test]
     fn the_way_is_kept_for_the_hold_then_tried_again() {
         let (mut at, mut drawn) = (Instant::now(), 0);
-        let mut a = Adapt::new(at);
+        let mut a = Adapt::new(at, None);
         let v = run(&mut a, &mut at, &mut drawn, 14.0, |defer, _| (if defer { 25.0 } else { 33.0 }, 6000));
         assert_eq!(v.len(), 1);
         // Kept: no trial (no switching) until the hold ends.

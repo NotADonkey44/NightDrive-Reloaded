@@ -528,16 +528,25 @@ impl<B: Clone> RingCore<B> {
         }
     }
 
+    #[cfg(test)]
     fn taken(&mut self, arena: Option<usize>, number: u64) {
         self.route(arena, Some(number));
     }
 
-    // None means COPY was submitted but its covering signal is still pending.
+    #[cfg(test)]
     fn route(&mut self, arena: Option<usize>, submission: Option<u64>) {
-        if let Some(i) = arena
+        self.route_many(arena, submission, 1);
+    }
+
+    // `pieces` cuts of `arena` at once, with what one call for each of them
+    // leaves; none leaves the arena as it was.
+    // None means COPY was submitted but its covering signal is still pending.
+    fn route_many(&mut self, arena: Option<usize>, submission: Option<u64>, pieces: u32) {
+        if pieces != 0
+            && let Some(i) = arena
             && let Some(Some(a)) = self.arenas.get_mut(i)
         {
-            a.waiting = a.waiting.saturating_sub(1);
+            a.waiting = a.waiting.saturating_sub(pieces);
             if let Some(number) = submission {
                 a.sent_in = a.sent_in.max(number);
             } else if !a.awaiting_signal {
@@ -601,9 +610,9 @@ impl<B: Clone> RingCore<B> {
         released
     }
 
-    /// The cached small-card pressure check does not wait or call the driver.
+    /// The cached pressure check does not wait or call the driver.
     fn trim_staging(&mut self, finished: u64, now: u64) -> Vec<B> {
-        if idle_card_trim_on() && crate::cardmem::small_card_full() {
+        if idle_card_trim_on() && crate::cardmem::trim_staging() {
             self.trim_with_pressure(finished, now, true)
         } else {
             self.trim(finished, now)
@@ -819,15 +828,15 @@ impl Staging {
         }
     }
 
-    /// Records that a cut from `arena` was queued in submission `number`.
-    pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
-        self.core.taken(arena, number);
+    /// Records that `pieces` cuts from `arena` were queued in submission `number`.
+    pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64, pieces: u32) {
+        self.core.route_many(arena, Some(number), pieces);
     }
 
-    /// Finalizes a deferred cut after dispatch. Only successful inline sends
+    /// Finalizes `pieces` deferred cuts after dispatch. Only successful inline sends
     /// supply a submission. COPY cuts remain busy through the next signal.
-    pub(crate) fn dispatched(&mut self, arena: Option<usize>, inline: Option<u64>) {
-        self.core.route(arena, inline);
+    pub(crate) fn dispatched(&mut self, arena: Option<usize>, inline: Option<u64>, pieces: u32) {
+        self.core.route_many(arena, inline, pieces);
     }
 
     /// Attaches the successful queue signal to all pending COPY readers.
@@ -1034,7 +1043,7 @@ impl PinnedMade {
 /// to an exact-sized own buffer.
 pub(crate) fn make_ahead_pinned_arena(arena_bytes: u64, name: &'static str) -> Option<PinnedMade> {
     let host = crate::host::host_if_initialized()?;
-    let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, arena_bytes)?;
+    let (buffer, data) = host.upload_buffer_for(crate::hostmem::Pool::Upload, arena_bytes, crate::heaps::Need::Ahead)?;
     crate::host::name(&buffer, || name.into());
     Some(PinnedMade(MadeKind::Arena(buffer, data, false)))
 }
@@ -1183,6 +1192,11 @@ fn make_upload_with<B>(
     Some(MadeKind::Own(buffer, data, own_bytes))
 }
 
+/// While set, the host has no upload memory for either ring. (Set only in a
+/// test's own process.)
+#[cfg(test)]
+pub(crate) static NONE_LEFT: AtomicBool = AtomicBool::new(false);
+
 /// Shared D3D12 allocation helper used by both [`Staging`] and [`PinnedStaging`].
 fn make_d3d12_upload(
     want: WantKind,
@@ -1191,6 +1205,10 @@ fn make_d3d12_upload(
     name: &'static str,
     made: fn(bool, u64),
 ) -> Option<MadeKind<ID3D12Resource>> {
+    #[cfg(test)]
+    if NONE_LEFT.load(Relaxed) {
+        return None;
+    }
     let host = host()?;
     let on_wine = crate::host::on_wine();
     let target = heap.target(on_wine, on_wine && staging_host_on());
@@ -1367,6 +1385,143 @@ mod tests {
         let slot = ring.arenas[0].as_ref().unwrap();
         assert!(!slot.ready(100, || 10));
         assert!(slot.ready(0, || 11));
+    }
+
+    /// What one cut of `arena` leaves when it is taken, written out for one cut alone.
+    fn route_one(ring: &mut RingCore<u64>, arena: Option<usize>, submission: Option<u64>) {
+        if let Some(i) = arena
+            && let Some(Some(a)) = ring.arenas.get_mut(i)
+        {
+            a.waiting = a.waiting.saturating_sub(1);
+            if let Some(number) = submission {
+                a.sent_in = a.sent_in.max(number);
+            } else if !a.awaiting_signal {
+                a.awaiting_signal = true;
+                ring.pending_copy.push(i);
+            }
+            a.idle_since = None;
+        }
+    }
+
+    type ArenaTold = (u32, u64, u64, bool, Option<u64>);
+
+    fn told(ring: &RingCore<u64>) -> (Vec<Option<ArenaTold>>, Vec<usize>) {
+        let arenas = ring
+            .arenas
+            .iter()
+            .map(|slot| slot.as_ref().map(|a| (a.waiting, a.sent_in, a.copy_until, a.awaiting_signal, a.idle_since)))
+            .collect();
+        (arenas, ring.pending_copy.clone())
+    }
+
+    #[test]
+    fn cuts_taken_at_once_count_each_and_mark_the_arena_once() {
+        let mut ring = waiting_ring(5);
+        ring.arenas[0].as_mut().unwrap().idle_since = Some(40);
+        ring.route_many(Some(0), Some(9), 3);
+        assert_eq!(told(&ring), (vec![Some((2, 9, 0, false, None))], vec![]));
+        // More than wait: none is left waiting, and it does not wrap.
+        ring.route_many(Some(0), Some(4), 5);
+        assert_eq!(told(&ring), (vec![Some((0, 9, 0, false, None))], vec![]));
+
+        let mut ring = waiting_ring(4);
+        ring.route_many(Some(0), None, 4);
+        assert_eq!(told(&ring), (vec![Some((0, 0, 0, true, None))], vec![0]), "one signal is awaited for all four");
+    }
+
+    #[test]
+    fn no_cut_taken_leaves_the_arena_idle() {
+        for submission in [None, Some(9)] {
+            let mut ring = waiting_ring(5);
+            ring.arenas[0].as_mut().unwrap().idle_since = Some(40);
+            ring.route_many(Some(0), submission, 0);
+            assert_eq!(told(&ring), (vec![Some((5, 0, 0, false, Some(40)))], vec![]));
+        }
+    }
+
+    #[test]
+    fn cuts_taken_at_once_leave_what_one_call_for_each_leaves() {
+        let mut cases = 0u32;
+        for waiting in [0u32, 1, 3, 6, u32::MAX] {
+            for (sent_in, awaiting, idle) in
+                [(0u64, false, None), (20, false, Some(5u64)), (0, true, None), (20, true, Some(5))]
+            {
+                // Slot 0 is another arena, slot 1 one that was released, slot 9 never was.
+                for arena in [None, Some(0), Some(1), Some(2), Some(9)] {
+                    for submission in [None, Some(7u64), Some(31)] {
+                        for pieces in 0..=7u32 {
+                            let ring = || {
+                                let mut ring = make_ring(16);
+                                let mut other = Arena::new(1, std::ptr::null_mut());
+                                other.waiting = 2;
+                                let mut slot = Arena::new(2, std::ptr::null_mut());
+                                slot.waiting = waiting;
+                                slot.sent_in = sent_in;
+                                slot.awaiting_signal = awaiting;
+                                slot.idle_since = idle;
+                                ring.arenas.push(Some(other));
+                                ring.arenas.push(None);
+                                ring.arenas.push(Some(slot));
+                                if awaiting {
+                                    ring.pending_copy.push(2);
+                                }
+                                ring
+                            };
+                            let (mut at_once, mut each) = (ring(), ring());
+                            at_once.route_many(arena, submission, pieces);
+                            for _ in 0..pieces {
+                                route_one(&mut each, arena, submission);
+                            }
+                            assert_eq!(
+                                told(&at_once),
+                                told(&each),
+                                "{pieces} cuts of {arena:?} in {submission:?}; {waiting} waiting, sent in {sent_in}, awaiting {awaiting}"
+                            );
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 5 * 4 * 5 * 3 * 8);
+    }
+
+    /// The cost of taking a queued entry that stands for several cuts, at once against one call
+    /// for each cut:
+    /// `cargo test --release -p larp-gpu --lib staging_route_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn staging_route_cost() {
+        use std::hint::black_box;
+
+        for pieces in [1u32, 5, 32] {
+            let mut ring = waiting_ring(0);
+            let rounds = 1_000_000u32;
+            let (mut each, mut at_once) = (Vec::new(), Vec::new());
+            for _ in 0..15 {
+                ring.arenas[0].as_mut().unwrap().waiting = u32::MAX;
+                let started = std::time::Instant::now();
+                for n in 0..rounds {
+                    for _ in 0..black_box(pieces) {
+                        route_one(&mut ring, black_box(Some(0)), Some(u64::from(n)));
+                    }
+                }
+                each.push(started.elapsed().as_nanos() as f64 / f64::from(rounds));
+                ring.arenas[0].as_mut().unwrap().waiting = u32::MAX;
+                let started = std::time::Instant::now();
+                for n in 0..rounds {
+                    ring.route_many(black_box(Some(0)), Some(u64::from(n)), black_box(pieces));
+                }
+                at_once.push(started.elapsed().as_nanos() as f64 / f64::from(rounds));
+            }
+            each.sort_by(f64::total_cmp);
+            at_once.sort_by(f64::total_cmp);
+            black_box(&ring);
+            eprintln!(
+                "staging route: an entry of {pieces} cuts: one call each {:.2} ns, at once {:.2} ns (medians of 15, least {:.2} and {:.2})",
+                each[7], at_once[7], each[0], at_once[0]
+            );
+        }
     }
 
     #[test]
@@ -2426,20 +2581,20 @@ mod tests {
         let first = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
         for _ in 1..ARENA / ARENA_PIECE_MOST {
             let piece = staging.cut(ARENA_PIECE_MOST).ok().unwrap();
-            staging.taken(piece.arena, 7);
+            staging.taken(piece.arena, 7, 1);
         }
         let active = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
         assert_eq!(first.arena, Some(0));
         assert_eq!(active.arena, Some(1));
 
         assert!(staging.trim(7, IDLE_MS).is_empty());
-        staging.taken(first.arena, 8);
+        staging.taken(first.arena, 8, 1);
         assert!(staging.trim(7, IDLE_MS * 2).is_empty());
         assert!(staging.trim(8, IDLE_MS * 3).is_empty());
         let released = staging.trim(8, IDLE_MS * 4);
         assert_eq!(released.as_slice(), &[first.buffer]);
         assert!(staging.core.arenas[0].is_none());
-        staging.taken(active.arena, 9);
+        staging.taken(active.arena, 9, 1);
         let _ = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
         assert_eq!(staging.core.arenas.len(), 2);
         assert_eq!(staging.core.arenas[1].as_ref().unwrap().sent_in, 9);

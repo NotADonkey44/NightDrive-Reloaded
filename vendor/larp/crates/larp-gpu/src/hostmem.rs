@@ -39,9 +39,11 @@
 //! the resource's or the heap's ([`Tag`]), which the host releases then, as
 //! `crate::host`'s `Gone` and `crate::heaps`' pieces are; no release path
 //! has to know of the account. A piece of `crate::heaps` is taken out by
-//! that module's own private data, so a piece costs two atomic adds and
-//! nothing else. The counts are atomics, read without a lock of the
+//! that module's own private data. For local memory, peaks also records
+//! the changes between title pictures. The counts are atomics, read without a lock of the
 //! layer's by the panel four times a second ([`now`]).
+
+pub(crate) mod peaks;
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -83,10 +85,13 @@ pub(crate) enum Pool {
     Bind,
     /// Frame generation's own textures (`crate::dlssfg`).
     FrameGen,
-    /// The sharpening pass's copy of the upscaled picture (`crate::sharpen`).
+    /// The sharpening pass's copy of the upscaled picture (`crate::sharpen`),
+    /// and the cleaned copy of the title's colour XeSS reads
+    /// (`crate::xess`).
     Sharpen,
     /// The stabiliser's copy of the upscaled picture and its histories
-    /// (`crate::stabilise`).
+    /// (`crate::stabilise`), and the clean copies of an upscaler's inputs
+    /// (`crate::upscaler_clean`).
     Stabilise,
     /// Ray reconstruction's guides and committed reflection/water snapshots.
     RayReconstruction,
@@ -252,24 +257,28 @@ pub(crate) fn heap_at(pool: Pool, place: Place, heap: &ID3D12Heap) {
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
 /// [`heap_of_pieces_gone`] when it is released.
-pub(crate) fn heap_of_pieces(place: Place, bytes: u64) {
+pub(crate) fn heap_of_pieces(pool: Pool, place: Place, bytes: u64) {
+    peaks::backing(pool, place, bytes, true);
     HEAPS[place as usize].fetch_add(bytes, Ordering::Relaxed);
 }
 
 /// A heap [`heap_of_pieces`] counted was released.
-pub(crate) fn heap_of_pieces_gone(place: Place, bytes: u64) {
+pub(crate) fn heap_of_pieces_gone(pool: Pool, place: Place, bytes: u64) {
+    peaks::backing(pool, place, bytes, false);
     HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
 }
 
 /// A piece of `bytes` of a heap of `crate::heaps`' at `place` was taken for
 /// `pool`; [`piece_back`] when it is given back.
 pub(crate) fn piece(pool: Pool, place: Place, bytes: u64) {
+    peaks::piece(pool, place, bytes, true);
     add(pool, place, bytes);
     IN_HEAPS[place as usize].fetch_add(bytes, Ordering::Relaxed);
 }
 
 /// A piece [`piece`] counted was given back.
 pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
+    peaks::piece(pool, place, bytes, false);
     sub(pool as usize, place as usize, bytes);
     IN_HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
 }
@@ -280,6 +289,7 @@ fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
+    peaks::backing(pool, place, bytes, true);
     // Counted first: the host may release the tag at once on a refusal.
     add(pool, place, bytes);
     // SAFETY: a plain call on a live object; the host takes a reference of
@@ -347,6 +357,7 @@ impl Tag {
         if left == 0 {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
+            peaks::backing(tag.pool, tag.place, tag.bytes, false);
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
         }
         left
@@ -434,6 +445,8 @@ const EVERY: Duration = Duration::from_secs(30);
 /// since the last line.
 static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
+// A report before the crossing must not delay the one at the crossing.
+static NEAR_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 static PASS_UNSAID: AtomicBool = AtomicBool::new(false);
 
@@ -442,7 +455,9 @@ static PASS_UNSAID: AtomicBool = AtomicBool::new(false);
 /// is over its budget: at once when it passes it, then every [`EVERY`]
 /// while it stays over, which is what a report from a small card needs
 /// (which pool holds the memory, and which grows), and release builds log
-/// at info at most. The first line after a pass says so.
+/// at info at most. The first line after a pass says so. Also show the
+/// pools at info in the last sixteenth of a known budget, where the
+/// system can already be trimming residency without a crossing.
 ///
 /// The budget is `crate::cardmem`'s: the system's, or `--card-budget`'s
 /// where that is lower, so a large card is made to show the line as a
@@ -453,20 +468,39 @@ static PASS_UNSAID: AtomicBool = AtomicBool::new(false);
 pub(crate) fn second() {
     let start = *START.get_or_init(Instant::now);
     let now = (start.elapsed().as_millis() as u64).max(1);
-    let over = crate::cardmem::figures().is_some_and(|f| f.used > f.budget);
+    let figures = crate::cardmem::figures();
+    let over = figures.is_some_and(|f| f.over_budget());
+    let near = figures.is_some_and(near_budget);
     if over && !OVER.swap(over, Ordering::Relaxed) {
         PASS_UNSAID.store(true, Ordering::Relaxed);
     } else {
         OVER.store(over, Ordering::Relaxed);
     }
     let debug = tracing::enabled!(tracing::Level::DEBUG);
-    if !wanted(over, debug, now, WRITTEN.load(Ordering::Relaxed)) {
+    let written = WRITTEN.load(Ordering::Relaxed);
+    let kept = if wanted(over, debug, now, written) {
+        WRITTEN.store(now, Ordering::Relaxed);
+        crate::mips::kept_bytes()
+    } else if near_due(near, debug, now, written, NEAR_WRITTEN.load(Ordering::Relaxed)) {
+        let Some(kept) = crate::mips::try_kept_bytes() else { return };
+        NEAR_WRITTEN.store(now, Ordering::Relaxed);
+        kept
+    } else {
         return;
-    }
-    WRITTEN.store(now, Ordering::Relaxed);
+    };
     let passed = take_pass(over, &PASS_UNSAID);
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
-    line(groups, over, passed, debug);
+    line(groups, over, passed, debug, near, kept);
+}
+
+// The same effective budget used by the pager, including a launch
+// limit. Keep the crossing and no-reading cases separate.
+fn near_budget(f: crate::cardmem::Figures) -> bool {
+    f.budget != 0 && f.used <= f.budget && f.used >= f.budget - f.budget / 16
+}
+
+fn near_due(near: bool, debug: bool, now: u64, written: u64, near_written: u64) -> bool {
+    !debug && wanted(near, false, now, written.max(near_written))
 }
 
 /// Whether [`second`] writes the line (`now` and `written`, the last
@@ -491,10 +525,9 @@ fn take_pass(over: bool, unsaid: &AtomicBool) -> bool {
 /// The account's line. The kept mip textures' bytes in it are read under
 /// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
 /// the panel.
-fn line(groups: Option<[[u64; 4]; 2]>, over: bool, passed: bool, debug: bool) {
+fn line(groups: Option<[[u64; 4]; 2]>, over: bool, passed: bool, debug: bool, near: bool, kept: u64) {
     let mb = |b: u64| b >> 20;
     let a = now();
-    let kept = crate::mips::kept_bytes();
     let untagged = UNTAGGED.load(Ordering::Relaxed);
     let list = |place: Place| {
         a.largest(place)
@@ -572,7 +605,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, over: bool, passed: bool, debug: bool) {
         },
         crate::cardmem::line(&a, kept)
     ));
-    if over {
+    if over || near {
         tracing::info!("{text}");
     } else {
         tracing::debug!("{text}");
@@ -692,6 +725,35 @@ mod tests {
         assert!(report.contains(r#""streamed_allocator":null"#));
         assert!(report.contains(r#""dxgi":null"#));
         assert_eq!(report.matches(r#""pool."#).count(), N);
+    }
+
+    #[test]
+    fn the_city_memory_account_is_visible_before_a_budget_crossing() {
+        use crate::cardmem::Figures;
+        let near = |budget: u64, used: u64| {
+            let f = Figures { system: 15419 << 20, budget: budget << 20, used: used << 20 };
+            super::near_due(super::near_budget(f), false, 5000, 0, 0)
+        };
+        assert!(!near(15419, 2662));
+        assert!(!near(14391, 12186));
+        assert!(near(14391, 13700));
+        assert!(near(14639, 14285));
+        assert!(!near(12288, 11519));
+        assert!(near(12288, 11520));
+        assert!(near(12288, 12288));
+        assert!(!near(12288, 12289));
+        assert!(!near(0, 0));
+        assert!(!near(0, 1));
+    }
+
+    #[test]
+    fn a_near_report_never_defers_the_crossing_or_duplicates_debug() {
+        use super::near_due;
+        assert!(!near_due(true, true, 5000, 0, 0));
+        assert!(!near_due(true, false, 5000 + E - 1, 0, 5000));
+        assert!(near_due(true, false, 5000 + E, 0, 5000));
+        assert!(wanted(true, false, 6000, 0));
+        assert!(!near_due(true, false, 5000 + E, 6000, 5000));
     }
 
     #[test]

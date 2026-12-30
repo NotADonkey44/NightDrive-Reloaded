@@ -129,6 +129,13 @@ impl GpuInfo {
             .filter(|a| a.vram < SMALL_CARD_PROFILE_UNDER)
             .map(|a| gigabytes(a.vram))
     }
+    /// The memory in GB of a card known to have more than 8 GB, too large for the profile.
+    /// Never of built-in graphics, which can reserve as much of the PC's memory: the name decides.
+    pub fn too_large_for_small_card_profile(&self) -> Option<u64> {
+        self.primary()
+            .filter(|a| a.is_card_by_name() && a.vram > 8 << 30)
+            .map(|a| gigabytes(a.vram))
+    }
     /// What Home says under PLAY while Series X is chosen on a card with too little
     /// memory for it, or nothing.
     pub fn console_advice(&self, chosen: ConsoleProfile) -> Option<String> {
@@ -590,6 +597,30 @@ mod tests {
         for info in [card(7_956), card(24_142), card(0), built_in, GpuInfo::default()] {
             assert_eq!(info.small_card_profile_gb(), None, "{info:?}");
         }
+    }
+
+    #[test]
+    fn only_a_known_card_with_more_than_8_gb_is_too_large_for_the_profile() {
+        let with = |vendor, name: &str, mib: u64| {
+            let vram = mib << 20;
+            GpuInfo::from_adapters(vec![Adapter { name: name.into(), vendor, vram, driver: String::new() }])
+                .too_large_for_small_card_profile()
+        };
+        let card = |mib| with(Vendor::Amd, "AMD Radeon RX 7800 XT", mib);
+        for (mib, gb) in [(10_053, 10), (12_010, 12), (16_304, 16), (24_142, 24)] {
+            assert_eq!(card(mib), Some(gb), "{mib} MiB");
+        }
+        for mib in [0, 3_962, 5_980, 7_956, 8_192] {
+            assert_eq!(card(mib), None, "{mib} MiB");
+        }
+        for (vendor, built_in) in [
+            (Vendor::Amd, "AMD Radeon(TM) Graphics"),
+            (Vendor::Amd, "AMD Radeon(TM) 780M"),
+            (Vendor::Intel, "Intel(R) Arc(TM) 140V GPU (16GB)"),
+        ] {
+            assert_eq!(with(vendor, built_in, 16_384), None, "{built_in}");
+        }
+        assert_eq!(GpuInfo::default().too_large_for_small_card_profile(), None);
     }
 
     #[test]

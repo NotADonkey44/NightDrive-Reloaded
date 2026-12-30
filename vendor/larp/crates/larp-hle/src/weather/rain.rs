@@ -1,6 +1,6 @@
-//! Two opt-in fixes for rain from the title's weather calendar, independent
-//! of the `weather_fix` option of the parent module (either, both or none
-//! can be on). The sites are in `larp_game::hooks::WeatherRain`; every
+//! Two fixes for rain from the title's weather calendar, both off by
+//! default, independent of the `weather_fix` option of the parent module
+//! (any of them can be on). The sites are in `larp_game::hooks::WeatherRain`; every
 //! site's bytes are compared first, and [`super::install`] places these
 //! before the parent's hook at the weather update's entry, whose first
 //! bytes the rain sky compares.
@@ -8,15 +8,18 @@
 //! The manager picks the weather from a fixed calendar (cycle set, variant,
 //! list of days, slots of hour and type) indexed by the game clock, in the
 //! weather update (`+0x2370f50`). The calendar's rain types get a non-zero
-//! rain value, but they draw the sky of a type without rain, whose cloud
-//! gives the rain map almost no density: the rain effect is never made (or
-//! barely), while a mission's rain (type 36) rains.
+//! rain value, and the rain is heard by it, but they draw the sky and the
+//! atmosphere of a type without rain, whose cloud gives the rain map almost
+//! no density: the rain effect is never made (or barely), while a mission's
+//! rain (type 36) rains.
 //!
-//! - The `weather_rain_sky` option (`LARP_WEATHER_RAIN_SKY=1|N`, which
-//!   wins; `rain/sky.rs`): the season's types named for rain that draw a
-//!   sky some type without rain draws get the sky preset (+0x28 only) of
-//!   the base type of their name (on), or of type N (2-167, the variable
-//!   only). Memory only; nothing is saved; a type shown waits up to 120 s.
+//! - The `weather_rain_sky` option (`LARP_WEATHER_RAIN_SKY=0|1|N`, which
+//!   wins; `rain/sky.rs`, `rain/drops.rs`), off by default: in free roam the
+//!   season's types named for rain are lent the sky preset and the
+//!   atmosphere of the base type of their name, or of type N (2-167, the
+//!   variable only), and the drops are asked for while one is shown.
+//!   Memory only; nothing is saved; a mission or a cutscene gets the
+//!   title's own back.
 //! - `LARP_WEATHER_RAIN_LINEAR=1` (`rain/linear.rs`,
 //!   `LARP_WEATHER_RAIN_LINEAR_EXP` in [0.25, 1), default 0.5): the rain
 //!   map's coverage value `K` (+0x82C of the density pass's constant block)
@@ -28,9 +31,10 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use larp_game::hooks::{Code, RipUse, WeatherRain};
+use larp_game::hooks::{Code, RainDrops, Reach, RipUse, WeatherRain};
 use larp_loader::callhook::{self, Regs};
 
+mod drops;
 mod linear;
 mod sky;
 
@@ -44,10 +48,14 @@ static TABLE: OnceLock<&'static WeatherRain> = OnceLock::new();
 static SKY_BASE: AtomicUsize = AtomicUsize::new(0);
 /// The rain sky's mode, as placed.
 static SKY_MODE: OnceLock<sky::Mode> = OnceLock::new();
+/// The rain sky's drops, where their sites are the build's; set before
+/// [`SKY_BASE`].
+static DROPS: OnceLock<&'static RainDrops> = OnceLock::new();
 
 /// The `weather_rain_sky` option as the run starts (`crate::settings`: the
 /// file, or `LARP_WEATHER_RAIN_SKY`, which wins). Off by default.
-static SKY_ON: AtomicBool = AtomicBool::new(false);
+static SKY_ON: AtomicBool = AtomicBool::new(SKY_DEFAULT);
+const SKY_DEFAULT: bool = false;
 /// How the rain sky's placing went, for the menu's line.
 static SKY_PLACED: AtomicU8 = AtomicU8::new(PLACED_NOT_YET);
 const PLACED_NOT_YET: u8 = 0;
@@ -59,7 +67,7 @@ const PLACED_DIFFERS: u8 = 3;
 /// hook is placed at start only, so a change in the menu is for the next
 /// start.
 pub(super) fn set_sky(on: Option<bool>) {
-    SKY_ON.store(on.unwrap_or(false), Ordering::Relaxed);
+    SKY_ON.store(on.unwrap_or(SKY_DEFAULT), Ordering::Relaxed);
 }
 
 /// The type a value of `LARP_WEATHER_RAIN_SKY` names (2-167), if it names one.
@@ -125,11 +133,38 @@ fn first_mismatch(image: &[u8], codes: &[Code]) -> Option<usize> {
         .map(|c| c.rva)
 }
 
-/// The rain sky's sites: the script lock's two functions, the frame's call
-/// of the weather update, and the update's first bytes. An update whose
-/// entry is a `jmp` with the rest as named was hooked before this ran.
+/// The first of `uses` that does not reach what the table names in `image`.
+fn first_astray(image: &[u8], uses: &[Reach]) -> Option<usize> {
+    uses.iter()
+        .find(|u| reaches(image, u.by) != Some(u.to))
+        .map(|u| u.by.rva)
+}
+
+/// The first of the drops' sites that is not the build's: then the rain sky
+/// runs without asking for drops.
+fn drops_astray(d: &RainDrops, image: &[u8]) -> Option<usize> {
+    first_astray(image, &d.uses).or_else(|| {
+        first_mismatch(
+            image,
+            &[d.camera_test_call, d.camera_test, d.camera_branch],
+        )
+    })
+}
+
+/// The rain sky's sites: the script lock's two functions, the clearing of
+/// the atmospheres' list, the instructions that name the globals read, the
+/// frame's call of the weather update, and the update's first bytes. An
+/// update whose entry is a `jmp` with the rest as named was hooked before
+/// this ran.
 fn sky_verdict(t: &WeatherRain, image: &[u8]) -> Verdict {
-    if let Some(rva) = first_mismatch(image, &[t.script_lock, t.script_unlock]) {
+    let codes = [
+        t.script_lock,
+        t.script_unlock,
+        t.owner.atmospheres_clear,
+    ];
+    if let Some(rva) =
+        first_mismatch(image, &codes).or_else(|| first_astray(image, &t.shown_uses))
+    {
         return Verdict::Differs(rva);
     }
     if !has(image, t.update_call.rva, &t.update_call.bytes) {
@@ -305,7 +340,7 @@ unsafe extern "C" fn frame(_regs: *mut Regs) {
     }
     // SAFETY: `place` checked the build, the script lock and the update; the title's
     // thread before the weather update.
-    unsafe { sky::step(t, base, mode) };
+    unsafe { sky::step(t, DROPS.get().copied(), base, mode) };
 }
 
 /// Places what `LARP_WEATHER_RAIN_SKY` and `LARP_WEATHER_RAIN_LINEAR` ask
@@ -360,6 +395,16 @@ unsafe fn place(
     };
     let (mut sky_v, mut linear_v) = verdicts(want_sky, linear.is_some(), found, image);
     if let Some(t) = found {
+        if sky_v == Verdict::Ready {
+            match drops_astray(&t.drops, image) {
+                None => {
+                    let _ = DROPS.set(&t.drops);
+                }
+                Some(rva) => tracing::warn!(
+                    "weather rain sky: title+{rva:#x} is not the code the table names: skies only, no drops asked for"
+                ),
+            }
+        }
         // SAFETY: the caller's promise; the verdicts compared the sites.
         unsafe { place_ready(t, sky, linear, base, &mut sky_v, &mut linear_v) };
     }
@@ -467,8 +512,25 @@ mod tests {
             ),
             (t.types_use.rva, rip_bytes(t.types_use, t.manager.types)),
             (t.script_mutex_call.rva, t.script_mutex_call.bytes),
+            (
+                t.owner.atmospheres_clear.rva,
+                t.owner.atmospheres_clear.bytes,
+            ),
             (t.update.rva, t.update.bytes),
         ]
+        .into_iter()
+        .chain(t.shown_uses.map(|u| (u.by.rva, rip_bytes(u.by, u.to))))
+        .collect()
+    }
+
+    fn drops_codes(t: &WeatherRain) -> Vec<(usize, &'static [u8])> {
+        let d = &t.drops;
+        let codes = [d.camera_test_call, d.camera_test, d.camera_branch];
+        d.uses
+            .map(|u| (u.by.rva, rip_bytes(u.by, u.to)))
+            .into_iter()
+            .chain(codes.map(|c| (c.rva, c.bytes)))
+            .collect()
     }
 
     fn linear_codes(t: &WeatherRain) -> Vec<(usize, &'static [u8])> {
@@ -484,13 +546,31 @@ mod tests {
 
     /// A zeroed image with every site's bytes where the table names them.
     fn image(t: &WeatherRain) -> Vec<u8> {
-        let codes: Vec<_> = sky_codes(t).into_iter().chain(linear_codes(t)).collect();
+        let codes: Vec<_> = sky_codes(t)
+            .into_iter()
+            .chain(drops_codes(t))
+            .chain(linear_codes(t))
+            .collect();
         let end = codes.iter().map(|(rva, b)| rva + b.len()).max().unwrap();
         let mut img = vec![0u8; end];
         for (rva, b) in codes {
             img[rva..rva + b.len()].copy_from_slice(b);
         }
         img
+    }
+
+    #[test]
+    fn the_rain_sky_needs_an_explicit_choice() {
+        let _guard = crate::settings::test_globals();
+        for (given, mode) in [
+            (Some(true), sky::Mode::Base),
+            (None, sky::Mode::Off),
+            (Some(true), sky::Mode::Base),
+            (Some(false), sky::Mode::Off),
+        ] {
+            set_sky(given);
+            assert_eq!(sky::mode_of(SKY_ON.load(Ordering::Relaxed), None), mode, "{given:?}");
+        }
     }
 
     #[test]
@@ -523,14 +603,30 @@ mod tests {
     #[test]
     fn a_sky_site_that_differs_places_nothing() {
         let t = retail();
-        let good = image(t);
+        let mut img = image(t);
         for (rva, bytes) in sky_codes(t) {
             for i in 0..bytes.len() {
-                let mut img = good.clone();
                 img[rva + i] ^= 0x5A;
                 let (s, l) = verdicts(true, true, Some(t), &img);
                 assert_eq!(s, Verdict::Differs(rva), "byte {i} of title+{rva:#x}");
                 assert_eq!(l, Verdict::Ready);
+                img[rva + i] ^= 0x5A;
+            }
+        }
+    }
+
+    /// The skies are lent without the drops where only the drops' code differs.
+    #[test]
+    fn a_drops_site_that_differs_leaves_out_the_drops_only() {
+        let t = retail();
+        let mut img = image(t);
+        assert_eq!(drops_astray(&t.drops, &img), None);
+        for (rva, bytes) in drops_codes(t) {
+            for i in 0..bytes.len() {
+                img[rva + i] ^= 0x5A;
+                assert_eq!(drops_astray(&t.drops, &img), Some(rva), "byte {i}");
+                assert_eq!(sky_verdict(t, &img), Verdict::Ready);
+                img[rva + i] ^= 0x5A;
             }
         }
     }
@@ -595,9 +691,7 @@ mod tests {
         assert_eq!(t.script_unlock.rva, super::super::UNLOCK);
         assert_eq!(t.update.rva, super::super::WEATHER_UPDATE);
         assert_eq!(&t.update.bytes[..5], &super::super::WEATHER_UPDATE_PROLOGUE);
-        assert_eq!(t.manager.transition_target, super::super::OVER_TYPE);
         assert_eq!(t.manager.pinned, super::super::FORCED_TYPE);
-        assert_eq!(t.manager.script_from, super::super::TRANSITION_FROM);
         assert_ne!(t.script_mutex, super::super::WEATHER_LOCK);
     }
 

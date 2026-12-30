@@ -71,6 +71,7 @@ impl Texture {
             shown_name: None,
             shown_whole: false,
             shown_hashes: None,
+            shown_ram: None,
             target: first,
             changes: VecDeque::new(),
             next_change: 0,
@@ -347,6 +348,25 @@ fn a_texture_of_the_store_refused_while_it_waits_is_not_counted_on() {
     assert_eq!(t.shows(), Some((0, true)));
     assert_eq!(t.shown.last(), Some(&(0, (LEVELS - 3) as usize)), "only the preserved levels are copied");
     assert_eq!(t.counted(), [1, 1, 0, 0, 0]);
+}
+
+#[cfg(feature = "diagnostics")]
+#[test]
+fn a_growth_answered_from_the_store_is_no_promotion_candidate() {
+    let mut t = Texture::handed_out(KEY, 5, Some(CONTENT), false);
+    t.lands(0, pieces(5..LEVELS, 0..1));
+    let (id, end, _) = t.levels(3, 1);
+    assert_eq!(counted_promotion(Some(2), &t.r), Some(2), "a new texture is made for it");
+    assert_eq!(promotion_shown_bytes(&t.r), Some(84), "only old levels 5..8");
+    assert_eq!(counted_promotion(None, &t.r), None);
+    t.lands(id, pieces(3..end, 0..1));
+    assert_eq!(t.shows(), Some((3, true)));
+    let shape = crate::texevents::handle_shape(&KEY, 1).expect("the layout library knows the description");
+    let other = Hosted::described_for_test(&shape, false).expect("a texture's description");
+    assert!(t.store.enter(name(1), KEY, &other, None));
+    set_levels_in(&mut t.store, &mut t.r, 1, true, |_: &Shape| panic!("the store has the texture"));
+    assert_eq!(counted_promotion(Some(2), &t.r), None);
+    assert_eq!(promotion_shown_bytes(&t.r), None, "no bytes counted for store hit");
 }
 
 #[test]

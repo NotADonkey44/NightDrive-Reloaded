@@ -82,6 +82,25 @@ pub fn native_16bit_supported(device: &ID3D12Device) -> Option<bool> {
     asked.is_ok().then_some(options.Native16BitShaderOpsSupported.as_bool())
 }
 
+/// Intel defaults for offline translation, chosen once before the workers start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntelProfile {
+    /// No Intel defaults.
+    Off,
+    /// Intel defaults for devices before Xe2.
+    Intel,
+    /// Arc B-series and Lunar Lake defaults.
+    Xe2,
+}
+
+impl IntelProfile {
+    /// Set the translator's process-wide defaults for this adapter.
+    pub fn apply(self) {
+        super::set_host_intel(self != Self::Off);
+        super::set_host_intel_xe2(self == Self::Xe2);
+    }
+}
+
 impl Host {
     /// DXVK can return its first hardware adapter from EnumWarpAdapter.
     /// Reject that substitution when the caller explicitly asks for WARP.
@@ -124,6 +143,15 @@ impl Host {
 
     /// The default adapter, or WARP with `LARP_WARP=1`.
     pub fn new() -> Result<Self, String> {
+        let (host, profile) = Self::for_pipeline_check()?;
+        profile.apply();
+        Ok(host)
+    }
+
+    /// Open the same device as [`Self::new`] without changing the translation
+    /// settings. A worker checking pipelines may be simulating a different card.
+    pub fn for_pipeline_check() -> Result<(Self, IntelProfile), String> {
+        let mut profile = IntelProfile::Off;
         let warp = std::env::var("LARP_WARP").is_ok_and(|v| v.trim() == "1");
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
@@ -143,13 +171,11 @@ impl Host {
                     CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
                 let adapter = Host::warp_adapter(&factory)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-                super::set_host_intel(false);
             } else {
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
                 // A machine without a graphics card gives the software
                 // adapter as its default device: that is no hardware
                 // device, and is refused as where there is none.
-                let mut intel = false;
                 if let Some(made) = &device {
                     let factory: IDXGIFactory4 =
                         CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
@@ -159,10 +185,13 @@ impl Host {
                         if desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c) {
                             return Err("the default device is the software adapter".to_owned());
                         }
-                        intel = desc.VendorId == 0x8086;
+                        if super::is_intel_xe2_device(desc.VendorId, desc.DeviceId) {
+                            profile = IntelProfile::Xe2;
+                        } else if desc.VendorId == 0x8086 {
+                            profile = IntelProfile::Intel;
+                        }
                     }
                 }
-                super::set_host_intel(intel);
             }
             let device = device.ok_or("no device")?;
             let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
@@ -181,7 +210,7 @@ impl Host {
                     sm.HighestShaderModel.0
                 ));
             }
-            Ok(Host { device })
+            Ok((Host { device }, profile))
         }
     }
 

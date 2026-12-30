@@ -56,11 +56,18 @@ fn route(message: u32, captured: bool, pad_active: bool, raw_counts: u32) -> Men
 
 /// One window message while the mouse is the menus'. `None`: the play
 /// handling goes on with it; `Some(answer)`: it is done, with that answer.
-pub(super) fn handle(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> Option<bool> {
+/// `raw_mouse_delta`: the motion of a `WM_INPUT`.
+pub(super) fn handle(
+    hwnd: HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    raw_mouse_delta: impl FnOnce() -> Option<(i32, i32)>,
+) -> Option<bool> {
     let target = hwnd as usize;
     let captured = super::owns_capture(target);
     let raw_counts = if captured && message == wm::WM_INPUT {
-        super::os_raw_mouse_delta(lparam)
+        raw_mouse_delta()
             .map_or(0, |(dx, dy)| dx.unsigned_abs().saturating_add(dy.unsigned_abs()))
     } else {
         0
@@ -72,7 +79,7 @@ pub(super) fn handle(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> 
         super::MAP_RELEASED.store(true, Ordering::Relaxed);
     }
     if route.to_menu
-        && super::owns_window_focus(super::capture_hwnd(), super::raw_input_hwnd(), target)
+        && super::owns_window_focus(super::capture_hwnd(), super::mouse_hwnd(), target)
         && crate::menuhover::on_message(hwnd, message, wparam, lparam)
     {
         super::note_kbm_activity();

@@ -405,7 +405,7 @@ fn candidate(dir: &Path, number: u64) -> Candidate {
 
 /// The container's name of folder `dir`: the version in use's, else the
 /// folder's readable part where it is the whole name (its hash agrees).
-fn slot_name(dir: &Path, in_use: Option<&str>) -> Option<String> {
+pub(super) fn slot_name(dir: &Path, in_use: Option<&str>) -> Option<String> {
     if let Some(name) = in_use {
         return Some(name.to_owned());
     }

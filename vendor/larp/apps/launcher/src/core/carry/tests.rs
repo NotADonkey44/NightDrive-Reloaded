@@ -491,6 +491,7 @@ fn a_game_that_runs_stops_it_at_both_ends() {
     let proc_dir = s.dir.join("proc");
     put(&proc_dir.join("12/cmdline"), "bash\0linux/run.sh\0/games/title.exe\0");
     put(&proc_dir.join("self/cmdline"), "Z:\\Larp\\bin\\larp.exe\0");
+    put(&proc_dir.join("13/cmdline"), "sha256sum\0/games/larp.exe\0");
     assert!(!larp_in_proc(&proc_dir));
     put(&proc_dir.join("34/cmdline"), "Z:\\home\\me\\Larp\\bin\\larp.exe\0run\0");
     assert!(larp_in_proc(&proc_dir));
@@ -878,4 +879,14 @@ fn a_part_of_the_cache_that_is_a_link_itself_is_copied_to() {
     assert_eq!(fs::read(elsewhere.join("ab/cdef")).unwrap(), b"shader one");
     unlink_folder(&s.to.shaders);
     fs::remove_dir_all(&s.dir).unwrap();
+}
+
+/// By its file name, whatever its folder and in any capitals.
+#[cfg(windows)]
+#[test]
+fn a_running_program_is_found_by_its_name() {
+    let own = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+    assert!(program_runs(&own).unwrap());
+    assert!(program_runs(&own.to_uppercase()).unwrap());
+    assert!(!program_runs(&format!("not-{own}")).unwrap());
 }

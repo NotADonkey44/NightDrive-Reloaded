@@ -1669,6 +1669,9 @@ fn xma_priority(
     }
 }
 
+#[path = "audio_late.rs"]
+pub(super) mod late;
+
 #[cfg(windows)]
 mod mmcss {
     use super::{OnceLock, XmaPriority};
@@ -2032,13 +2035,16 @@ pub(crate) fn sound_thread_seen() {
     if !sound_threads() || SOUND_THREAD.replace(true) {
         return;
     }
-    let newly_registered = register_sound_thread();
     #[cfg(windows)]
-    // SAFETY: queries the calling thread's OS id.
-    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    // SAFETY: queries of the calling thread's id and priority. (Before the class, which raises it.)
+    let (thread, priority) = unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, GetThreadPriority};
+        (GetCurrentThreadId(), GetThreadPriority(GetCurrentThread()))
+    };
     #[cfg(not(windows))]
-    let thread = 0u32;
-    tracing::info!(thread, newly_registered, "audio: packet feeder detected");
+    let (thread, priority) = (0u32, 0);
+    let newly_registered = register_sound_thread();
+    tracing::info!(thread, priority, newly_registered, "audio: packet feeder detected");
 }
 
 /// Maximum number of XMA decoder workers supported by the partitioner.
@@ -2352,7 +2358,11 @@ fn wake_decoder_impl(slot_index: Option<usize>) {
                         ring_observation::record_worker(pass_started, has_active_slots, worker_id);
                         // Active/drained contexts can receive refills through title words.
                         let timeout = has_active_slots.then_some(std::time::Duration::from_millis(2));
+                        let parked = std::time::Instant::now();
                         WAKE.park_if_clean(worker_id, timeout);
+                        if let Some(timeout) = timeout {
+                            late::decoder(timeout, parked.elapsed());
+                        }
                     }
                 });
             decoder_thread(res)
@@ -2874,6 +2884,10 @@ pub(crate) fn module() -> HleModule {
         ],
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "audio_load_bench.rs"]
+mod load_bench;
 
 #[cfg(test)]
 mod tests {

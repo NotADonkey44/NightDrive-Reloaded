@@ -80,8 +80,8 @@ fn admitted_save_is_pending_before_disk_and_owns_its_description() {
         UpdateHandle::Shared(u) => Arc::clone(u.changes[0].1.as_ref().unwrap()),
         _ => unreachable!(),
     };
-    // Mutate and resubmit the same handle. Cancellation ends only the wait
-    // for first; it does not cancel the accepted write or signal second.
+    // Mutate and resubmit the same handle. The first write is already
+    // accepted, so even a cancellation request must leave its result pending.
     assert_eq!(
         write_blob(this, update, c"new".as_ptr(), b"later".as_ptr(), 5),
         S_OK
@@ -96,13 +96,14 @@ fn admitted_save_is_pending_before_disk_and_owns_its_description() {
     assert_eq!(submit_async(this, update, second), S_OK);
     close_update(this, update);
     xasync::XAsyncCancel(first);
-    assert_eq!(xasync::XAsyncGetStatus(first, false), xasync::E_ABORT);
+    assert_eq!(xasync::XAsyncGetStatus(first, false), xasync::E_PENDING);
     assert_eq!(xasync::XAsyncGetStatus(second, false), xasync::E_PENDING);
     drop(raw);
     assert_eq!(
         observer.join().unwrap().unwrap(),
         [("checkpoint".into(), b"old".to_vec())]
     );
+    assert_eq!(wait(first), S_OK);
     assert_eq!(wait(second), S_OK);
     let container = Container {
         dir: dir.clone(),
@@ -521,4 +522,175 @@ fn snapshot_bound_includes_padding_for_small_shared_blobs() {
     assert_eq!(fifo.reserve(size).err(), Some(fifo::Refused::Busy));
     let enough = fifo::Fifo::new(1, required);
     assert!(enough.reserve(size).is_ok());
+}
+
+/// Runs the test `name` of this file alone in a new process, where `LARP_ASYNC_SAVE_COMMITS` is
+/// `switch`. True in that process: the end of the saves is for good.
+fn in_own_process(name: &str, switch: &str) -> bool {
+    if std::env::var_os("XGAMESAVE_END_CHILD").is_some() {
+        assert_eq!(*ASYNC_COMMITS, switch == "1");
+        return true;
+    }
+    let name = format!("{}::{name}", module_path!().split_once("::").unwrap().1);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name, "--test-threads=1"])
+        .env("LARP_ASYNC_SAVE_COMMITS", switch)
+        .env("XGAMESAVE_END_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+/// The title's save of `data` on a thread of its own.
+fn save_on_a_thread(name: &'static str, data: &'static [u8], dir: &Path) -> std::thread::JoinHandle<HRESULT> {
+    let dir = dir.to_owned();
+    std::thread::spawn(move || {
+        let u = give(UpdateHandle::new(synthetic(name, data, &dir)));
+        let b = block();
+        assert_eq!(submit_async(std::ptr::null(), u, b), S_OK);
+        wait(b)
+    })
+}
+
+fn until(what: &str, done: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < end, "{what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The newest version of the container in `dir`, read past the lock the end keeps.
+fn newest(dir: &Path, name: &str) -> Vec<u8> {
+    let version = current_named(&SaveIo::default(), dir, name).unwrap().unwrap();
+    assert_eq!(version.blobs.len(), 1);
+    std::fs::read(version.blob(0)).unwrap()
+}
+
+#[test]
+fn the_end_finishes_the_saves_taken_in_and_begins_no_other() {
+    if !in_own_process("the_end_finishes_the_saves_taken_in_and_begins_no_other", "1") {
+        return;
+    }
+    let root = crash_tests::scratch("end-joined");
+    std::fs::create_dir_all(&root).unwrap();
+    let (name, this) = ("slot", std::ptr::null());
+    let dir = container_dir(&root, name);
+    // Four saves taken in to be written later and a fifth its own thread writes, none begun.
+    let raw = raw_saves_lock();
+    let u = give(UpdateHandle::new(synthetic(name, b"queued", &dir)));
+    let blocks: Vec<_> = (0..4).map(|_| block()).collect();
+    for &b in &blocks {
+        assert_eq!(submit_async(this, u, b), S_OK);
+    }
+    until("the four are in the line", || SAVE_FIFO.queued() == 4);
+    let fifth = save_on_a_thread(name, b"fifth", &dir);
+    wait_for_arrivals(5);
+    let end = std::thread::spawn(|| finish_by(Instant::now() + Duration::from_secs(120)));
+    until("the end began", || ENDING.load(Ordering::SeqCst));
+    // From that very moment on, not a little later.
+    assert!(matches!(SAVE_FIFO.admit(Some(1)), fifo::Admission::Closed));
+    assert!(matches!(SAVE_FIFO.admit(None), fifo::Admission::Closed));
+    // A save, and a container taken away, from the time the end has begun.
+    let _late = save_on_a_thread(name, b"late", &dir);
+    until("the late save waits", || LATE.load(Ordering::SeqCst) == 1);
+    let gone = root.clone();
+    let _gone = std::thread::spawn(move || delete(&gone, name));
+    until("the deletion waits", || LATE.load(Ordering::SeqCst) == 2);
+    drop(raw);
+    assert!(end.join().unwrap(), "all that was taken in is written");
+    for b in blocks {
+        assert_eq!(wait(b), S_OK);
+    }
+    assert_eq!(fifth.join().unwrap(), S_OK);
+    assert_eq!(newest(&dir, name), b"fifth");
+    assert!(SAVES.try_lock().is_err(), "the lock is kept to the end of the process");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn the_end_waits_for_the_save_being_written_and_lets_no_waiting_one_begin() {
+    if !in_own_process("the_end_waits_for_the_save_being_written_and_lets_no_waiting_one_begin", "0") {
+        return;
+    }
+    let root = crash_tests::scratch("end-plain");
+    std::fs::create_dir_all(&root).unwrap();
+    let name = "slot";
+    let dir = container_dir(&root, name);
+    // This thread is in the middle of a save; another waits for its turn.
+    let raw = raw_saves_lock();
+    let _next = save_on_a_thread(name, b"next", &dir);
+    let end = std::thread::spawn(|| finish_by(Instant::now() + Duration::from_secs(120)));
+    until("the end began", || ENDING.load(Ordering::SeqCst));
+    assert_eq!(synthetic(name, b"begun", &dir).submit_locked(), S_OK);
+    assert!(!end.is_finished(), "ended in the middle of a save");
+    drop(raw);
+    assert!(end.join().unwrap());
+    assert_eq!(newest(&dir, name), b"begun");
+    assert!(SAVES.try_lock().is_err(), "the lock is kept to the end of the process");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn both_waits_of_the_end_share_one_limit() {
+    if !in_own_process("both_waits_of_the_end_share_one_limit", "1") {
+        return;
+    }
+    let root = crash_tests::scratch("end-limit");
+    std::fs::create_dir_all(&root).unwrap();
+    let dir = container_dir(&root, "slot");
+    // The orderly way out still writes what comes after it.
+    drain_pending_commits();
+    assert_eq!(save_on_a_thread("slot", b"after the drain", &dir).join().unwrap(), S_OK);
+    // A save that never gets on: neither wait can succeed.
+    let raw = raw_saves_lock();
+    let _stuck = save_on_a_thread("slot", b"stuck", &dir);
+    wait_for_arrivals(1);
+    let (limit, start) = (Duration::from_secs(4), Instant::now());
+    assert!(!finish_by(start + limit));
+    assert!(start.elapsed() >= limit);
+    assert!(start.elapsed() < limit * 2, "each wait had a limit of its own");
+    // Once the time is up there is one look and no wait.
+    assert!(last_turn(&SAVES, start).is_none());
+    assert_eq!(newest(&dir, "slot"), b"after the drain");
+    drop(raw);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn refused_block_neither_writes_nor_deletes_a_slot() {
+    let root = crash_tests::scratch("busy-block");
+    let dir = container_dir(&root, "slot");
+    let provider = Provider { root: root.clone() };
+    let old = synthetic("slot", b"old", &dir);
+    assert_eq!(old.submit(), S_OK);
+    let update = UpdateHandle::Plain(synthetic("slot", b"new", &dir));
+    let this = std::ptr::null();
+    let b = block();
+    let id = (&raw const QUOTA_CALL).cast();
+    assert_eq!(xasync::finished_with(b, id, Ok(xasync::bytes(42i64))), S_OK);
+    for busy in [std::ptr::null_mut(), b] {
+        assert_eq!(submit_async(this, &update, busy), E_INVALIDARG);
+        assert_eq!(std::fs::read(dir.join("v1/0")).unwrap(), b"old");
+        assert_eq!(delete_async(this, &provider, c"slot".as_ptr(), busy), E_INVALIDARG);
+        assert_eq!(std::fs::read(dir.join("v1/0")).unwrap(), b"old");
+    }
+    let mut quota = 0;
+    assert_eq!(quota_result(this, b, &mut quota), S_OK);
+    assert_eq!(quota, 42);
+    assert_eq!(submit_async(this, &update, b), S_OK);
+    assert_eq!(submit_result(this, b), S_OK);
+    assert_eq!(std::fs::read(dir.join("v2/0")).unwrap(), b"new");
+    assert_eq!(delete_async(this, &provider, c"slot".as_ptr(), b), S_OK);
+    assert_eq!(delete_result(this, b), S_OK);
+    assert!(!dir.exists());
+    take(b);
+    std::fs::remove_dir_all(root).unwrap();
 }

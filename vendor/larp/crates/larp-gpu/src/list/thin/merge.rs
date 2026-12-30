@@ -402,7 +402,8 @@ fn boundary_with(list: This, pipeline: This, open: impl FnOnce() -> Option<crate
     } else {
         host.guest_boundary();
     }
-    state.reset(pipeline);
+    // The guest's own reset would choose so too (`reset_list`).
+    state.reset(crate::pipeline::full_shadows::chosen(pipeline));
 }
 
 pub(super) fn retain_until_done(back: This, recording: &Recording) {
@@ -424,6 +425,7 @@ fn keep_guest_live(owner: &Recording, guest: &Recording) {
         if own.serial() == 0 || (guest.serial() != 0 && guest.serial() < own.serial()) {
             std::mem::swap(&mut *own, &mut guest);
         }
+        own.evictions_from_before(&mut guest);
     }
     drop(guest);
 }
@@ -1942,6 +1944,24 @@ mod tests {
         );
         assert_eq!(merged, 2);
         assert_eq!(globals, 3);
+    }
+
+    /// A list merged into another begins at a boundary where it would have been reset alone.
+    #[test]
+    fn a_guest_that_begins_with_a_half_size_sun_shadow_program_gets_the_full_size_one() {
+        // CS_ShadowRenderTiledCascades and its half-size program.
+        let full = crate::pipeline::test_ready_pipeline(true, "191ecaed66eea3b1", 0);
+        let half = crate::pipeline::test_ready_pipeline(true, "be6ce5d849d51127", 0);
+        crate::pipeline::full_shadows::created(&full);
+        let half: This = std::ptr::from_ref(&*half).cast();
+        let ours = crate::pipeline::full_shadows::chosen(half);
+        assert_ne!(ours, half);
+
+        let (host, log) = mock_host_list();
+        let mut back = list_for_test(Object::new(&LIST_FUNCTIONS), Some(host));
+        boundary(ptr(&mut back), half);
+        back.state.with(|s| assert_eq!(s.bound_pipeline(), ours));
+        log.assert_no_failures();
     }
 
     #[test]

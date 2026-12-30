@@ -734,7 +734,7 @@ fn without(list: &[(Key, Arc<Pending>)]) -> Option<bool> {
                 slow += usize::from(driver.is_some_and(|driver| driver >= SLOW));
             }
             DriverCreation::Failed => begun += 1,
-            DriverCreation::AlreadyCreated | DriverCreation::Asked | DriverCreation::Retry => {}
+            DriverCreation::AlreadyCreated | DriverCreation::Asked | DriverCreation::Retry | DriverCreation::Excluded => {}
         }
     }
     tracing::info!(
@@ -938,7 +938,9 @@ impl<'a, T> Fill<'a, T> {
     fn took(&self, at: usize, made: DriverCreation, now: Instant) -> bool {
         match made {
             DriverCreation::AlreadyCreated | DriverCreation::VerifiedSuccess(_) => {}
-            DriverCreation::Asked | DriverCreation::Retry => return false,
+            // A listed shader can account for many keys. Skipping them says
+            // nothing about whether the driver can create the next one.
+            DriverCreation::Asked | DriverCreation::Retry | DriverCreation::Excluded => return false,
             DriverCreation::Failed => {
                 if self.failed.fetch_add(1, Relaxed) == 0 {
                     let key: String = self.list[at].0.iter().map(|byte| format!("{byte:02x}")).collect();

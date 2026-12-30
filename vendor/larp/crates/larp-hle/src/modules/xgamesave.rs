@@ -24,14 +24,18 @@
 
 pub mod conflicts;
 mod fifo;
+mod notice;
+#[cfg(test)]
+mod publication_tests;
 #[cfg(test)]
 mod latency_bench;
 #[cfg(test)]
 mod ordered_submit_tests;
 
 use std::ffi::{CString, c_char, c_void};
-use std::io::Write as _;
+use std::io::{Seek as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -90,6 +94,13 @@ static ASYNC_COMMITS: LazyLock<bool> =
 // Four simultaneous 16 MiB saves may each have a small amount of metadata.
 static SAVE_FIFO: LazyLock<fifo::Fifo> = LazyLock::new(|| fifo::Fifo::new(4, 72 << 20));
 
+/// Show the save buffer timeout even when no disk operation was reached.
+pub fn save_buffer_expired() {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| tracing::warn!("game save: buffer wait expired before disk access (said once)"));
+    notice::memory(&runtime::title().saves());
+}
+
 /// A normal function return and an orderly process shutdown both call this.
 /// Wait for admitted writes, not for callbacks that can reenter the title.
 pub fn drain_pending_commits() {
@@ -105,12 +116,88 @@ pub fn drain_pending_commits() {
     }
 }
 
+/// Set once the process is about to be ended with the title's threads running
+/// ([`finish_before_the_end`]): from then on no save begins ([`saves_lock`]).
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Before the process is ended with the title's threads running (a lost graphics card): the
+/// save another thread is writing now is finished first, with those already taken in to be
+/// written later, and from here on no new one begins. A save takes effect with its last step,
+/// so one cut off leaves the save before it: the minutes since that one were lost. At most
+/// 2 s for all of it: the thread may wait for something that never comes.
+pub fn finish_before_the_end() {
+    if !finish_by(Instant::now() + Duration::from_secs(2)) {
+        tracing::warn!("game save: a save was still being written after 2 s; the one before it stays");
+    }
+}
+
+/// [`finish_before_the_end`] with one end for both waits. Whether every save begun was finished.
+fn finish_by(end: Instant) -> bool {
+    let begin = || ENDING.store(true, Ordering::SeqCst);
+    let drained = if *ASYNC_COMMITS {
+        // One moment for both: nobody who sees that the end began is still taken into the line.
+        SAVE_FIFO.close(begin);
+        SAVE_FIFO.seal_and_drain(end.saturating_duration_since(Instant::now())).is_ok()
+    } else {
+        begin();
+        true
+    };
+    match last_turn(&SAVES, end) {
+        // Kept to the end of the process.
+        Some(saves) => std::mem::forget(saves),
+        None => return false,
+    }
+    drained
+}
+
+/// The lock of `saves` once nobody holds it, or nothing if somebody still does at `end`.
+fn last_turn(saves: &Mutex<()>, end: Instant) -> Option<MutexGuard<'_, ()>> {
+    loop {
+        match saves.try_lock() {
+            Ok(held) => return Some(held),
+            Err(std::sync::TryLockError::Poisoned(held)) => return Some(held.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if Instant::now() >= end => return None,
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+/// Threads that came for a save after the end began.
+#[cfg(test)]
+static LATE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A thread that wants to begin a save when the process is being ended: it ends with it.
+fn wait_for_the_end() -> ! {
+    #[cfg(test)]
+    LATE.fetch_add(1, Ordering::SeqCst);
+    loop {
+        std::thread::park();
+    }
+}
+
 struct SaveGuard {
     // Drop in field order: finish the transaction before admitting the next turn.
     _disk: MutexGuard<'static, ()>,
     _turn: Option<fifo::Turn<'static>>,
 }
+/// The lock for one operation on the saves, in its turn. Does not come back once the process is
+/// being ended: whoever holds the lock then is waited for, whoever comes later begins nothing.
 fn saves_lock() -> SaveGuard {
+    let ending = || ENDING.load(Ordering::SeqCst);
+    // Without a turn in the line: those before it were taken in and are waited for.
+    if ending() {
+        wait_for_the_end();
+    }
+    let saves = admitted_lock();
+    // It may have begun during the wait.
+    if ending() {
+        drop(saves);
+        wait_for_the_end();
+    }
+    saves
+}
+/// [`saves_lock`] for a save the FIFO has counted ([`fifo::Fifo::admit`]): the end waits for it.
+fn admitted_lock() -> SaveGuard {
     let turn = (*ASYNC_COMMITS).then(|| SAVE_FIFO.observer());
     if let Some(t) = &turn {
         t.wait();
@@ -127,12 +214,13 @@ fn raw_saves_lock() -> MutexGuard<'static, ()> {
 /// One budget per save operation, starting at its first transient error.
 /// A directory full of locked files must not cost one wait per file under SAVES.
 #[derive(Default)]
-struct SaveIo {
+pub(super) struct SaveIo {
     deadline: std::cell::OnceCell<Instant>,
 }
 
 impl SaveIo {
-    fn retry<T>(&self, op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    /// Retry only transient Windows errors, within this request.
+    pub(super) fn retry<T>(&self, op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
         self.retry_with(op, Instant::now, std::thread::sleep)
     }
 
@@ -178,6 +266,11 @@ impl SaveIo {
                 return Err(error);
             }
         }
+    }
+
+    /// Query writable bytes under the same deadline.
+    pub(super) fn free(&self, dir: &Path) -> std::io::Result<u64> {
+        self.retry(|| storage::try_disk_free(dir))
     }
 
     fn remove(&self, dir: &Path) -> std::io::Result<()> {
@@ -383,6 +476,7 @@ fn blob_count_matches(io: &SaveIo, path: &Path, count: usize) -> std::io::Result
 /// any older one. A broken newer directory keeps its number, not its priority.
 fn current(io: &SaveIo, dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
+    let mut owns_stages = None;
     let mut highest = 0;
     for entry in io.retry(|| std::fs::read_dir(dir))? {
         let entry = entry?;
@@ -392,7 +486,14 @@ fn current(io: &SaveIo, dir: &Path) -> std::io::Result<Option<Version>> {
             highest = highest.max(n);
             if entry.file_type()?.is_dir() { committed.push(n); }
         } else if file.strip_suffix(".new").and_then(version_number).is_some() {
-            let _ = io.remove(&entry.path());
+            // A scanner may still hold this remnant. Save the retry budget
+            // for live data. Publication can use another staging name.
+            // A tilde alone also sends unrelated folders through this scan.
+            if *owns_stages.get_or_insert_with(|| {
+                dir.file_name().and_then(|s| s.to_str()).is_some_and(|base| owned_slot(dir, base))
+            }) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
         }
     }
     committed.sort_unstable_by(|a, b| b.cmp(a));
@@ -446,13 +547,14 @@ fn current(io: &SaveIo, dir: &Path) -> std::io::Result<Option<Version>> {
     }
 }
 
-/// The version of container `name` in `dir`; none for a missing container
-/// or another name that hashes alike.
+/// A missing version allows migration. Another name in the same folder does not.
 fn current_named(io: &SaveIo, dir: &Path, name: &str) -> std::io::Result<Option<Version>> {
     match current(io, dir) {
-        Ok(v) => Ok(v.filter(|v| v.name == name)),
+        Ok(Some(v)) if v.name != name => {
+            Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "save name collision"))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+        result => result,
     }
 }
 
@@ -476,7 +578,7 @@ fn stage_kept(
     blobs: &[(&str, Source<'_>)],
     manifest_len: usize,
     link: impl Fn(&Path, &Path) -> std::io::Result<()>,
-    free: impl FnOnce(&Path) -> Option<u64>,
+    free: impl FnOnce(&Path) -> std::io::Result<u64>,
 ) -> std::io::Result<()> {
     let mut needed = (manifest_len as u64).saturating_add(size_of::<u32>() as u64);
     let mut copies = Vec::new();
@@ -485,22 +587,39 @@ fn stage_kept(
             Source::Data(data) => needed = needed.saturating_add(data.len() as u64),
             Source::Kept(from) => {
                 let to = staged.join(i.to_string());
+                // A volume without hard links can return access denied.
+                // Save the shared retry budget for required writes and publication.
                 if link(from, &to).is_err() {
                     // Disk admission is for the bytes about to be copied, even
                     // if the file changed externally since quota validation.
-                    needed = needed.saturating_add(io.retry(|| std::fs::metadata(from))?.len());
-                    copies.push((from, to));
+                    let len = io.retry(|| std::fs::metadata(from))?.len();
+                    needed = needed.saturating_add(len);
+                    copies.push((from, to, len));
                 } else {
                     step();
                 }
             }
         }
     }
-    if !copies.is_empty() && needed > free(staged).unwrap_or(0) {
+    if !copies.is_empty() && needed > free(staged)? {
         return Err(std::io::ErrorKind::StorageFull.into());
     }
-    for (from, to) in copies {
-        io.retry(|| std::fs::copy(from, &to))?;
+    for (from, to, len) in copies {
+        let mut source = io.retry(|| std::fs::File::open(from))?;
+        let mut target = io.retry(|| std::fs::File::create_new(&to))?;
+        io.retry(|| {
+            // Restart both streams together after a partial transfer.
+            source.rewind()?;
+            target.rewind()?;
+            target.set_len(0)?;
+            if std::io::copy(&mut source, &mut target)? != len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData, "save blob changed size during copy",
+                ));
+            }
+            Ok(())
+        })?;
+        io.retry(|| target.sync_all())?;
         step();
     }
     Ok(())
@@ -515,21 +634,61 @@ fn commit(
     display: &str,
     blobs: &[(&str, Source<'_>)],
 ) -> std::io::Result<()> {
-    let staged = dir.join(format!("v{number}.new"));
-    if io.retry(|| staged.try_exists())? {
-        io.remove(&staged)?;
+    io.retry(|| std::fs::create_dir_all(dir))?;
+    // The staging number is private. Never reopen a leftover file for
+    // writing: it may be a hard link into the last committed save.
+    let mut candidate = number;
+    let staged = loop {
+        let path = dir.join(format!("v{candidate}.new"));
+        match io.retry(|| std::fs::create_dir(&path)) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                candidate = candidate.checked_add(1).ok_or(e)?;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let result = stage(io, &staged, name, display, blobs).and_then(|()| {
+        let destination = dir.join(format!("v{number}"));
+        io.retry(|| std::fs::rename(&staged, &destination)).inspect_err(|error| {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| tracing::warn!(
+                staged = %staged.display(), %error,
+                "game save: could not rename staged version (said once)"
+            ));
+        })
+    });
+    if result.is_err() {
+        // The original error decides the result. A held stage is retried on scan.
+        let _ = io.remove(&staged);
+    } else {
+        step();
     }
-    io.retry(|| std::fs::create_dir_all(&staged))?;
+    result
+}
+
+fn stage(
+    io: &SaveIo,
+    staged: &Path,
+    name: &str,
+    display: &str,
+    blobs: &[(&str, Source<'_>)],
+) -> std::io::Result<()> {
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
-        let mut file = io.retry(|| std::fs::File::create(&path))?;
-        file.write_all(data)?;
-        file.sync_all()
+        let mut file = io.retry(|| std::fs::File::create_new(&path))?;
+        io.retry(|| {
+            // A failed write_all may already have written a prefix.
+            file.rewind()?;
+            file.write_all(data)
+        })?;
+        io.retry(|| file.sync_all())
     };
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
+    let count = u32::try_from(names.len()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
     let manifest = manifest(name, display, &names);
     stage_kept(
-        io, &staged, blobs, manifest.len(),
-        |from, to| std::fs::hard_link(from, to), storage::disk_free,
+        io, staged, blobs, manifest.len(),
+        |from, to| std::fs::hard_link(from, to), |dir| io.free(dir),
     )?;
     for (i, (_, source)) in blobs.iter().enumerate() {
         if let Source::Data(data) = source {
@@ -537,10 +696,8 @@ fn commit(
             step();
         }
     }
-    write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
+    write(staged.join(BLOB_COUNT), &count.to_le_bytes())?;
     write(staged.join(MANIFEST), &manifest)?;
-    step();
-    io.retry(|| std::fs::rename(&staged, dir.join(format!("v{number}"))))?;
     step();
     Ok(())
 }
@@ -574,14 +731,14 @@ fn save_copy_fallback_checks_all_unlinked_blobs_before_writing() {
     let needed = manifest_len as u64 + 4 + 3 + 4 + 4;
     let staged = root.join("too-small");
     std::fs::create_dir(&staged).unwrap();
-    let error = stage_kept(&io, &staged, &blobs, manifest_len, link, |_| Some(needed - 1)).unwrap_err();
+    let error = stage_kept(&io, &staged, &blobs, manifest_len, link, |_| Ok(needed - 1)).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
     assert!(!staged.join("1").exists() && !staged.join("3").exists());
     assert_eq!(std::fs::read(&old).unwrap(), b"keep");
 
     let staged = root.join("fits");
     std::fs::create_dir(&staged).unwrap();
-    stage_kept(&io, &staged, &blobs, manifest_len, link, |_| Some(needed)).unwrap();
+    stage_kept(&io, &staged, &blobs, manifest_len, link, |_| Ok(needed)).unwrap();
     assert_eq!(std::fs::metadata(staged.join("2")).unwrap().len(), 0);
     for i in [1, 3] {
         assert_eq!(std::fs::read(staged.join(i.to_string())).unwrap(), b"keep");
@@ -592,14 +749,15 @@ fn save_copy_fallback_checks_all_unlinked_blobs_before_writing() {
     // Across volumes all three kept blobs need copies. Only the destination is short.
     let error = stage_kept(&io, &staged, &blobs, manifest_len,
         |_, _| Err(std::io::ErrorKind::CrossesDevices.into()),
-        |dir| Some(if dir == staged { needed } else { u64::MAX }),
+        |dir| Ok(if dir == staged { needed } else { u64::MAX }),
     ).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
     assert!(std::fs::read_dir(&staged).unwrap().next().is_none());
     let error = stage_kept(&io, &staged, &blobs, manifest_len,
-        |_, _| Err(std::io::ErrorKind::CrossesDevices.into()), |_| None,
+        |_, _| Err(std::io::ErrorKind::CrossesDevices.into()),
+        |_| Err(std::io::Error::from_raw_os_error(5)),
     ).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+    assert_eq!(error.raw_os_error(), Some(5));
     assert!(std::fs::read_dir(&staged).unwrap().next().is_none());
     assert_eq!(std::fs::read(&old).unwrap(), b"keep");
     std::fs::remove_dir_all(root).unwrap();
@@ -636,11 +794,7 @@ fn containers(
 ) -> std::io::Result<Vec<Summary>> {
     let mut found = std::collections::BTreeMap::new();
     let mut legacy = Vec::new();
-    let entries = match io.retry(|| std::fs::read_dir(root)) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
+    let entries = io.retry(|| std::fs::read_dir(root))?;
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
@@ -654,8 +808,11 @@ fn containers(
         }
         let file = entry.file_name();
         let file = file.to_string_lossy();
-        if file.ends_with(".gone") {
-            let _ = io.remove(&path);
+        if let Some(base) = file.strip_suffix(".gone") {
+            // Only our tombstones. A folder ending in .gone alone is not proof.
+            if owned_slot(&path, base) {
+                let _ = std::fs::remove_dir_all(&path);
+            }
         } else if file.contains('~') {
             let summary = match checked {
                 Some((dir, version)) if dir == path => version.map(Summary::from),
@@ -678,17 +835,20 @@ fn containers(
             if let Some(summary) = summary {
                 found.insert(path, summary);
             }
-        } else if let Some(name) = decode(&file) {
+        } else if let Some(name) = legacy_slot(&file)
+            && entry.file_type()?.is_dir()
+        {
             legacy.push((name, path));
         }
     }
     // A crash after a migration commit can leave both layouts. Finish
     // removing the old one without reopening or counting the new one twice.
+    check_legacy_names(&mut legacy)?;
     for (name, old) in legacy {
         let dir = container_dir(root, &name);
         if let Some(v) = found.get(&dir) {
             if v.name == name {
-                let _ = io.remove(&old);
+                let _ = remove_legacy(io, &old);
             }
         } else if let Some(v) = migrate(io, &dir, &name, &old)? {
             found.insert(dir, Summary::from(&v));
@@ -699,33 +859,146 @@ fn containers(
     Ok(out)
 }
 
-/// Looks up a single container without scanning siblings, migrating its legacy
-/// folder if no versioned directory exists yet.
-fn container_summary(io: &SaveIo, root: &Path, name: &str) -> std::io::Result<Option<Summary>> {
-    let dir = container_dir(root, name);
-    match current(io, &dir) {
-        Ok(Some(version)) => return Ok((version.name == name).then(|| Summary::from(&version))),
-        Ok(None) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        // Missing/corrupt versions are not valid saves, matching `containers`.
-        // Real I/O errors fail the query.
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Ok(None),
-        Err(e) => return Err(e),
+fn owned_slot(path: &Path, base: &str) -> bool {
+    let Some((prefix, hash)) = base.rsplit_once('~') else { return false };
+    if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
     }
-    let old = root.join(file_name(name));
-    match io.retry(|| std::fs::metadata(&old)) {
-        Ok(metadata) if metadata.is_dir() => {
-            Ok(migrate(io, &dir, name, &old)?.map(|v| Summary::from(&v)))
+    let dir = Path::new(base);
+    if conflicts::slot_name(dir, None).is_some() {
+        return true;
+    }
+    // A shortened prefix cannot prove ownership. A surviving manifest can.
+    // Otherwise leave the remnant until ownership can be established.
+    prefix.len() == READABLE && std::fs::read_dir(path).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.file_name().to_str().and_then(version_number).is_some()
+                && names_this(dir, &entry.path())
+        })
+    })
+}
+
+// Decoding alone also accepts aliases such as %73lot for slot. Neither
+// migration nor duplicate cleanup owns a folder the writer cannot produce.
+fn legacy_name(file: &str) -> Option<String> {
+    let name = decode(file)?;
+    // Both names cross the title boundary as NUL-terminated strings.
+    (!name.contains('\0') && file_name(&name).eq_ignore_ascii_case(file)).then_some(name)
+}
+
+fn legacy_slot(file: &str) -> Option<String> {
+    legacy_name(file).filter(|name| valid_container(name))
+}
+
+// A case-sensitive directory can hold both %2F and %2f. Neither copy
+// may be removed as a duplicate or hidden behind the other's blob name.
+fn check_legacy_names(files: &mut [(String, PathBuf)]) -> std::io::Result<()> {
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    if files.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "duplicate legacy save name"));
+    }
+    Ok(())
+}
+
+/// Match an actual legacy directory entry. A direct lookup of the encoded
+/// name can hit a different case on Windows, a device, or a component too
+/// long ever to have been a file. Do not follow a link to another profile.
+fn legacy_dir(io: &SaveIo, root: &Path, name: &str) -> std::io::Result<Option<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in io.retry(|| std::fs::read_dir(root))? {
+        let entry = entry?;
+        let file = entry.file_name();
+        if let Some(slot) = file.to_str().and_then(legacy_slot)
+            && slot == name
+            && entry.file_type()?.is_dir()
+        {
+            found.push((slot, entry.path()));
         }
-        Ok(_) => Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+    }
+    check_legacy_names(&mut found)?;
+    Ok(found.pop().map(|(_, path)| path))
+}
+
+/// A locked legacy slot may have missed migration at provider open. Look
+/// again before building a partial update, not halfway through the quota scan.
+fn lookup(io: &SaveIo, dir: &Path, name: &str) -> std::io::Result<Option<Version>> {
+    match current_named(io, dir, name) {
+        Ok(None) => lookup_legacy(io, dir, name),
+        result => result,
     }
 }
 
-/// Moves a container of the old layout (blob files named by encoded name,
-/// a `.display` file) into a committed version, then removes it.
+fn lookup_legacy(io: &SaveIo, dir: &Path, name: &str) -> std::io::Result<Option<Version>> {
+    let root = dir.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    match legacy_dir(io, root, name)? {
+        Some(old) => migrate(io, dir, name, &old),
+        None => Ok(None),
+    }
+}
+
+/// Match enumeration for an incomplete slot without opening any sibling saves.
+fn container_summary(io: &SaveIo, root: &Path, name: &str) -> std::io::Result<Option<Summary>> {
+    let dir = container_dir(root, name);
+    let version = match current_named(io, &dir, name) {
+        // Only incomplete committed versions are omitted. A migration error
+        // (for instance invalid UTF-8 in .display) must reach the caller.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Ok(None),
+        Ok(None) => lookup_legacy(io, &dir, name)?,
+        result => result?,
+    };
+    Ok(version.as_ref().map(Summary::from))
+}
+
+// A legacy slot is flat. A backup tree or an unrelated file in the
+// same folder was never copied and must survive every cleanup path.
+#[derive(Default)]
+struct LegacyFiles {
+    display: Option<PathBuf>,
+    blobs: Vec<(String, PathBuf)>,
+    other: bool,
+}
+
+impl LegacyFiles {
+    fn scan(io: &SaveIo, old: &Path) -> std::io::Result<Self> {
+        let mut files = Self::default();
+        for entry in io.retry(|| std::fs::read_dir(old))? {
+            let entry = entry?;
+            let file = entry.file_name();
+            if !entry.file_type()?.is_file() {
+                files.other = true;
+            } else if file == ".display" {
+                files.display = Some(entry.path());
+            } else if let Some(blob) = file.to_str().and_then(legacy_name) {
+                files.blobs.push((blob, entry.path()));
+            } else {
+                files.other = true;
+            }
+        }
+        check_legacy_names(&mut files.blobs)?;
+        Ok(files)
+    }
+
+    fn remove(self, io: &SaveIo, old: &Path) -> std::io::Result<()> {
+        for path in self.blobs.into_iter().map(|(_, path)| path).chain(self.display) {
+            io.retry(|| std::fs::remove_file(&path))?;
+        }
+        if !self.other {
+            io.retry(|| std::fs::remove_dir(old))?;
+        }
+        Ok(())
+    }
+}
+
+fn remove_legacy(io: &SaveIo, old: &Path) -> std::io::Result<()> {
+    LegacyFiles::scan(io, old)?.remove(io, old)
+}
+
+/// Moves a container of the old layout into a committed version.
 fn migrate(io: &SaveIo, dir: &Path, name: &str, old: &Path) -> std::io::Result<Option<Version>> {
+    let files = LegacyFiles::scan(io, old)?;
+    if files.other && files.display.is_none() && files.blobs.is_empty() {
+        return Ok(None);
+    }
     let version = if let Some(v) = current_named(io, dir, name)? {
         v
     } else {
@@ -741,34 +1014,15 @@ fn migrate(io: &SaveIo, dir: &Path, name: &str, old: &Path) -> std::io::Result<O
             );
             e
         };
-        let display = match io.retry(|| std::fs::read_to_string(old.join(".display"))) {
-            Ok(display) => display,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(refused(&old.join(".display"), e)),
+        let display = match &files.display {
+            Some(path) => io.retry(|| std::fs::read_to_string(path)).map_err(|e| refused(path, e))?,
+            None => String::new(),
         };
-        let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
-        let entries = match io.retry(|| std::fs::read_dir(old)) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(refused(old, e)),
-        };
-        for entry in entries {
-            let entry = entry.map_err(|e| refused(old, e))?;
-            let Some(blob) = entry.file_name().to_str().and_then(decode) else {
-                continue;
-            };
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() => continue,
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(refused(&entry.path(), e)),
-            }
-            match io.retry(|| std::fs::read(entry.path())) {
-                Ok(data) => blobs.push((blob, data)),
-                Err(e) => return Err(refused(&entry.path(), e)),
-            }
+        let mut blobs = Vec::new();
+        for (blob, path) in &files.blobs {
+            let data = io.retry(|| std::fs::read(path)).map_err(|e| refused(path, e))?;
+            blobs.push((blob.clone(), data));
         }
-        blobs.sort();
         let sources: Vec<_> = blobs
             .iter()
             .map(|(n, d)| (n.as_str(), Source::Data(d)))
@@ -781,7 +1035,7 @@ fn migrate(io: &SaveIo, dir: &Path, name: &str, old: &Path) -> std::io::Result<O
             )
         })?
     };
-    match io.remove(old) {
+    match files.remove(io, old) {
         Ok(()) => {
             tracing::debug!(container = name, "game save: moved to the versioned layout");
         }
@@ -949,10 +1203,11 @@ impl Provider {
             .join(format!("{:016X}", xuser::XUID))
             .join(file_name(config));
         let io = SaveIo::default();
-        io.retry(|| std::fs::create_dir_all(&root)).map_err(|_| NO_ACCESS)?;
+        io.retry(|| std::fs::create_dir_all(&root)).map_err(|e| io_error("create provider", &root, &e))?;
         let _saves = saves_lock();
         conflicts::opened(saves); // apply last-run choices before anything is read
         if let Err(e) = containers(&io, &root, None) {
+            notice::error(&root, &e);
             tracing::warn!(root = %root.display(), %e, "game save: some containers could not be scanned during provider open");
         }
         conflicts::scanned(&root);
@@ -974,16 +1229,28 @@ impl Provider {
 
 /// Quota left under a provider's root, or less if the host disk is fuller.
 fn remaining(root: &Path) -> u64 {
-    let used = match used_bytes(&SaveIo::default(), root, None) {
+    let io = SaveIo::default();
+    let used = match used_bytes(&io, root, None) {
         Ok(used) => used,
         Err(e) => {
-            tracing::warn!(root = %root.display(), %e, "game save: quota scan failed; reporting no remaining quota");
+            io_error("scan quota", root, &e);
             return 0;
         }
     };
-    QUOTA
-        .saturating_sub(used)
-        .min(storage::disk_free(root).unwrap_or(0))
+    match io.free(root) {
+        Ok(free) => {
+            if used >= QUOTA {
+                notice::issue(root, QUOTA_EXCEEDED);
+            } else if free == 0 {
+                notice::issue(root, OUT_OF_LOCAL_STORAGE);
+            }
+            QUOTA.saturating_sub(used).min(free)
+        }
+        Err(e) => {
+            io_error("query free space", root, &e);
+            0
+        }
+    }
 }
 
 /// Why an update writing `written` bytes, `replaced` of them over blobs it
@@ -1001,8 +1268,20 @@ fn no_room(written: u64, replaced: u64, used: u64, free: u64) -> Option<HRESULT>
     }
 }
 
-fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
-    tracing::warn!(dir = %dir.display(), %e, "game save: failed");
+/// A persistent storage prompt could not grant the requested bytes.
+pub(super) fn local_space(dir: &Path, requested: u64, available: u64) {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| tracing::warn!(
+        dir = %dir.display(), requested_bytes = requested, available_bytes = available,
+        "game save: too little persistent storage (said once)"
+    ));
+    notice::local_space(dir);
+}
+
+/// Report the actual system error before translating it to the save API.
+pub(super) fn io_error(operation: &str, dir: &Path, e: &std::io::Error) -> HRESULT {
+    notice::error(dir, e);
+    tracing::warn!(operation, dir = %dir.display(), %e, "game save: failed");
     if e.kind() == std::io::ErrorKind::StorageFull {
         OUT_OF_LOCAL_STORAGE
     } else {
@@ -1017,21 +1296,22 @@ impl<D: AsRef<[u8]>> Update<D> {
         self.submit_locked()
     }
 
+    /// [`Update::submit`] of one the FIFO has counted.
+    fn submit_admitted(&self) -> HRESULT {
+        let _saves = admitted_lock();
+        self.submit_locked()
+    }
+
     /// Caller holds SAVES; quotas, recovery and publication retain their existing transaction.
     fn submit_locked(&self) -> HRESULT {
         #[cfg(test)]
         let _measure = latency_bench::disk(self);
         conflicts::touched(&self.dir); // the title's copy is now in memory
         let io = SaveIo::default();
-        let current = match current(&io, &self.dir) {
+        let current = match lookup(&io, &self.dir, &self.name) {
             Ok(v) => v,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return io_error(&self.dir, &e),
+            Err(e) => return io_error("open slot for update", &self.dir, &e),
         };
-        if current.as_ref().is_some_and(|v| v.name != self.name) {
-            // Another container's name hashes alike: never mix the two.
-            return NO_ACCESS;
-        }
         // The blobs after the update: name → new data or the kept file.
         let mut blobs: Vec<(&str, Source<'_>)> = current
             .iter()
@@ -1055,7 +1335,7 @@ impl<D: AsRef<[u8]>> Update<D> {
             })
             .sum();
         if written > MAX_UPDATE {
-            return UPDATE_TOO_BIG;
+            return notice::issue(&self.dir, UPDATE_TOO_BIG);
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
             v.blobs
@@ -1065,19 +1345,25 @@ impl<D: AsRef<[u8]>> Update<D> {
                 .sum()
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
-        let free = storage::disk_free(root).unwrap_or(0);
         let used = match used_bytes(&io, root, Some((&self.dir, current.as_ref()))) {
             Ok(used) => used,
-            Err(e) => return io_error(root, &e),
+            Err(e) => return io_error("scan quota", root, &e),
+        };
+        // The scan may have reclaimed an interrupted update or migrated a slot.
+        let free = match io.free(root) {
+            Ok(free) => free,
+            Err(e) => return io_error("query free space", root, &e),
         };
         if let Some(hr) = no_room(written as u64, replaced, used, free) {
-            return hr;
+            return notice::issue(&self.dir, hr);
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
-        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else { return NO_ACCESS };
+        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else {
+            return notice::issue(&self.dir, NO_ACCESS);
+        };
         if let Err(e) = commit(&io, &self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
-            return io_error(&self.dir, &e);
+            return io_error("publish version", &self.dir, &e);
         }
         // A game save committed: the weather fix counts them (`crate::weather`).
         crate::weather::saved(&self.name);
@@ -1691,16 +1977,31 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     let _saves = saves_lock();
     let dir = container_dir(root, name);
     let io = SaveIo::default();
-    match current_named(&io, &dir, name) {
+    match lookup(&io, &dir, name) {
         Ok(Some(_)) => {}
         Ok(None) => return S_OK,
-        Err(e) => return io_error(&dir, &e),
+        Err(e) => return io_error("open slot for deletion", &dir, &e),
+    }
+    // A held legacy copy must not resurrect the slot on the next scan.
+    // Only remove it while the complete version is still in place.
+    match legacy_dir(&io, root, name) {
+        Ok(Some(old)) => {
+            if let Err(e) = remove_legacy(&io, &old) {
+                return io_error("remove legacy duplicate", &old, &e);
+            }
+        }
+        Ok(None) => {}
+        Err(e) => return io_error("find legacy duplicate", root, &e),
     }
     let gone = dir.with_extension("gone");
-    let _ = io.remove(&gone);
+    match io.remove(&gone) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return io_error("clear previous deletion", &gone, &e),
+    }
     step();
     if let Err(e) = io.retry(|| std::fs::rename(&dir, &gone)) {
-        return io_error(&dir, &e);
+        return io_error("rename deleted slot", &dir, &e);
     }
     step();
     let _ = io.remove(&gone);
@@ -1712,8 +2013,8 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
     let _saves = saves_lock();
     conflicts::touched(&c.dir); // a choice for it now waits for the next start
     let io = SaveIo::default();
-    let version = current_named(&io, &c.dir, &c.name)
-        .map_err(|e| io_error(&c.dir, &e))?
+    let version = lookup(&io, &c.dir, &c.name)
+        .map_err(|e| io_error("open slot for reading", &c.dir, &e))?
         .ok_or(BLOB_NOT_FOUND)?;
     let names = names.unwrap_or_else(|| version.blobs.iter().map(|(n, _)| n.clone()).collect());
     names
@@ -1731,18 +2032,19 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
 fn read_blob(io: &SaveIo, dir: &Path, path: &Path, name: &str) -> Result<Vec<u8>, HRESULT> {
     let mut file = io
         .retry(|| std::fs::File::open(path))
-        .map_err(|e| io_error(dir, &e))?;
+        .map_err(|e| io_error("open blob", dir, &e))?;
     // Check this open handle for resizing independently of the quota scan.
     let len = io
         .retry(|| file.metadata())
-        .map_err(|e| io_error(dir, &e))?
+        .map_err(|e| io_error("query blob size", dir, &e))?
         .len();
     #[cfg(test)]
-    read_tests::resize_after_metadata(path).map_err(|e| io_error(dir, &e))?;
-    read_blob_from(&mut file, len, dir, name)
+    read_tests::resize_after_metadata(path).map_err(|e| io_error("resize test blob", dir, &e))?;
+    read_blob_from(io, &mut file, len, dir, name)
 }
 
 fn read_blob_from<R: std::io::Read>(
+    io: &SaveIo,
     mut reader: R,
     expected_len: u64,
     dir: &Path,
@@ -1780,12 +2082,14 @@ fn read_blob_from<R: std::io::Read>(
                 "game save: could not reserve the blob buffer (said once)"
             );
         });
+        notice::memory(dir);
         NO_ACCESS
     })?;
-    std::io::Read::by_ref(&mut reader)
-        .take(expected_len.saturating_add(1))
-        .read_to_end(&mut data)
-        .map_err(|e| io_error(dir, &e))?;
+    // A read error leaves the prefix in data. Keep the same handle and
+    // remaining limit when retrying, including the single growth probe.
+    let mut limited = std::io::Read::by_ref(&mut reader).take(expected_len.saturating_add(1));
+    io.retry(|| limited.read_to_end(&mut data))
+        .map_err(|e| io_error("read blob", dir, &e))?;
     if data.len() != expected {
         static RESIZED: Once = Once::new();
         RESIZED.call_once(|| {
@@ -1869,7 +2173,7 @@ fn report(
         let io = SaveIo::default();
         let containers = match load(&io) {
             Ok(containers) => containers,
-            Err(e) => return io_error(dir, &e),
+            Err(e) => return io_error("list slots", dir, &e),
         };
         containers
             .into_iter()
@@ -1925,7 +2229,7 @@ extern "system" fn initialize_async(
 ) -> HRESULT {
     let saves = runtime::title().saves();
     let result = if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
-        Err(NO_ACCESS)
+        Err(notice::issue(&saves, NO_ACCESS))
     } else {
         Provider::open(&saves, text(config).as_deref()).map(|p| xasync::bytes(give(p)))
     };
@@ -1962,12 +2266,14 @@ extern "system" fn delete_async(
     name: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let hr = match (get(provider), text(name)) {
-        (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
-        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
-        _ => E_INVALIDARG,
+    let id = (&raw const DELETE).cast();
+    let (Some(p), Some(name)) = (get(provider), text(name)) else {
+        return xasync::finished(block, id, E_INVALIDARG);
     };
-    xasync::finished(block, (&raw const DELETE).cast(), hr)
+    if !valid_container(&name) {
+        return xasync::finished(block, id, notice::issue(&p.root, INVALID_CONTAINER_NAME));
+    }
+    notice::registered(xasync::inline_status(block, id, || delete(&p.root, &name)))
 }
 extern "system" fn delete_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -1988,7 +2294,7 @@ extern "system" fn container_info(
         return E_INVALIDARG;
     };
     if !valid_container(&name) {
-        return INVALID_CONTAINER_NAME;
+        return notice::issue(&p.root, INVALID_CONTAINER_NAME);
     }
     let dir = container_dir(&p.root, &name);
     report(
@@ -2022,7 +2328,7 @@ extern "system" fn create_container(
         return E_INVALIDARG;
     };
     if !valid_container(&name) {
-        return INVALID_CONTAINER_NAME;
+        return notice::issue(&p.root, INVALID_CONTAINER_NAME);
     }
     put(out, give(p.container(&name)))
 }
@@ -2049,8 +2355,11 @@ extern "system" fn enumerate_blobs(
     let prefix = text(prefix).unwrap_or_default();
     let blobs = {
         let _saves = saves_lock();
-        let version = current_named(&SaveIo::default(), &c.dir, &c.name).ok().flatten();
-        version.map(|v| v.blobs).unwrap_or_default()
+        match lookup(&SaveIo::default(), &c.dir, &c.name) {
+            Ok(Some(v)) => v.blobs,
+            Ok(None) => Vec::new(),
+            Err(e) => return io_error("list blobs", &c.dir, &e),
+        }
     };
     for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
         let Some(size) = reportable_size(size) else {
@@ -2192,7 +2501,7 @@ extern "system" fn write_blob(
         return E_INVALIDARG;
     }
     if size > MAX_UPDATE {
-        return UPDATE_TOO_BIG;
+        return notice::issue(&runtime::title().saves(), UPDATE_TOO_BIG);
     }
     let data = if size == 0 {
         &[]
@@ -2220,6 +2529,10 @@ extern "system" fn submit_async(
     update: *const UpdateHandle,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    notice::registered(submit_on(update, block))
+}
+
+fn submit_on(update: *const UpdateHandle, block: *mut AsyncBlock) -> HRESULT {
     let id = (&raw const SUBMIT).cast();
     let Some(update) = get(update) else {
         return xasync::finished(block, id, E_INVALIDARG);
@@ -2229,7 +2542,7 @@ extern "system" fn submit_async(
         UpdateHandle::Plain(data) => {
             #[cfg(test)]
             latency_bench::ready(data);
-            return xasync::finished(block, id, data.submit());
+            return xasync::inline_status(block, id, || data.submit());
         }
     };
     // Reserve BEFORE retaining the snapshot. No disk access and no FIFO ticket
@@ -2241,20 +2554,26 @@ extern "system" fn submit_async(
             // as without the switch. The fallback was counted atomically with
             // the admission decision, before it could wait for its turn.
             // After a drain too: the title's suspend/exit code may still run.
-            let hr = data.submit();
-            drop(inline);
-            return xasync::finished(block, id, hr);
+            return xasync::inline_status(block, id, move || {
+                let hr = data.submit_admitted();
+                drop(inline);
+                hr
+            });
         }
+        fifo::Admission::Closed => wait_for_the_end(),
     };
     let reserved = ReservedSave {
         snapshot: Arc::clone(data),
         permit,
     };
-    xasync::pending_status(block, id, move || {
+    let spawn_failed = |error: std::io::Error| {
+        io_error("start save worker", &runtime::title().saves(), &error);
+    };
+    xasync::pending_status(block, id, spawn_failed, move || {
         let active = reserved.activate().map_err(|reserved| {
             // Shutdown sealed the FIFO after reservation. Keep it charged until
             // this transaction returns, but release it before completion callbacks.
-            let hr = reserved.snapshot.submit();
+            let hr = reserved.snapshot.submit_admitted();
             drop(reserved);
             hr
         })?;
@@ -2492,25 +2811,25 @@ mod read_tests {
     #[test]
     fn exact_lengths_including_empty_succeed() {
         let dir = Path::new(".");
-        assert_eq!(read_blob_from(&b""[..], 0, dir, "a"), Ok(vec![]));
-        assert_eq!(read_blob_from(&b"abc"[..], 3, dir, "a"), Ok(b"abc".to_vec()));
+        assert_eq!(read_blob_from(&SaveIo::default(), &b""[..], 0, dir, "a"), Ok(vec![]));
+        assert_eq!(read_blob_from(&SaveIo::default(), &b"abc"[..], 3, dir, "a"), Ok(b"abc".to_vec()));
     }
 
     #[test]
     fn truncated_blob_fails() {
-        assert_eq!(read_blob_from(&b"ab"[..], 3, Path::new("."), "a"), Err(NO_ACCESS));
+        assert_eq!(read_blob_from(&SaveIo::default(), &b"ab"[..], 3, Path::new("."), "a"), Err(NO_ACCESS));
     }
 
     #[test]
     fn grown_blob_fails() {
-        assert_eq!(read_blob_from(&b"a"[..], 0, Path::new("."), "a"), Err(NO_ACCESS));
-        assert_eq!(read_blob_from(&b"abcd"[..], 3, Path::new("."), "a"), Err(NO_ACCESS));
+        assert_eq!(read_blob_from(&SaveIo::default(), &b"a"[..], 0, Path::new("."), "a"), Err(NO_ACCESS));
+        assert_eq!(read_blob_from(&SaveIo::default(), &b"abcd"[..], 3, Path::new("."), "a"), Err(NO_ACCESS));
     }
 
     #[test]
     fn growth_reads_only_one_extra_byte() {
         let mut reader = Counted { bytes: &[7; 3 + 4096], consumed: 0 };
-        let result = read_blob_from(&mut reader, 3, Path::new("."), "a");
+        let result = read_blob_from(&SaveIo::default(), &mut reader, 3, Path::new("."), "a");
         assert_eq!(reader.consumed, 4);
         assert_eq!(result, Err(NO_ACCESS));
     }
@@ -2518,7 +2837,7 @@ mod read_tests {
     #[test]
     fn unreportable_size_fails_before_reading() {
         let mut reader = Counted { bytes: b"abc", consumed: 0 };
-        let result = read_blob_from(&mut reader, u64::from(u32::MAX) + 1, Path::new("."), "a");
+        let result = read_blob_from(&SaveIo::default(), &mut reader, u64::from(u32::MAX) + 1, Path::new("."), "a");
         assert_eq!(result, Err(NO_ACCESS));
         assert_eq!(reader.consumed, 0);
     }

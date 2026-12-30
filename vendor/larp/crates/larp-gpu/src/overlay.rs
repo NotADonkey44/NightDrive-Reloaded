@@ -340,8 +340,22 @@ fn pointer(_: u32, _: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     Some((SIDE, SIDE, pixels))
 }
 
+/// Whether the performance panel is drawn over the menu, for the menu's rows about it.
+static PANEL_OVER_MENU: AtomicBool = AtomicBool::new(false);
+
+/// Draws the performance panel also where it lies over the menu, until told otherwise or the
+/// menu is hidden: its own rows change it, and that is to be seen.
+pub fn set_panel_over_menu(on: bool) {
+    PANEL_OVER_MENU.store(on, Ordering::Relaxed);
+}
+
+pub fn panel_over_menu() -> bool {
+    PANEL_OVER_MENU.load(Ordering::Relaxed)
+}
+
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
+    set_panel_over_menu(false);
     take_away(Place::Middle);
 }
 
@@ -1017,7 +1031,7 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
-pub(crate) use copy::{can_record_into_ui, reclaim_idle_card_copies, record, record_into_ui, sent};
+pub(crate) use copy::{can_record_into_ui, reclaim_idle, record, record_into_ui, sent};
 pub use copy::{request_stop, shutdown};
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
@@ -2591,9 +2605,37 @@ mod copy {
         (released, released_bytes)
     }
 
+    /// Keep one spare for the next redraw. A slot held by a presenter or
+    /// either queue cannot serve that redraw and never counts as a spare.
+    fn take_extra_upload<S>(cache: &mut Cache<S>) -> Option<Arc<S>> {
+        let Cache::Available(Some(drawn)) = cache else { return None };
+        let mut idle = drawn.pool.iter_mut().enumerate().filter_map(|(i, slot)| {
+            Arc::get_mut(slot).map(|_| i)
+        });
+        let extra = idle.nth(1)?;
+        Some(drawn.pool.swap_remove(extra))
+    }
+
+    /// Once per sweep, give back at most one spare upload per place when
+    /// short of commit. The separate card policy shares one debt across places.
+    pub(crate) fn reclaim_idle(now: u64) {
+        static TRIM: OnceLock<bool> = OnceLock::new();
+        let uploads = crate::commit_pressure::current() != crate::commit_pressure::CommitPressure::Normal
+            && *TRIM.get_or_init(|| larp_core::switch::asked("LARP_OVERLAY_COMMIT_TRIM").unwrap_or(true));
+        if uploads {
+            for place in &DRAWN {
+                let Ok(mut cache) = place.try_lock() else { continue };
+                let spare = take_extra_upload(&mut cache);
+                drop(cache);
+                drop(spare);
+            }
+        }
+        reclaim_idle_card_copies(now);
+    }
+
     /// Existing host sweep: trim only duplicate card copies, never the upload
     /// slot or the current picture. One sampled debt is shared across places.
-    pub(crate) fn reclaim_idle_card_copies(now: u64) {
+    fn reclaim_idle_card_copies(now: u64) {
         if !super::card::trim_wanted() || !super::card::wanted() {
             return;
         }
@@ -2644,6 +2686,27 @@ mod copy {
 
         fn trim(cache: &mut Cache<TestSlot>, now: u64, debt: &mut u64) -> Vec<u32> {
             take_idle_card_copies(cache, now, debt, |s| (&mut s.card, s.capacity)).0
+        }
+
+        #[test]
+        fn overlay_commit_trim_counts_only_retired_uploads() {
+            let mut pool = cache();
+            let Cache::Available(Some(drawn)) = &pool else { unreachable!() };
+            let first = drawn.pool[0].clone();
+            let last = drawn.pool[3].clone();
+            let mut busy = Cache::Busy(drawn.snapshot());
+            assert!(take_extra_upload(&mut busy).is_none());
+
+            assert_eq!(take_extra_upload(&mut pool).unwrap().upload, 3);
+            assert!(take_extra_upload(&mut pool).is_none());
+            assert_eq!(Arc::strong_count(&first), 2);
+            assert_eq!(Arc::strong_count(&last), 2);
+            drop(last);
+            assert_eq!(take_extra_upload(&mut pool).unwrap().upload, 4);
+            let Cache::Available(Some(drawn)) = &pool else { unreachable!() };
+            assert_eq!(drawn.buffer.as_ref().unwrap().0.upload, 99);
+            assert_eq!(drawn.pool.len(), 2);
+            assert_eq!(drawn.pool[1].upload, 2);
         }
 
         #[test]
@@ -2755,6 +2818,45 @@ mod copy {
             self.x < other.right() && other.x < self.right()
                 && self.y < other.bottom() && other.y < self.bottom()
         }
+    }
+
+    /// The upper left corner of the performance panel of `size`, or `None` where it would lie over
+    /// the menu drawn in this picture and is not wanted there ([`super::panel_over_menu`]).
+    fn corner_at(
+        size: (u32, u32),
+        output: (u32, u32),
+        inset: u32,
+        drawn: &[Option<Rect>; PLACES.len()],
+        over_menu: bool,
+    ) -> Option<(u32, u32)> {
+        let (x, y) = super::panels::place(size, output, inset);
+        let at = Rect { x, y, width: size.0, height: size.1 };
+        let covers = drawn[Place::Middle as usize].is_some_and(|menu| menu.overlaps(at));
+        (over_menu || !covers).then_some((x, y))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn the_performance_panel_is_not_drawn_over_the_menu() {
+        let output = (2560, 1440);
+        let mut drawn = [None; PLACES.len()];
+        let own = super::panels::place((350, 200), output, 22);
+        assert_eq!(corner_at((350, 200), output, 22, &drawn, false), Some(own));
+        // The new menu is as large as the output, whatever corner the panel is in.
+        drawn[Place::Middle as usize] = Some(Rect { x: 0, y: 0, width: 2560, height: 1440 });
+        assert_eq!(corner_at((350, 200), output, 22, &drawn, false), None);
+        assert_eq!(corner_at((350, 200), output, 22, &drawn, true), Some(own), "on a row of its own");
+        // The classic menu leaves the sides free: only a panel that reaches it goes.
+        drawn[Place::Middle as usize] = Some(Rect { x: 600, y: 0, width: 1360, height: 1440 });
+        assert_eq!(corner_at((350, 200), output, 22, &drawn, false), Some(own));
+        assert_eq!(corner_at((2000, 200), output, 22, &drawn, false), None);
+        // Other panels do not send it away, and it is back without the menu.
+        drawn = [Some(Rect { x: 0, y: 0, width: 2560, height: 1440 }); PLACES.len()];
+        drawn[Place::Middle as usize] = None;
+        assert_eq!(corner_at((350, 200), output, 22, &drawn, false), Some(own));
+        // It has to know the menu's rectangle by then.
+        let order = |place: Place| PLACES.iter().position(|&p| p == place).unwrap();
+        assert!(order(Place::Middle) < order(Place::Corner));
     }
 
     /// Keep a note centered, below the top panel that was actually drawn.
@@ -3104,7 +3206,7 @@ mod copy {
     ) -> Option<(Held, Option<Rect>)> {
         let Output { width, height, .. } = snap.output;
         if snap.blend {
-            return blended(host, list, back, snap, place);
+            return blended(host, list, back, snap, place, drawn);
         }
         let f = snap.footprint.Footprint;
         let inset = snap.inset;
@@ -3113,7 +3215,7 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
+            Place::Corner => corner_at((f.Width, f.Height), (width, height), inset, drawn, super::panel_over_menu())?,
             Place::Top => ((width - f.Width) / 2, inset),
             Place::Note => {
                 let at = note_rect((f.Width, f.Height), (width, height), inset, drawn)?;
@@ -3151,6 +3253,7 @@ mod copy {
         back: &ID3D12Resource,
         snap: Snapshot,
         place: Place,
+        drawn: &[Option<Rect>; PLACES.len()],
     ) -> Option<(Held, Option<Rect>)> {
         let Output { width, height, format, squeeze, .. } = snap.output;
         let f = snap.footprint.Footprint;
@@ -3160,7 +3263,7 @@ mod copy {
         // The small panel has no inset of its own; the medium one keeps the one it was drawn with.
         let margin = if snap.inset > 0 { snap.inset } else { (14 * height).div_ceil(941) };
         let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), margin),
+            Place::Corner => corner_at((f.Width, f.Height), (width, height), margin, drawn, super::panel_over_menu())?,
             Place::Hint => hint_at((f.Width, f.Height), (width, height), margin, HINT_LIFT.load(Ordering::Relaxed)),
             Place::Pointer => {
                 pointer_at((f.Width, f.Height), (width, height), squeeze, POINTER.load(Ordering::Relaxed))

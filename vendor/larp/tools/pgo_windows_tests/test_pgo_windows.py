@@ -14,7 +14,7 @@ spec.loader.exec_module(pgo)
 
 SUMMARY = "Instrumentation level: IR\nTotal functions: 23\nMaximum function count: 42\n"
 IDENTITY = {"compiler": {"toolchain": "test", "rustc_path": "rustc.exe", "cargo_path": "cargo"},
-            "lto": "fat", "codegen_units": 1, "source": "a", "tree": "b"}
+            "lto": "fat", "codegen_units": 1, "cpu": "x86-64-v3", "source": "a", "tree": "b"}
 
 
 class PgoTests(unittest.TestCase):
@@ -44,6 +44,13 @@ class PgoTests(unittest.TestCase):
         self.assertNotIn("LLVM_PROFILE_FILE", env)
         self.assertEqual(base["RUSTFLAGS"], "-Ctarget-cpu=native")
         self.assertNotIn("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS", env)
+        zen5 = pgo.isolated_env(base, target, "fat", 1, rustc="rustc.exe", cpu="znver5")
+        self.assertEqual(zen5["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")[:2],
+                         ["-C", "target-cpu=znver5"])
+        with self.assertRaises(ValueError):
+            pgo.isolated_env(base, target, "fat", 1, cpu="native")
+        with self.assertRaises(ValueError):
+            pgo.expect_identity(IDENTITY, dict(IDENTITY, cpu="znver5"))
         control = pgo.isolated_env(base, target, "fat", 1, rustc="rustc.exe")
         self.assertEqual(control["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"), ["-C", "target-cpu=x86-64-v3"])
         with self.assertRaises(ValueError):

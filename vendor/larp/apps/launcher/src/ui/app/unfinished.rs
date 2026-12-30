@@ -19,15 +19,17 @@ impl App {
         let Some(asked) = self.unfinished.take() else {
             return;
         };
-        if self.game_open() {
-            self.notify(NoticeKind::Error, "Close the game before restoring saves.");
+        if self.game_runs() {
+            self.notify(NoticeKind::Error, Self::CLOSE_TO_RESTORE);
             return;
         }
         if self.sync_holds_saves() {
             return;
         }
         let backups = self.dirs.save_backups();
-        let result = saves::go_back(&self.data_dir(), &backups, timefmt::now_unix());
+        let result = saves::go_back(&self.data_dir(), &backups, timefmt::now_unix(), &|| {
+            self.no_game_among_processes(Self::CLOSE_TO_RESTORE)
+        });
         self.reload_backups();
         let set_aside = matches!(result, Ok(true));
         let done = self.report(result, |_| {

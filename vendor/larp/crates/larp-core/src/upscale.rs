@@ -1,4 +1,4 @@
-//! Render size while DLSS, FSR or DittoSR upscales, in place of the
+//! Render size while DLSS, FSR, DittoSR or XeSS upscales, in place of the
 //! title's own upscaler: one source for the size the upscaler is given
 //! and the size the settings menu shows for it.
 
@@ -39,14 +39,73 @@ pub fn scaled_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
 /// The render size for an output of `width` x `height` at `scale`: the
 /// scale held to the lighting's tiles ([`lit_scale`]) and the size on the
 /// title's grid ([`scaled_size`]). This is the size DLSS, FSR or DittoSR
-/// is given, and the one the settings menu shows.
+/// is given, and the one the settings menu shows; XeSS has its own
+/// ([`xess_render_size`]).
 pub fn render_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
     scaled_size(width, height, lit_scale(width, height, scale))
 }
 
+/// The most a side of XeSS's output is of its input: 3.0, its Ultra
+/// Performance preset (Intel's XeSS-SR developer guide, "Update from XeSS
+/// 1.2 and older versions"). No preset takes a smaller input.
+pub const XESS_MOST: i32 = 3;
+
+/// [`scaled_size`] for XeSS: a side the nearest grid line leaves under a
+/// third of the output's ([`XESS_MOST`]) is the grid line at or above the
+/// third instead, within the output and the lighting's tiles
+/// ([`MAX_TILES`]). A third of a 2560-pixel output is 853.3 pixels and its
+/// nearest grid line 848, which no preset of XeSS takes; 864 is taken.
+pub fn xess_scaled_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
+    let (w, h) = scaled_size(width, height, scale);
+    let side = |output: i32, scaled: i32| {
+        let least = (output + XESS_MOST - 1) / XESS_MOST;
+        if scaled >= least {
+            return scaled;
+        }
+        let line = (least + GRID - 1) / GRID * GRID;
+        line.min(output.max(1)).min(MAX_TILES * GRID).max(scaled)
+    };
+    (side(width, w), side(height, h))
+}
+
+/// [`render_size`] for XeSS ([`xess_scaled_size`]): the size XeSS is given,
+/// and the one the settings menu shows while XeSS is chosen.
+pub fn xess_render_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
+    xess_scaled_size(width, height, lit_scale(width, height, scale))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{GRID, MAX_TILES, lit_scale, render_size, scaled_size};
+    use super::{GRID, MAX_TILES, XESS_MOST, lit_scale, render_size, scaled_size, xess_render_size};
+
+    #[test]
+    fn a_render_size_for_xess_is_never_under_a_third_of_the_output() {
+        // The nearest grid line to a third of 2560 pixels is 848, under the
+        // 853.3 pixels XeSS's largest factor needs: the line above is taken.
+        assert_eq!(render_size(2560, 1440, 1.0 / 3.0), (848, 480));
+        assert_eq!(xess_render_size(2560, 1440, 1.0 / 3.0), (864, 480));
+        for (width, height) in [(1280, 720), (1920, 1080), (2560, 1080), (2560, 1440), (3440, 1440), (3840, 2160), (5120, 1440)] {
+            for scale in [1.0, f64::from(0.77f32), 2.0 / 3.0, f64::from(0.58f32), 0.5, 1.0 / 3.0, 0.25] {
+                let (w, h) = xess_render_size(width, height, scale);
+                assert!(w * XESS_MOST >= width && h * XESS_MOST >= height, "{width}x{height} at {scale}: {w}x{h}");
+                assert!(w <= width && h <= height, "{width}x{height} at {scale}: {w}x{h}");
+                assert!((w - 1) / GRID < MAX_TILES && (h - 1) / GRID < MAX_TILES, "{width}x{height} at {scale}: {w}x{h}");
+                // A size that is not under the third is the one every
+                // other upscaler gets.
+                let plain = render_size(width, height, scale);
+                if plain.0 * XESS_MOST >= width && plain.1 * XESS_MOST >= height {
+                    assert_eq!((w, h), plain, "{width}x{height} at {scale}");
+                } else {
+                    assert!(w >= plain.0 && h >= plain.1 && (w, h) != plain, "{width}x{height} at {scale}");
+                }
+            }
+        }
+        // The modes above Ultra Performance are the sizes of the other
+        // upscalers at the common outputs.
+        assert_eq!(xess_render_size(1920, 1080, 0.5), (960, 544));
+        assert_eq!(xess_render_size(2560, 1440, f64::from(0.58f32)), render_size(2560, 1440, f64::from(0.58f32)));
+        assert_eq!(xess_render_size(3840, 2160, 1.0), (3840, 2160));
+    }
 
     #[test]
     fn a_render_size_stays_within_the_tiles_the_lighting_lists() {

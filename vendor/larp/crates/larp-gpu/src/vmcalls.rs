@@ -348,6 +348,7 @@ impl Drop for Entered {
 pub(crate) fn report(frames: f64) {
     #[cfg(feature = "diagnostics")]
     crate::watch::calls::report(frames);
+    crate::watch::report_view_locks();
     use std::sync::atomic::Ordering::Relaxed;
     let per = |v: u64| v as f64 / frames;
     let mut all = [0u64; 4];

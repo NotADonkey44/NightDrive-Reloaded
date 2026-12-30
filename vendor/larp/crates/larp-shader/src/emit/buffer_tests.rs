@@ -23,6 +23,11 @@ larp_core::agility_for_tests!();
 #[path = "../../tests/support/gfx10_encoder.rs"]
 mod test_encoder;
 
+// One list at a time for the software device, whose compiler crashes otherwise.
+#[cfg(target_env = "msvc")]
+#[path = "../../tests/support/warp_turns.rs"]
+mod warp_turns;
+
 /// `(Q, r)`: `Q = floor(a * 2^32 / d)` as the translation computes it in
 /// 32 bits, `d = 2^w - 1`, and the remainder of `a * (2^32 mod d)` by `d`.
 fn quotient(a: u32, w: u32) -> (u32, u32) {
@@ -334,6 +339,47 @@ fn normalized_quotients_are_nearest_for_every_code() {
     }
 }
 
+/// MTBUF `op vdata, off, s[srsrc:srsrc+3], 0 format:format` (at byte 0).
+const fn mtbuf(op: u8, vdata: u8, srsrc: u8, format: u8) -> [u32; 2] {
+    [
+        0x3A << 26 | (format as u32 & 0x7F) << 19 | (op as u32 & 7) << 16,
+        0x80 << 24 | (op as u32 >> 3 & 1) << 21 | (srsrc as u32 >> 2 & 0x1F) << 16 | (vdata as u32) << 8,
+    ]
+}
+
+#[test]
+fn normalized_buffer_loads_drop_only_the_proven_endpoint_tests() {
+    use super::lower::{int_image_load_tests as cs, with_host_float_bits, with_short_norm};
+
+    // tbuffer_load_format_x from s[8:11] to v0, then store v0. Count the
+    // selects in the final bitcode so a dead conversion cannot pass.
+    let emit = |format, bits, short| {
+        with_host_float_bits(bits, || {
+            with_short_norm(short, || cs::lower_image_load_cs_with(mtbuf(0, 0, 8, format), &[]).dxil)
+        })
+    };
+    let selects = |dxil: &[u8]| {
+        let mut n = 0usize;
+        cs::dxil_records(dxil, |block, code, _| {
+            n += usize::from(block == Some(12) && code == 29);
+        });
+        n
+    };
+    // First channels of 8, 16, 10_11_11, 10_10_10_2 and 2_10_10_10.
+    for unorm in [1, 7, 30, 44, 50] {
+        for (format, removed) in [(unorm, 1), (unorm + 1, 2)] {
+            for bits in [0, 7] {
+                let old = emit(format, bits, false);
+                let new = emit(format, bits, true);
+                assert_eq!(selects(&old), selects(&new) + removed, "format {format}, mask {bits}");
+            }
+            assert_eq!(emit(format, 135, false), emit(format, 135, true), "fast math {format}");
+        }
+    }
+    // The neighbouring USCALED format uses no normalized quotient.
+    assert_eq!(emit(3, 7, false), emit(3, 7, true));
+}
+
 #[cfg(windows)]
 pub(super) mod gpu {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -344,7 +390,7 @@ pub(super) mod gpu {
 
     use super::super::host::Host;
     use super::super::{HostShader, lower, validator};
-    use super::run_on_capable_backends;
+    use super::{mtbuf, run_on_capable_backends};
     use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
     use crate::{ShaderError, io, ir, resource, structure};
 
@@ -389,14 +435,6 @@ pub(super) mod gpu {
         [
             0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
             0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
-        ]
-    }
-
-    /// MTBUF `op vdata, off, s[srsrc:srsrc+3], 0 format:format` (at byte 0).
-    const fn mtbuf(op: u8, vdata: u8, srsrc: u8, format: u8) -> [u32; 2] {
-        [
-            0x3A << 26 | (format as u32 & 0x7F) << 19 | (op as u32 & 7) << 16,
-            0x80 << 24 | (op as u32 >> 3 & 1) << 21 | (srsrc as u32 >> 2 & 0x1F) << 16 | (vdata as u32) << 8,
         ]
     }
 
@@ -753,10 +791,6 @@ pub(super) mod gpu {
             });
         }
     }
-
-    /// Held by the loop-exit GPU tests (`loop_exit_tests.rs`) while they dispatch: two of
-    /// them at once on WARP have hung or crashed the test process in cool_fox's runs.
-    pub(in crate::emit) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     pub(in crate::emit) fn device(warp: bool) -> Result<Host, String> {
         let err = |e: windows::core::Error| e.message().to_string();
@@ -1648,9 +1682,19 @@ pub(super) mod gpu {
             (8, 0x7FFF, 1.0), // 16_SNORM
             (8, 0x8001, -1.0),
             (8, 0x8000, -1.0),
+            (30, 0x7ff, 1.0), // low 11 bits of 10_11_11
+            (31, 0x3ff, 1.0),
+            (31, 0x400, -1.0),
+            (31, 0x401, -1.0),
+            (44, 3, 1.0), // low two bits of 10_10_10_2
+            (45, 1, 1.0),
+            (45, 2, -1.0),
+            (45, 3, -1.0),
         ];
         for &(format, stored, want) in cases {
-            let shader = tbuffer_load_of_v1(0, format);
+            let shader = lower::with_host_float_bits(7, || {
+                lower::with_short_norm(true, || tbuffer_load_of_v1(0, format))
+            });
             run_cases(&shader, &[[stored, 0, 0, 0]], |backend, _, got| {
                 assert_eq!(got, want.to_bits(), "{backend}: format {format} of {stored:#x} = {got:#010x}, want {want}");
             });
@@ -1931,6 +1975,46 @@ pub(super) mod gpu {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// A compute program that no list names reads the texels it names by their corners,
+    /// `n * (1 / width)`, where the host's point samples are rounded as the console's
+    /// (`lower::round_point_samples`), at widths that are no power of two. How many of them the
+    /// host reads wrong by itself is printed.
+    #[test]
+    fn texels_named_by_their_corners_are_read_without_a_list() {
+        for width in [37u32, 80, 1280, 1536] {
+            let typed = Typed {
+                slot: 1,
+                format: DXGI_FORMAT_R32_FLOAT,
+                stride: 0,
+                view: TestView::Texture { width, levels: 1 },
+            };
+            // image_sample_l v0, (v1, v2) level v3 of the image at byte s3 of the heap, through
+            // an immediate clamp sampler with point filters
+            let mut body = vec![s_mov_b32(7, 0x80)];
+            body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
+            for (reg, word) in [(20, 0x92), (21, 0), (22, 1 << 26)] {
+                body.extend([s_mov_b32(reg, 0xFF), word]);
+            }
+            body.push(s_mov_b32(23, 0x80));
+            body.extend([0x3C << 26 | 0x24 << 18 | 0x108, 1 | 3 << 16 | 5 << 21]);
+            let w = width as f32;
+            let cases: Vec<_> =
+                (0..width).map(|n| [(n as f32 * (1.0 / w)).to_bits(), 0.5f32.to_bits(), 0, 32]).collect();
+            for rounded in [false, true] {
+                let shader = crate::scope::with_cell(&lower::TEST_ROUND_POINT_SAMPLES, Some(rounded), || {
+                    build_cs_full(&body, true, test_cs_io([1, 1, 1]), false, true, None, 0, (|_| {}, |_| {}))
+                });
+                let mut wrong = std::collections::BTreeMap::new();
+                run_cases_with(&shader, &cases, Some(typed), |backend, [u, ..], got| {
+                    let n = (f32::from_bits(u) * w).round();
+                    *wrong.entry(backend.to_string()).or_insert(0) += u32::from(f32::from_bits(got) != n);
+                });
+                eprintln!("{width} texels, rounded {rounded}: wrong {wrong:?}");
+                assert!(!rounded || wrong.values().all(|&n| n == 0), "{width} texels: {wrong:?}");
+            }
+        }
+    }
+
     /// `s_ff1_i32_b32`: the lowest set bit, and for a number without one -1, but 0 in a program
     /// `by_hash::ROUNDS_OF_NOTHING` names (the test stands in for one).
     #[test]
@@ -2015,6 +2099,91 @@ pub(super) mod gpu {
         }
     }
 
+    /// Gather into v4..v7 and return one tap. With an offset, v1 holds it
+    /// and the two coordinates and the level move up one register.
+    fn gather_at_level(addr: u32, border: u32, dmask: u32, offset: bool, tap: u8) -> HostShader {
+        // v1..v4 have the case's words by now. The texture is entry 1 of the heap, at byte 32.
+        let mut body = vec![s_mov_b32(7, 0x80), s_mov_b32(3, 0xA0)];
+        body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
+        let words = [
+            (20, addr),
+            (21, 12u32 << 20), // min_lod=0, max_lod=12
+            (22, 1 << 26),     // mip point filter
+            (23, border << 30),
+        ];
+        for (reg, word) in words {
+            body.extend([s_mov_b32(reg, 0xFF), word]);
+        }
+        let op = if offset { 0x54u32 } else { 0x44 }; // image_gather4_l_o or image_gather4_l
+        body.extend([
+            0x3C << 26 | op << 18 | (dmask << 8) | 0x8,
+            1 | (4 << 8) | (3 << 16) | (5 << 21),
+            0xBF8C_0F70, // s_waitcnt vmcnt(0)
+            vop1(0x001, 0, vgpr(4 + tap)),
+        ]);
+        build_cs_full(&body, true, test_cs_io([1, 1, 1]), false, true, None, 0, (|_| {}, |_| {}))
+    }
+
+    #[test]
+    fn gather4_l_wraps_and_mirrors_each_tap_at_the_selected_mip() {
+        // Each texel stores its column. The two mips have 10 and 5 columns.
+        let typed = Typed {
+            slot: 1,
+            format: DXGI_FORMAT_R32_FLOAT,
+            stride: 0,
+            view: TestView::Texture { width: 10, levels: 2 },
+        };
+        // U address field, optional signed six-bit offset, level, U, two columns.
+        for (mode, offset, lod, u, columns) in [
+            (0, None, 0.0f32, 0.0f32, [9.0f32, 0.0]),
+            (0, None, 0.0, 1.0, [9.0, 0.0]),
+            (0, None, 0.0, -0.25, [7.0, 8.0]),
+            (0, None, 0.0, 0.5, [4.0, 5.0]),
+            (0, Some(0x20), 1.0, 0.0, [2.0, 3.0]), // -33, -32
+            (0, Some(0x1f), 1.0, 0.0, [0.0, 1.0]), // 30, 31
+            (1, None, 0.0, 1.25, [7.0, 6.0]),
+            (1, None, 1.0, -2.0, [0.0, 0.0]),
+            (3, None, 0.0, -0.25, [2.0, 1.0]),
+            (3, None, 0.0, -1.25, [9.0, 9.0]),
+        ] {
+            let v = 0.5f32.to_bits();
+            let case = match offset {
+                Some(by) => [by, u.to_bits(), v, lod.to_bits()],
+                None => [u.to_bits(), v, lod.to_bits(), 0],
+            };
+            for (tap, expected) in [0, 1].into_iter().zip(columns) {
+                let shader = crate::scope::with_cell(&lower::TEST_GATHER_ADDRESS, Some(true), || {
+                    gather_at_level(0x10 | mode, 0, 1, offset.is_some(), tap)
+                });
+                run_cases_with(&shader, &[case], Some(typed), |backend, _, got| {
+                    assert_eq!(
+                        f32::from_bits(got), expected,
+                        "{backend}: mode={mode} offset={offset:?} lod={lod} u={u} tap={tap}"
+                    );
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn gather4_l_can_restore_clamping_without_losing_border() {
+        let typed = Typed {
+            slot: 1,
+            format: DXGI_FORMAT_R32_FLOAT,
+            stride: 0,
+            view: TestView::Texture { width: 8, levels: 1 },
+        };
+        let case = [1.25f32.to_bits(), 0.5f32.to_bits(), 0, 0];
+        for (addr, expected) in [(0x10, 7.0f32), (0x16, 1.0)] {
+            let shader = crate::scope::with_cell(&lower::TEST_GATHER_ADDRESS, Some(false), || {
+                gather_at_level(addr, 2, 1, false, 0)
+            });
+            run_cases_with(&shader, &[case], Some(typed), |backend, _, got| {
+                assert_eq!(f32::from_bits(got), expected, "{backend}: addr={addr:#x}");
+            });
+        }
+    }
+
     #[test]
     fn gather4_l_honors_border_address_mode_and_clamps_mip() {
         let typed = Typed {
@@ -2038,35 +2207,7 @@ pub(super) mod gpu {
             (0x12, 0, 0x1, 20.0, 1.25, 3.0),
         ];
         for (addr, border, dmask, lod, u, expected) in cases_spec {
-            let mut body = vec![s_mov_b32(7, 0x80)];
-            body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
-            let words = [
-                (20, addr),
-                (21, 12u32 << 20), // min_lod=0, max_lod=12
-                (22, 1 << 26),     // mip point filter
-                (23, border << 30),
-            ];
-            for (reg, word) in words {
-                body.extend([s_mov_b32(reg, 0xFF), word]);
-            }
-            // image_gather4_l v[4..7], v1, s[12:19], s[20:23] dmask:<dmask>
-            // v4 receives (u0,v1); run_cases_with returns v0, so move v4 -> v0 after s_waitcnt.
-            body.extend([
-                0x3C << 26 | 0x44 << 18 | (dmask << 8) | 0x8,
-                1 | (4 << 8) | (3 << 16) | (5 << 21),
-                0xBF8C_0F70, // s_waitcnt vmcnt(0)
-                0x7E00_0304, // v_mov_b32 v0, v4
-            ]);
-            let shader = build_cs_full(
-                &body,
-                true,
-                test_cs_io([1, 1, 1]),
-                false,
-                true,
-                None,
-                0,
-                (|_| {}, |_| {}),
-            );
+            let shader = gather_at_level(addr, border, dmask, false, 0);
             let cases = [[u.to_bits(), 0.5f32.to_bits(), lod.to_bits(), 32]];
             run_cases_with(&shader, &cases, Some(typed), |backend, _, got| {
                 assert_eq!(
@@ -4250,6 +4391,95 @@ pub(super) mod gpu {
         }
     }
 
+    /// `v_mul_lo_u32 v<dst>, s74, v<by>` and `v_lshl_or_b32 v0, v<high>, 16, v<low>`.
+    fn times_cell(dst: u8, by: u8) -> [u32; 2] {
+        [0xD569_0000 | u32::from(dst), 74 | u32::from(vgpr(by)) << 9]
+    }
+
+    fn pair_to_v0(low: u8, high: u8) -> [u32; 2] {
+        [0xD76F_0000, u32::from(vgpr(high)) | 144 << 9 | u32::from(vgpr(low)) << 18]
+    }
+
+    /// A cell of 8 pixels reads the 16 x 16 block it lies in, keeps both places inside itself and
+    /// takes them for the map's only where they are; cells of 16 and 32 pixels get the title's.
+    #[test]
+    fn a_light_probe_stays_in_its_cell_at_ultra() {
+        let (words, _) = super::super::by_hash::gi_ultra_words();
+        let words = &words[..words.len() - 5]; // the jump back
+        let at = |word: u32| words.iter().position(|&w| w == word).unwrap();
+        let mut body = vec![s_mov_b32(74, 0), vop1(0x001, 0, vgpr(2)), vop1(0x001, 1, vgpr(3)), vop1(0x001, 10, vgpr(4))];
+        body.extend(times_cell(8, 0));
+        body.extend(times_cell(11, 1));
+        body.extend(&words[..at(0xF000_1108)]); // up to the map's read
+        body.extend(&words[at(0x7E38_0281)..at(0x7E0C_5506)]); // from `v28` to the `v_rcp_f32`
+        body.extend(&words[at(0x1018_0C20) + 1..]); // the last two sums
+        let mut cases = Vec::new();
+        for size in [8u32, 16, 32] {
+            for cell in [[0u32, 0], [1, 0], [0, 1], [1, 1], [213, 118], [106, 119]] {
+                for word in [0u32, 0x0f0f_0f0f, 0x0307_0c01, 0x0a02_0509, 0x0c0d_0e08, u32::MAX] {
+                    cases.push([size, cell[0], cell[1], word]);
+                }
+            }
+        }
+        // Bytes y, x of the farthest pixel, then y, x of the nearest.
+        let place = |[size, x, y, word]: [u32; 4], shift: u32| {
+            let at = [word >> (shift + 8) & 0xff, word >> shift & 0xff];
+            let cell = [x, y];
+            if size != 8 {
+                return ([0, 1].map(|i| size * cell[i] + at[i]), true);
+            }
+            let own = (0..2).all(|i| at[i] < 16 && at[i] / 8 == cell[i] % 2);
+            ([0, 1].map(|i| 8 * cell[i] + at[i] % 8), own)
+        };
+        let pack = |v: [u32; 2]| v[0] | v[1] << 16;
+        let mut own = [0; 2];
+        for (what, low, high) in [("nearest", 6, 7), ("farthest", 8, 9), ("own", 28, 29), ("block", 26, 27)] {
+            let mut body = body.clone();
+            body.extend(pair_to_v0(low, high));
+            run_cases(&build_valu_cs(&body), &cases, |backend, case, got| {
+                let (nearest, near_own) = place(case, 16);
+                let (farthest, far_own) = place(case, 0);
+                let [size, x, y, _] = case;
+                let want = match what {
+                    "nearest" => pack(nearest),
+                    "farthest" => pack(farthest),
+                    "own" => pack([near_own, far_own].map(u32::from)),
+                    _ => pack([x, y].map(|c| if size == 8 { c / 2 } else { c })),
+                };
+                assert_eq!(got, want, "{backend}: {what} of {case:x?}");
+                if size == 8 && what == "nearest" {
+                    assert_eq!([got & 0xffff, got >> 16].map(|p| p / 8), [x, y], "{backend}: outside of the cell");
+                    own[usize::from(near_own)] += 1;
+                }
+            });
+        }
+        assert!(own.iter().all(|&n| n != 0) || own == [0; 2], "both kinds of place: {own:?}");
+    }
+
+    /// Every texel of a light probe of 32 x 32 has twelve bytes of its own behind the program's
+    /// sums and inside its group memory, and the reads look where the store put them.
+    #[test]
+    fn the_texels_of_a_light_probe_lie_apart_from_its_sums_at_ultra() {
+        let (_, rules) = super::super::by_hash::gi_ultra_words();
+        let [first, second, third, reads @ ..] = &rules[..] else { panic!("a store") };
+        // The coordinates x, y are s0, s1, as v1, v2.
+        let store = [vec![vop1(0x001, 39, vgpr(1)), vop1(0x001, 40, vgpr(2))], first.to_vec(), second.to_vec(), third.to_vec()].concat();
+        let mut ways = vec![(store, 39u8)];
+        for (n, words) in reads.iter().enumerate() {
+            let (x, y, to) = if n < 2 { (27, 26, 28) } else { (26, 25, 27) };
+            ways.push(([vec![vop1(0x001, x, vgpr(1)), vop1(0x001, y, vgpr(2))], words.to_vec()].concat(), to));
+        }
+        assert_eq!(ways.len(), 5);
+        let cases: Vec<[u32; 4]> = [0, 1, 15, 16, 17, 31].into_iter().flat_map(|x| [0, 1, 15, 16, 31].map(|y| [x, y, 0, 0])).collect();
+        for (mut body, to) in ways {
+            body.push(vop1(0x001, 0, vgpr(to)));
+            run_cases(&build_valu_cs(&body), &cases, |backend, [x, y, ..], got| {
+                assert_eq!(got, 0x1400 + 12 * (x * 32 + y), "{backend}: texel {x}, {y}");
+                assert!(got >= 0x1300 && got + 12 <= 17408, "{backend}: texel {x}, {y}");
+            });
+        }
+    }
+
     #[test]
     fn multiple_returning_lds_counter_atomics_take_lane_pairs() {
         let body = &[
@@ -4590,7 +4820,7 @@ pub(super) mod gpu {
 
     /// Whether `host` runs waves of `lanes` lanes (between its `WaveLaneCountMin` and
     /// `WaveLaneCountMax`).
-    fn takes_waves_of(host: &Host, lanes: u32) -> bool {
+    pub(in crate::emit) fn takes_waves_of(host: &Host, lanes: u32) -> bool {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
         // SAFETY: a plain feature query with a valid out pointer.
         let asked = unsafe {
@@ -6716,24 +6946,33 @@ pub(super) mod gpu {
         }
     }
 
-    /// The byte the sun's shadow tiles are chosen by (`2f03a2df10503cef`), packed by the two
-    /// words `by_hash::CODE` puts in and stored as the program stores it, through a view of
-    /// bytes: only four bits of the OR over the wave get into it, whatever it holds past them.
+    /// The byte the sun's shadow tiles are chosen by (`2f03a2df10503cef` and `6298cb5bfeb38e94`),
+    /// packed by the two words `by_hash::CODE` puts in each and stored as the programs store it,
+    /// through a view of bytes: only four bits of the OR over the wave get into it, whatever it
+    /// holds past them.
     #[test]
     fn the_suns_tile_byte_takes_four_bits_of_the_wave() {
         use super::super::by_hash::CODE;
 
-        let edits: Vec<_> = CODE.iter().filter(|r| (r.len, r.fnv) == (7424, 0x7c6d_ae8c_1b0c_607b)).collect();
-        let at: Vec<_> = edits.iter().map(|r| (r.from, r.to, r.words.len(), r.every_host)).collect();
-        assert_eq!(at, [(0x1330, 0x1334, 1, true), (0x1354, 0x1358, 1, true)]);
-        for tiles in [[(0u32, 2u32), (1, 2), (6, 15), (0xF, 15)], [(0x10, 2), (0x1F, 15), (0x35, 2), (0xFFFF_FFF5, 7)]] {
+        // Each program's code, the places of its two words, and its registers: the OR over the wave,
+        // the tile's bits and the byte.
+        let programs = [
+            ((7424, 0x7c6d_ae8c_1b0c_607b), [0x1330, 0x1354], (20, 8, 46)),
+            ((5376, 0xef59_5edc_73bc_edba), [0xc6c, 0xca4], (16, 10, 44)),
+        ];
+        let sets = [[(0u32, 2u32), (1, 2), (6, 15), (0xF, 15)], [(0x10, 2), (0x1F, 15), (0x35, 2), (0xFFFF_FFF5, 7)]];
+        for (program, tiles) in programs.iter().flat_map(|p| sets.map(|tiles| (p, tiles))) {
+            let &(key, places, (wave, tile, byte)) = program;
+            let edits: Vec<_> = CODE.iter().filter(|r| (r.len, r.fnv) == key).collect();
+            let at: Vec<_> = edits.iter().map(|r| (r.from, r.to, r.words.len(), r.every_host)).collect();
+            assert_eq!(at, places.map(|from| (from, from + 4, 1, true)));
             // s_load_dwordx8 s[24:31], s[4:5], 32 (the table's second descriptor); v2 = 0
             let mut body = vec![0x3D << 26 | 0x03 << 18 | 24 << 6 | 4 >> 1, 125 << 25 | 32, vop1(0x001, 2, 128)];
             for (x, &(of_the_wave, of_the_tile)) in tiles.iter().enumerate() {
-                // s20 and s8 as the program has them, and its load over s20 between the two.
-                body.extend([s_mov_b32(20, 0xFF), of_the_wave, s_mov_b32(8, 128 + of_the_tile as u8)]);
-                body.extend([edits[0].words[0], s_mov_b32(20, 0x80), edits[1].words[0]]);
-                body.extend((3..7).map(|v| vop1(0x001, v, sgpr(46))));
+                // The two as the program has them, and its load over the first between the two words.
+                body.extend([s_mov_b32(wave, 0xFF), of_the_wave, s_mov_b32(tile, 128 + of_the_tile as u8)]);
+                body.extend([edits[0].words[0], s_mov_b32(wave, 0x80), edits[1].words[0]]);
+                body.extend((3..7).map(|v| vop1(0x001, v, sgpr(byte))));
                 body.push(vop1(0x001, 1, 128 + x as u16));
                 // image_store v[3:6], v[1:2] in s[24:31]
                 body.extend([0x3C << 26 | 8 << 18 | 0xF << 8 | 1 << 3, (24 >> 2) << 16 | 3 << 8 | 1]);
@@ -6756,7 +6995,7 @@ pub(super) mod gpu {
                 }
                 let words = run_two_views_with(&host, &shader, Some(DXGI_FORMAT_R8_UINT))
                     .unwrap_or_else(|e| panic!("{backend}: {e}"));
-                assert_eq!(words[128].to_le_bytes(), want, "{backend}: {tiles:x?}");
+                assert_eq!(words[128].to_le_bytes(), want, "{backend}, {key:x?}: {tiles:x?}");
             }
         }
     }
@@ -7040,6 +7279,66 @@ pub(super) mod gpu {
             assert_eq!(table.iter().filter(|o| *o == name).count(), 3, "two typed and a raw {name}: {table:?}");
             assert!(table.iter().any(|o| o == "handle 0x100b 0x0"), "the raw handle: {table:?}");
             assert_eq!(heap.iter().filter(|o| *o == name).count(), plain_heap.iter().filter(|o| *o == name).count());
+        }
+    }
+
+    /// Every lane below `lanes` (thread id in v0) adds its number and one to dword `1 + (lane & 7)`,
+    /// or with `one` to dword 1, of the table's raw view (dword 0 takes the fixture's own store),
+    /// in a console wave of 32 lanes or of 64.
+    fn counting_adds(lanes: u8, one: bool, glc: bool, wave64: bool) -> Vec<u32> {
+        let mut add = buffer_atomic(0x32, 2, 1, 8, false, glc);
+        add[0] |= 1 << 12 | 4; // offen, from byte 4 on
+        vec![
+            0x7C00_0000 | 0xC4 << 17 | (128 + u32::from(lanes)), // v_cmp_gt_u32 vcc_lo, lanes, v0
+            if wave64 { s_and_saveexec_vcc64(20) } else { s_and_saveexec_vcc(20) },
+            0x1B << 25 | 1 << 17 | (128 + if one { 0 } else { 7 }), // v_and_b32 v1, 7, v0
+            0x1A << 25 | 1 << 17 | 1 << 9 | (128 + 2),          // v_lshlrev_b32 v1, 2, v1
+            0x25 << 25 | 2 << 17 | (128 + 1),                   // v_add_nc_u32 v2, 1, v0
+            add[0],
+            add[1],
+        ]
+    }
+
+    /// Where the adds of a program are joined (`by_hash::SUMMED_ADDS`), one lane adds for all
+    /// with its dword, and the memory ends up as with an add of each lane, in console waves of
+    /// 32 and of 64 lanes, with lanes left out, for one dword and for eight. An add whose old
+    /// value the program takes stays each lane's own.
+    #[test]
+    fn joined_adds_leave_the_sums_of_each_lanes_own() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+        let build = |body: &[u32], threads: u32, summed_adds: bool| {
+            let _lowering = enter_lowering(Lowering { summed_adds, ..Default::default() });
+            let mut shader = None;
+            let (_, ops) = super::super::shader::recording(|| {
+                shader = Some(build_cs_with(body, false, [threads, 1, 1], threads == 64, false));
+            });
+            (shader.expect("built"), ops)
+        };
+        let count = |ops: &[String], name: &str| ops.iter().filter(|o| *o == name).count();
+        for threads in [32, 64] {
+            let taken = counting_adds(20, false, true, threads == 64);
+            assert_eq!(build(&taken, threads, true).1, build(&taken, threads, false).1, "a taken old value");
+            for (lanes, one) in [(threads as u8, false), (threads as u8, true), (20, false), (1, false), (0, true)] {
+                let body = counting_adds(lanes, one, false, threads == 64);
+                let (own, own_ops) = build(&body, threads, false);
+                let (joined, ops) = build(&body, threads, true);
+                assert_eq!(count(&own_ops, "waveIsFirstLane"), 0);
+                assert_eq!((count(&ops, "waveIsFirstLane"), count(&ops, "waveActiveOp.i32")), (1, 1), "{ops:?}");
+                assert_eq!(count(&ops, "atomicBinOp.i32"), count(&own_ops, "atomicBinOp.i32"));
+                let mut want = [0u32; 8];
+                for lane in 0..u32::from(lanes) {
+                    want[if one { 0 } else { lane as usize & 7 }] += lane + 1;
+                }
+                let _gpu = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                run_on_capable_backends(device, |label, host| {
+                    for (form, shader) in [("own", &own), ("joined", &joined)] {
+                        let got = run_words(host, shader, [0; 4], 9)?;
+                        assert_eq!(got[1..], want, "{label}: {form} adds of {lanes} of {threads} lanes, one dword {one}");
+                    }
+                    Ok(())
+                })
+                .unwrap_or_else(|e| panic!("{e}"));
+            }
         }
     }
 
@@ -7947,8 +8246,20 @@ pub(super) mod gpu {
         }
     }
 
-    /// `words`, a pixel program that exports one colour, lowered, and the DXIL operations made.
+    // Other tests open the machine's adapter, which can switch the process to Intel.
     fn lowered_pixel(words: &[u32]) -> (lower::Lowered, Vec<String>) {
+        lowered_pixel_on(words, false)
+    }
+
+    /// `words`, a pixel program that exports one colour, lowered, and the DXIL operations made.
+    fn lowered_pixel_on(words: &[u32], intel: bool) -> (lower::Lowered, Vec<String>) {
+        struct Restore(Option<bool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                lower::TEST_HOST_INTEL.set(self.0);
+            }
+        }
+        let _restore = Restore(lower::TEST_HOST_INTEL.replace(Some(intel)));
         let native = NativeProgram {
             stage: HwStage::Ps,
             wave64: false,
@@ -8066,8 +8377,7 @@ pub(super) mod gpu {
             "quad_live must emit exactly 2x quadOp.i32 (AcrossX + AcrossY), got {quad_ops}: {ops:?}"
         );
 
-        // The form of an Intel card under Windows: the kill asks nothing, every lane goes on, and
-        // the killed ones are discarded at the export (Intel's compiler fails on the asking).
+        // In the export form every lane goes on and the killed ones are discarded at the export.
         let (lowered, ops) = lower::with_kills_going_on(|| lowered_pixel(words));
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = lowered.dxil.clone();
@@ -8079,6 +8389,43 @@ pub(super) mod gpu {
         // (The second is the end of the lanes that skip the export.)
         let ends: Vec<_> = ops.iter().filter(|o| *o == "discard" || o.starts_with("storeOutput")).collect();
         assert_eq!(ends, ["discard", "storeOutput.f32", "storeOutput.f32", "storeOutput.f32", "storeOutput.f32", "discard"]);
+    }
+
+    /// On an Intel card under Windows the kill asks its quad lane by lane, the code Arc B-series
+    /// cards have compiled for the pixel programs that write a target; every other host keeps
+    /// the two reads across the quad. Both are valid DXIL, and nothing else of the program differs.
+    #[test]
+    fn an_intel_card_asks_the_quad_lane_by_lane() {
+        // The program of `a7_quad_live_uses_quad_op_across_x_and_y`.
+        let words: &[u32] = &[
+            v_cmp_eq_v0(0),
+            0x8000_0000 | (0x0E << 23) | (106 << 8) | 126,
+            0xBF84_0004,
+            0xBE80_0000 | (126 << 16) | (0x09 << 8),
+            vop1(0x001, 1, 242),
+            0xF800_180F,
+            0x0101_0101,
+            S_ENDPGM,
+        ];
+        let count = |ops: &[String], name: &str| ops.iter().filter(|op| *op == name).count();
+        // Simulate the process having selected Intel before the across-quad fixtures run.
+        let was = lower::TEST_HOST_INTEL.replace(Some(true));
+        let (_, other) = lowered_pixel(words);
+        let (lowered, intel) = lowered_pixel_on(words, true);
+        let restored = lower::TEST_HOST_INTEL.replace(was);
+        assert_eq!(restored, Some(true));
+        assert_eq!((count(&other, "quadOp.i32"), count(&other, "quadReadLaneAt.i32")), (2, 0), "{other:?}");
+        let expected = if larp_core::wine::on_wine() { (2, 0) } else { (0, 4) };
+        assert_eq!((count(&intel, "quadOp.i32"), count(&intel, "quadReadLaneAt.i32")), expected, "{intel:?}");
+        assert_eq!(count(&intel, "isHelperLane.i1"), count(&other, "isHelperLane.i1"));
+        let rest = |ops: &[String]| -> Vec<String> {
+            ops.iter().filter(|op| !op.starts_with("quad")).cloned().collect()
+        };
+        assert_eq!(rest(&intel), rest(&other));
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = lowered.dxil.clone();
+            v.validate(&mut copy).expect("the Intel quad read must validate");
+        }
     }
 
     /// The words lowered as a mesh program of 128 threads with `LARP_LOOP_EXIT` as given, and

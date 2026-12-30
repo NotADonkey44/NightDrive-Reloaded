@@ -58,6 +58,8 @@ use windows::core::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
 
+pub(crate) mod earlier;
+
 /// The effect's name in log lines, and the variable that pins its provider
 /// version ([`ffx::resolve_version_override`]).
 const LABEL: &str = "FSR frame generation";
@@ -362,8 +364,9 @@ fn picture(texture: &ID3D12Resource, state: u32, format: DXGI_FORMAT) -> Resourc
 pub(crate) struct Frame<'a> {
     /// The swap chain the pictures are shown on.
     pub swap_chain: *mut c_void,
-    /// Our copies of the frame's depth and motion vectors, in the state of
-    /// a shader's read outside the pixel stage.
+    /// Our copies of the frame's depth (or the one the camera before saw,
+    /// [`earlier`]) and motion vectors, in the state of a shader's read
+    /// outside the pixel stage.
     pub depth: &'a ID3D12Resource,
     pub vectors: &'a ID3D12Resource,
     /// The title's picture, in the same state; and the generated one's
@@ -430,6 +433,11 @@ impl Context {
     /// The runtime that made it.
     pub(crate) fn library(&self) -> ffx::Library {
         self.library
+    }
+
+    /// Whether it gets each frame's depth as the camera before saw it ([`earlier`]).
+    pub(crate) fn takes_earlier_depth(&self) -> bool {
+        self.library == ffx::Library::Amd && earlier::wanted(&self.provider)
     }
 
     /// A context for pictures of `size` and `format`, from inputs of
@@ -882,6 +890,11 @@ impl Proxy {
             return Err(err);
         }
         Ok(())
+    }
+
+    /// [`Context::takes_earlier_depth`] of the generator it has.
+    pub(crate) fn takes_earlier_depth(&self) -> bool {
+        self.generator.as_ref().is_some_and(|(_, context)| context.takes_earlier_depth())
     }
 
     pub(crate) fn is_armed(&self) -> bool {

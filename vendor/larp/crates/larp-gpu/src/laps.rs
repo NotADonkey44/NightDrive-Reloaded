@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 /// the list to grow.
 const ROOM: usize = 1 << 16;
 /// A frame longer than this is counted as a stutter.
-const STUTTER_US: u32 = 50_000;
+pub(crate) const STUTTER_US: u32 = 50_000;
 /// Only intervals longer than one second can account for a third of a route gap >3 s.
 const LONG_US: u32 = 1_000_000;
 

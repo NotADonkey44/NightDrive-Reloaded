@@ -232,6 +232,8 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one_domain: bool) -> u64
 
 struct Placement {
     title: u64,
+    // Primary L3 domain / CCD mask used by AudioCores::Primary when requested.
+    primary: Option<u64>,
     // Logical processors of strictly lower efficiency classes, not other CCDs.
     hybrid_background: u64,
     // One sibling per physical core on the larger-L3 X3D domain, then the smaller-L3 domain.
@@ -251,9 +253,12 @@ fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], mode: Mode) -> Option<Plac
     let fast = fast_mask(cores)?;
     let under = largest_cache_mask(caches, fast, mode == Mode::Ccd);
     let title = if under != 0 { under } else { fast };
+    let primary = (!caches.is_empty())
+        .then(|| largest_cache_mask(caches, fast, true))
+        .filter(|&mask| mask != 0 && mask != title);
     let (preload_large, preload_small) = preload_cores(cores, caches).unwrap_or_default();
     let hybrid_background = cores.iter().fold(0, |all, &(_, mask)| all | mask) & !fast;
-    Some(Placement { title, hybrid_background, preload_large, preload_small })
+    Some(Placement { title, primary, hybrid_background, preload_large, preload_small })
 }
 
 // Only asymmetric two-domain L3 layouts (dual-CCD X3D). During startup warmup
@@ -353,6 +358,7 @@ fn from_description(
     // A partial/overlapping topology must not be used to decide worker affinity.
     if count.is_none() {
         placement.hybrid_background = 0;
+        placement.primary = None;
     }
     Some((placement, count))
 }
@@ -405,19 +411,34 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
     }
 }
 
+/// Logical processors the title's startup placement leaves eligible.
+/// With explicit title-managed affinity, there is no one known mask for
+/// all title threads; automatic priority changes then stay off.
+fn eligible_title_processors(mode: Mode, allowed: Option<usize>, bound: Option<usize>) -> u32 {
+    if mode == Mode::Title {
+        return 0;
+    }
+    let Some(allowed) = allowed else { return 0 };
+    bound.map_or(allowed, |bound| bound & allowed).count_ones()
+}
+
 /// Reads the mode and, in [`Mode::Fast`], which processors threads are
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
+    let bound = bound_to();
+    let placement_mode = mode();
+    let allowed = if placement_mode == Mode::Title { None } else { topology().map(|host| host.allowed) };
+    larp_core::processors::set_title_logical(eligible_title_processors(placement_mode, allowed, bound));
     if larp_core::switch::asked("LARP_THIN_LAYOUT") != Some(false)
         && let Some(host) = topology()
         && let Ok(cores) = classed_cores()
     {
         larp_gpu::list::set_worker_layout(worker_layout(
-            &cores, host.system as u64, host.allowed as u64, bound_to().unwrap_or(0) as u64,
+            &cores, host.system as u64, host.allowed as u64, bound.unwrap_or(0) as u64,
         ));
     }
-    if let Some(bound) = bound_to() {
+    if let Some(bound) = bound {
         larp_gpu::on_frame_thread(frame_thread);
         if larp_core::switch::asked("LARP_SHADOW_HYBRID_WORKERS") == Some(true)
             && let Some(host) = topology()
@@ -443,16 +464,16 @@ pub fn start() {
             ),
         }
     }
-    if larp_core::switch::asked("LARP_BACKGROUND_QUIET") == Some(true) {
+    if let Some(policy) = driver_policy() {
         let cpus = topology().and_then(|host| {
             let cores = classed_cores().ok()?;
-            background_cpus(&cores, host.system as u64, host.allowed as u64, bound_to().unwrap_or(0) as u64)
+            driver_cpus(policy, &cores, host.system as u64, host.allowed as u64, bound_to().unwrap_or(0) as u64)
         });
         match (topology(), cpus) {
             (Some(host), Some(cpus)) => larp_gpu::set_driver_thread_cpus(host.system, cpus as usize),
             _ => tracing::info!(
-                "driver threads: LARP_BACKGROUND_QUIET needs {QUIET_PROCESSORS} processors in one group, all of them \
-                 open to this process; the runtime's background threads are left alone"
+                ?policy,
+                "driver threads: need an eligible topology and enough processors; the runtime's background threads are left alone"
             ),
         }
     }
@@ -525,25 +546,97 @@ const QUIET_PROCESSORS: u32 = 8;
 /// `bound` to, which are cores of the slower kind or under the other cache;
 /// with the title unbound, the last two of all, one core's hardware threads
 /// where a core has two.
+#[cfg(test)]
 fn background_cpus(cores: &[(u8, u64)], system: u64, allowed: u64, bound: u64) -> Option<u64> {
+    driver_cpus(DriverPolicy::Quiet, cores, system, allowed, bound)
+}
+
+/// Both switches select the same existing CPU-set watcher. Quiet wins even
+/// when its topology is refused. The numeric mode never hard-pins threads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DriverPolicy {
+    Quiet,
+    Count(u32),
+}
+
+fn selected_driver_policy(quiet: bool, count: Option<u32>, mode: Mode) -> Option<DriverPolicy> {
+    if quiet {
+        return Some(DriverPolicy::Quiet);
+    }
+    count
+        .filter(|n| (1..64).contains(n) && matches!(mode, Mode::Fast | Mode::Ccd))
+        .map(DriverPolicy::Count)
+}
+
+fn driver_policy() -> Option<DriverPolicy> {
+    static POLICY: OnceLock<Option<DriverPolicy>> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let quiet = larp_core::switch::asked("LARP_BACKGROUND_QUIET") == Some(true);
+        // No number need be read or placement mode queried for the ordinary
+        // quiet policy, even when it cannot select a topology.
+        if quiet {
+            return Some(DriverPolicy::Quiet);
+        }
+        let count = larp_core::switch::number::<u32>("LARP_DRIVER_CORES")
+            .filter(|n| (1..64).contains(n))?;
+        selected_driver_policy(false, Some(count), mode())
+    })
+}
+
+fn driver_cpus(policy: DriverPolicy, cores: &[(u8, u64)], system: u64, allowed: u64, bound: u64) -> Option<u64> {
     physical_count(cores, system, system)?;
     if allowed != system || system.count_ones() < QUIET_PROCESSORS {
         return None;
     }
     let outside = system & !bound;
-    let from = if outside.count_ones() >= 2 { outside } else { system };
+    let count = match policy {
+        DriverPolicy::Quiet => 2,
+        DriverPolicy::Count(n) if (1..64).contains(&n) && n < system.count_ones() => n,
+        DriverPolicy::Count(_) => return None,
+    };
+    let from = if outside.count_ones() >= count {
+        outside
+    } else if policy == DriverPolicy::Quiet {
+        system
+    } else {
+        // Do not request overlapping affinity for the configurable policy.
+        return None;
+    };
     // A core's hardware threads need not have numbers next to each other.
     let mut masks: Vec<u64> = cores.iter().map(|core| core.1 & from).filter(|&mask| mask != 0).collect();
     masks.sort_unstable_by_key(|mask| mask.leading_zeros());
     let mut chosen = 0u64;
     for mut core in masks {
-        while core != 0 && chosen.count_ones() < 2 {
+        while core != 0 && chosen.count_ones() < count {
             let cpu = 1 << (63 - core.leading_zeros());
             chosen |= cpu;
             core ^= cpu;
         }
     }
     Some(chosen)
+}
+
+#[cfg(test)]
+#[test]
+fn configured_driver_count_uses_one_guarded_policy() {
+    let single: Vec<_> = (0..8).map(|i| (0, 1u64 << i)).collect();
+    let pairs: Vec<_> = (0..16).map(|i| (0, 0b11u64 << (2*i))).collect();
+    assert_eq!(selected_driver_policy(true, Some(4), Mode::Fast), Some(DriverPolicy::Quiet));
+    assert_eq!(selected_driver_policy(true, Some(4), Mode::Free), Some(DriverPolicy::Quiet));
+    assert_eq!(selected_driver_policy(false, Some(4), Mode::Fast), Some(DriverPolicy::Count(4)));
+    for mode in [Mode::Title, Mode::Free] {
+        assert_eq!(selected_driver_policy(false, Some(4), mode), None);
+    }
+    for count in [None, Some(0), Some(64)] {
+        assert_eq!(selected_driver_policy(false, count, Mode::Fast), None);
+    }
+    assert_eq!(driver_cpus(DriverPolicy::Count(4), &single, 0xff, 0xff, 0x0f), Some(0xf0));
+    assert_eq!(driver_cpus(DriverPolicy::Count(2), &pairs, 0xffff_ffff, 0xffff_ffff, 0xffff_0000), Some(0xc000));
+    assert_eq!(driver_cpus(DriverPolicy::Count(4), &single, 0xff, 0xff, 0x1f), None);
+    assert_eq!(driver_cpus(DriverPolicy::Count(8), &single, 0xff, 0xff, 0), None);
+    assert_eq!(driver_cpus(DriverPolicy::Count(2), &single, 0xff, 0x7f, 0), None);
+    assert_eq!(driver_cpus(DriverPolicy::Count(2), &single[..6], 0x3f, 0x3f, 0), None);
+    assert_eq!(driver_cpus(DriverPolicy::Count(2), &single[..7], 0xff, 0xff, 0), None);
 }
 
 #[cfg(test)]
@@ -586,11 +679,9 @@ fn background_cores() -> Option<u64> {
     let host = topology()?;
     let cores = classed_cores().ok()?;
     let (system, allowed, bound) = (host.system as u64, host.allowed as u64, bound_to()? as u64);
-    let quiet = if larp_core::switch::asked("LARP_BACKGROUND_QUIET") == Some(true) {
-        background_cpus(&cores, system, allowed, bound).unwrap_or(0)
-    } else {
-        0
-    };
+    let quiet = driver_policy()
+        .and_then(|policy| driver_cpus(policy, &cores, system, allowed, bound))
+        .unwrap_or(0);
     efficient_cpus(&cores, host.placement.hybrid_background & allowed & !bound, quiet)
 }
 
@@ -633,6 +724,10 @@ fn background_work_gets_the_efficient_cores_of_a_hybrid_only() {
     let (cores, all) = hybrid(6, 8, 0);
     assert_eq!(chosen(&cores, &[], all, all, false), Some(0xf_f000));
     assert_eq!(chosen(&cores, &[], all, all, true), Some(0x3_f000), "the driver's threads have the last two");
+    // Efficient workers choose their CPUs before the device starts its watcher.
+    let reserved = driver_cpus(DriverPolicy::Count(4), &cores, all, all, 0xfff).unwrap();
+    assert_eq!(reserved, 0xf_0000);
+    assert_eq!(efficient_cpus(&cores, 0xf_f000, reserved), Some(0xf000));
     // Held to a part of the PC: what is left of the efficient cores.
     assert_eq!(chosen(&cores, &[], all, 0x0_ffff, false), Some(0xf000));
     assert_eq!(chosen(&cores, &[], all, 0x0_7fff, false), None, "three");
@@ -736,6 +831,24 @@ pub fn fast_core_count() -> Option<usize> {
     topology()?.fast
 }
 
+/// Effective logical processor count available to title and frame threads
+/// (the bound P-core / L3-domain pool when fast or ccd mode binds, else total
+/// logical processors).
+pub fn effective_frame_threads() -> usize {
+    bound_to()
+        .map(|m| m.count_ones() as usize)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
+}
+
+fn physical_or_estimate(physical: usize, logical: usize) -> usize {
+    // Without topology, assume two SMT siblings rather than oversizing the DSP pool.
+    if physical == 0 { (logical / 2).max(1) } else { physical }
+}
+
+pub(crate) fn physical_fast_cores() -> usize {
+    physical_or_estimate(fast_core_count().unwrap_or(0), effective_frame_threads())
+}
+
 fn topology() -> Option<&'static Topology> {
     static HOST: OnceLock<Option<Topology>> = OnceLock::new();
     HOST.get_or_init(discover).as_ref()
@@ -816,6 +929,142 @@ fn bind(thread: *mut c_void, side: Side) {
 
 fn current_thread() -> *mut c_void {
     host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioCores {
+    Fast,
+    Primary,
+    All,
+}
+
+impl AudioCores {
+    fn parse(value: Option<&str>) -> Self {
+        let value = value.map(larp_core::switch::unquoted).map(std::ffi::OsStr::new);
+        match larp_core::switch::word_in("LARP_AUDIO_CORES", value, &["fast", "primary", "all"]) {
+            Some("primary") => Self::Primary,
+            Some("all") => Self::All,
+            _ => Self::Fast,
+        }
+    }
+
+    fn get() -> Self {
+        static POLICY: OnceLock<AudioCores> = OnceLock::new();
+        *POLICY.get_or_init(|| Self::parse(std::env::var("LARP_AUDIO_CORES").ok().as_deref()))
+    }
+
+    fn mask(self, mode: Mode, bound: Option<usize>, primary: Option<usize>) -> Option<usize> {
+        if mode == Mode::Free {
+            return None;
+        }
+        match self {
+            Self::Fast => bound,
+            Self::Primary => primary.or(bound),
+            Self::All => None,
+        }
+    }
+}
+
+fn primary_audio_mask() -> Option<usize> {
+    let host = topology()?;
+    let primary = host.placement.primary? & host.allowed as u64;
+    (primary != 0 && primary != host.allowed as u64).then_some(primary as usize)
+}
+
+fn bind_audio(thread: *mut c_void, policy: AudioCores) {
+    if mode() == Mode::Free {
+        return;
+    }
+    if let Some(mask) = policy.mask(mode(), bound_to(), primary_audio_mask()) {
+        // SAFETY: a host thread handle and a subset of the process mask.
+        if unsafe { windows_sys::Win32::System::Threading::SetThreadAffinityMask(thread, mask) } == 0 {
+            tracing::debug!("audio: host declined thread affinity");
+        }
+    }
+}
+
+fn disable_thread_power_throttling(thread: *mut c_void) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+    };
+    let keep = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: the host borrows the thread handle and the typed state only for this call.
+    unsafe {
+        SetThreadInformation(thread, ThreadPowerThrottling, (&raw const keep).cast(), size_of_val(&keep) as u32) != 0
+    }
+}
+
+// The task handle must be reverted by the thread that registered it. Keeping
+// the raw pointer in the guard makes it neither Send nor Sync.
+pub(crate) struct ProAudio {
+    handle: *mut c_void,
+    revert: unsafe extern "system" fn(*mut c_void) -> i32,
+}
+
+impl Drop for ProAudio {
+    fn drop(&mut self) {
+        // SAFETY: this guard owns one successful registration on this thread.
+        unsafe { (self.revert)(self.handle) };
+    }
+}
+
+#[cfg(windows)]
+fn register_pro_audio() -> Option<ProAudio> {
+    type Set = unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void;
+    type Revert = unsafe extern "system" fn(*mut c_void) -> i32;
+    // Resolve both exports before acquiring anything. The host caches the DLL.
+    static AVRT: OnceLock<Option<(Set, Revert)>> = OnceLock::new();
+    let &(set, revert) = AVRT
+        .get_or_init(|| {
+            let set = crate::host::function("avrt.dll", "AvSetMmThreadCharacteristicsW")?;
+            let revert = crate::host::function("avrt.dll", "AvRevertMmThreadCharacteristics")?;
+            // SAFETY: these are the documented signatures of the System32 exports.
+            Some(unsafe {
+                (std::mem::transmute::<usize, Set>(set), std::mem::transmute::<usize, Revert>(revert))
+            })
+        })
+        .as_ref()?;
+    let mut index = 0;
+    // SAFETY: NUL-terminated task name and a writable task index.
+    let handle = unsafe { set(windows_sys::w!("Pro Audio"), &mut index) };
+    if handle.is_null() {
+        None
+    } else {
+        Some(ProAudio { handle, revert })
+    }
+}
+
+#[cfg(not(windows))]
+fn register_pro_audio() -> Option<ProAudio> {
+    None
+}
+
+// Keep real-time MMCSS scheduling opt-in on hybrid and small CPUs, where
+// boosting more workers can starve the threads they depend on.
+pub(crate) fn audio_mmcss() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::apu::asynchronous() && larp_core::switch::asked("LARP_AUDIO_MMCSS").unwrap_or(false))
+}
+
+/// Keep the returned guard for the whole worker loop. Workers keep the active
+/// denormal mode and audio core placement alongside priority and throttling QoS.
+#[must_use]
+pub(crate) fn audio_thread(priority: Option<i32>, role: &'static str, mmcss: bool) -> Option<ProAudio> {
+    apply_thread_denormal_mode();
+    let thread = current_thread();
+    bind_audio(thread, AudioCores::get());
+    let priority = priority?;
+    let high_qos = disable_thread_power_throttling(thread);
+    // SAFETY: the pseudo-handle refers to this worker.
+    let raised = unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) != 0 };
+    let guard = if mmcss { register_pro_audio() } else { None };
+    tracing::info!(role, priority, raised, high_qos, mmcss = guard.is_some(), "audio: worker scheduling");
+    guard
 }
 
 /// MXCSR flush-to-zero (results) and denormals-are-zero (inputs) bits.
@@ -1263,15 +1512,31 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         CONSOLE_PROCESSORS, CREATE_SUSPENDED, Mode, Placed, apply_affinity_mask, current_thread,
-        current_thread_mask, host_group_affinity, largest_cache_mask, parse_mode,
+        current_thread_mask, eligible_title_processors, host_group_affinity, largest_cache_mask, parse_mode,
         place_affinity_mask, place_group_affinity_mask, placed,
         resume_created_thread,
     };
     use std::ffi::c_void;
     use std::ffi::OsStr;
+
+    pub(crate) fn frame_counts(physical: usize, smt: bool, efficiency: usize) -> (usize, usize) {
+        let width = if smt { 2 } else { 1 };
+        let mut cores = (0..physical)
+            .map(|i| (1, ((1u64 << width) - 1) << (width * i)))
+            .collect::<Vec<_>>();
+        cores.extend((0..efficiency).map(|i| (0, 1 << (width * physical + i))));
+        let allowed = (1 << (width * physical + efficiency)) - 1;
+        let selected = super::select(&cores, &[], Mode::Fast).unwrap();
+        let bound = (selected.title != allowed).then_some((selected.title & allowed) as usize);
+        let logical = bound
+            .map(|m| m.count_ones() as usize)
+            .unwrap_or_else(|| allowed.count_ones() as usize);
+        let fast_phys = super::physical_count(&cores, selected.title & allowed, allowed).unwrap_or(0);
+        (logical, super::physical_or_estimate(fast_phys, logical))
+    }
 
     /// A 5950X / 7950X / 9950X: two CCDs of 8 cores (16 processors) under
     /// two 32 MiB caches.
@@ -1284,6 +1549,25 @@ mod tests {
         entry[12..16].copy_from_slice(&(32u32 << 20).to_le_bytes());
         entry[40..48].copy_from_slice(&mask.to_le_bytes());
         entry
+    }
+
+    #[test]
+    fn the_processors_eligible_to_title_threads_are_counted() {
+        let eligible = eligible_title_processors;
+        let host = 0xffff_ffff;
+        for mode in [Mode::Fast, Mode::Ccd, Mode::Free] {
+            assert_eq!(eligible(mode, Some(0xf), None), 4, "32 host / 4 allowed");
+            assert_eq!(eligible(mode, Some(0xfff), None), 12, "32 host / 12 allowed");
+            assert_eq!(eligible(mode, Some(host), None), 32);
+            assert_eq!(eligible(mode, None, None), 0);
+            assert_eq!(eligible(mode, Some(0), None), 0);
+        }
+        // The binding decision is the same one used when title/frame threads start.
+        assert_eq!(eligible(Mode::Fast, Some(host), Some(0xff)), 8, "eight fast logical processors");
+        assert_eq!(eligible(Mode::Ccd, Some(host), Some(0xffff)), 16, "one CCD");
+        assert_eq!(eligible(Mode::Fast, Some(0xf), Some(0xff)), 4, "intersect process affinity");
+        assert_eq!(eligible(Mode::Fast, Some(0xf), Some(0xf0)), 0, "disjoint mask unknown");
+        assert_eq!(eligible(Mode::Title, Some(host), None), 0, "title-managed affinity varies by thread");
     }
 
     #[test]
@@ -2037,5 +2321,28 @@ mod ftz_daz_tests {
             .output()
             .expect("spawn flush denormals probe");
         assert_probe_passed("flush", &flush_out);
+    }
+}
+
+#[cfg(test)]
+mod audio_placement_tests {
+    use super::{AudioCores, Mode, physical_or_estimate};
+
+    #[test]
+    fn audio_cores_and_physical_estimate_match_policy() {
+        for value in [None, Some(""), Some("fast"), Some("FAST"), Some("other")] {
+            assert_eq!(AudioCores::parse(value), AudioCores::Fast);
+        }
+        assert_eq!(AudioCores::parse(Some(" primary ")), AudioCores::Primary);
+        assert_eq!(AudioCores::parse(Some("all")), AudioCores::All);
+        assert_eq!(AudioCores::parse(Some(" \"ALL\" ")), AudioCores::All);
+        assert_eq!(AudioCores::Fast.mask(Mode::Fast, Some(0xff), Some(0x0f)), Some(0xff));
+        assert_eq!(AudioCores::Primary.mask(Mode::Fast, Some(0xff), Some(0x0f)), Some(0x0f));
+        assert_eq!(AudioCores::Primary.mask(Mode::Fast, Some(0xff), None), Some(0xff));
+        assert_eq!(AudioCores::All.mask(Mode::Fast, Some(0xff), Some(0x0f)), None);
+        assert_eq!(AudioCores::Primary.mask(Mode::Free, Some(0xff), Some(0x0f)), None);
+        assert_eq!(physical_or_estimate(0, 16), 8);
+        assert_eq!(physical_or_estimate(6, 16), 6);
+        assert_eq!(physical_or_estimate(0, 1), 1);
     }
 }

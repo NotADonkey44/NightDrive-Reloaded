@@ -17,9 +17,14 @@
 //! A bind costs one atomic load and two comparisons ([`wants`]), a draw a
 //! check for a candidate, a submitted list one atomic load; a lock is taken
 //! for the pass alone, about once a frame.
+//!
+//! That a list drew the pass at all is known at once, to every list
+//! ([`note_drawn`], [`drawn_near`]): a dispatch recorded before that list is
+//! submitted then knows that its frame has a pass, which its own submission
+//! finds ([`super::Late`]).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::Fallback;
@@ -75,6 +80,11 @@ pub(crate) struct Bound {
     /// The submission that ran that recording; 0 while it is the list's
     /// alone.
     pub(crate) submission_seq: u64,
+    /// Its place among the passes submitted, counted from 1 in the order the
+    /// lists run; 0 while it is the list's alone. What tells a pass
+    /// submitted behind the last upscaler dispatch from one ahead of it
+    /// ([`since_last_dispatch`]).
+    order: u64,
     /// Number of alias barriers before this pass in its recording.
     alias_event_count: usize,
     /// Global alias generation at the point this pass was submitted.
@@ -157,6 +167,82 @@ impl Bind {
 const SLOTS: usize = 4;
 
 type Slots = [Option<Bound>; SLOTS];
+
+/// The frame in which a list last recorded a draw into the pass, by size:
+/// the size's two sides in a word's high half, the low half of the frame's
+/// number in its low; 0 for none. Written where a list records the pass,
+/// submitted or not, so it says only that the title draws a scene of that
+/// size, never which targets hold it. One static instance ([`DRAWN`]), and
+/// one per test.
+struct Drawn([AtomicU64; SLOTS]);
+
+static DRAWN: Drawn = Drawn::new();
+
+impl Drawn {
+    const fn new() -> Self {
+        Drawn([const { AtomicU64::new(0) }; SLOTS])
+    }
+
+    /// A size as a word keeps it. No texture has a side past 16 bits.
+    fn key([width, height]: [u32; 2]) -> u64 {
+        u64::from(width & 0xffff) << 48 | u64::from(height & 0xffff) << 32
+    }
+
+    /// The frames between a word's draw and `frame`, on either side: the
+    /// list that draws the pass may be opened after the dispatch's.
+    fn apart(word: u64, frame: u32) -> u32 {
+        let drawn = word as u32;
+        frame.wrapping_sub(drawn).min(drawn.wrapping_sub(frame))
+    }
+
+    /// A list recorded a draw at `size` pixels in `frame`: kept in the place
+    /// of its size, else in a free one, else in that of the draw farthest
+    /// from it. Two lists that record at once may take the same place: the
+    /// later store stands, and the other size is noted again at its next
+    /// draw.
+    fn note(&self, size: [u32; 2], frame: u64) {
+        let key = Self::key(size);
+        if key == 0 {
+            return;
+        }
+        let frame = frame as u32;
+        let words: [u64; SLOTS] = std::array::from_fn(|at| self.0[at].load(Relaxed));
+        let at = words
+            .iter()
+            .position(|&word| word != 0 && word & !0xffff_ffff == key)
+            .or_else(|| words.iter().position(|&word| word == 0))
+            .or_else(|| (0..SLOTS).max_by_key(|&at| Self::apart(words[at], frame)))
+            .unwrap_or(0);
+        self.0[at].store(key | u64::from(frame), Relaxed);
+    }
+
+    /// Whether a draw at `size` pixels is kept at most `most` frames from
+    /// `frame`.
+    fn near(&self, size: [u32; 2], frame: u64, most: u64) -> bool {
+        let key = Self::key(size);
+        let most = u32::try_from(most).unwrap_or(u32::MAX);
+        self.0.iter().map(|word| word.load(Relaxed)).any(|word| {
+            word != 0 && word & !0xffff_ffff == key && Self::apart(word, frame as u32) <= most
+        })
+    }
+
+    fn forget(&self) {
+        for word in &self.0 {
+            word.store(0, Relaxed);
+        }
+    }
+}
+
+/// A list recorded a draw into `pass` in `frame`.
+pub(super) fn note_drawn(pass: &GbufferCandidate, frame: u64) {
+    DRAWN.note(pass.size, frame);
+}
+
+/// Whether some list recorded a draw into the pass at `size` pixels at most
+/// `most` frames from `frame`, be it submitted or not.
+pub(super) fn drawn_near(size: [u32; 2], frame: u64, most: u64) -> bool {
+    DRAWN.near(size, frame, most)
+}
 
 /// Whether a bind of `targets` render targets, with a depth target or not
 /// (`has_depth`), may be the pass: the caller then gathers it as a [`Bind`].
@@ -405,6 +491,7 @@ impl OnList {
                 frame,
                 recording_id,
                 submission_seq: 0,
+                order: 0,
                 alias_event_count: self.alias_events.len(),
                 alias_global_generation: 0,
                 alias_generation: [0; READ],
@@ -508,6 +595,60 @@ impl OnList {
 struct Recorder {
     slots: Mutex<Slots>,
     aliases: OnceLock<Mutex<AliasTracker>>,
+    /// Where the submissions stand ([`Order`]). Taken alone or inside
+    /// `slots`, never around it.
+    order: Mutex<Order>,
+}
+
+/// Where the submissions stand: one state under one lock, so that whoever
+/// looks at it at a camera cut ([`Recorder::reset`]) sees the last dispatch
+/// and what still waits as they belong together, never one from before a
+/// submission and the other from behind it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Order {
+    /// The passes submitted so far ([`Bound::order`] of the last).
+    put: u64,
+    /// `put` when the last list that holds an upscaler dispatch was
+    /// submitted ([`Order::dispatch_submitted`]).
+    dispatched: u64,
+    /// The lists that hold an upscaler dispatch and were not submitted yet
+    /// ([`Recorder::dispatch_recorded`]). While one waits, `dispatched` is
+    /// behind for whoever records: the passes of that list's frame still
+    /// read as submitted behind the last dispatch.
+    waiting: u64,
+}
+
+impl Order {
+    /// A list that holds an upscaler dispatch goes to the card, behind its
+    /// own passes: every pass submitted from here on is a later frame's.
+    /// `waited`: it was counted in `waiting`, and is no more. The two in one
+    /// step, the boundary first: no state between them says that nothing
+    /// waits while the boundary is still the dispatch's before this one,
+    /// which would read this dispatch's own passes as the next frame's.
+    fn dispatch_submitted(&mut self, waited: bool) {
+        self.dispatched = self.put;
+        if waited {
+            self.waiting = self.waiting.saturating_sub(1);
+        }
+    }
+
+    /// Whether `pass` was submitted behind the last list that held an
+    /// upscaler dispatch. The title submits a frame's lists in its order, so
+    /// for a dispatch that is submitted now such a pass is its own frame's,
+    /// whatever the frames the two lists were opened in.
+    fn since_last_dispatch(self, pass: &Bound) -> bool {
+        pass.order > self.dispatched
+    }
+
+    /// Whether a camera cut recorded in a list of frame `keep` keeps `pass`:
+    /// one drawn in that frame or later, or one submitted behind the last
+    /// upscaler dispatch, which is the cut's own, drawn by a list that was
+    /// opened a frame or two earlier. While a dispatch recorded ahead of the
+    /// cut waits for its submission the second cannot be told, and the frame
+    /// alone decides.
+    fn keeps_at_cut(self, pass: &Bound, keep: u64) -> bool {
+        pass.frame >= keep || (self.waiting == 0 && self.since_last_dispatch(pass))
+    }
 }
 
 static SUBMITTED: Recorder = Recorder::new();
@@ -517,7 +658,36 @@ impl Recorder {
         Recorder {
             slots: Mutex::new([None; SLOTS]),
             aliases: OnceLock::new(),
+            order: Mutex::new(Order { put: 0, dispatched: 0, waiting: 0 }),
         }
+    }
+
+    fn order(&self) -> std::sync::MutexGuard<'_, Order> {
+        self.order.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A list records its first upscaler dispatch since it was submitted.
+    fn dispatch_recorded(&self) {
+        self.order().waiting += 1;
+    }
+
+    /// A list that was counted ([`Recorder::dispatch_recorded`]) is reset
+    /// without a submission.
+    fn dispatch_over(&self) {
+        let mut order = self.order();
+        order.waiting = order.waiting.saturating_sub(1);
+    }
+
+    /// A list that holds an upscaler dispatch goes to the card
+    /// ([`Order::dispatch_submitted`]).
+    fn dispatch_submitted(&self, waited: bool) {
+        self.order().dispatch_submitted(waited);
+    }
+
+    /// Whether `pass` was submitted behind the last list that held an
+    /// upscaler dispatch ([`Order::since_last_dispatch`]).
+    fn since_last_dispatch(&self, pass: &Bound) -> bool {
+        self.order().since_last_dispatch(pass)
     }
 
     fn slots(&self) -> std::sync::MutexGuard<'_, Slots> {
@@ -569,6 +739,11 @@ impl Recorder {
             }
             let pass = Bound {
                 submission_seq: submission,
+                order: {
+                    let mut order = self.order();
+                    order.put += 1;
+                    order.put
+                },
                 ..pass
             };
             put(&mut slots, pass);
@@ -627,6 +802,12 @@ impl Recorder {
         }
     }
 
+    /// Forgets every pass for `None`; else, at a camera cut recorded in a
+    /// list of frame `keep`, those the cut does not keep
+    /// ([`Order::keeps_at_cut`]), by where the submissions stand at this
+    /// moment, read once. A cut's dispatch whose pass went here, or was not
+    /// submitted yet, finds it at its own submission ([`super::Late`]), where
+    /// the order is asked again.
     fn reset(&self, keep: Option<u64>) {
         let mut aliases = self.aliases();
         let mut slots = self.slots();
@@ -634,8 +815,10 @@ impl Recorder {
             aliases.resources.clear();
             aliases.global_generation = 0;
         }
+        // (A pass is put under `slots`, held here: none comes in between.)
+        let order = *self.order();
         for slot in slots.iter_mut() {
-            if keep.is_none_or(|k| slot.is_some_and(|b| b.frame < k)) {
+            if keep.is_none_or(|k| slot.is_some_and(|b| !order.keeps_at_cut(&b, k))) {
                 *slot = None;
             }
         }
@@ -675,6 +858,32 @@ pub(crate) fn submitted(events: &OnList, submission: u64) {
             "ray reconstruction: the title's G-buffer pass found by its render targets (said once)"
         );
     }
+}
+
+/// A list records its first upscaler dispatch since it was submitted or
+/// reset ([`Recorder::dispatch_recorded`]).
+pub(super) fn dispatch_recorded() {
+    SUBMITTED.dispatch_recorded();
+}
+
+/// A list that told of its dispatch ([`dispatch_recorded`]) is reset without
+/// a submission.
+pub(super) fn dispatch_dropped() {
+    SUBMITTED.dispatch_over();
+}
+
+/// A list that holds an upscaler dispatch goes to the card
+/// ([`Recorder::dispatch_submitted`]). Called in the order the lists run,
+/// behind [`submitted`] for the same list. `waited`: it told of the dispatch
+/// and was not submitted since ([`dispatch_recorded`]).
+pub(super) fn dispatch_submitted(waited: bool) {
+    SUBMITTED.dispatch_submitted(waited);
+}
+
+/// Whether `pass` was submitted behind the last list that held an upscaler
+/// dispatch ([`Recorder::since_last_dispatch`]).
+pub(super) fn since_last_dispatch(pass: &Bound) -> bool {
+    SUBMITTED.since_last_dispatch(pass)
 }
 
 /// The latest submitted pass at `render` pixels, if one is kept.
@@ -720,9 +929,14 @@ pub(crate) fn forget_resource(id: u64) {
 }
 
 /// Forgets the submitted passes: every one for `None`, else those drawn
-/// before frame `keep`.
+/// before frame `keep` and submitted ahead of the last upscaler dispatch
+/// ([`Recorder::reset`]). With every one goes what was noted of the draws
+/// ([`note_drawn`]): a camera cut (`Some`) still draws its scene.
 pub(crate) fn reset(keep: Option<u64>) {
     SUBMITTED.reset(keep);
+    if keep.is_none() {
+        DRAWN.forget();
+    }
 }
 
 /// A candidate of `size` for other modules' tests.
@@ -799,6 +1013,42 @@ mod tests {
     const FORMATS: [u32; TARGETS] = [29, 28, 28, 28, 34, 28];
     const MAIN: [u32; 2] = [2560, 1440];
     const AUX: [u32; 2] = [1024, 1024];
+
+    #[test]
+    fn a_draw_of_the_pass_is_known_for_its_size_two_frames_either_way() {
+        let drawn = Drawn::new();
+        assert!(!drawn.near(MAIN, 9, 2), "nothing drawn yet");
+        drawn.note(MAIN, 9);
+        for (frame, near) in [(7, true), (9, true), (11, true), (6, false), (12, false)] {
+            assert_eq!(drawn.near(MAIN, frame, 2), near, "a dispatch of frame {frame}");
+        }
+        // An auxiliary pass of the same formats is another size's.
+        assert!(!drawn.near(AUX, 9, 2));
+        drawn.note(AUX, 30);
+        assert!(drawn.near(MAIN, 9, 2) && drawn.near(AUX, 30, 0) && !drawn.near(MAIN, 30, 2));
+        // The frame's number wraps in its low half.
+        drawn.note(MAIN, (1 << 32) - 1);
+        assert!(drawn.near(MAIN, 1 << 32, 2) && drawn.near(MAIN, (1 << 32) + 1, 2) && !drawn.near(MAIN, 9, 2));
+        drawn.forget();
+        assert!(!drawn.near(MAIN, 1 << 32, 2) && !drawn.near(AUX, 30, 2));
+    }
+
+    #[test]
+    fn a_fifth_size_takes_the_place_of_the_draw_farthest_from_it() {
+        let drawn = Drawn::new();
+        let size = |n: u32| [640 + n, 360];
+        for (n, frame) in [(0, 40), (1, 10), (2, 43), (3, 41)] {
+            drawn.note(size(n), frame);
+        }
+        drawn.note(size(4), 42);
+        assert!(!drawn.near(size(1), 10, 0), "the draw of frame 10 went");
+        for (n, frame) in [(0, 40), (2, 43), (3, 41), (4, 42)] {
+            assert!(drawn.near(size(n), frame, 0), "size {n}");
+        }
+        // No size: no word, which would read as an empty place.
+        drawn.note([0, 0], 42);
+        assert!(!drawn.near([0, 0], 42, 0));
+    }
 
     fn bind_with(base: usize, size: [u32; 2], change: impl Fn(usize, &mut Target)) -> Bind {
         let mut bind = Bind::default();
@@ -1326,6 +1576,8 @@ mod tests {
         let r = Recorder::new();
         drawn(&r, &pass(0x1000, MAIN), 10);
         drawn(&r, &pass(0x2000, AUX), 9);
+        // Their frame's upscaler dispatch is submitted behind them.
+        r.dispatch_submitted(false);
         r.reset(Some(10));
         assert_eq!(
             (at(&r, MAIN), at(&r, AUX)),
@@ -1334,12 +1586,81 @@ mod tests {
         );
         r.reset(Some(11));
         assert!(matches!(r.latest_for(MAIN), Found::None));
+        // The cut's own pass, drawn by a list of frame 11 and submitted ahead
+        // of the cut's dispatch, which a list of frame 13 records: kept.
+        drawn(&r, &pass(0x1000, MAIN), 11);
+        let own = r.latest_for(MAIN).pass().expect("the cut's pass");
+        assert!(r.since_last_dispatch(&own));
+        r.reset(Some(13));
+        assert_eq!(at(&r, MAIN), Some((0x1000, 11)), "submitted behind the last dispatch");
+        // A dispatch recorded ahead of the cut is not submitted yet: the pass
+        // may be that one's frame's, the view before the cut.
+        r.dispatch_recorded();
+        r.reset(Some(11));
+        assert_eq!(at(&r, MAIN), Some((0x1000, 11)), "drawn in the cut's frame");
+        r.reset(Some(13));
+        assert!(matches!(r.latest_for(MAIN), Found::None), "not told apart while a dispatch waits");
+        r.dispatch_submitted(true);
+        // Once a dispatch is submitted behind it, it is an earlier view's at the next cut.
+        drawn(&r, &pass(0x1000, MAIN), 11);
+        let own = r.latest_for(MAIN).pass().expect("the pass");
+        assert!(r.since_last_dispatch(&own) && r.order().waiting == 0);
+        r.dispatch_submitted(false);
+        assert!(!r.since_last_dispatch(&own));
+        r.reset(Some(13));
+        assert!(matches!(r.latest_for(MAIN), Found::None));
+        // The count never goes below none.
+        r.dispatch_over();
+        r.dispatch_submitted(true);
+        assert_eq!(r.order().waiting, 0);
         drawn(&r, &pass(0x1000, MAIN), 12);
         r.reset(None);
         assert!(
             matches!(r.latest_for(MAIN), Found::None),
             "None forgets any"
         );
+    }
+
+    #[test]
+    fn a_cut_never_sees_a_dispatch_gone_with_the_boundary_of_the_one_before() {
+        // A dispatch is submitted; the next frame's pass, of the same view,
+        // is drawn in frame 10 and its dispatch recorded. A cut is recorded
+        // beside it in a list of frame 12.
+        let waiting = || {
+            let r = Recorder::new();
+            drawn(&r, &pass(0x1000, MAIN), 9);
+            r.dispatch_submitted(false);
+            drawn(&r, &pass(0x1000, MAIN), 10);
+            r.dispatch_recorded();
+            r
+        };
+        let r = waiting();
+        let earlier = r.latest_for(MAIN).pass().expect("the earlier view's pass");
+        let before = *r.order();
+        let mut after = before;
+        after.dispatch_submitted(true);
+        assert_eq!((after.dispatched, after.waiting), (after.put, 0));
+        // The two states a cut can find around that dispatch's submission.
+        assert!(!before.keeps_at_cut(&earlier, 12), "while it waits the frame decides");
+        assert!(!after.keeps_at_cut(&earlier, 12), "behind it the order does");
+        // Control: with the count taken down and the boundary still the
+        // dispatch's before, the pass would read as the cut's own. No step
+        // leaves that state.
+        assert!(Order { waiting: 0, ..before }.keeps_at_cut(&earlier, 12));
+        // Control: the cut's own pass, submitted behind that dispatch, is kept.
+        r.dispatch_submitted(true);
+        drawn(&r, &pass(0x1000, MAIN), 11);
+        r.reset(Some(12));
+        assert_eq!(at(&r, MAIN), Some((0x1000, 11)));
+        // The same with the cut's reset beside the submission, on two threads.
+        for round in 0..500 {
+            let r = waiting();
+            std::thread::scope(|scope| {
+                scope.spawn(|| r.dispatch_submitted(true));
+                r.reset(Some(12));
+            });
+            assert!(matches!(r.latest_for(MAIN), Found::None), "the earlier view's pass was kept in round {round}");
+        }
     }
 
     #[test]

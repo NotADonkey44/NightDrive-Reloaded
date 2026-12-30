@@ -924,7 +924,7 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 /// Loads the library at `path`, with the altered search that finds the
 /// libraries it links to in its own folder. The module stays loaded for the
 /// run. On failure, the system's error code.
-fn load_library(path: &str) -> Result<usize, u32> {
+pub(crate) fn load_library(path: &str) -> Result<usize, u32> {
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::LibraryLoader::{
         LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,

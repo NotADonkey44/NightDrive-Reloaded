@@ -191,13 +191,36 @@ static FOLDER: OnceLock<Result<HashMap<(ReplacementHash, &'static str), File>, S
 static REPLACED: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
-/// Active replacements that cannot be used with the wide descriptor heap
-/// (called from `descriptor::host` when probing the view limit).
-pub(super) fn missing_wide_variants() -> usize {
-    FOLDER
-        .get()
-        .and_then(|folder| folder.as_ref().ok())
-        .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
+
+/// The same heap request governs folder checks, device checks and allocation.
+pub(super) fn view_heap_word() -> Option<&'static str> {
+    static WORD: OnceLock<Option<&'static str>> = OnceLock::new();
+    *WORD.get_or_init(|| larp_core::switch::word("LARP_VIEW_HEAP", &["uncapped", "portable", "auto"]))
+}
+
+/// The default checks the original folder. Only an explicit request can
+/// select the wide heap on the strength of the guarded builds alone.
+pub(super) fn missing_wide_variants(word: Option<&str>) -> usize {
+    FOLDER.get().and_then(|folder| folder.as_ref().ok()).map_or(0, |files| {
+        if matches!(word, Some("auto" | "uncapped")) {
+            missing_wide_variants_for(files, committed_guard())
+        } else {
+            files.values().filter(|file| file.wide.is_none()).count()
+        }
+    })
+}
+
+fn missing_wide_variants_for(
+    files: &HashMap<(ReplacementHash, &'static str), File>,
+    guard: bool,
+) -> usize {
+    files
+        .iter()
+        .filter(|((hash, _), file)| {
+            let hex = format!("{:016x}", hash.0);
+            host_build(&hex, file, guard).is_some_and(|active| active.wide.is_none())
+        })
+        .count()
 }
 
 /// Programs replaced without a translation (an interface from the layout and the file).
@@ -524,13 +547,13 @@ fn host_build<'a>(hash: &str, file: &'a File, guard: bool) -> Option<&'a File> {
 
 /// The build of a replacement for the host's view heap. Every 1M-slot build
 /// has the portable heap's null, title-end and heap-view slots built in, so on
-/// the wide heap (`LARP_VIEW_HEAP=uncapped`) only a `heap-2097152` build is
-/// usable: without one the program is the translation's.
+/// the wide heap (2M slots) only a `heap-2097152` build is usable: without one
+/// the program is the translation's.
 fn pick_heap_variant<'a>(hash: &str, stage: &str, file: &'a File) -> Option<&'a File> {
     pick_for_heap(wide_heap(), hash, stage, file)
 }
 
-/// Whether the host's view heap is the wide one (2M slots, `LARP_VIEW_HEAP=uncapped`).
+/// Whether the host's view heap is the wide one (2M slots).
 fn wide_heap() -> bool {
     larp_shader::emit::view_heap_limit() == (1 << 21) - 1
 }
@@ -623,7 +646,7 @@ pub fn open(built: &str) -> Result<(), String> {
                         return Err(why);
                     }
                     let mut files = read(&folder, if expected_built { built } else { "" })?;
-                    let uncapped = larp_core::switch::word("LARP_VIEW_HEAP", &["uncapped"]).is_some();
+                    let uncapped = view_heap_word() == Some("uncapped");
                     settle_shadow_atlas(&mut files, |hash, file| {
                         shadow_atlas_member_usable(hash, file, excluded(), uncapped)
                     });
@@ -691,7 +714,7 @@ fn settle_shadow_atlas<F>(files: &mut HashMap<(String, &'static str), F>, usable
 /// - one that needs the committed guard has its `intel/` build, for the 2M-slot heap too where the
 ///   portable file has that one ([`host_build`]);
 /// - with `uncapped` (`LARP_VIEW_HEAP=uncapped`) it has its build for that heap. Without it the
-///   host takes the larger heap only when no file lacks its build.
+///   default checks root builds and `auto` checks the selected host builds.
 fn shadow_atlas_member_usable(hash: &str, file: &File, excluded: &[ReplacementHash], uncapped: bool) -> bool {
     if !ReplacementHash::parse(hash).is_some_and(|key| !excluded.contains(&key))
         || (uncapped && file.wide.is_none())
@@ -700,8 +723,8 @@ fn shadow_atlas_member_usable(hash: &str, file: &File, excluded: &[ReplacementHa
     }
     // Even an optional intel/ build is selected by host_build when the guard
     // is on. Check the same O3 selector as apply for both possible heaps:
-    // without an explicit uncapped request, a missing portable wide build
-    // already keeps the global heap portable.
+    // auto can select a guarded wide build even when the root lacks one.
+    // The device check below covers that case once the host is known.
     [false, true].into_iter().all(|guard| {
         shadow_atlas_variants_usable(hash, file, guard, uncapped, None)
     })
@@ -732,8 +755,7 @@ fn shadow_atlas_variants_usable(
 pub(crate) fn settle_shadow_atlas_for_device(native_16bit_ops: Option<bool>) {
     let Some(Ok(files)) = FOLDER.get() else { return };
     let guard = committed_guard();
-    let uncapped = larp_core::switch::word("LARP_VIEW_HEAP", &["uncapped"]).is_some();
-    if shadow_atlas_device_refused(files, guard, uncapped, native_16bit_ops) {
+    if shadow_atlas_device_refused(files, guard, view_heap_word(), native_16bit_ops) {
         tracing::warn!(
             "shader replacements: the host device cannot run all of the ray-traced local shadows' set, so none of it is \
              used"
@@ -745,9 +767,13 @@ pub(crate) fn settle_shadow_atlas_for_device(native_16bit_ops: Option<bool>) {
 fn shadow_atlas_device_refused(
     files: &HashMap<(ReplacementHash, &'static str), File>,
     guard: bool,
-    uncapped: bool,
+    word: Option<&str>,
     native_16bit_ops: Option<bool>,
 ) -> bool {
+    // In auto mode a complete guarded set can select wide without a
+    // complete root set. Check it before any atlas writer is translated.
+    let check_wide = word == Some("uncapped")
+        || (word == Some("auto") && missing_wide_variants_for(files, guard) == 0);
     SHADOW_ATLAS.iter().any(|hash| {
         ReplacementHash::parse(hash)
             .and_then(|key| files.get(&(key, "compute")))
@@ -755,7 +781,7 @@ fn shadow_atlas_device_refused(
                 // Preserve the conservative portable refusal, and include
                 // the selected variant for either heap that may be chosen.
                 device_refusal(file.native_16bit, native_16bit_ops).is_some()
-                    || !shadow_atlas_variants_usable(hash, file, guard, uncapped, native_16bit_ops)
+                    || !shadow_atlas_variants_usable(hash, file, guard, check_wide, native_16bit_ops)
             })
     })
 }
@@ -903,8 +929,8 @@ pub fn emptied_folder(dir: &Path, built: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "no replacement shaders: this folder holds none of them: {} (unpack the UPDATE zip of this version over the \
-         Larp folder again; LARP_SHADER_REPLACE=0 starts without them, much slower and without ray traced shadows \
+        "no replacement shaders: this folder holds none of them: {} (restore bin/shader-replace from the matching \
+         FULL zip. LARP_SHADER_REPLACE=0 starts without them, much slower and without ray traced shadows \
          and reflections)",
         dir.display()
     ))
@@ -932,7 +958,7 @@ fn an_emptied_folder_ends_the_start_and_any_other_does_not() {
     std::fs::remove_dir_all(&dir).unwrap();
     // The launcher knows the case by these words (`core/endreason.rs`).
     let words = "no replacement shaders: this folder holds none of them: ";
-    assert!(empty.is_some_and(|why| why.starts_with(words) && why.contains("UPDATE zip")));
+    assert!(empty.is_some_and(|why| why.starts_with(words) && why.contains("FULL zip")));
     assert!(others_only.is_some_and(|why| why.starts_with(words)));
     assert_eq!((nothing_listed, no_folder, one_there, sources), (None, None, None, None));
 }
@@ -1158,6 +1184,12 @@ fn read(dir: &Path, expected: &str) -> Result<HashMap<(String, &'static str), Fi
     attach_variants_with(dir, &mut files, &mut refused, rt_counts_wanted(), fast, |path, base, label, refused| {
         load_variant(path, base, label, refused, bundled)
     });
+    let finite = larp_core::switch::exact_on("LARP_FINITE_DECALS", "1");
+    if !select_finite_decals(&mut files, finite, if finite { excluded() } else { &[] }, |path, base| {
+        load_variant(&dir.join("finite-decals").join(path), base, "finite decals", &mut refused, bundled)
+    }) {
+        tracing::warn!("shader replacements: incomplete finite-decals set, keeping the original shaders (said once)");
+    }
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -1173,6 +1205,40 @@ fn read(dir: &Path, expected: &str) -> Result<HashMap<(String, &'static str), Fi
         tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
     }
     Ok(files)
+}
+
+// The classifier and resolver must agree about pixels with no object. Publish the
+// whole set before entry_identity reads the selected bytes, or keep every original.
+const FINITE_DECALS: [(&str, &str); 3] = [
+    ("b96880482a17f632", "compute"),
+    ("c4183d3cbee28e8e", "compute"),
+    ("7c649c422f6208e4", "pixel"),
+];
+
+fn select_finite_decals(
+    files: &mut HashMap<(String, &'static str), File>,
+    enabled: bool,
+    excluded: &[ReplacementHash],
+    mut load: impl FnMut(&Path, &File) -> Option<File>,
+) -> bool {
+    if !enabled {
+        return true;
+    }
+    let mut selected = Vec::with_capacity(FINITE_DECALS.len());
+    for (hash, stage) in FINITE_DECALS {
+        if ReplacementHash::parse(hash).is_none_or(|h| excluded.contains(&h)) {
+            return false;
+        }
+        let key = (hash.to_owned(), stage);
+        let Some(base) = files.get(&key) else { return false };
+        let name = format!("{hash}.{stage}.dxil");
+        let Some(mut normal) = load(Path::new(&name), base) else { return false };
+        let Some(wide) = load(&Path::new("heap-2097152").join(&name), base) else { return false };
+        normal.wide = Some(Box::new(wide));
+        selected.push((key, normal));
+    }
+    files.extend(selected);
+    true
 }
 
 fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64, bundled: bool) -> Option<File> {
@@ -2377,6 +2443,12 @@ fn shadow_atlas_native16_preflight_covers_the_selected_builds() {
     base.intel.as_mut().unwrap().native_16bit = false;
     base.intel.as_mut().unwrap().wide.as_mut().unwrap().native_16bit = true;
     assert!(!shadow_atlas_variants_usable(hash, &base, true, false, Some(false)));
+    // A guarded wide build alone matters only when the heap may use it.
+    let saved_root_wide = base.wide.take();
+    assert!(shadow_atlas_variants_usable(hash, &base, true, false, Some(false)));
+    assert!(!shadow_atlas_variants_usable(hash, &base, true, true, Some(false)));
+    assert!(shadow_atlas_variants_usable(hash, &base, true, true, Some(true)));
+    base.wide = saved_root_wide;
     base.intel.as_mut().unwrap().wide.as_mut().unwrap().native_16bit = false;
 
     // A fast or counted build with no wide child falls back on a wide heap;
@@ -2409,14 +2481,20 @@ fn one_refused_shadow_atlas_variant_disables_the_whole_set() {
     unrelated.native_16bit = true;
     files.insert((ReplacementHash::parse("191ecaed66eea3b1").unwrap(), "compute"), unrelated);
     for guard in [false, true] {
-        assert!(!shadow_atlas_device_refused(&files, guard, false, Some(false)));
+        assert!(!shadow_atlas_device_refused(&files, guard, None, Some(false)));
     }
     for hash in SHADOW_ATLAS {
         let key = (ReplacementHash::parse(hash).unwrap(), "compute");
         files.get_mut(&key).unwrap().intel.as_mut().unwrap().wide.as_mut().unwrap().native_16bit = true;
-        assert!(shadow_atlas_device_refused(&files, true, false, Some(false)));
-        assert!(!shadow_atlas_device_refused(&files, false, false, Some(false)));
-        assert!(!shadow_atlas_device_refused(&files, true, false, Some(true)));
+        assert!(shadow_atlas_device_refused(&files, true, None, Some(false)));
+        assert!(!shadow_atlas_device_refused(&files, false, None, Some(false)));
+        assert!(!shadow_atlas_device_refused(&files, true, None, Some(true)));
+        let saved_wide = files.get_mut(&key).unwrap().wide.take();
+        assert!(!shadow_atlas_device_refused(&files, true, None, Some(false)));
+        assert!(!shadow_atlas_device_refused(&files, true, Some("portable"), Some(false)));
+        assert!(shadow_atlas_device_refused(&files, true, Some("auto"), Some(false)));
+        assert!(!shadow_atlas_device_refused(&files, true, Some("auto"), Some(true)));
+        files.get_mut(&key).unwrap().wide = saved_wide;
         files.get_mut(&key).unwrap().intel.as_mut().unwrap().wide.as_mut().unwrap().native_16bit = false;
     }
 }
@@ -2624,6 +2702,36 @@ mod tests {
             present.contains(path).then(|| plain_file(path.to_owned()))
         });
         (files.into_values().next().unwrap(), read)
+    }
+
+    #[test]
+    fn finite_decals_need_an_explicit_request_and_both_heaps_of_all_three_passes() {
+        let mut files = HashMap::new();
+        for (hash, stage) in super::FINITE_DECALS {
+            files.insert((hash.to_owned(), stage), plain_file(PathBuf::from("original")));
+        }
+        assert!(super::select_finite_decals(&mut files, false, &[], |_, _| panic!("read while off")));
+        let (excluded, _) = super::read_excluded("c4183d3cbee28e8e");
+        assert!(!super::select_finite_decals(&mut files, true, &excluded, |path, _| {
+            Some(plain_file(path.to_owned()))
+        }));
+        let missing = Path::new("heap-2097152/7c649c422f6208e4.pixel.dxil");
+        assert!(!super::select_finite_decals(&mut files, true, &[], |path, _| {
+            (path != missing).then(|| plain_file(path.to_owned()))
+        }));
+        assert!(files.values().all(|f| f.path == Path::new("original")));
+        assert!(super::select_finite_decals(&mut files, true, &[], |path, _| {
+            let mut f = plain_file(path.to_owned());
+            f.bytes.push(1);
+            Some(f)
+        }));
+        assert_eq!(files.len(), 3);
+        for ((hash, stage), file) in &files {
+            let name = format!("{hash}.{stage}.dxil");
+            assert_eq!(o3_for_heap(false, hash, stage, file).unwrap().path, Path::new(&name));
+            assert_eq!(o3_for_heap(true, hash, stage, file).unwrap().path, Path::new("heap-2097152").join(name));
+            assert_ne!(super::file_identity(file), super::file_identity(&plain_file(PathBuf::new())));
+        }
     }
 
     #[test]
@@ -3226,9 +3334,31 @@ mod env_tests {
 #[cfg(test)]
 mod host_build_tests {
     use super::{
-        FOLDER, File, GUARDED, ReplacementHash, entry, host_build, needs_committed_guard, needs_wide_lighting_variant, pick_for_heap,
-        read_excluded,
+        FOLDER, File, GUARDED, ReplacementHash, entry, host_build, missing_wide_variants_for, needs_committed_guard,
+        needs_wide_lighting_variant, pick_for_heap, read_excluded,
     };
+
+    #[test]
+    fn missing_wide_variants_checks_host_selected_build() {
+        let mut files = std::collections::HashMap::new();
+        let guarded = ReplacementHash::parse(GUARDED[0]).unwrap();
+        let ordinary = ReplacementHash(0x0123_4567_89ab_cdef);
+        // Base has wide, guarded intel/ build does NOT: missing when guard is on, present when off.
+        files.insert((guarded, "compute"), file(Some(file(None, false)), true));
+        files.insert((ordinary, "compute"), file(None, true));
+        assert_eq!(missing_wide_variants_for(&files, false), 0);
+        assert_eq!(missing_wide_variants_for(&files, true), 1);
+
+        // Once the intel/ build also has wide, both modes report 0 missing.
+        files.insert((guarded, "compute"), file(Some(file(None, true)), true));
+        assert_eq!(missing_wide_variants_for(&files, false), 0);
+        assert_eq!(missing_wide_variants_for(&files, true), 0);
+
+        // A guarded shader with no intel/ build falls back to translation (host_build == None),
+        // so it does not count as a missing replacement wide variant.
+        files.insert((guarded, "compute"), file(None, true));
+        assert_eq!(missing_wide_variants_for(&files, true), 0);
+    }
 
     fn file(intel: Option<File>, wide: bool) -> File {
         File {
@@ -3265,6 +3395,43 @@ mod host_build_tests {
         assert_eq!(unknown, ["shadows"]);
     }
 
+    /// Every candidate loop of the far light gather ends within 65,535 candidates, whatever
+    /// the structure holds: a longer one outlasts the time the driver gives a dispatch.
+    #[test]
+    fn every_candidate_loop_of_the_far_light_gather_has_an_end() {
+        const SOURCE: &str = include_str!("../../../shaders/replace/3592426e3e9142d8.compute.hlsl");
+        let lines: Vec<&str> = SOURCE.lines().map(str::trim).collect();
+        let mut ends = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let Some((count, sum)) = line.split_once(" = ").filter(|(count, _)| count.ends_with("_count")) else {
+                continue;
+            };
+            if sum != format!("{count} + 1u;") {
+                continue;
+            }
+            // `if (COUNT > N)` ends at N + 1, `if (!(COUNT < N))` and `if (COUNT == N)` at N.
+            let test = lines[i + 1].strip_prefix("if (").and_then(|t| t.strip_suffix(')')).expect("the count's test");
+            let number = |n: &str| n.trim_end_matches(')').trim_end_matches('u').parse::<u64>().expect("a constant");
+            let end = if let Some(n) = test.strip_prefix(&format!("{count} > ")) {
+                number(n) + 1
+            } else if let Some(n) = test.strip_prefix(&format!("!({count} < ")) {
+                number(n)
+            } else if let Some(n) = test.strip_prefix(&format!("{count} == ")) {
+                number(n)
+            } else {
+                panic!("a test this does not know: {test}");
+            };
+            // The test's block ends the query and leaves the loop.
+            let block: Vec<&str> = lines[i + 2..].iter().copied().take_while(|l| *l != "}").collect();
+            assert!(block.iter().any(|l| l.ends_with(".Abort();")), "{count}: {block:?}");
+            assert_eq!(block.last(), Some(&"break;"), "{count}");
+            ends.push((count, end));
+        }
+        assert_eq!(ends.len(), SOURCE.matches(".Proceed()").count(), "each loop counts its candidates: {ends:?}");
+        assert_eq!(ends.len(), 8);
+        assert!(ends.iter().all(|&(_, end)| end == 65_535), "{ends:?}");
+    }
+
     /// An excluded program has no replacement, its neighbour in the folder still has.
     #[test]
     fn an_excluded_program_has_no_replacement() {
@@ -3285,11 +3452,96 @@ mod host_build_tests {
         assert!(entry(EXCLUDED, "compute").is_none());
     }
 
+    /// The two ray programs that read the triangle they hit take the buffers from descriptor words
+    /// of the hit geometry's record. Two rays of a wave hit different geometry, so every use of such
+    /// a slot is marked as different in each lane: unmarked, the driver may read one lane's buffer
+    /// for the whole wave.
+    #[test]
+    fn slots_read_from_a_hit_geometrys_record_are_marked_per_lane() {
+        for (hash, source) in [
+            ("08e50a381bf0a55d", include_str!("../../../shaders/replace/08e50a381bf0a55d.compute.hlsl")),
+            ("0fa0a1fcb90a8d21", include_str!("../../../shaders/replace/0fa0a1fcb90a8d21.compute.hlsl")),
+        ] {
+            let defined: Vec<(&str, &str)> = source
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix("uint ")?.strip_suffix(';')?.split_once(" = "))
+                .collect();
+            // A word of title memory, held to the slots a title has; a list's own word is not.
+            let from_title = |word: &str| defined.iter().any(|&(n, e)| n == word && e.contains(", TITLE_LIMIT)"));
+            let slots: Vec<&str> = defined
+                .iter()
+                .filter(|(_, e)| {
+                    e.strip_prefix("min(").and_then(|e| e.strip_suffix(", NULL_SLOT)")).is_some_and(from_title)
+                })
+                .map(|&(n, _)| n)
+                .collect();
+            assert_eq!(slots.len(), 5, "{hash}: {slots:?}");
+            for slot in slots {
+                let marked = source.matches(&format!("heap_ByteAddressBuffer(NonUniformResourceIndex({slot}))")).count();
+                assert!(marked > 0, "{hash}: {slot} is not used");
+                let bare = source.matches(&format!("heap_ByteAddressBuffer({slot})")).count();
+                assert_eq!(bare, 0, "{hash}: {slot} without its mark");
+            }
+        }
+    }
+
+    /// dxc joins the same marked index of two branches into one, and the handle made of that has
+    /// lost the mark. The two programs where it did take such a view once, ahead of the branches.
+    #[test]
+    fn a_view_read_in_several_branches_is_taken_from_the_heap_once() {
+        let normals = include_str!("../../../shaders/replace/caf96a3229145fa6.compute.hlsl");
+        assert_eq!(normals.matches("min(min((_7778 >> 5u), TITLE_LIMIT), NULL_SLOT)").count(), 1);
+        assert_eq!(normals.matches("heap_srv_raw_nu(_7778_slot)").count(), 1);
+        assert_eq!(normals.matches("_7778_view.Load<uint>(").count(), 8);
+        let decals = include_str!("../../../shaders/replace/c4183d3cbee28e8e.compute.hlsl");
+        assert_eq!(decals.matches("decal_texture(m16)").count(), 1);
+        assert_eq!(decals.matches("decal_sample(masks, ").count(), 3);
+    }
+
     #[test]
     fn guarded_list_is_sorted_and_unique() {
         assert!(GUARDED.windows(2).all(|w| w[0] < w[1]));
         assert!(needs_committed_guard("3592426e3e9142d8"), "the #6320 shader");
         assert!(!needs_committed_guard("0123456789abcdef"));
+    }
+
+    /// In five lighting programs every loop over a ray's candidates ends within 65,535 of them,
+    /// whatever the structure holds: a longer one outlasts the time the driver gives a dispatch.
+    #[test]
+    fn every_candidate_loop_of_five_lighting_programs_has_an_end() {
+        for (hash, loops, source) in [
+            ("36f04a4ed0ad1d9b", 4, include_str!("../../../shaders/replace/36f04a4ed0ad1d9b.compute.hlsl")),
+            ("3d121c93c7f9a057", 2, include_str!("../../../shaders/replace/3d121c93c7f9a057.compute.hlsl")),
+            ("a74a0746279f960d", 3, include_str!("../../../shaders/replace/a74a0746279f960d.compute.hlsl")),
+            ("aeb93e0888250bd3", 3, include_str!("../../../shaders/replace/aeb93e0888250bd3.compute.hlsl")),
+            ("b58eb3ca6ee46427", 8, include_str!("../../../shaders/replace/b58eb3ca6ee46427.compute.hlsl")),
+        ] {
+            let lines: Vec<&str> = source.lines().map(str::trim).collect();
+            let steps = lines.iter().enumerate().filter(|(_, l)| !l.starts_with("//") && l.contains(".Proceed()"));
+            let mut found = 0;
+            for (at, step) in steps {
+                found += 1;
+                let query = step.split_once(".Proceed()").unwrap().0.rsplit(' ').next().unwrap();
+                // The loop counts the candidate, tests the count, and on its end stops the query and leaves.
+                let counted = lines[at..]
+                    .iter()
+                    .position(|l| l.split_once(" = ").is_some_and(|(n, sum)| n.ends_with("_count") && sum == format!("{n} + 1u;")))
+                    .map(|i| at + i)
+                    .expect("the loop's count");
+                let count = lines[counted].split_once(" = ").unwrap().0;
+                let ends = [format!("if ({count} > 65534u)"), format!("if (!({count} < 65535u))")];
+                assert!(ends.iter().any(|e| e == lines[counted + 1]), "{hash}, {query}: {}", lines[counted + 1]);
+                let block: Vec<&str> = lines[counted + 2..].iter().copied().take_while(|l| *l != "}").collect();
+                assert!(block.contains(&format!("{query}.Abort();").as_str()), "{hash}, {query}: {block:?}");
+                assert_eq!(block.last(), Some(&"break;"), "{hash}, {query}");
+                // Where the title has a mark for a walk that was stopped, the end leaves it.
+                let mark = count.replace("_count", "_cap");
+                if source.contains(&format!("uint {mark} = 0u;")) {
+                    assert!(block.contains(&format!("{mark} = 4294967295u;").as_str()), "{hash}, {query}: {block:?}");
+                }
+            }
+            assert_eq!(found, loops, "{hash}");
+        }
     }
 
     /// With the guard on, a program that needs it takes its `intel/` build, or none (the
@@ -3451,5 +3703,321 @@ mod entry_identity_tests {
         assert_ne!(digest("unopened", b""), digest("", b"unopened"));
         assert_ne!(digest("unopened", b""), digest("", b"unopened\0"));
         assert_ne!(digest("ab c", b"read"), digest("a bc", b"read"));
+    }
+
+    #[test]
+    fn purple_outline_shaders_sanitize_math_and_gate_has_obj() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let ps = std::fs::read_to_string(dir.join("7c649c422f6208e4.pixel.hlsl"))
+            .expect("read 7c649c422f6208e4.pixel.hlsl");
+        // The grading LUT's coordinates: each through safe_log2, the colours before it as they are.
+        for (value, word) in [("_201", "_3087"), ("_202", "_3088"), ("_203", "_3086")] {
+            assert_eq!(ps.matches(&format!("log2({value})")).count(), 1, "{value}");
+            assert!(ps.contains(&format!("safe_log2({value})")), "{value}");
+            assert!(
+                ps.contains(&format!("precise float {value} = 0.00310505204834043979644775390625f + asfloat({word});")),
+                "{value}"
+            );
+        }
+        // Its body, which the closure of the same name below repeats.
+        assert!(ps.contains("float safe_log2(float x) { return x > 0.0f ? min(log2(x), 128.0f) : -126.0f; }"));
+
+        for name in ["b96880482a17f632.compute.hlsl", "c4183d3cbee28e8e.compute.hlsl"] {
+            let cs = std::fs::read_to_string(dir.join(name)).expect("read compute shader");
+            assert!(cs.contains("has_obj = (vis.y & 0xffffu) != 0u"));
+            assert!(!cs.contains("has_obj ? uav("));
+            assert!(!cs.contains("1e-12f"));
+            assert!(cs.contains("isfinite("));
+        }
+
+        let cs_classify = std::fs::read_to_string(dir.join("b96880482a17f632.compute.hlsl"))
+            .expect("read b96880482a17f632.compute.hlsl");
+        let (_, classify_hit) = cs_classify
+            .split_once("bool pixel_hit(")
+            .expect("pixel_hit present");
+        let (before_obj_classify, after_obj_classify) = classify_hit
+            .split_once("if (vis.y == 0u || !has_obj) return false;")
+            .expect("has_obj early return present in pixel_hit");
+        assert!(!before_obj_classify.contains("triangle_indices("));
+        assert!(!before_obj_classify.contains("uav(g.objects)"));
+        assert!(after_obj_classify.contains("uint obj = (vis.y & 0xffffu) - 1u;"));
+        assert!(cs_classify.contains("(rad == 0.0f) ? asfloat(0x7f800000u) : (1.0f / rad)"));
+
+        let cs_resolve = std::fs::read_to_string(dir.join("c4183d3cbee28e8e.compute.hlsl"))
+            .expect("read c4183d3cbee28e8e.compute.hlsl");
+        let (_, resolve_main) = cs_resolve
+            .split_once("void main(")
+            .expect("main present in c4183d3c");
+        let (before_has_obj, after_has_obj) = resolve_main
+            .split_once("if (has_obj) {")
+            .expect("has_obj block present in c4183d3c");
+        assert!(!before_has_obj.contains("triangle_indices("));
+        assert!(!before_has_obj.contains("uav(objects)"));
+        assert!(after_has_obj.contains("uint obj = (vis.y & 0xffffu) - 1u;"));
+        assert!(after_has_obj.contains("triangle_indices(w0,"));
+        assert!(cs_resolve.contains("safe_rsqrt("));
+        let (_, safe_rsqrt) = cs_resolve
+            .split_once("float safe_rsqrt(precise float l) {")
+            .expect("safe_rsqrt present");
+        let (safe_rsqrt, _) = safe_rsqrt
+            .split_once('}')
+            .expect("safe_rsqrt body closes");
+        assert!(safe_rsqrt.contains("l > 0.0f"));
+        assert!(safe_rsqrt.contains("rsqrt(l)"));
+        assert!(!safe_rsqrt.contains("isfinite(l)"));
+        assert!(safe_rsqrt.contains("isfinite(r)"));
+        assert!(cs_resolve.contains(
+            "float safe_sqrt(precise float x) { precise float r = sqrt(x); return x > 0.0f ? r : 0.0f; }"
+        ));
+        // An empty range is a step at its start: the infinity has to reach `isinf(f24)`.
+        assert!(cs_resolve.contains("precise float f24 = 1.0f / (s3 - s2);"));
+        assert!(cs_resolve.contains("precise float r21 = isinf(f24) ? abs(f24) : f24;"));
+        assert_eq!(cs_resolve.matches("f24 = ").count(), 1);
+
+        // Verify low-16-bit zero with non-zero high instance bits (`vis.y != 0`)
+        // keeps `has_obj == false` and never indexes object 0.
+        let decode_obj = |vis_y: u32| -> Option<u32> {
+            let has_obj = (vis_y & 0xffff) != 0;
+            if vis_y == 0 || !has_obj { None } else { Some((vis_y & 0xffff) - 1) }
+        };
+        assert_eq!(decode_obj(0), None);
+        assert_eq!(decode_obj(0x0001_0000), None);
+        assert_eq!(decode_obj(0x0001_0002), Some(1));
+
+        let safe_rsqrt = |l: f32| -> f32 {
+            let r = if l > 0.0 { l.sqrt().recip() } else { 0.0 };
+            if r.is_finite() { r } else { 0.0 }
+        };
+        assert!((safe_rsqrt(4.0_f32) - 0.5_f32).abs() < 1e-7);
+        assert!((safe_rsqrt(1e-20_f32) - 1e10_f32).abs() < 1.0);
+        assert!((safe_rsqrt(1e-36_f32) - 1e18_f32).abs() < 1e12);
+        assert_eq!(safe_rsqrt(f32::MIN_POSITIVE), f32::MIN_POSITIVE.sqrt().recip());
+        for bad in [0.0_f32, -0.0_f32, -1.0_f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(safe_rsqrt(bad).to_bits(), 0);
+        }
+
+        let safe_sqrt = |x: f32| -> f32 { if x > 0.0 { x.sqrt() } else { 0.0 } };
+        assert_eq!(safe_sqrt(4.0_f32), 2.0_f32);
+        for bad in [0.0_f32, -0.0_f32, -1.0_f32, f32::NAN, f32::NEG_INFINITY] {
+            assert_eq!(safe_sqrt(bad).to_bits(), 0);
+        }
+        // The root of one less a root, as three channels are stored: 0 past the range, not 1.
+        assert_eq!(safe_sqrt(1.0 - safe_sqrt(f32::INFINITY)), 0.0);
+
+        // The LUT's coordinate for a colour, as its clamping sampler takes it.
+        let safe_log2 = |x: f32| -> f32 { if x > 0.0 { x.log2().min(128.0) } else { -126.0 } };
+        let coordinate = |colour: f32| -> f32 {
+            let c = safe_log2(0.003105052_f32 + colour).mul_add(0.069264077, 0.5922053);
+            assert!(c.is_finite(), "{colour}");
+            c.clamp(0.0, 1.0)
+        };
+        // Half a texel of its 33 is where black lies; everything up to there reads the first texel.
+        let first_texel = 0.5 / 33.0 + 1e-5;
+        assert!((coordinate(0.0) - 0.5 / 33.0).abs() < 1e-5);
+        for dark in [-0.0_f32, -0.001, -0.01, -1.0, f32::NAN, f32::NEG_INFINITY] {
+            assert!(coordinate(dark) <= first_texel, "{dark}");
+        }
+        assert!(coordinate(0.5) > 0.5 && coordinate(0.5) < 0.6);
+        // A colour past the LUT's range is its brightest, an infinite one too: not black.
+        for bright in [100.0_f32, f32::MAX, f32::INFINITY] {
+            assert_eq!(coordinate(bright), 1.0, "{bright}");
+        }
+    }
+
+    fn replacement_source(name: &str) -> String {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        std::fs::read_to_string(dir.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"))
+    }
+
+    /// The checks of the three programs above by numbers: the formula of the console's program and
+    /// the one with the check, over every kind of `f32`. The two give the same bits wherever the
+    /// first one's result is finite; where it is not, the second one's is.
+    #[test]
+    fn finite_checks_change_only_results_that_were_not_finite() {
+        let classify = replacement_source("b96880482a17f632.compute.hlsl");
+        let resolve = replacement_source("c4183d3cbee28e8e.compute.hlsl");
+        let grade = replacement_source("7c649c422f6208e4.pixel.hlsl");
+
+        // The lines the closures below repeat.
+        for line in [
+            "precise float r = (l > 0.0f) ? rsqrt(l) : 0.0f;",
+            "return isfinite(r) ? r : 0.0f;",
+            "{ precise float r = sqrt(x); return x > 0.0f ? r : 0.0f; }",
+            "{ precise float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }",
+            "precise float z = (1.0f - abs(x)) - abs(y);",
+            "precise float t = saturate(-z);",
+            "precise float y2 = ((0.0f <= y) ? -t : t) + y;",
+            "precise float x2 = ((0.0f <= x) ? -t : t) + x;",
+            "precise float l = mad(z, z, mad(x2, x2, mul_legacy(y2, y2)));",
+            // The normal's sum has no check: its infinity ends in a conversion to uint.
+            "precise float hr = 1.0f / ((abs(r17) + abs(r16)) + abs(r9));",
+        ] {
+            assert!(resolve.contains(line), "{line}");
+        }
+        for line in [
+            "precise float r = (l > 0.0f && isfinite(l)) ? rsqrt(l) : 0.0f;",
+            "if (!isfinite(r)) r = 0.0f;",
+            "precise float l = mad(z, z, mad(x2, x2, mul_legacy(y2, y2)));",
+            "precise float inv = (rad == 0.0f) ? asfloat(0x7f800000u) : (1.0f / rad);",
+            "precise float d2 = mad(dz, dz, mad(dx, dx, mul_legacy(dy, dy)));",
+        ] {
+            assert!(classify.contains(line), "{line}");
+        }
+        assert!(grade.contains("float safe_log2(float x) { return x > 0.0f ? min(log2(x), 128.0f) : -126.0f; }"));
+
+        let mul_legacy = |a: f32, b: f32| if a == 0.0 || b == 0.0 { 0.0 } else { a * b };
+        let rsqrt = |l: f32| 1.0 / l.sqrt();
+        let safe_rsqrt = |l: f32| {
+            let r = if l > 0.0 { rsqrt(l) } else { 0.0 };
+            if r.is_finite() { r } else { 0.0 }
+        };
+        let classify_rsqrt = |l: f32| {
+            let r = if l > 0.0 && l.is_finite() { rsqrt(l) } else { 0.0 };
+            if r.is_finite() { r } else { 0.0 }
+        };
+        let safe_sqrt = |x: f32| if x > 0.0 { x.sqrt() } else { 0.0 };
+        // The grading LUT's coordinate as its clamping sampler takes it; a NaN stays one.
+        let coordinate = |log: f32| log.mul_add(0.069264077, 0.5922053).clamp(0.0, 1.0);
+        let safe_log2 = |x: f32| if x > 0.0 { x.log2().min(128.0) } else { -126.0 };
+
+        // Every sign and exponent with 512 mantissas each, the infinities, NaNs and both zeros among them.
+        let mut same = 0u32;
+        let mut mended = 0u32;
+        for bits in (0..=u32::MAX >> 14).map(|i| i << 14) {
+            let x = f32::from_bits(bits);
+
+            let (old, new) = (rsqrt(x), safe_rsqrt(x));
+            assert_eq!(classify_rsqrt(x).to_bits(), new.to_bits(), "{x:e}");
+            assert!(new.is_finite(), "{x:e}");
+            if old.is_finite() {
+                assert_eq!(old.to_bits(), new.to_bits(), "rsqrt {x:e}");
+                same += 1;
+            } else {
+                assert_eq!(new.to_bits(), 0, "rsqrt {x:e}");
+                mended += 1;
+            }
+
+            let (old, new) = (x.sqrt(), safe_sqrt(x));
+            if old.is_nan() {
+                assert_eq!(new.to_bits(), 0, "sqrt {x:e}");
+            } else {
+                assert!(old == new, "sqrt {x:e}"); // -0 and 0 are the same number
+            }
+
+            let (old, new) = (coordinate(x.log2()), coordinate(safe_log2(x)));
+            if old.is_nan() {
+                assert_eq!(new, 0.0, "log2 {x:e}");
+            } else {
+                assert_eq!(old, new, "log2 {x:e}");
+            }
+
+            // The decal's radius: only the square of the product with `inv` is read.
+            if !x.is_nan() {
+                let (old, new) = (1.0 / x, if x == 0.0 { f32::INFINITY } else { 1.0 / x });
+                for d in [0.0_f32, 1e-3, -2.5] {
+                    let (old, new) = (mul_legacy(d, old), mul_legacy(d, new));
+                    assert_eq!((old * old).to_bits(), (new * new).to_bits(), "{d} / {x:e}");
+                }
+            }
+        }
+        assert!(same > 100_000 && mended > 100_000, "{same} {mended}");
+
+        // A vector of exactly no length was 0 before as well: the legacy multiply gives 0 for 0 * Inf.
+        assert_eq!(mul_legacy(0.0, rsqrt(0.0)).to_bits(), mul_legacy(0.0, safe_rsqrt(0.0)).to_bits());
+
+        // An octahedral normal of 8, 10 or 12 bits a side is never near no length, so no check on
+        // one ever takes: every pair of 8 and 10 bits, and every 12-bit value against every 15th.
+        for (scale, top, step) in [(0x3c00_8081_u32, 255_u32, 1), (0x3b00_2008, 1023, 1), (0x3a00_0801, 4095, 15)] {
+            let scale = f32::from_bits(scale);
+            for i in 0..=top {
+                let x = scale * i as f32 - 1.0;
+                for j in (0..=top).step_by(step) {
+                    let y = scale * j as f32 - 1.0;
+                    let z = (1.0 - x.abs()) - y.abs();
+                    let t = (-z).clamp(0.0, 1.0);
+                    let y2 = (if 0.0 <= y { -t } else { t }) + y;
+                    let x2 = (if 0.0 <= x { -t } else { t }) + x;
+                    let l = z * z + (x2 * x2 + y2 * y2);
+                    assert!(l > 0.33 && l < 1.01, "{i} {j} of {top}: {l}");
+                }
+            }
+        }
+
+        // The root of 1 less a root, as three channels are stored: just past the range it goes on
+        // from the value just inside it, where it was a NaN.
+        let before = |x: f32| (1.0 - x.sqrt()).sqrt();
+        let stored = |x: f32| safe_sqrt(1.0 - safe_sqrt(x));
+        for inside in [1e-6_f32, 0.25, 1.0] {
+            assert_eq!(before(inside).to_bits(), stored(inside).to_bits(), "{inside}");
+        }
+        assert!(stored(1e-6) > 0.999);
+        assert!(before(-1e-6).is_nan());
+        assert_eq!(stored(-1e-6), 1.0);
+    }
+
+    /// One pixel of a quad whose depth divisor is 0, NaN or infinite has no view vector: the other
+    /// three take their own in its place, so their differences stay finite and none is taken
+    /// against the origin. A quad without such a pixel has the console's differences, bit for bit.
+    #[test]
+    fn a_quad_does_without_the_view_vector_of_a_pixel_at_no_depth() {
+        let resolve = replacement_source("c4183d3cbee28e8e.compute.hlsl");
+        for line in [
+            "bool vs_ok = vs_denom != 0.0f && isfinite(vs_denom);",
+            "precise float vs = vs_ok ? mul_legacy(s8, 1.0f / vs_denom) : 0.0f;",
+            "has_view = vs_ok && all(isfinite(view_vec));",
+            "float3 quad_view(uint j, float3 own) { return (lane_flags[j] & HAS_VIEW) != 0u ? lane_view[j] : own; }",
+            "precise float3 qdx = w1 - w0, qdy = w2 - w0;",
+        ] {
+            assert!(resolve.contains(line), "{line}");
+        }
+        let mul_legacy = |a: f32, b: f32| if a == 0.0 || b == 0.0 { 0.0 } else { a * b };
+        let rays = [[-0.5_f32, 0.25, 1.0], [-0.49, 0.25, 1.0], [-0.5, 0.26, 1.0], [-0.49, 0.26, 1.0]];
+        // The differences each pixel of the quad takes, x and y in a row.
+        let differences = |view: [([f32; 3], bool); 4]| -> [[f32; 6]; 4] {
+            std::array::from_fn(|lane| {
+                let of = |j: usize| if view[j].1 { view[j].0 } else { view[lane].0 };
+                std::array::from_fn(|c| of(1 + c / 3)[c % 3] - of(0)[c % 3])
+            })
+        };
+        let console = |divisor: [f32; 4]| {
+            differences(std::array::from_fn(|i| {
+                let vs = mul_legacy(0.1, 1.0 / divisor[i]);
+                (rays[i].map(|r| mul_legacy(vs, r)), true)
+            }))
+        };
+        let checked = |divisor: [f32; 4]| {
+            differences(std::array::from_fn(|i| {
+                let ok = divisor[i] != 0.0 && divisor[i].is_finite();
+                let vs = if ok { mul_legacy(0.1, 1.0 / divisor[i]) } else { 0.0 };
+                let view = rays[i].map(|r| mul_legacy(vs, r));
+                (view, ok && view.iter().all(|v| v.is_finite()))
+            }))
+        };
+
+        for depth in 0..1000 {
+            let near = 1.0001 - depth as f32 / 1000.0;
+            let divisor = [near, near * 1.01, near * 0.99, near];
+            assert_eq!(
+                console(divisor).map(|d| d.map(f32::to_bits)),
+                checked(divisor).map(|d| d.map(f32::to_bits)),
+                "{near}"
+            );
+        }
+        let good = [0.01_f32; 4];
+        let largest = |d: [f32; 6]| d.iter().fold(0.0_f32, |a, v| a.max(v.abs()));
+        let usual = largest(checked(good)[0]);
+        for bad in [0.0_f32, f32::NAN, f32::INFINITY] {
+            for place in 0..4 {
+                let mut divisor = good;
+                divisor[place] = bad;
+                let quad = checked(divisor);
+                for lane in (0..4).filter(|&lane| lane != place) {
+                    assert!(quad[lane].iter().all(|v| v.is_finite()), "{bad} at {place}, lane {lane}");
+                    assert!(largest(quad[lane]) <= usual * 1.5, "{bad} at {place}, lane {lane}: {:?}", quad[lane]);
+                }
+            }
+        }
+        // What it was before: an infinite vector beside a finite one.
+        assert!(!console([0.01, 0.0, 0.01, 0.01])[0].iter().all(|v| v.is_finite()));
     }
 }

@@ -256,6 +256,9 @@ fn block_near(base: usize, size: usize, len: usize, below: bool) -> Result<*mut 
 }
 
 #[cfg(test)]
+mod expected_code;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -33,20 +33,25 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
+mod backlog;
 mod completion;
 mod destinations;
 mod drive_wait;
 pub(super) mod file_io;
+mod inflate_cache;
 mod io_tally;
 mod joined;
 mod packed_reuse;
 mod past_cache;
+pub(super) mod places;
 mod poll_wait;
 mod ready;
 mod stats;
 mod store;
 mod wake;
+mod usb_turns;
 
+pub(crate) use backlog::{Backlog, backlog, watch as watch_backlog};
 use stats::{Phase, Served, Stamp};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
@@ -196,7 +201,7 @@ extern "system" fn create_status_array(
     );
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray::new(capacity as usize, barrier_priority_enabled()),
+        StatusArray::new(capacity as usize, RealtimeOrder::asked().polls()),
     );
     put(out, array)
 }
@@ -318,8 +323,12 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// Monotonic id unique to this open handle (never aliases after reopen).
+    generation: u64,
     /// The file's length, from its identity if known, else cached on reads.
     len: std::sync::OnceLock<u64>,
+    /// The turns of a USB volume ([`usb_turns`]).
+    turns: Option<std::sync::Arc<usb_turns::Turns>>,
 }
 
 /// A worker's own handle on a file.
@@ -337,13 +346,22 @@ impl File {
     }
 
     fn with(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>, past_cache: bool) -> Self {
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         let len = file_io::cached_length(id.as_ref().map(store::FileId::size));
+        let readers = file_io::ReaderPool::for_drive(seeks);
+        // Without the pool its reads go one after the other anyway.
+        let turns = readers.as_ref().and_then(|_| {
+            let (name, volume) = volume_of(&file)?;
+            usb_turns::of_volume(&name, || drive_bus(&volume))
+        });
         File {
             file,
-            readers: file_io::ReaderPool::for_drive(seeks),
+            readers,
             past_cache: AtomicBool::new(past_cache),
             id,
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             len,
+            turns,
         }
     }
 
@@ -354,6 +372,12 @@ impl File {
     /// reads queue on (about 1.7 ms a read with ten workers).
     fn len(&self) -> std::io::Result<u64> {
         file_io::length(&self.len, || Ok(self.file.metadata()?.len()))
+    }
+
+    /// Hold only for the read. A failed inflate needs a fresh turn even on a
+    /// volume with just one.
+    fn read_turn(&self) -> Option<usb_turns::Turn<'_>> {
+        self.turns.as_deref().map(usb_turns::Turns::wait)
     }
 
     /// A handle of its own for one read: a returned one, else `file`
@@ -440,14 +464,37 @@ pub(super) fn reopen(file: &std::fs::File, share: u32, flags: u32) -> std::io::R
 /// reads side by side could cost more seeks than they save. `None` if the
 /// host can't tell.
 pub(super) fn seek_penalty(file: &std::fs::File) -> Option<bool> {
+    use windows_sys::Win32::System::Ioctl::{DEVICE_SEEK_PENALTY_DESCRIPTOR, StorageDeviceSeekPenaltyProperty};
+    let (_, volume) = volume_of(file)?;
+    let mut bytes = [0; size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>()];
+    let answer = drive_property(&volume, StorageDeviceSeekPenaltyProperty, &mut bytes)?;
+    Some(*answer.get(std::mem::offset_of!(DEVICE_SEEK_PENALTY_DESCRIPTOR, IncursSeekPenalty))? != 0)
+}
+
+/// How the drive under `volume` is connected. `None` if the host can't tell.
+fn drive_bus(volume: &std::fs::File) -> Option<usb_turns::Bus> {
+    use windows_sys::Win32::System::Ioctl::StorageDeviceProperty;
+    let mut bytes = [0; 1024];
+    bus_from_descriptor(drive_property(volume, StorageDeviceProperty, &mut bytes)?)
+}
+
+/// Only the prefix through BusType is needed. RawDeviceProperties is a
+/// variable tail, so a complete answer can be shorter than the Rust struct.
+fn bus_from_descriptor(bytes: &[u8]) -> Option<usb_turns::Bus> {
+    use std::mem::offset_of;
+    use windows_sys::Win32::Storage::FileSystem::{BusTypeUsb, STORAGE_BUS_TYPE};
+    use windows_sys::Win32::System::Ioctl::STORAGE_DEVICE_DESCRIPTOR;
+    const AT: usize = offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType);
+    let bus = STORAGE_BUS_TYPE::from_ne_bytes(bytes.get(AT..AT + size_of::<STORAGE_BUS_TYPE>())?.try_into().ok()?);
+    let queues = bytes[offset_of!(STORAGE_DEVICE_DESCRIPTOR, CommandQueueing)] != 0;
+    Some(usb_turns::Bus { usb: bus == BusTypeUsb, queues })
+}
+
+/// The volume `file` is on: its name, ended by 0, and a handle for queries.
+fn volume_of(file: &std::fs::File) -> Option<(Vec<u16>, std::fs::File)> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_GUID,
-    };
-    use windows_sys::Win32::System::IO::DeviceIoControl;
-    use windows_sys::Win32::System::Ioctl::{
-        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
-        StorageDeviceSeekPenaltyProperty,
     };
     // `\\?\Volume{...}\the\path`: the volume is the part before the 4th `\`.
     let mut path = vec![0u16; 512];
@@ -473,13 +520,22 @@ pub(super) fn seek_penalty(file: &std::fs::File) -> Option<bool> {
         return None;
     }
     // SAFETY: a handle we just opened and nobody else owns; closed on drop.
-    let volume = unsafe { std::fs::File::from_raw_handle(handle) };
-    let query = STORAGE_PROPERTY_QUERY {
-        PropertyId: StorageDeviceSeekPenaltyProperty,
-        QueryType: PropertyStandardQuery,
-        AdditionalParameters: [0],
+    Some((path, unsafe { std::fs::File::from_raw_handle(handle) }))
+}
+
+/// Keep the driver output as bytes, including Windows BOOLEAN fields.
+fn drive_property<'a>(
+    volume: &std::fs::File,
+    property: windows_sys::Win32::System::Ioctl::STORAGE_PROPERTY_ID,
+    answer: &'a mut [u8],
+) -> Option<&'a [u8]> {
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
     };
-    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let query =
+        STORAGE_PROPERTY_QUERY { PropertyId: property, QueryType: PropertyStandardQuery, AdditionalParameters: [0] };
+    let capacity = u32::try_from(answer.len()).ok()?;
     let mut size = 0u32;
     // SAFETY: both buffers are the sizes passed; the call is synchronous.
     let ok = unsafe {
@@ -488,13 +544,13 @@ pub(super) fn seek_penalty(file: &std::fs::File) -> Option<bool> {
             IOCTL_STORAGE_QUERY_PROPERTY,
             (&raw const query).cast(),
             size_of_val(&query) as u32,
-            (&raw mut answer).cast(),
-            size_of_val(&answer) as u32,
+            answer.as_mut_ptr().cast(),
+            capacity,
             &mut size,
             std::ptr::null_mut(),
         )
     };
-    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
+    if ok == 0 { None } else { answer.get(..size as usize) }
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -564,9 +620,50 @@ fn env_switch_enabled(name: &'static str) -> bool {
     enabled
 }
 
-fn barrier_priority_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_switch_enabled("LARP_DSTORAGE_BARRIER_PRIO"))
+/// `LARP_DSTORAGE_BARRIER_PRIO`: which lane of the realtime class starts
+/// the next read, once it is the class's turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RealtimeOrder {
+    /// The lane that has started the fewest bytes, as in every class.
+    Weighted,
+    /// As `Weighted`, but a lane whose status the title has polled for
+    /// [`BARRIER_AGE_US`] passes with the last [`BARRIER_TAIL`] reads.
+    AgedTail,
+    /// The oldest read of the class, whichever its lane. The title streams
+    /// through a ring of queues and takes them back in order, so bytes of a
+    /// newer queue are of no use to it before the older ones are done. A
+    /// lane whose status the title polls passes at once.
+    Submitted,
+}
+
+impl RealtimeOrder {
+    fn read(name: &str, value: Option<&std::ffi::OsStr>) -> Self {
+        let text = value.and_then(std::ffi::OsStr::to_str).map(larp_core::switch::unquoted);
+        if text.is_some_and(|text| larp_core::switch::match_word(text, &["fifo"]).is_some()) {
+            Self::Submitted
+        } else if larp_core::switch::asked_in(name, value) == Some(true) {
+            Self::AgedTail
+        } else {
+            Self::Weighted
+        }
+    }
+
+    fn asked() -> Self {
+        static ORDER: OnceLock<RealtimeOrder> = OnceLock::new();
+        *ORDER.get_or_init(|| {
+            let name = "LARP_DSTORAGE_BARRIER_PRIO";
+            let order = Self::read(name, std::env::var_os(name).as_deref());
+            if order != Self::Weighted {
+                tracing::info!(variable = name, ?order, "experimental DirectStorage switch enabled");
+            }
+            order
+        })
+    }
+
+    /// Whether the status entries note the title's first poll.
+    fn polls(self) -> bool {
+        self != Self::Weighted
+    }
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -629,6 +726,9 @@ struct Scheduler {
     joins: bool,
 }
 
+/// [`scheduler`]'s, for a reader that must not start it.
+static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
+
 /// Priority weights per class (low, normal, high and real-time), as the
 /// console's: about 10x per level, counted against request sizes.
 const PRIORITY_CLASSES: usize = 4;
@@ -652,7 +752,7 @@ const BARRIER_TAIL: usize = 32;
 const MAX_BARRIER_OVERRIDES: u8 = 3;
 
 struct Lanes {
-    barrier_prio: bool,
+    realtime: RealtimeOrder,
     barrier_overrides: u8,
     lanes: HashMap<u64, Lane>,
     // Absent for the small-lane path. Only an active index owns storage.
@@ -694,6 +794,9 @@ struct Lane {
     /// address ([`Request::address_destination`]). Reuses its queue storage
     /// when a lane's last running read finishes.
     running: completion::RunningReads,
+    /// When the unfinished reads were submitted, for a streaming queue once
+    /// that is asked for ([`backlog`]).
+    submissions: Option<backlog::Submissions>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
 }
@@ -714,6 +817,13 @@ struct Job {
     queued: Stamp,
     /// It may take a seat on the efficient cores ([`in_background`]).
     background: bool,
+    /// Its queue's.
+    class: usize,
+    /// A barrier poll actually changed this read's weighted selection.
+    barrier_override: bool,
+    /// Extra staging charged for a retained weighted joined-read buffer,
+    /// released only after the whole batch has dropped it.
+    joined_retained: u64,
 }
 
 // SAFETY: as for `Lane`.
@@ -763,16 +873,44 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
+/// The most dedicated memory (MiB) of a small card: 8.5 GiB. There is no least: what a processor's
+/// own graphics set aside is less, and those take [`SMALL_CARD_WORKERS`] at most as well.
+const SMALL_CARD_MB: u64 = 8704;
+/// The most workers by default beside a small card. Many that unpack at once
+/// can leave the game slow for a whole run there: Mandy (OreoFR) measured about
+/// 30 % fewer frames a second in most runs with 16 workers, on an RTX 4070
+/// Laptop and an RTX 4060 of 8 GB, seldom with 4, and loading took no longer.
+const SMALL_CARD_WORKERS: usize = 4;
+
+/// The default of `workers` held to what suits a card of `card_mb` (0: not known).
+fn workers_beside(card_mb: u64, workers: usize) -> usize {
+    if (1..=SMALL_CARD_MB).contains(&card_mb) { workers.min(SMALL_CARD_WORKERS) } else { workers }
+}
+
+/// The memory (MiB) the default goes by, and whose it is: the card the game is drawn on
+/// (`selected`), which need not be the one Windows names first. That one's (`preferred`) stands in
+/// only while no card is made ready yet, or where the card does not say.
+fn card_for_workers(selected: Option<u64>, preferred: impl FnOnce() -> u64) -> (u64, &'static str) {
+    match selected {
+        Some(mb) => (mb, "the card the game is drawn on"),
+        None => (preferred(), "the card Windows names first, the other is not known yet"),
+    }
+}
+
+/// The count `LARP_DSTORAGE_WORKERS` asks for, which no card and no memory holds back.
+fn workers_asked(value: Option<&str>) -> Option<usize> {
+    value?.trim().parse::<usize>().ok().map(|n| n.clamp(1, 64))
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
-    static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
     let scheduler = SCHEDULER
         .get_or_init(|| {
             Some(Scheduler {
                 lanes: Mutex::new(Lanes {
-                    barrier_prio: barrier_priority_enabled(),
+                    realtime: RealtimeOrder::asked(),
                     barrier_overrides: 0,
                     lanes: HashMap::new(),
                     ready: None,
@@ -802,12 +940,23 @@ fn scheduler() -> Option<&'static Scheduler> {
         } else {
             ram_capped
         };
-        let workers = std::env::var("LARP_DSTORAGE_WORKERS")
-            .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 64))
-            .unwrap_or(default_workers);
+        let asked = std::env::var("LARP_DSTORAGE_WORKERS").or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS")).ok();
+        let workers = workers_asked(asked.as_deref())
+            .unwrap_or_else(|| {
+                let (card_mb, card) = card_for_workers(larp_gpu::host_card_mb(), || {
+                    crate::settings::recommend::hardware().vram_mb
+                });
+                let workers = workers_beside(card_mb, default_workers);
+                if workers < default_workers {
+                    tracing::info!(
+                        workers,
+                        card_mb,
+                        card,
+                        "dstorage: fewer storage workers beside a small card (LARP_DSTORAGE_WORKERS sets another count)"
+                    );
+                }
+                workers
+            });
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -886,7 +1035,8 @@ fn depth_now() -> (usize, usize) {
 /// title's threads and larp's own busy ones leave a CPU of few cores no time
 /// for it, and the title's scripts skip or mistime what a late read carries
 /// (a line of dialogue, a message on screen). While it waits for the drive it
-/// stands above normal ([`drive_wait`]).
+/// stands above normal ([`drive_wait`]); while it unpacks, it may go below the
+/// title's threads for that long ([`places`]).
 fn work(scheduler: &'static Scheduler) {
     // The reads that go with the one it runs. Empty between two turns.
     let mut behind = Vec::new();
@@ -948,6 +1098,7 @@ fn run_job<'a>(
     landed: fn(Destination, bool),
 ) -> MutexGuard<'a, Lanes> {
     stats::started(job.queued);
+    usb_turns::reads_for(job.class);
     // Given back before the landing, which takes locks of the GPU side that the
     // title's threads take as well.
     let seat = job.background.then(larp_gpu::unpacking).flatten();
@@ -1057,10 +1208,11 @@ impl Lanes {
     fn insert_lane(&mut self, id: u64, lane: Lane) {
         self.lanes.insert(id, lane);
         if self.ready.is_none() && self.lanes.len() >= ready::ENABLE_AT {
+            let realtime = self.realtime;
             let mut index = ready::Ready::default();
             for (&id, lane) in &mut self.lanes {
                 lane.ready_slot = None;
-                let head = lane.ready_head(id);
+                let head = lane.ready_head(id, realtime);
                 let moved = index.refresh(&mut lane.ready_slot, head);
                 debug_assert!(moved.is_none());
             }
@@ -1077,16 +1229,18 @@ impl Lanes {
     }
 
     fn refresh_ready(&mut self, id: u64) {
+        let realtime = self.realtime;
         let Some(index) = &mut self.ready else { return };
         let lane = self.lanes.get_mut(&id).expect("ready lane exists");
-        let head = lane.ready_head(id);
+        let head = lane.ready_head(id, realtime);
         if let Some((moved, slot)) = index.refresh(&mut lane.ready_slot, head) {
             self.lanes.get_mut(&moved).expect("moved ready lane exists").ready_slot = slot;
         }
     }
 
     /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
+    /// its lane that has started the fewest bytes ([`RealtimeOrder`] can change
+    /// that for the realtime class), if the staging buffer
     /// has room for it (or nothing else holds any). If the winning lane's
     /// front request exceeds remaining staging, allows up to `MAX_HOL_BYPASS`
     /// smaller front requests from other lanes to bypass, then pauses bypasses
@@ -1096,21 +1250,38 @@ impl Lanes {
         self.start_with_clock(poll_clock_us)
     }
 
-    fn polled_realtime(&self, fits: impl Fn(u64) -> bool, now: impl FnOnce() -> u64) -> Option<u64> {
+    /// The realtime lane that may pass the lane `ordinary`, whose turn it is:
+    /// of those with a polled status behind their front read, the first polled.
+    fn polled_realtime(&self, ordinary: u64, fits: impl Fn(u64) -> bool, now: impl FnOnce() -> u64) -> Option<u64> {
+        let at_once = self.realtime == RealtimeOrder::Submitted;
         let (first, _, id) = self.lanes.iter().filter_map(|(&id, lane)| {
-            if lane.class != PRIORITY_CLASSES - 1 {
+            if lane.class != PRIORITY_CLASSES - 1 || (at_once && id == ordinary) {
                 return None;
             }
             let (seq, request, ..) = lane.reads.front()?;
             let (barrier, status) = lane.statuses.front()?;
-            if seq >= barrier || lane.reads.get(BARRIER_TAIL).is_some_and(|r| r.0 < *barrier)
+            if seq >= barrier || (!at_once && lane.reads.get(BARRIER_TAIL).is_some_and(|r| r.0 < *barrier))
                 || !fits(staging_bytes(request))
             {
                 return None;
             }
             Some((status.first_poll()?, *seq, id))
         }).min()?;
-        (now().saturating_sub(first) >= BARRIER_AGE_US).then_some(id)
+        (at_once || now().saturating_sub(first) >= BARRIER_AGE_US).then_some(id)
+    }
+
+    /// Exact ordinary winner, shared with the weighted read coalescer.
+    fn ordinary_winner(&self) -> Option<ready::Candidate> {
+        let clock = &self.clock;
+        if let Some(ready) = &self.ready {
+            ready.winner(clock)
+        } else {
+            self.lanes.iter().filter_map(|(&id, lane)| {
+                let head = lane.ready_head(id, self.realtime)?;
+                Some(((clock[head.class], head.class, head.clock, head.seq),
+                    id, head.seq, head.staging))
+            }).min_by_key(|&(key, ..)| key)
+        }
     }
 
     fn start_with_clock(&mut self, now: impl FnOnce() -> u64) -> Option<Job> {
@@ -1129,19 +1300,14 @@ impl Lanes {
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
-        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
+        let in_order = self.realtime == RealtimeOrder::Submitted;
+        let key = |l: &Lane, seq: u64| {
+            let started = if in_order && l.class == PRIORITY_CLASSES - 1 { 0 } else { l.clock };
+            (clock[l.class], l.class, started, seq)
+        };
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
-        let (_, winner_id, winner_seq, winner_staging) = if let Some(ready) = &self.ready {
-            ready.winner(&clock)
-        } else {
-            self.lanes.iter()
-                .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
-                    Some((key(l, *seq), id, *seq, staging_bytes(req)))
-                })
-                .min_by_key(|&(k, _, _, _)| k)
-        }?;
+        let (_, winner_id, winner_seq, winner_staging) = self.ordinary_winner()?;
 
         let ordinary = if fits(winner_staging) {
             if self.blocked.is_some_and(|b| b.seq == winner_seq) {
@@ -1189,11 +1355,11 @@ impl Lanes {
         // barrier hint, even on the turn that finally starts it.
         let mut id = ordinary;
         let mut arrival_floor = None;
-        if self.barrier_prio {
+        if self.realtime.polls() {
             if !had_blocked && self.blocked.is_none() && ordinary == winner_id
                 && self.barrier_overrides < MAX_BARRIER_OVERRIDES
                 && self.lanes[&ordinary].class == PRIORITY_CLASSES - 1
-                && let Some(candidate) = self.polled_realtime(fits, now)
+                && let Some(candidate) = self.polled_realtime(ordinary, fits, now)
                 && candidate != ordinary
             {
                 id = candidate;
@@ -1203,10 +1369,20 @@ impl Lanes {
                 self.barrier_overrides = 0;
             }
         }
+        self.begin_selected(id, arrival_floor, id != ordinary)
+    }
+
+    /// Commit an already selected, fitting front under the scheduler lock.
+    /// Both ordinary starts and weighted coalescing update arrival clocks
+    /// and the ready index here, so a proved ordinary winner needs no rescan.
+    fn begin_selected(&mut self, id: u64, arrival_floor: Option<u64>, barrier_override: bool) -> Option<Job> {
         let lane = self.lanes.get(&id)?;
         self.now = self.clock[lane.class];
         self.lane_now[lane.class] = arrival_floor.unwrap_or(lane.clock);
-        let job = self.begin_front(id);
+        let mut job = self.begin_front(id);
+        if let Some(job) = &mut job {
+            job.barrier_override = barrier_override;
+        }
         self.refresh_ready(id);
         job
     }
@@ -1230,6 +1406,9 @@ impl Lanes {
             staging,
             queued,
             background: false,
+            class: lane.class,
+            barrier_override: false,
+            joined_retained: 0,
         })
     }
 
@@ -1240,7 +1419,12 @@ impl Lanes {
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
-            if let Some(dest) = lane.running.finish(job.seq) { self.destinations.remove(dest); }
+            if let Some(dest) = lane.running.finish(job.seq) {
+                self.destinations.remove(dest);
+                if let Some(submissions) = &mut lane.submissions {
+                    submissions.finish(job.seq);
+                }
+            }
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
@@ -1270,6 +1454,9 @@ impl Lanes {
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
+        let first = self.next_seq;
+        let submitted_at = lane.submissions.as_ref().filter(|_| !lane.unsubmitted.is_empty()).map(|_| std::time::Instant::now());
+        let queued_before = lane.reads.len();
         let now = Stamp::now();
         for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
@@ -1282,6 +1469,9 @@ impl Lanes {
                 }
             }
         }
+        if let (Some(submissions), Some(at)) = (&mut lane.submissions, submitted_at) {
+            submissions.add(first, at, lane.reads.len() - queued_before);
+        }
         lane.flush();
         self.refresh_ready(id);
         let waiting = self.lanes.values().map(|l| l.reads.len()).sum();
@@ -1291,17 +1481,25 @@ impl Lanes {
 }
 
 impl Lane {
-    fn ready_head(&self, lane: u64) -> Option<ready::Head> {
+    fn ready_head(&self, lane: u64, realtime: RealtimeOrder) -> Option<ready::Head> {
         let (seq, request, _, _) = self.reads.front()?;
         Some(ready::Head {
-            lane, class: self.class, clock: self.clock, seq: *seq,
+            lane,
+            class: self.class,
+            clock: if realtime == RealtimeOrder::Submitted && self.class == PRIORITY_CLASSES - 1 {
+                0
+            } else {
+                self.clock
+            },
+            seq: *seq,
             staging: staging_bytes(request),
         })
     }
 
     fn new(priority: i8, capacity: u16) -> Lane {
+        let class = priority.clamp(-1, 2).wrapping_add(1) as usize;
         Lane {
-            class: priority.clamp(-1, 2).wrapping_add(1) as usize,
+            class,
             capacity: usize::from(capacity),
             ready_slot: None,
             clock: 0,
@@ -1309,6 +1507,7 @@ impl Lane {
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
             running: completion::RunningReads::default(),
+            submissions: backlog::Submissions::of(class),
             failures: BTreeMap::new(),
             closed: false,
         }
@@ -1337,8 +1536,10 @@ impl Lane {
 }
 
 /// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Plain file reads have a bounce buffer too;
-/// zlib before BCPack also holds the inflated source alongside the input.
+/// the file and the destination. Plain file reads can need a bounce buffer;
+/// keep directly read private mip buffers charged too, since joined reads
+/// can still need that storage. Zlib before BCPack also holds the inflated
+/// source alongside the input.
 fn staging_bytes(request: &Request) -> u64 {
     let file = request.options & MEMORY_SOURCE == 0;
     let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
@@ -1378,7 +1579,10 @@ fn close_lane(id: u64) {
             }
         }
     }
-    for (_, r, _, into) in lane.reads.drain(..) {
+    for (seq, r, _, into) in lane.reads.drain(..) {
+        if let Some(submissions) = &mut lane.submissions {
+            submissions.finish(seq);
+        }
         destinations.remove(r.address_destination());
         dropped_requests.push(r);
         if let Some(into) = into {
@@ -1748,6 +1952,17 @@ fn fail(request: &Request, file: Option<&store::FileId>, hr: HRESULT, why: &str)
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
 fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+    execute_with_mip_policy(request, into, || {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| larp_core::switch::asked("LARP_DSTORAGE_MIP_IN_PLACE").unwrap_or(true))
+    })
+}
+
+fn execute_with_mip_policy(
+    request: &Request,
+    into: Option<&Destination>,
+    in_place: impl FnOnce() -> bool,
+) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, None, hr, why);
@@ -1780,6 +1995,26 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         if !matches!(into, Some(Destination::Title | Destination::Buffer(_))) {
             return Err(fail(E_INVALIDARG, "copying"));
         }
+        // A mip buffer is our own plain heap memory, kept by the request's
+        // Hold. As with the other destination paths, each request writes
+        // its own disjoint bytes. A failed read never uploads that buffer.
+        // It needs no separate bounce buffer; the title-memory path below
+        // still needs one. Keep the staging charge for all file reads, which
+        // also bounds the joined-read path that shares a bounce buffer.
+        if options & MEMORY_SOURCE == 0
+            && size != 0
+            && matches!(into, Some(Destination::Buffer(_)))
+            && in_place()
+        {
+            check_file_range(request).map_err(|hr| fail(hr, "reading the plain source"))?;
+            return stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    read_into(request, out).map(|()| size)
+                })
+            })
+            .map(|()| Served::Plain)
+            .map_err(|hr| fail(hr, "reading the plain source"));
+        }
         // A file read into a title address is the kernel's write, and the
         // kernel does not fault into the GPU side's guard: a block guarded
         // again between `kernel_write_begins` and the read (the guard over all
@@ -1803,6 +2038,22 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
     }
+    // Probe the RAM working set for repeated ordinary zlib blocks before
+    // touching disk, the persistent store, or zlib-rs.
+    let miss = match inflate_cache::lookup(request) {
+        inflate_cache::Lookup::Hit(bytes) => {
+            let n = bytes.len().min(size);
+            stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    out[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                })
+            })?;
+            return Ok(Served::Decoded);
+        }
+        inflate_cache::Lookup::Miss(miss) => Some(miss),
+        inflate_cache::Lookup::Direct => None,
+    };
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
@@ -1825,13 +2076,24 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 Ok(n)
             })
         })?;
+        if let Some(miss) = miss {
+            miss.remember_stored(bytes);
+        }
         return Ok(Served::Stored);
     }
     let mut source = unpacked_source(request, bc, file)?;
     let mut kept = None;
+    let decoded = miss.as_ref().map_or(Ok(None), |miss| miss.decode(&source));
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out, file)?;
+            let n = match decoded {
+                Ok(Some(bytes)) => {
+                    out[..bytes.len()].copy_from_slice(&bytes);
+                    bytes.len()
+                }
+                Ok(None) => unpack(request, bc, tables, &source, out, file)?,
+                Err(first) => retry_inflate(request, file, &source, out, first)?,
+            };
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }
@@ -2083,7 +2345,9 @@ fn unpack(
     file: Option<&store::FileId>,
 ) -> Result<usize, HRESULT> {
     match tables {
-        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
+        Some(tables) => stats::timed(Phase::Unpack, || {
+            places::unpacking(|| bcpack::decode(bc, source, out, tables))
+        })
             .map(|()| out.len())
             .map_err(|e| fail(request, file, INVALID_DATA, &e.to_string())),
         None => inflate_source(request, file, source, out),
@@ -2110,6 +2374,18 @@ fn inflate_source(
         Ok(n) => return Ok(n),
         Err(hr) => hr,
     };
+    retry_inflate(request, file, source, out, hr)
+}
+
+/// A failed cache inflate has already spent the first attempt.
+#[cold]
+fn retry_inflate(
+    request: &Request,
+    file: Option<&store::FileId>,
+    source: &[u8],
+    out: &mut [u8],
+    hr: HRESULT,
+) -> Result<usize, HRESULT> {
     let again = read_uncached(request, source.len());
     let mut beside = Vec::new();
     if beside.try_reserve_exact(out.len()).is_err() {
@@ -2159,10 +2435,13 @@ fn read_uncached(request: &Request, size: usize) -> Option<Vec<u8>> {
     let mut read = Vec::new();
     read.try_reserve_exact(size).ok()?;
     read.resize(size, 0);
-    io_tally::measure(io_tally::Kind::AssetUncachedRetry, |tally| {
-        past_cache::read(&file, &mut read, request.offset, tally)
-    })
-    .ok()?;
+    {
+        let _turn = state.read_turn();
+        io_tally::measure(io_tally::Kind::AssetUncachedRetry, |tally| {
+            past_cache::read(&file, &mut read, request.offset, tally)
+        })
+        .ok()?;
+    }
     Some(read)
 }
 
@@ -2170,8 +2449,10 @@ fn read_uncached(request: &Request, size: usize) -> Option<Vec<u8>> {
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    #[cfg(test)]
+    inflate_cache::INFLATES.set(inflate_cache::INFLATES.get() + 1);
     let _zone = larp_tracy::zone!("dstorage: inflate");
-    stats::timed(Phase::Inflate, || inflate_into(source, out))
+    stats::timed(Phase::Inflate, || places::unpacking(|| inflate_into(source, out)))
 }
 
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
@@ -2251,16 +2532,7 @@ fn read_file_bytes(request: &Request) -> Result<ScratchBuf, HRESULT> {
     if size == 0 {
         return ScratchBuf::take(ScratchSlot::Read, 0).map_err(|_| E_OUTOFMEMORY);
     }
-    // SAFETY: a file object we created; the title keeps it open.
-    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let file_len = state.len().map_err(|error| from_win32(&error))?;
-    if request
-        .offset
-        .checked_add(u64::from(request.source_size))
-        .is_none_or(|end| end > file_len)
-    {
-        return Err(END_OF_FILE);
-    }
+    check_file_range(request)?;
     let mut bytes = ScratchBuf::take(ScratchSlot::Read, size).map_err(|_| E_OUTOFMEMORY)?;
     // Test-only pause after allocation; the probe retains its lifetime guard
     // in worker TLS until the enclosing execute call has finished.
@@ -2268,6 +2540,17 @@ fn read_file_bytes(request: &Request) -> Result<ScratchBuf, HRESULT> {
     queue_tests::observe_plain_payload(bytes.len());
     read_into(request, bytes.as_mut_slice())?;
     Ok(bytes)
+}
+
+/// Validates a nonempty file source before any read or bounce allocation.
+fn check_file_range(request: &Request) -> Result<(), HRESULT> {
+    // SAFETY: a file object we created; the title keeps it open.
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let file_len = state.len().map_err(|error| from_win32(&error))?;
+    if request.offset.checked_add(u64::from(request.source_size)).is_none_or(|end| end > file_len) {
+        return Err(END_OF_FILE);
+    }
+    Ok(())
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
@@ -2431,6 +2714,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     // SAFETY: a file object we created; `QueuedRequest` holds a reference on
     // it until the request finishes.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let _turn = state.read_turn();
     let mut reader = state.reader();
     let _above_normal = drive_wait::raised(out.len());
     if let Some(past) = reader.take_if(|reader| reader.past_cache) {
@@ -2669,6 +2953,54 @@ mod queue_tests {
         assert_eq!(read_from(&request, &mut past), Err(END_OF_FILE));
         // SAFETY: created above and not shared.
         assert_eq!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.as_ref().map_or(0, |p| p.idle_len()), 2);
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn usb_descriptor_without_raw_properties_still_has_a_bus() {
+        // Windows layout through RawPropertiesLength, no bytes after it.
+        let mut bytes = [0u8; 36];
+        bytes[..4].copy_from_slice(&40u32.to_ne_bytes());
+        bytes[4..8].copy_from_slice(&36u32.to_ne_bytes());
+        bytes[11] = 1;
+        bytes[28..32].copy_from_slice(&7i32.to_ne_bytes());
+        assert_eq!(bus_from_descriptor(&bytes), Some(usb_turns::Bus { usb: true, queues: true }));
+        assert_eq!(bus_from_descriptor(&bytes[..31]), None);
+        bytes[11] = 0;
+        bytes[28] = 0;
+        assert_eq!(bus_from_descriptor(&bytes), Some(usb_turns::Bus { usb: false, queues: false }));
+    }
+
+    /// Two reads of a file on a USB volume with one turn: the second is made
+    /// when the first is over.
+    #[test]
+    fn a_read_of_a_usb_drive_waits_for_its_turn() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-turns-{}", std::process::id()));
+        std::fs::write(&path, [7u8; 64]).unwrap();
+        let mut state = File::new(std::fs::File::open(&path).unwrap(), Some(false), None);
+        let turns = std::sync::Arc::new(usb_turns::Turns::new(1));
+        state.turns = Some(turns.clone());
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let source = file as usize;
+        let taken = turns.wait();
+        std::thread::scope(|s| {
+            let read = s.spawn(move || {
+                let request = Request {
+                    options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
+                    source: source as *const c_void, offset: 8, source_size: 16, intermediate_size: 0, tag: 0,
+                    name: std::ptr::null(),
+                };
+                let mut out = [0u8; 16];
+                (read_from(&request, &mut out), out)
+            });
+            while turns.waiting() == 0 {
+                assert!(!read.is_finished(), "read without a turn");
+                std::thread::yield_now();
+            }
+            drop(taken);
+            assert_eq!(read.join().unwrap(), (Ok(()), [7u8; 16]));
+        });
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
     }
@@ -3379,6 +3711,40 @@ mod queue_tests {
     }
 
     #[test]
+    fn a_small_card_gets_four_workers_at_most() {
+        // What cards of 2, 6 and 8 GB and a processor's own graphics report, and the ends of the range.
+        for card in [1, 128, 512, 1_991, 2_048, 6_144, 8_151, 8_188, 8_192, 8_704] {
+            assert_eq!([2, 4, 12, 16, 24].map(|n| workers_beside(card, n)), [2, 4, 4, 4, 4], "{card} MiB");
+        }
+        // Not known, and cards of 10 GB and more.
+        for card in [0, 8_705, 10_240, 12_282, 24_564] {
+            assert_eq!([2, 4, 12, 16, 24].map(|n| workers_beside(card, n)), [2, 4, 12, 16, 24], "{card} MiB");
+        }
+    }
+
+    /// Two cards in one PC: Windows names one first, and the game is drawn on the other.
+    #[test]
+    fn the_card_the_game_is_drawn_on_sets_the_workers() {
+        let of = |selected: Option<u64>, preferred: u64| workers_beside(card_for_workers(selected, || preferred).0, 16);
+        assert_eq!(of(Some(8_188), 12_282), 4, "drawn on the small one");
+        assert_eq!(of(Some(12_282), 8_188), 16, "drawn on the large one");
+        assert_eq!((of(None, 8_188), of(None, 12_282)), (4, 16), "none ready: the one named first");
+        assert_eq!(of(None, 0), 16, "neither known");
+        let (_, said) = card_for_workers(Some(8_188), || unreachable!("not asked for"));
+        assert_ne!(said, card_for_workers(None, || 0).1, "the log tells which");
+    }
+
+    #[test]
+    fn a_count_asked_for_stands_beside_any_card() {
+        for (value, count) in [("1", 1), (" 12 ", 12), ("64", 64), ("0", 1), ("65", 64), ("1000", 64)] {
+            assert_eq!(workers_asked(Some(value)), Some(count), "{value}");
+        }
+        for none in [None, Some(""), Some("many"), Some("-1"), Some("4.5")] {
+            assert_eq!(workers_asked(none), None, "{none:?}");
+        }
+    }
+
+    #[test]
     fn only_packed_texture_levels_outside_a_load_are_background_work() {
         for options in [ZLIB, BCPACK, ZLIB | BCPACK, BCPACK | MEMORY_SOURCE] {
             assert!(in_background(true, options, 0, 6));
@@ -3414,7 +3780,7 @@ mod queue_tests {
 
     pub(super) fn test_lanes(staging: u64) -> Lanes {
         Lanes {
-            barrier_prio: false,
+            realtime: RealtimeOrder::Weighted,
             barrier_overrides: 0,
             lanes: HashMap::new(),
             ready: None,
@@ -3693,9 +4059,35 @@ mod queue_tests {
     }
 
     #[test]
+    fn both_decoders_run_where_only_some_are_at_normal_priority() {
+        let unpackings = || places::UNPACKINGS.get();
+        let request = test_req(16, MEMORY_SOURCE);
+        let before = unpackings();
+        assert!(unpack(&request, 0, None, &[0; 16], &mut [0; 16], None).is_err());
+        assert_eq!(unpackings(), before + 2, "zlib, and its second try");
+        let _ = unpack(&request, 1, Some(bcpack_tables().unwrap()), &[0; 16], &mut [0; 16], None);
+        assert_eq!(unpackings(), before + 3, "BCPack");
+    }
+
+    #[test]
     fn a_job_that_runs_and_lands_reports_success() {
         let (scheduler, job, array) = scheduler_with_started_read(Some(Destination::Title));
         drop(run_job(&scheduler, job, succeeding_execute, quiet_landed));
+        assert_lane_freed(&scheduler, array, S_OK);
+        release(array);
+    }
+
+    /// The queue's class is the read's where it waits for a USB volume.
+    #[test]
+    fn a_read_waits_for_the_drive_with_the_class_of_its_queue() {
+        fn execute_as_class_2(_request: &Request, _into: Option<&Destination>) -> Result<Served, HRESULT> {
+            if usb_turns::class() == 2 { Ok(Served::Decoded) } else { Err(E_INVALIDARG) }
+        }
+        let (scheduler, mut job, array) = scheduler_with_started_read(Some(Destination::Title));
+        assert_eq!(job.class, 1, "its lane's");
+        job.class = 2;
+        usb_turns::reads_for(0);
+        drop(run_job(&scheduler, job, execute_as_class_2, quiet_landed));
         assert_lane_freed(&scheduler, array, S_OK);
         release(array);
     }
@@ -3776,7 +4168,7 @@ mod queue_tests {
 
     include!("dstorage/submit_bench.rs");
 
-    fn push_read(lanes: &mut Lanes, id: u64, source_size: u32) {
+    pub(super) fn push_read(lanes: &mut Lanes, id: u64, source_size: u32) {
         lanes
             .lanes
             .get_mut(&id)
@@ -3787,7 +4179,7 @@ mod queue_tests {
     }
 
     fn barrier_status(lanes: &mut Lanes, id: u64) -> Status {
-        let state = StatusArray::new(1, lanes.barrier_prio);
+        let state = StatusArray::new(1, lanes.realtime.polls());
         assert!(state.begin(0));
         let array: Array = Instance::create(Object::new("dstorage status array", &STATUS_VTABLE), state).cast();
         let status = || Status { array, index: 0, submitted: Stamp::now() };
@@ -3800,7 +4192,7 @@ mod queue_tests {
 
     fn two_realtime_lanes(reads: usize, enabled: bool) -> (Lanes, Status) {
         let mut lanes = test_lanes(STAGING);
-        lanes.barrier_prio = enabled;
+        lanes.realtime = if enabled { RealtimeOrder::AgedTail } else { RealtimeOrder::Weighted };
         for id in [1, 2] {
             lanes.lanes.insert(id, Lane::new(2, 128));
         }
@@ -3943,7 +4335,7 @@ mod queue_tests {
         let b = lanes.start_with_clock(|| now).unwrap();
         assert_eq!((a.lane, b.lane), (2, 2));
         assert!(a.seq < b.seq);
-        assert!(lanes.polled_realtime(|_| true, || unreachable!()).is_none());
+        assert!(lanes.polled_realtime(1, |_| true, || unreachable!()).is_none());
         lanes.finish(&b, Err(E_INVALIDARG));
         assert!(!is_complete(status.array, 0));
         lanes.finish(&a, Err(END_OF_FILE));
@@ -3955,7 +4347,7 @@ mod queue_tests {
     fn barrier_priority_never_overrides_staging_and_other_classes() {
         for (a, b, priority, expected) in [(16, 64, 2, 1), (64, 16, 2, 2), (16, 16, 1, 1)] {
             let mut lanes = test_lanes(64);
-            lanes.barrier_prio = true;
+            lanes.realtime = RealtimeOrder::AgedTail;
             lanes.staged = 32;
             lanes.lanes.insert(1, Lane::new(priority, 8));
             lanes.lanes.insert(2, Lane::new(2, 8));
@@ -3971,6 +4363,132 @@ mod queue_tests {
             lanes.finish(&job, Ok(()));
             assert_eq!(lanes.staged, 32);
         }
+    }
+
+    #[test]
+    fn realtime_order_reads_its_word_and_the_switch_words() {
+        for (value, order) in [
+            (None, RealtimeOrder::Weighted),
+            (Some(""), RealtimeOrder::Weighted),
+            (Some("0"), RealtimeOrder::Weighted),
+            (Some("first"), RealtimeOrder::Weighted),
+            (Some("1"), RealtimeOrder::AgedTail),
+            (Some("on"), RealtimeOrder::AgedTail),
+            (Some("fifo"), RealtimeOrder::Submitted),
+            (Some(" \"FIFO\" "), RealtimeOrder::Submitted),
+        ] {
+            assert_eq!(RealtimeOrder::read("LARP_TEST", value.map(std::ffi::OsStr::new)), order, "{value:?}");
+        }
+    }
+
+    /// Starts and finishes `n` reads; their lanes.
+    fn started_lanes(lanes: &mut Lanes, n: usize) -> Vec<u64> {
+        (0..n)
+            .map(|_| {
+                let job = lanes.start_with_clock(|| unreachable!("the age is not asked")).unwrap();
+                lanes.finish(&job, Ok(()));
+                job.lane
+            })
+            .collect()
+    }
+
+    #[test]
+    fn realtime_reads_start_in_submission_order_with_fifo() {
+        // Three queues of the ring, the first with the most to read.
+        let run = |order, class| {
+            let mut lanes = test_lanes(STAGING);
+            lanes.realtime = order;
+            for id in [1, 2, 3] {
+                lanes.lanes.insert(id, Lane::new(class, 8));
+            }
+            for id in [1, 1, 1, 2, 3] {
+                push_read(&mut lanes, id, 32);
+            }
+            started_lanes(&mut lanes, 5)
+        };
+        assert_eq!(run(RealtimeOrder::Submitted, 2), [1, 1, 1, 2, 3]);
+        assert_eq!(run(RealtimeOrder::Weighted, 2), [1, 2, 3, 1, 1]);
+        assert_eq!(run(RealtimeOrder::Submitted, 1), [1, 2, 3, 1, 1], "the other classes keep their order");
+    }
+
+    #[test]
+    fn realtime_fifo_order_uses_adaptive_ready_index() {
+        let run = |order| {
+            let mut lanes = test_lanes(STAGING);
+            lanes.realtime = order;
+            for id in 0..ready::ENABLE_AT as u64 {
+                let mut lane = Lane::new(2, 8);
+                if id == 0 {
+                    lane.clock = 1 << 20;
+                }
+                lanes.insert_lane(id, lane);
+            }
+            assert!(lanes.ready.is_some());
+            for id in [0, 0, 1] {
+                push_read(&mut lanes, id, 32);
+            }
+            started_lanes(&mut lanes, 3)
+        };
+        assert_eq!(run(RealtimeOrder::Submitted), [0, 0, 1]);
+        assert_eq!(run(RealtimeOrder::Weighted), [1, 0, 0]);
+    }
+
+    #[test]
+    fn a_polled_realtime_lane_passes_the_oldest_three_times_in_a_row_at_most() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.realtime = RealtimeOrder::Submitted;
+        for id in [1, 2] {
+            lanes.lanes.insert(id, Lane::new(2, 128));
+        }
+        for _ in 0..4 {
+            push_read(&mut lanes, 1, 32);
+        }
+        // More reads before the status than the other mode lets pass.
+        for _ in 0..BARRIER_TAIL + 8 {
+            push_read(&mut lanes, 2, 32);
+        }
+        let status = barrier_status(&mut lanes, 2);
+        assert_eq!(started_lanes(&mut lanes, 1), [1], "not polled yet");
+        assert!(!is_complete(status.array, 0));
+        assert_eq!(started_lanes(&mut lanes, 9), [2, 2, 2, 1, 2, 2, 2, 1, 2]);
+    }
+
+    #[test]
+    fn a_polled_oldest_lane_does_not_hold_back_another_polled_one() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.realtime = RealtimeOrder::Submitted;
+        for id in [1, 2] {
+            lanes.lanes.insert(id, Lane::new(2, 8));
+            push_read(&mut lanes, id, 32);
+        }
+        let statuses = [1, 2].map(|id| barrier_status(&mut lanes, id));
+        for status in &statuses {
+            assert!(!is_complete(status.array, 0));
+        }
+        assert_eq!(started_lanes(&mut lanes, 2), [2, 1]);
+    }
+
+    #[test]
+    fn fifo_never_passes_a_read_that_waits_for_staging() {
+        let mut lanes = test_lanes(64);
+        lanes.realtime = RealtimeOrder::Submitted;
+        for id in [1, 2] {
+            lanes.lanes.insert(id, Lane::new(2, 8));
+        }
+        push_read(&mut lanes, 1, 48);
+        for _ in 0..=MAX_HOL_BYPASS {
+            push_read(&mut lanes, 2, 16);
+        }
+        let status = barrier_status(&mut lanes, 2);
+        assert!(!is_complete(status.array, 0));
+        lanes.staged = 32;
+        // The oldest does not fit: smaller ones pass, as often as in the other
+        // modes and not as polled ones, then the start waits for staging.
+        assert_eq!(started_lanes(&mut lanes, MAX_HOL_BYPASS), [2; MAX_HOL_BYPASS]);
+        assert!(lanes.start_with_clock(|| unreachable!()).is_none());
+        assert_eq!(lanes.barrier_overrides, 0);
+        lanes.staged = 0;
+        assert_eq!(started_lanes(&mut lanes, 2), [1, 2]);
     }
 
     #[test]
@@ -4678,6 +5196,229 @@ mod queue_tests {
         LIVE_PAYLOAD.set(Some(payload));
     }
 
+    fn plain_read_with_probe(
+        request: &Request,
+        into: &Destination,
+        in_place: bool,
+    ) -> (Result<Served, HRESULT>, bool) {
+        LIVE_PAYLOAD.set(None);
+        PAYLOAD_PROBE.set(Some(PayloadProbe {
+            live: Arc::new(AtomicUsize::new(0)),
+            hold: None,
+        }));
+        let result = execute_with_mip_policy(request, Some(into), || in_place);
+        let bounced = PAYLOAD_PROBE.take().is_none();
+        LIVE_PAYLOAD.set(None);
+        (result, bounced)
+    }
+
+    #[test]
+    fn plain_private_mip_reads_skip_bounce_but_title_reads_keep_it() {
+        let _one = one_at_a_time();
+        let (file, path) = patterned_file(&[32, 64, 16], &[0x13, 0xa9, 0x53]);
+        let (handle, ptr) = mip_handle_with_buffer(96);
+        let into = larp_gpu::mips::destination(ptr as usize, 96);
+        assert!(matches!(into, Destination::Buffer(_)));
+        let request = Request {
+            options: 0,
+            destination: ptr.cast(),
+            _page_offset: 0,
+            destination_size: 96,
+            source: file.cast_const().cast(),
+            offset: 32,
+            source_size: 64,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let (private, private_bounced) = plain_read_with_probe(&request, &into, true);
+        // SAFETY: the hold is still live, and this one test is the only writer.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, 96) }.to_vec();
+        // The helper uses a synthetic description without a texture to upload.
+        larp_gpu::mips::landed(into, private.is_ok());
+        let pending = larp_gpu::mips::reads_pending(handle);
+        larp_gpu::mips::release(handle);
+
+        let mut title = [0xa5u8; 96];
+        let title_request = Request { destination: title.as_mut_ptr().cast(), ..request };
+        let (title_result, title_bounced) = plain_read_with_probe(&title_request, &Destination::Title, true);
+        release::<File>(file);
+        std::fs::remove_file(path).unwrap();
+
+        assert!(matches!(private, Ok(Served::Plain)));
+        assert!(!private_bounced, "the private mip buffer itself takes the read");
+        assert_eq!(&bytes[..64], &[0xa9; 64]);
+        assert_eq!(&bytes[64..], &[0; 32], "the destination tail remains untouched");
+        assert!(!pending, "the private read completed its landing");
+        assert!(matches!(title_result, Ok(Served::Plain)));
+        assert!(title_bounced, "a title address still needs a bounce buffer");
+        assert_eq!(&title[..64], &[0xa9; 64]);
+        assert_eq!(&title[64..], &[0xa5; 32]);
+    }
+
+    #[test]
+    fn plain_private_mip_read_checks_range_and_lands_failed_after_truncation() {
+        let _one = one_at_a_time();
+        let (file, path) = patterned_file(&[96], &[0x13]);
+        for (offset, short_read, in_place) in [(64, false, true), (16, true, true), (16, true, false)] {
+            let (handle, ptr) = mip_handle_with_buffer(64);
+            let into = larp_gpu::mips::destination(ptr as usize, 64);
+            assert!(matches!(into, Destination::Buffer(_)));
+            let request = Request {
+                options: 0,
+                destination: ptr.cast(),
+                _page_offset: 0,
+                destination_size: 64,
+                source: file.cast_const().cast(),
+                offset,
+                source_size: 64,
+                intermediate_size: 0,
+                tag: 0,
+                name: std::ptr::null(),
+            };
+            if short_read {
+                // SAFETY: this test is the sole owner of the file instance.
+                let state = &unsafe { &*file }.state;
+                assert_eq!(state.len().unwrap(), 96);
+                state.file.set_len(24).unwrap();
+            }
+            let (result, bounced) = plain_read_with_probe(&request, &into, in_place);
+            // SAFETY: the hold keeps this allocation alive through the copy.
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, 64) }.to_vec();
+            larp_gpu::mips::landed(into, result.is_ok());
+            let pending = larp_gpu::mips::reads_pending(handle);
+            larp_gpu::mips::release(handle);
+            assert!(matches!(result, Err(END_OF_FILE)));
+            assert_eq!(bounced, short_read && !in_place);
+            assert!(!pending, "a failed read must release its mip change");
+            if !in_place {
+                assert_eq!(bytes, vec![0; 64], "a failed bounce read never reaches the destination");
+            } else if short_read {
+                assert_eq!(&bytes[..8], &[0x13; 8], "the read began before reaching EOF");
+                assert_eq!(&bytes[8..], &[0; 56], "unread suffix stays untouched");
+            } else {
+                assert_eq!(bytes, vec![0; 64], "preflight EOF writes nothing");
+            }
+        }
+        release::<File>(file);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn plain_private_mip_read_keeps_its_slice_after_a_cancel_and_handle_release() {
+        let _one = one_at_a_time();
+        for in_place in [true, false] {
+            let (file, path) = patterned_file(&[7, 32], &[0x17, 0xb6]);
+            let (handle, ptr) = mip_handle_with_buffer(40);
+            let request = Request {
+                options: 0,
+                destination: ptr.wrapping_add(3).cast(),
+                _page_offset: 0,
+                destination_size: 37,
+                source: file.cast_const().cast(),
+                offset: 7,
+                source_size: 32,
+                intermediate_size: 0,
+                tag: 0,
+                name: std::ptr::null(),
+            };
+            let into = larp_gpu::mips::destination(request.destination as usize, 37);
+            assert!(matches!(into, Destination::Buffer(_)));
+            let prefix = Request { destination: ptr.cast(), destination_size: 3, source_size: 3, ..request };
+            let cancelled = Command::Read(
+                QueuedRequest::new(prefix),
+                Some(larp_gpu::mips::destination(ptr as usize, 3)),
+            );
+            let queued = QueuedRequest::new(request);
+            release::<File>(file);
+            drop_unrun(cancelled);
+            assert!(larp_gpu::mips::reads_pending(handle));
+            larp_gpu::mips::release(handle);
+            let (result, bounced) = plain_read_with_probe(&queued, &into, in_place);
+            // SAFETY: the outstanding hold owns the allocation. No other writer remains.
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, 40) }.to_vec();
+            larp_gpu::mips::landed(into, result.is_ok());
+            assert!(matches!(result, Ok(Served::Plain)));
+            assert_eq!(bounced, !in_place);
+            assert_eq!(&bytes[..3], &[0; 3]);
+            assert_eq!(&bytes[3..35], &[0xb6; 32]);
+            assert_eq!(&bytes[35..], &[0; 5]);
+            drop(queued);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    /// Warm synthetic file and held private buffer; no title, GPU or physical-drive throughput claim.
+    /// cargo test -p larp-hle --lib --release plain_private_mip_read_copy_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "CPU and warm-file timing"]
+    fn plain_private_mip_read_copy_cost() {
+        use std::{hint::black_box, time::Instant};
+        let _one = one_at_a_time();
+        for size in [64 << 10, 256 << 10, 1 << 20, 6 << 20] {
+            let (file, path) = patterned_file(&[size], &[0xa9]);
+            let (handle, ptr) = mip_handle_with_buffer(size as u64);
+            let into = larp_gpu::mips::destination(ptr as usize, size);
+            assert!(matches!(into, Destination::Buffer(_)));
+            let request = Request {
+                options: 0,
+                destination: ptr.cast(),
+                _page_offset: 0,
+                destination_size: size as u32,
+                source: file.cast_const().cast(),
+                offset: 0,
+                source_size: size as u32,
+                intermediate_size: 0,
+                tag: 0,
+                name: std::ptr::null(),
+            };
+            let count = (32 << 20) / size;
+            let run = |direct: bool| {
+                let start = Instant::now();
+                for _ in 0..count {
+                    if direct {
+                        let result = execute_with_mip_policy(black_box(&request), Some(&into), || true);
+                        assert!(matches!(result, Ok(Served::Plain)));
+                    } else {
+                        // The previous private-buffer path, using the same
+                        // actual reader, scratch policy and landing target.
+                        let bytes = read_file_bytes(black_box(&request)).unwrap();
+                        stats::timed(Phase::Write, || {
+                            into_destination(&request, Some(&into), size, |out| {
+                                out.copy_from_slice(&bytes);
+                                Ok(size)
+                            })
+                        }).unwrap();
+                    }
+                }
+                let elapsed = start.elapsed().as_nanos() / count as u128;
+                // SAFETY: the unchanged hold keeps the allocation; no other writer.
+                let bytes = unsafe { std::slice::from_raw_parts(ptr, size) };
+                assert!(black_box(bytes).iter().all(|&b| b == 0xa9));
+                elapsed
+            };
+            run(false);
+            run(true);
+            let mut timings = [[0u128; 6]; 2];
+            for i in 0..6 {
+                for mode in [i % 2, 1 - i % 2] {
+                    timings[mode][i] = run(mode == 1);
+                }
+            }
+            for samples in &mut timings { samples.sort_unstable(); }
+            let median = |samples: &[u128; 6]| (samples[2] + samples[3]) / 2;
+            eprintln!("private plain {size} bytes, {count} reads/sample: bounce {}/{}/{} -> direct {}/{}/{} ns/read (min/median/max)",
+                timings[0][0], median(&timings[0]), timings[0][5],
+                timings[1][0], median(&timings[1]), timings[1][5]);
+            // Repeated reads in this timing fixture have not been submitted
+            // as real requests, so just release the synthetic pending change.
+            larp_gpu::mips::landed(into, false);
+            larp_gpu::mips::release(handle);
+            release::<File>(file);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
     fn run_with_probe(job: Job, probe: PayloadProbe) -> (Job, Result<(), HRESULT>) {
         LIVE_PAYLOAD.set(None);
         PAYLOAD_PROBE.set(Some(probe));
@@ -5201,6 +5942,56 @@ mod failure_tests {
         assert_eq!(keep_first_inflate_error(E_OUTOFMEMORY, Ok(12)), Ok(12));
     }
 
+    #[test]
+    fn a_checksum_retry_waits_for_a_usb_turn() {
+        use std::time::{Duration, Instant};
+
+        let hello = b"hello world ".repeat(20);
+        let size = hello.len();
+        let path = std::env::temp_dir()
+            .join(format!("larp-dstorage-usb-retry-{}", std::process::id()));
+        std::fs::write(&path, HELLO).unwrap();
+        let mut state = File::new(std::fs::File::open(&path).unwrap(), Some(false), None);
+        let turns = Arc::new(usb_turns::Turns::new(1));
+        state.turns = Some(turns.clone());
+        let taken = turns.wait();
+        let retry = std::thread::spawn(move || {
+            let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+            let mut spoiled = HELLO.to_vec();
+            *spoiled.last_mut().unwrap() ^= 1; // Only the checksum differs from the file.
+            let mut out = vec![0u8; size];
+            let request = read_request(
+                file.cast_const(),
+                ZLIB,
+                0,
+                HELLO.len() as u32,
+                out.as_mut_ptr().cast(),
+                size as u32,
+            );
+            let result = inflate_source(&request, None, &spoiled, &mut out);
+            release::<File>(file.cast());
+            (result, out)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while turns.waiting() == 0 && !retry.is_finished() {
+            assert!(Instant::now() < deadline, "retry never joined the line");
+            std::thread::yield_now();
+        }
+        let waiting = turns.waiting();
+        drop(taken);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !retry.is_finished() {
+            assert!(Instant::now() < deadline, "retry blocked after the turn was returned");
+            std::thread::yield_now();
+        }
+        let (result, out) = retry.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(waiting, 1, "retry bypassed the volume's only turn");
+        assert_eq!(result, Ok(out.len()));
+        assert_eq!(out, hello);
+    }
+
     /// A source spoiled on its way in is read from the file again and inflates.
     /// The stream crosses a sector's end, and ends the file.
     #[test]
@@ -5396,7 +6187,7 @@ mod failure_tests {
             64,
         );
         let mut lanes = Lanes {
-            barrier_prio: false,
+            realtime: RealtimeOrder::Weighted,
             barrier_overrides: 0,
             lanes: HashMap::new(),
             ready: None,

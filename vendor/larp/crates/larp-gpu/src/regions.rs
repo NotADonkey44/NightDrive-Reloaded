@@ -613,6 +613,24 @@ impl<const INLINE: usize> RangeSet<INLINE> {
 
     /// Whether all of `[at, at + len)` lies inside one range; `len == 0` asks
     /// about the single byte at `at`.
+    #[allow(dead_code)]
+    fn all(&self) -> Vec<(usize, usize)> {
+        let count = self.count.load(Acquire);
+        let mut out = Vec::with_capacity(count);
+        let inline = count.min(INLINE);
+        for i in 0..inline {
+            let b = self.slots[i].0.load(Relaxed);
+            let e = self.slots[i].1.load(Relaxed);
+            if b < e {
+                out.push((b, e));
+            }
+        }
+        if count > INLINE {
+            out.extend_from_slice(&self.overflow.read().unwrap_or_else(|e| e.into_inner()));
+        }
+        out
+    }
+
     #[inline]
     fn contains(&self, at: usize, len: usize) -> bool {
         let count = self.count.load(Acquire);
@@ -913,6 +931,12 @@ static COMMITTED: RangeSet<HEAP_INLINE> = RangeSet::new();
 #[inline]
 pub(crate) fn in_committed_heap(at: usize, len: usize) -> bool {
     COMMITTED.contains(at, len)
+}
+
+/// Snapshot of the title's committed heaps as `(start, end)` address pairs.
+#[allow(dead_code)]
+pub(crate) fn committed_heaps() -> Vec<(usize, usize)> {
+    COMMITTED.all()
 }
 
 /// A reservation of `[base, base + len)` with these arguments: noted if it

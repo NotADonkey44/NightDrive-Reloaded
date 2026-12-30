@@ -4,7 +4,7 @@
 //! uses the network:
 //!
 //! - `LARPCITY_REAL_PACKAGES=<folder>`: a folder holding one release's
-//!   `larp-<tag>-windows-FULL.zip`, `larp-<tag>-windows-UPDATE.zip` and
+//!   `larp-<tag>-windows-FULL.zip` and
 //!   `SHA256SUMS.txt`. They are served from a local server and installed into a
 //!   scratch folder. Nothing in them is ever started.
 //! - `LARPCITY_REAL_MIRROR=1`: reads the release list and one checksum list from the
@@ -56,10 +56,6 @@ fn real_packages_install_update_and_roll_back() {
         .iter()
         .find(|n| releases::classify_asset(n) == Some((Flavor::Nvidia, Kind::Full)))
         .expect("a windows FULL package");
-    let update = names
-        .iter()
-        .find(|n| releases::classify_asset(n) == Some((Flavor::Nvidia, Kind::Update)))
-        .expect("a windows UPDATE package");
     let tag = full
         .strip_prefix("larp-")
         .and_then(|n| n.strip_suffix("-windows-FULL.zip"))
@@ -67,7 +63,7 @@ fn real_packages_install_update_and_roll_back() {
         .to_owned();
 
     let server = Server::start();
-    for name in [full.as_str(), update.as_str(), "SHA256SUMS.txt"] {
+    for name in [full.as_str(), "SHA256SUMS.txt"] {
         server.route(
             &format!("/dl/{name}"),
             std::fs::read(folder.join(name)).unwrap(),
@@ -82,9 +78,8 @@ fn real_packages_install_update_and_roll_back() {
     };
     // The same real files offered as two versions, so the second install is an update.
     let list = format!(
-        "[{{\"tag_name\":\"{tag}-again\",\"name\":\"update\",\"prerelease\":true,\"published_at\":\"2026-12-15T00:00:00Z\",\"assets\":[{},{},{}]}},{{\"tag_name\":\"{tag}\",\"name\":\"full\",\"prerelease\":true,\"published_at\":\"2026-12-14T00:00:00Z\",\"assets\":[{},{}]}}]",
+        "[{{\"tag_name\":\"{tag}-again\",\"name\":\"update\",\"prerelease\":true,\"published_at\":\"2026-12-15T00:00:00Z\",\"assets\":[{},{}]}},{{\"tag_name\":\"{tag}\",\"name\":\"full\",\"prerelease\":true,\"published_at\":\"2026-12-14T00:00:00Z\",\"assets\":[{},{}]}}]",
         asset(full),
-        asset(update),
         asset("SHA256SUMS.txt"),
         asset(full),
         asset("SHA256SUMS.txt"),
@@ -147,7 +142,7 @@ fn real_packages_install_update_and_roll_back() {
         "series-x.cmd",
         "series-s.cmd",
         "BUILD.txt",
-        "options.ini",
+        "options.example.ini",
     ] {
         assert!(root.join(must).is_file(), "{must} is installed");
     }
@@ -180,7 +175,12 @@ fn real_packages_install_update_and_roll_back() {
         "nothing lands outside the Larp folder: {outside:?}"
     );
 
-    // The player's own files, then the UPDATE package over them.
+    assert!(
+        !root.join("options.ini").exists(),
+        "a fresh install must leave options.ini for the first start"
+    );
+
+    // A later release has only a FULL, even with a matching install record.
     std::fs::write(
         root.join("options.ini"),
         "frame_rate = 40\r\nstream_budget = 3000\r\n",
@@ -198,11 +198,9 @@ fn real_packages_install_update_and_roll_back() {
     wait(&mut app, "the update", &|a| a.task.is_none());
     let note = app.notices.last().unwrap().clone();
     assert_eq!(note.kind, NoticeKind::Success, "{}", note.text);
-    assert_eq!(
-        server.hits_for("UPDATE.zip").len(),
-        1,
-        "the UPDATE package was used"
-    );
+    let record = install::read_record(&root).unwrap();
+    assert_eq!(record.tag, format!("{tag}-again"));
+    assert_eq!(&record.asset, full);
     assert_eq!(
         std::fs::read_to_string(root.join("options.ini")).unwrap(),
         "frame_rate = 40\r\nstream_budget = 3000\r\n"
@@ -215,10 +213,6 @@ fn real_packages_install_update_and_roll_back() {
         std::fs::read_to_string(root.join("cache/pipelines/blob")).unwrap(),
         "compiled"
     );
-    assert!(
-        !root.join("INSTALL-UPDATE.txt").exists(),
-        "files beside the package folder are not installed"
-    );
     assert_eq!(
         install::rollback_target(&root).as_deref(),
         Some(tag.as_str())
@@ -229,7 +223,7 @@ fn real_packages_install_update_and_roll_back() {
     assert!(root.join("bin/larp.exe").is_file());
 
     let summary = format!(
-        "real packages from {}: tag {tag}; FULL installed {installed} files in {full_seconds:.1} s (download over loopback, SHA-256, unpack, debug build); UPDATE applied over it with options.ini, user.env and cache kept; rollback returned to {tag}\n",
+        "real packages from {}: tag {tag}; FULL installed {installed} files in {full_seconds:.1} s (download over loopback, SHA-256, unpack, debug build); FULL reapplied with options.ini, user.env and cache kept; rollback returned to {tag}\n",
         folder.display()
     );
     drop(app);

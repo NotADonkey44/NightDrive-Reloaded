@@ -74,6 +74,12 @@ on; quit when you like.
 | `over_50ms` | frames longer than 50 ms |
 | `save` | names the contents of the save. Compare only runs with the same one |
 
+Home and **Copy result** show how many frames set the 1% low. For 10,050
+frames, take the 101 longest frame times (round the count up). Divide 101
+by their total time in seconds. A low far below the average can help explain
+why motion feels uneven. A single long pause can also pull the low down, so
+check the longest frame and the count over 50 ms.
+
 These are the game's own presents. Frames made by frame generation are not in
 them; the `frame generation shown` line has those.
 

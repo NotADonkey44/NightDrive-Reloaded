@@ -516,6 +516,54 @@ mod memory_pressure_tests {
         assert_eq!(control.taken(), 3);
     }
 
+    #[test]
+    fn a_window_without_an_idle_sample_keeps_the_steps_of_the_work_and_of_the_memory() {
+        let since = Instant::now();
+        let now = since + WINDOW;
+        let measured = Some(Duration::ZERO);
+        let drawn = FEW_DRAWS * u64::from(FEW_FRAMES);
+        for (before, after) in [(None, measured), (measured, None), (None, None)] {
+            let world = Window { since, idle: before, drawn: 0, frames: FEW_FRAMES };
+            let mut control = Control::default();
+            control.window(Load::World(HEAVY + 0.1), 1);
+            let load = world.load(now, after, drawn, false, 60.0);
+            assert_eq!(load, Load::Unknown);
+            control.window(load, 1);
+            assert_eq!((control.steps, control.memory.steps), (4, STEPS_A_LEVEL), "the world is still drawn");
+            // One draw a frame less and the world is away, measured or not.
+            let load = world.load(now, after, drawn - 1, false, 60.0);
+            assert_eq!(load, Load::None);
+            control.window(load, 1);
+            assert_eq!((control.steps, control.memory.steps), (0, STEPS_A_LEVEL), "a menu frees no memory");
+        }
+    }
+
+    #[test]
+    fn a_long_calm_ends_the_longer_wait_of_an_earlier_pressure() {
+        /// Windows from the pressure's end until the player's own distance is back.
+        fn recovery(control: &mut Control) -> u32 {
+            control.window(Load::Unknown, 1);
+            assert_eq!(control.taken(), STEPS_A_LEVEL);
+            let mut windows = 0;
+            while control.taken() > 0 {
+                control.window(Load::Unknown, 0);
+                windows += 1;
+            }
+            windows
+        }
+        let mut control = Control::default();
+        let first = recovery(&mut control);
+        assert_eq!(first, STEPS_A_LEVEL * MEMORY_CALM);
+        assert_eq!(recovery(&mut control), 2 * first, "the pressure came back at once");
+        // An hour without pressure, then the next one, again and again.
+        for spell in 0..5 {
+            for _ in 0..1800 {
+                control.window(Load::Unknown, 0);
+            }
+            assert_eq!(recovery(&mut control), first, "spell {spell}");
+        }
+    }
+
     /// How often the distance changes in `windows` windows of 120 frames in which the card is past
     /// its target while fewer than `needs` steps are taken off, with the pressure's own controller
     /// between them, as [`frame`] runs it. The last value too.

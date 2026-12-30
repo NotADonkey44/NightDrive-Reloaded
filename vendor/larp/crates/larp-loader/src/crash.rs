@@ -10,6 +10,11 @@
 //! and appended to the crash log, with the title's last debug output, which
 //! often states the reason, and a memory dump is written beside the log
 //! (`crash_dump`). Panics of ours go to the crash log too.
+//!
+//! The first exception nobody handles is the crash. The title's own crash
+//! reporter works after it, on another thread, and can stop on a break of
+//! its own: that one is logged as a later exception, and the process still
+//! ends with the first one's code ([`Ending`]).
 
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
@@ -25,9 +30,12 @@ use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleFileNameW, GetModuleHandleExW,
 };
-use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadId, GetCurrentThreadStackLimits, TerminateProcess,
+};
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
 /// Frames listed per report.
 pub(crate) const MAX_FRAMES: usize = 40;
 
@@ -126,8 +134,7 @@ pub fn report_crashes() {
     }
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
-        unsafe { report_unhandled(info) };
-        EXCEPTION_CONTINUE_SEARCH
+        unsafe { report_unhandled(info, || EXCEPTION_CONTINUE_SEARCH) }
     }
     crate::console_insn::configure();
     // SAFETY: registers handlers that only read the exception they are
@@ -405,6 +412,10 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
     if unsafe { crate::empty_reads::answer(&*pointers.ExceptionRecord, &mut *pointers.ContextRecord) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    // SAFETY: as above.
+    if unsafe { crate::script_calls::answer(&*pointers.ExceptionRecord, &mut *pointers.ContextRecord) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
 
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passed a non-null exception record above.
@@ -431,7 +442,7 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
     }
     if fatal {
         // SAFETY: as above.
-        unsafe { report("first-chance exception", info, false) };
+        unsafe { report("first-chance exception", info, false, None) };
         // SAFETY: as above.
         if unsafe { kills_itself(&*(*info).ExceptionRecord) } && stacks_at_kill() {
             crate::stacks::dump_at_kill();
@@ -491,32 +502,207 @@ pub fn unhandled_reported() -> bool {
     UNHANDLED.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// An unhandled exception, by its code, its address and its thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Unhandled {
+    code: i32,
+    at: usize,
+    thread: u32,
+}
+
+impl Unhandled {
+    /// All of it as one number, which is not 0: no thread has the id 0.
+    fn packed(self) -> u128 {
+        u128::from(self.thread) << 96 | u128::from(self.code as u32) << 64 | self.at as u128
+    }
+
+    /// `None` for 0.
+    fn unpacked(all: u128) -> Option<Unhandled> {
+        (all != 0).then_some(Unhandled {
+            code: (all >> 64) as u32 as i32,
+            at: all as u64 as usize,
+            thread: (all >> 96) as u32,
+        })
+    }
+}
+
+/// The unhandled exception the process is ending with, from its report until
+/// the process is gone or the filter sent its thread on. Another one that
+/// comes meanwhile follows from it or from the work done after it, and is
+/// not the crash. Atomics only: a crash handler waits for no lock.
+struct Ending {
+    /// The exception ([`Unhandled::packed`]), or 0 for none. Written and
+    /// read whole, so that no thread sees a crash without its address.
+    first: std::cell::UnsafeCell<u128>,
+    /// Its report and memory dump are written.
+    told: std::sync::atomic::AtomicBool,
+}
+
+// SAFETY: `first` is only touched by the atomic instruction in `exchange`.
+unsafe impl Sync for Ending {}
+
+static ENDING: Ending = Ending::new();
+
+impl Ending {
+    /// How long a later exception leaves the first one for its report and
+    /// dump: a small dump takes a second or two.
+    const TELLING: std::time::Duration = std::time::Duration::from_secs(10);
+
+    const fn new() -> Ending {
+        Ending { first: std::cell::UnsafeCell::new(0), told: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    /// Puts `next` in the place of `now`, if that is there; gives what was.
+    fn exchange(&self, now: u128, next: u128) -> u128 {
+        use std::sync::atomic::Ordering::SeqCst;
+        // SAFETY: a live, aligned `u128` that nothing else touches; 64-bit
+        // Windows runs on no CPU without this instruction.
+        unsafe { std::arch::x86_64::cmpxchg16b(self.first.get(), now, next, SeqCst, SeqCst) }
+    }
+
+    /// Takes `this` as the crash and gives `None`, or gives the one before it.
+    fn begin(&self, this: Unhandled) -> Option<Unhandled> {
+        Unhandled::unpacked(self.exchange(0, this.packed()))
+    }
+
+    /// The exception the process is ending with, if it is.
+    fn first(&self) -> Option<Unhandled> {
+        Unhandled::unpacked(self.exchange(0, 0))
+    }
+
+    /// Waits, at most `most`, until the report and dump of `first` are
+    /// written, for a later exception on `thread`: two threads can crash
+    /// together, and the one dump is the first one's. `false` if they are
+    /// not, at once if `thread` is the first one's own: it does not go back
+    /// to them.
+    fn wait_told(&self, first: Unhandled, thread: u32, most: std::time::Duration) -> bool {
+        let since = std::time::Instant::now();
+        // Sent on, it was told before.
+        while !self.told.load(std::sync::atomic::Ordering::Acquire) && self.first() == Some(first) {
+            if thread == first.thread || since.elapsed() >= most {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        true
+    }
+
+    /// The thread of the first one, `this`, was sent on: the next one is a
+    /// crash again.
+    fn went_on(&self, this: Unhandled) {
+        self.told.store(false, std::sync::atomic::Ordering::Release);
+        self.exchange(this.packed(), 0);
+    }
+}
+
+/// The exception `info` describes, on the calling thread, if it has a record.
+///
+/// # Safety
+/// See [`report_unhandled`].
+unsafe fn exception_of(info: *const EXCEPTION_POINTERS) -> Option<Unhandled> {
+    // SAFETY: null or from the system, by the caller's word.
+    let record = unsafe { info.as_ref()?.ExceptionRecord.as_ref()? };
+    // SAFETY: a plain query.
+    let thread = unsafe { GetCurrentThreadId() };
+    Some(Unhandled { code: record.ExceptionCode, at: record.ExceptionAddress as usize, thread })
+}
+
 /// For an unhandled-exception filter: reports the exception that is about
-/// to end the process, and appends it to the crash log. From then on
+/// to end the process, appends it to the crash log, and gives what `filter`
+/// (the title's own, where it has one) answers. From then on
 /// [`unhandled_reported`] is true.
+///
+/// An exception that comes while an earlier one ends the process is reported
+/// as a later one. Where `filter` does not send its thread on, the process
+/// ends here, with the first one's code: the system would give it this one's.
 ///
 /// # Safety
 /// `info` is null or comes from the system, for an exception being
 /// dispatched on this thread. Null still marks the process as having
 /// reported one; the report then says the pointers were null, and a dump,
 /// if one is set up, is written without the exception's details.
-pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS, filter: impl FnOnce() -> i32) -> i32 {
     UNHANDLED.store(true, std::sync::atomic::Ordering::Release);
     // SAFETY: forwarded from the caller.
-    unsafe { report("unhandled exception", info, true) };
+    let this = unsafe { exception_of(info) };
+    let first = this.and_then(|this| ENDING.begin(this));
     // SAFETY: as above.
-    unsafe { dump(info) };
+    unsafe { tell(info, first) };
+    let answer = filter();
+    if answer == EXCEPTION_CONTINUE_EXECUTION {
+        if let (Some(this), None) = (this, first) {
+            ENDING.went_on(this);
+        }
+        return answer;
+    }
+    crate::crash_dump::wait_ended(Ending::TELLING);
+    if first.is_some()
+        && let Some(crash) = ENDING.first()
+    {
+        // SAFETY: ends this process, as the system is about to.
+        unsafe { TerminateProcess(GetCurrentProcess(), crash.code as u32) };
+    }
+    answer
+}
+
+/// Writes the report and the memory dump of `info`'s exception, which came
+/// after `first`, if there is one. The process writes one dump: a later
+/// exception leaves it to the first one, and takes it only where that one's
+/// thread did not come to it in [`Ending::TELLING`].
+///
+/// # Safety
+/// See [`report_unhandled`].
+unsafe fn tell(info: *const EXCEPTION_POINTERS, first: Option<Unhandled>) {
+    let what = if first.is_some() { "later exception" } else { "unhandled exception" };
+    // SAFETY: forwarded from the caller.
+    unsafe { report(what, info, true, first) };
+    if let Some(first) = first {
+        // SAFETY: a plain query.
+        ENDING.wait_told(first, unsafe { GetCurrentThreadId() }, Ending::TELLING);
+    }
+    // SAFETY: as above.
+    unsafe { dump(info, first) };
+    // SAFETY: as above.
+    if first.is_none() && unsafe { exception_of(info) }.is_some() {
+        ENDING.told.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The lines under a later exception's address: what the crash was. Its own
+/// report can be missing, if its thread never came to it. Then the second line
+/// is all that names it, so the launcher (`core/endreason.rs`) and
+/// `tools/report-triage` read that line: its form is fixed, and what follows
+/// `exception` is what the crash's own report has there.
+fn later_note(first: Unhandled) -> String {
+    format!(
+        "  not the cause: it came while the process was already ending from the first crash\n  \
+         first crash: exception {:#010x} at {}",
+        first.code as u32,
+        locate(first.at)
+    )
 }
 
 /// Writes a memory dump next to the crash log (`LARP_CRASH_DUMP`, see
 /// [`crate::crash_dump`]) and says where, on the console and in the log.
+/// `first` is the crash that `info`'s exception came after, if it did: a
+/// dump of a later one says so.
 ///
 /// # Safety
 /// See [`report_unhandled`].
-unsafe fn dump(info: *const EXCEPTION_POINTERS) {
+unsafe fn dump(info: *const EXCEPTION_POINTERS, first: Option<Unhandled>) {
     // SAFETY: forwarded from the caller.
     let line = match unsafe { crate::crash_dump::write(info) } {
-        Ok((path, size)) => format!("larp: memory dump written: {} ({} MB)", path.display(), size >> 20),
+        Ok((path, size)) => {
+            let mut line = format!("larp: memory dump written: {} ({} MB)", path.display(), size >> 20);
+            if let Some(first) = first {
+                line.push_str(&format!(
+                    "\n  it is of the later exception: the thread of the crash, exception {:#010x} at {}, did not come to its own",
+                    first.code as u32,
+                    locate(first.at)
+                ));
+            }
+            line
+        }
         Err(why) => format!("larp: no memory dump: {why}"),
     };
     eprintln!("{line}");
@@ -540,7 +726,7 @@ unsafe fn instruction_bytes(at: usize) -> String {
 }
 
 /// Reads a `u32` only when `[at, at + 4)` is committed readable memory.
-fn read_u32_if_readable(at: usize) -> Option<u32> {
+pub(crate) fn read_u32_if_readable(at: usize) -> Option<u32> {
     if at == 0 || !readable(at, size_of::<u32>()) {
         return None;
     }
@@ -693,9 +879,11 @@ fn access_violation_detail(
     format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
 }
 
+/// `first` is the crash that `info`'s exception came after, if it did.
+///
 /// # Safety
 /// See [`report_unhandled`].
-unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
+unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, first: Option<Unhandled>) {
     if info.is_null() {
         let text = format!("larp: {what}: null exception pointers\n");
         eprint!("{text}");
@@ -748,12 +936,18 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     ));
     // Said right under the address, where it is read first, and before the
     // frames: a fault while unwinding must not lose it.
-    if to_file && let Some(lines) = known_end_lines(at) {
+    // A later exception's own cause would be read as the crash's.
+    if let Some(first) = first {
+        line(later_note(first));
+    } else if to_file && let Some(lines) = known_end_lines(at) {
         for l in lines {
             line(l);
         }
     }
     if to_file && let Some(l) = crate::empty_reads::note() {
+        line(l);
+    }
+    if to_file && let Some(l) = crate::script_calls::note() {
         line(l);
     }
     // A crash a refused commit may explain: the refusal and the system's
@@ -864,7 +1058,7 @@ const WORDS_NEAR: usize = 16;
 /// Whether `len` bytes at `address` are committed memory that reads do not
 /// fault on (no guard page, some access), by the address space's
 /// bookkeeping: nothing at `address` is read.
-fn readable(address: usize, len: usize) -> bool {
+pub(crate) fn readable(address: usize, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };
@@ -1614,6 +1808,9 @@ mod clwb_loop_tests {
 }
 
 #[cfg(test)]
+pub(crate) use readable_metadata_tests::HalfCommittedPages;
+
+#[cfg(test)]
 mod readable_metadata_tests {
     use super::*;
     use windows_sys::Win32::System::Memory::{
@@ -1623,12 +1820,13 @@ mod readable_metadata_tests {
     /// Two-page virtual region whose first page is committed R/W and whose
     /// second page stays uncommitted (`MEM_RESERVE`), letting tests place
     /// pointers near or across an unreadable boundary safely.
-    struct HalfCommittedPages {
+    pub(crate) struct HalfCommittedPages {
         base: *mut u8,
     }
 
     impl HalfCommittedPages {
-        fn new() -> Self {
+        /// Reserve two pages and commit the first.
+        pub(crate) fn new() -> Self {
             // SAFETY: reserves 2 pages and commits only the first.
             unsafe {
                 let base = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
@@ -1639,11 +1837,13 @@ mod readable_metadata_tests {
             }
         }
 
-        fn page0(&self) -> usize {
+        /// Start of the writable page.
+        pub(crate) fn page0(&self) -> usize {
             self.base as usize
         }
 
-        fn page1(&self) -> usize {
+        /// Start of the reserved page.
+        pub(crate) fn page1(&self) -> usize {
             self.base as usize + 0x1000
         }
 
@@ -1659,7 +1859,8 @@ mod readable_metadata_tests {
             unsafe { self.base.add(offset).cast::<u64>().write_unaligned(value) };
         }
 
-        fn put_bytes(&self, offset: usize, bytes: &[u8]) {
+        /// Put a fixture in the first page.
+        pub(crate) fn put_bytes(&self, offset: usize, bytes: &[u8]) {
             assert!(offset + bytes.len() <= 0x1000);
             // SAFETY: inside committed page 0.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.add(offset), bytes.len()) };
@@ -1781,6 +1982,237 @@ mod path_name_tests {
         assert_eq!(path_name(&buf, 300).len(), 260);
         assert_eq!(path_name(&buf, 260).len(), 260);
         assert_eq!(path_name(&buf, 0).len(), 0);
+    }
+}
+
+/// Which of two unhandled exceptions is the crash.
+#[cfg(test)]
+mod ending_tests {
+    use super::*;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        RaiseException, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+    };
+
+    const AV: Unhandled = Unhandled { code: EXCEPTION_ACCESS_VIOLATION, at: 0x1000, thread: 1 };
+    const BREAK: Unhandled = Unhandled { code: EXCEPTION_BREAKPOINT, at: 0x2000, thread: 2 };
+
+    #[test]
+    fn the_first_one_stays_the_crash_until_its_thread_goes_on() {
+        let ending = Ending::new();
+        assert_eq!(ending.first(), None);
+        assert_eq!(ending.begin(AV), None);
+        assert_eq!(ending.begin(BREAK), Some(AV));
+        assert_eq!(ending.begin(BREAK), Some(AV));
+        assert_eq!(ending.first(), Some(AV));
+        // Its report and dump are waited for, but not without end.
+        let moment = std::time::Duration::from_millis(1);
+        assert!(!ending.wait_told(AV, BREAK.thread, moment));
+        ending.told.store(true, std::sync::atomic::Ordering::Release);
+        assert!(ending.wait_told(AV, BREAK.thread, moment));
+        ending.went_on(AV);
+        assert_eq!(ending.first(), None);
+        // It was told before it went on.
+        assert!(ending.wait_told(AV, BREAK.thread, moment));
+        assert_eq!(ending.begin(BREAK), None);
+        assert_eq!(ending.first(), Some(BREAK));
+        assert!(!ending.wait_told(BREAK, AV.thread, moment));
+    }
+
+    #[test]
+    fn a_fault_in_the_first_ones_own_report_does_not_wait_for_it() {
+        let ending = Ending::new();
+        assert_eq!(ending.begin(AV), None);
+        let since = std::time::Instant::now();
+        assert!(!ending.wait_told(AV, AV.thread, std::time::Duration::from_secs(60)));
+        assert!(since.elapsed() < std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    fn threads_that_crash_together_all_see_the_whole_first_one() {
+        const THREADS: u32 = 4;
+        // Every part tells whose it is.
+        let one = |n: u32| Unhandled { code: -(n as i32), at: usize::MAX / n as usize, thread: n };
+        for _ in 0..500 {
+            let ending = Ending::new();
+            let start = std::sync::Barrier::new(THREADS as usize);
+            let saw: Vec<_> = std::thread::scope(|scope| {
+                let crash = |n| {
+                    let (ending, start) = (&ending, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        ending.begin(one(n))
+                    })
+                };
+                let threads: Vec<_> = (1..=THREADS).map(crash).collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let first = ending.first().unwrap();
+            assert_eq!(first, one(first.thread));
+            assert_eq!(saw.iter().filter(|s| s.is_none()).count(), 1, "{saw:?}");
+            assert!(saw.iter().flatten().all(|&s| s == first), "{saw:?}");
+        }
+    }
+
+    #[test]
+    fn a_later_exception_names_the_first_one() {
+        let note = later_note(AV);
+        let lines: Vec<_> = note.lines().collect();
+        assert!(lines[0].starts_with("  not the cause: "), "{note}");
+        // The launcher and report-triage read this line.
+        assert_eq!(lines[1..], ["  first crash: exception 0xc0000005 at 0x1000"], "{note}");
+        // A jump to nothing has an address too.
+        assert!(later_note(Unhandled { at: 0, ..AV }).ends_with("exception 0xc0000005 at 0x0"));
+    }
+
+    const CASE: &str = "LARP_TEST_ENDING_CASE";
+    const LOG_FILE: &str = "LARP_TEST_ENDING_LOG";
+
+    /// Stands in for the title's filter: on the first crash a thread of its
+    /// own breaks while the filter waits for it, as the title's reporter
+    /// does; or it sends the first crash's thread on; or the first crash's
+    /// thread is held up right after it was taken as the crash.
+    extern "system" fn title_filter(info: *const EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: the system passes the exception being dispatched.
+        let code = unsafe { (*(*info).ExceptionRecord).ExceptionCode };
+        let case = std::env::var(CASE).unwrap();
+        if code == EXCEPTION_ACCESS_VIOLATION && case.starts_with("held up") {
+            // SAFETY: as above.
+            assert_eq!(ENDING.begin(unsafe { exception_of(info) }.unwrap()), None);
+            std::thread::spawn(breaks);
+            if case == "held up for good" {
+                loop {
+                    std::thread::park();
+                }
+            }
+            // Until the later one is in the log, and some time to go wrong.
+            let log = std::env::var(LOG_FILE).unwrap();
+            let since = std::time::Instant::now();
+            while !std::fs::read_to_string(&log).is_ok_and(|said| said.contains("later exception")) {
+                assert!(since.elapsed() < std::time::Duration::from_secs(30));
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            // SAFETY: as above.
+            unsafe { tell(info, None) };
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let answer = || {
+            if code != EXCEPTION_ACCESS_VIOLATION {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            if case == "goes on" {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            let _ = std::thread::spawn(breaks).join();
+            EXCEPTION_CONTINUE_SEARCH
+        };
+        // SAFETY: as above.
+        unsafe { report_unhandled(info, answer) }
+    }
+
+    fn breaks() {
+        // SAFETY: a breakpoint exception, which ends this child process.
+        unsafe { std::arch::asm!("int3") };
+    }
+
+    /// The process that crashes; does nothing in a normal test run.
+    #[test]
+    fn crashing_child() {
+        let (Ok(_), Ok(log)) = (std::env::var(CASE), std::env::var(LOG_FILE)) else { return };
+        // SAFETY: no error box for this child; the filter reads what the system
+        // passes; the exception raised may be continued.
+        unsafe {
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+            log_crashes_to(log.into());
+            report_crashes();
+            SetUnhandledExceptionFilter(Some(title_filter));
+            RaiseException(EXCEPTION_ACCESS_VIOLATION as u32, 0, 0, std::ptr::null());
+        }
+        breaks();
+    }
+
+    /// The child's exit code and its crash log.
+    fn crash(case: &str) -> (i32, String) {
+        let (code, log, _) = crash_with_dump(case, "0");
+        (code, log)
+    }
+
+    /// Those, and the exception code its memory dump names, if there is one.
+    fn crash_with_dump(case: &str, dump: &str) -> (i32, String, Option<u32>) {
+        let folder = format!("larp-ending-{}-{}", std::process::id(), case.replace(' ', "-"));
+        let folder = std::env::temp_dir().join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let log = folder.join("crashes.log");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "crash::ending_tests::crashing_child", "--nocapture", "--test-threads=1"])
+            .env(CASE, case)
+            .env(LOG_FILE, &log)
+            .env("LARP_CRASH_DUMP", dump)
+            // This program does not have the helper's subcommand.
+            .env("LARP_CRASH_DUMP_INSIDE", "1")
+            .output()
+            .unwrap();
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let named = std::fs::read_dir(&folder).unwrap().flatten().find_map(|file| {
+            let path = file.path();
+            let bytes = path.extension().is_some_and(|e| e == "dmp").then(|| std::fs::read(&path).unwrap())?;
+            crate::crash_dump::tests::exception_in(&bytes).map(|(_, code)| code)
+        });
+        let _ = std::fs::remove_dir_all(&folder);
+        (output.status.code().unwrap(), text, named)
+    }
+
+    #[test]
+    fn the_dump_is_the_first_ones_though_its_thread_is_held_up() {
+        let (code, log, dump) = crash_with_dump("held up a moment", "small");
+        assert_eq!(code, EXCEPTION_ACCESS_VIOLATION, "{:#x}: {log}", code as u32);
+        assert_eq!(dump, Some(EXCEPTION_ACCESS_VIOLATION as u32), "{log}");
+        assert!(log.contains("larp: later exception 0x80000003"), "{log}");
+        assert!(!log.contains("it is of the later exception"), "{log}");
+    }
+
+    #[test]
+    fn a_first_one_that_never_comes_to_its_dump_leaves_it_to_the_later_one() {
+        let (code, log, dump) = crash_with_dump("held up for good", "small");
+        assert_eq!(code, EXCEPTION_ACCESS_VIOLATION, "{:#x}: {log}", code as u32);
+        assert_eq!(dump, Some(EXCEPTION_BREAKPOINT as u32), "{log}");
+        assert!(log.contains("it is of the later exception: the thread of the crash, exception 0xc0000005"), "{log}");
+        // The crash has no report of its own: the later one's names it, with
+        // the module and not with the later one's address.
+        assert!(!log.contains("unhandled exception"), "{log}");
+        let named = first_crash_in(&log);
+        assert!(named.starts_with("0xc0000005 at ") && named.contains("+0x"), "{log}");
+        let later = log.lines().find_map(|l| l.strip_prefix("larp: later exception 0x80000003 at ")).expect(&log);
+        assert!(!named.ends_with(later), "{log}");
+    }
+
+    /// The crash as the note under a later exception names it.
+    fn first_crash_in(log: &str) -> &str {
+        log.lines().find_map(|l| l.strip_prefix("  first crash: exception ")).expect(log)
+    }
+
+    #[test]
+    fn a_break_in_the_crash_reporter_does_not_replace_the_crash() {
+        let (code, log) = crash("reporter breaks");
+        assert_eq!(code, EXCEPTION_ACCESS_VIOLATION, "{:#x}: {log}", code as u32);
+        let first = log.find("larp: unhandled exception 0xc0000005").expect(&log);
+        let later = log.find("larp: later exception 0x80000003").expect(&log);
+        assert!(first < later, "{log}");
+        assert_eq!(log.matches("unhandled exception").count(), 1, "{log}");
+        assert!(log[later..].contains("not the cause"), "{log}");
+        // Named as in its own report.
+        let own = log.lines().find_map(|l| l.strip_prefix("larp: unhandled exception ")).expect(&log);
+        let named = first_crash_in(&log);
+        assert!(own.strip_prefix(named).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')), "{log}");
+    }
+
+    #[test]
+    fn after_a_crash_the_title_went_on_from_the_next_one_counts() {
+        let (code, log) = crash("goes on");
+        assert_eq!(code, EXCEPTION_BREAKPOINT, "{:#x}: {log}", code as u32);
+        assert!(log.contains("larp: unhandled exception 0xc0000005"), "{log}");
+        assert!(log.contains("larp: unhandled exception 0x80000003"), "{log}");
+        assert!(!log.contains("later exception"), "{log}");
     }
 }
 

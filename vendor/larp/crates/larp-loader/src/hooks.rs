@@ -73,6 +73,11 @@ const KNOWN_ENDS: &[KnownEnd] = &[
         what_helps: "start again from the last save; if play.log has no line `texture records: the title's pool holds 60000`, remove LARP_TEXTURE_ROOM=0 from your settings, and if it has one, add your zip-logs to a report",
     },
     KnownEnd {
+        rvas: &[0x515566b],
+        cause: "the title ran out of places in its pool of world objects near the player",
+        what_helps: "restart from the last save and report the location with zip-logs. If testing the experimental larger pool, set LARP_OBJECT_ROOM=0 to restore the original size",
+    },
+    KnownEnd {
         rvas: &[0x247af2d],
         cause: "the title's check of its UI render-target pool, after `resolution` was set to an output size this build has no pool for",
         what_helps: "delete the `resolution` line from data\\7952987A\\settings.ini, or pick one of the sizes F10 lists under Picture, Resolution",
@@ -86,6 +91,11 @@ const KNOWN_ENDS: &[KnownEnd] = &[
         rvas: &[0x2219650],
         cause: "when rdx and rdi are 0x882000: the Series S profile has no room for native 1920x1080 DLAA (`upscaler_mode = native`)",
         what_helps: "set `upscaler_mode` to `quality` or `performance` in data\\7952987A\\settings.ini, or start with series-x.cmd",
+    },
+    KnownEnd {
+        rvas: &[0x22106e0],
+        cause: "the title stopped itself, most likely because it did not get memory it asked for (rdx is then the size in bytes). Seen while its own crash reporter packs a report of an earlier crash; larp saw no earlier crash in this start, so this address does not say what went wrong",
+        what_helps: "send the zip of `bin\\larp.exe zip-logs` from right after this crash, before the next start writes a new play.log, and say what was on the screen; its last lines and the frames below say who asked",
     },
     KnownEnd {
         rvas: &[0x2237178, 0x2237320],
@@ -108,9 +118,19 @@ const KNOWN_ENDS: &[KnownEnd] = &[
         what_helps: "start again from the last save; if LARP_STALE_JOB_GUARD=0 is in your settings, remove it, and if it is not, add your zip-logs to a report",
     },
     KnownEnd {
+        rvas: &[0x54a19],
+        cause: "the title's pool of jobs ran empty and stayed so: every thread that could give a job back waited for one itself; with LARP_SPARE_JOBS=1, off by default, larp has jobs of its own stand in",
+        what_helps: "start again from the last save; if it comes again, you can try LARP_SPARE_JOBS=1, and add your zip-logs to a report",
+    },
+    KnownEnd {
         rvas: &[0x8f67e7],
         cause: "a parallel batch of the title's job system found its small pool of contexts empty and broke at once instead of waiting; under Proton the pool is full most seconds of play, and a batch started during a hitch can find it empty a few milliseconds before a context comes back",
         what_helps: "larp catches the empty-pool form of this break and waits up to 5 s for a context. A crash here means none came back in time, or the break came another way (for example with rsi zero), which larp leaves alone. A timeout can be summarized in play.log as `frame batch pool: N empty takes timed out after 5000 ms`, but a background reporter writes that line and the game may end first. Add your zip-logs to issue #2989",
+    },
+    KnownEnd {
+        rvas: &[0x31f50, 0x3202c],
+        cause: "a thread of the title took from one of its frame heaps and found no room; in the first seconds of a start that is a take that came before the heaps were set up, which larp lets wait for the set-up (LARP_FRAME_HEAP_WAIT), so here the set-up did not come in 10 s, the heap was set up and full, or the wait is off",
+        what_helps: "start again; if LARP_FRAME_HEAP_WAIT=0 is in your settings, remove it, and if it is not, add your zip-logs to a report with the line of play.log that starts with `frame heaps:`",
     },
     KnownEnd {
         rvas: &[0x2279daa],
@@ -118,7 +138,7 @@ const KNOWN_ENDS: &[KnownEnd] = &[
         what_helps: "remove LARP_STREAM_STOP=0 if it is set; set `stream_budget = default` in options.ini (never below the automatic value); on 6 GB and 8 GB cards start with series-s.cmd and lower Texture Detail in F10 instead",
     },
     KnownEnd {
-        rvas: &[0x2215c35, WATCHDOG_TRAP],
+        rvas: &[0x2215c35, WATCHDOG_TRAP, 0x29e0880],
         cause: "the title's 30-second watchdog ended the run because its main loop stood still (usually pipelines compiling for the first time, or a slow disk)",
         what_helps: "start again: the pipelines compiled so far are kept. play.log lists where every thread stood (`stacks of ... threads as the title ends itself`), so add your zip-logs to a report; LARP_TITLE_WATCHDOG=0 tells the watchdog to quit",
     },
@@ -165,6 +185,9 @@ mod tests {
         }
         // Windows hands the file name back as the disk has it.
         assert!(known_end("LARP-IMAGE-B99F876B74D4A77F.DLL", WATCHDOG_TRAP).is_some());
+        // The watchdog stops in one of two functions, or itself.
+        let watchdog = known_end("larp-image-b99f876b74d4a77f.dll", 0x29e0880).unwrap();
+        assert!(watchdog.cause.contains("30-second watchdog"));
     }
 
     #[test]

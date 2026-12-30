@@ -45,6 +45,12 @@ fn configured(mut pool: RecordPool, value: Option<&std::ffi::OsStr>) -> Option<R
 static POOL: OnceLock<RecordPool> = OnceLock::new();
 
 impl Plan {
+    /// Maximum number of records this layout can request. If installation
+    /// fails the title keeps its stock count, which is no larger.
+    pub(crate) fn capacity(&self) -> usize {
+        self.pool.most
+    }
+
     fn from_allocator(pool: RecordPool, code: &[u8]) -> Option<Self> {
         // Include even the longest x86 instruction at the store.
         let len = pool.store.checked_sub(pool.taken.rva)?.checked_add(15)?;

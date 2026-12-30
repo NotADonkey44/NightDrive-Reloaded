@@ -1,26 +1,10 @@
 {
-  "upstream": "3d15001203879cc6f1ae937abed35acd9471e407",
-  "upstream_tree": "3a4450aa0ae638b1c91a7f2e9d06e572a48b375d",
+  "upstream": "989b834956470a50ac24864e9414e63c8f294b34",
+  "upstream_tree": "a4351ea0079e05f34c115a039111fe152ea60958",
   "layers": [
     {
-      "patch": "21-cumulative-3d150012.patch.txt",
-      "tree": "df264c407c21b835a559e912882260b2625a1d8d"
-    },
-    {
-      "patch": "22-audio-pacer-policy.patch.txt",
-      "tree": "0703cc87a49cbbdeb30cbd8de53b5f4d26d44af4"
-    },
-    {
-      "patch": "23-audio-pcm-feeders.patch.txt",
-      "tree": "22df62c12b317c9688c59adee6ba93cd297963e1"
-    },
-    {
-      "patch": "24-xma-ring-observation.patch.txt",
-      "tree": "2ee70d018457b8eb89f4d5745831df75acba8507"
-    },
-    {
-      "patch": "25-mixed-output-observation.patch.txt",
-      "tree": "a2b604c29e99d4f68d75bc5a93e4c5869be1b3d0"
+      "patch": "26-cumulative-989b83495.patch.txt",
+      "tree": "ec4c4972c9dded444c58c43e8431cfc1a1613546"
     }
   ]
 }

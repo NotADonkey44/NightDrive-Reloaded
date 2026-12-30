@@ -208,6 +208,22 @@ fn rank(tag: &str) -> Option<([u64; 3], u64)> {
     Some((numbers, candidate))
 }
 
+/// Whether the build has a recognized release name.
+pub(crate) fn is_release(tag: &str) -> bool {
+    rank(tag).is_some()
+}
+
+/// Two published builds of the same release, regardless of the card.
+pub(crate) fn same_release(a: &str, b: &str) -> bool {
+    matches!((rank(a), rank(b)), (Some(a), Some(b)) if a == b)
+}
+
+/// Whether two names are of different versions; the card a build is for does not count.
+/// `false` where one of them is a build of someone's own.
+pub fn differ(a: &str, b: &str) -> bool {
+    matches!((rank(a), rank(b)), (Some(a), Some(b)) if a != b)
+}
+
 /// The build a `BUILD.txt` line names: `LarpCity v1.4-rc.3 - Windows Intel Arc (FULL)`.
 pub fn flavor_of(build_line: &str) -> Option<Flavor> {
     let (_, what) = build_line.split_once(" - ")?;

@@ -36,6 +36,8 @@ pub struct Server {
     /// When above zero: the next full-body answer for a path containing `cut_match`
     /// stops after this many bytes although it announced the whole length.
     cut_after: Arc<AtomicUsize>,
+    /// Truncate the next partial response while announcing the requested length.
+    pub cut_range_after: Arc<AtomicUsize>,
     cut_match: Arc<Mutex<String>>,
 }
 
@@ -47,6 +49,7 @@ impl Server {
             routes: Default::default(),
             hits: Default::default(),
             cut_after: Default::default(),
+            cut_range_after: Default::default(),
             cut_match: Default::default(),
         };
         let handler = server.clone();
@@ -162,14 +165,18 @@ impl Server {
                     .unwrap_or_default();
                 if route.etag.is_some() && route.etag == hit.if_none_match {
                     send(304, "Not Modified", &etag_header, b"", 0);
-                } else if let Some(start) = hit
+                } else if let Some((first, last)) = hit
                     .range
                     .as_deref()
                     .and_then(|r| r.strip_prefix("bytes="))
-                    .and_then(|r| r.strip_suffix('-'))
-                    .and_then(|n| n.parse::<usize>().ok())
+                    .and_then(|r| r.split_once('-'))
+                    && let Ok(start) = first.parse::<usize>()
                 {
-                    if start >= route.body.len() {
+                    let end = last
+                        .parse::<usize>()
+                        .unwrap_or(usize::MAX)
+                        .min(route.body.len().checked_sub(1).unwrap_or_default());
+                    if start >= route.body.len() || start > end {
                         send(
                             416,
                             "Range Not Satisfiable",
@@ -178,16 +185,22 @@ impl Server {
                             0,
                         );
                     } else {
-                        let part = &route.body[start..];
+                        let part = &route.body[start..=end];
+                        let cut = self.cut_range_after.swap(0, Ordering::Relaxed);
+                        let body = if cut > 0 && cut < part.len() {
+                            &part[..cut]
+                        } else {
+                            part
+                        };
                         send(
                             206,
                             "Partial Content",
                             &format!(
                                 "Content-Range: bytes {start}-{}/{}\r\n",
-                                route.body.len() - 1,
+                                end,
                                 route.body.len()
                             ),
-                            part,
+                            body,
                             part.len(),
                         );
                     }

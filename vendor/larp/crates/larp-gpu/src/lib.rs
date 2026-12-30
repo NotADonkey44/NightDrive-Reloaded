@@ -37,6 +37,7 @@ macro_rules! eprintln {
 
 mod submitzones;
 mod ahead;
+mod inair;
 mod submitahead;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
@@ -69,13 +70,18 @@ pub mod cardrecord;
 mod commit_pressure;
 mod drivercache;
 mod background;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod driver_priority;
 mod driverthreads;
 mod hostmem;
 mod vkqueue;
+mod listgate;
 mod poolheap;
 mod placedrt;
 mod ownedslab;
 mod copyheaps;
+mod tightcopies;
+mod emptypages;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -85,6 +91,7 @@ pub mod photo;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
+mod detile_gpu;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
@@ -102,7 +109,9 @@ pub mod mfg;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;
+pub mod xess;
 mod fgcar;
+mod fgseen;
 mod fsrfg;
 mod mvfg;
 #[cfg(test)]
@@ -123,6 +132,7 @@ mod copystat;
 pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
+mod depthrebuild;
 mod dirty_upload;
 mod draw;
 mod ab;
@@ -166,17 +176,21 @@ pub mod regions;
 mod released;
 mod residency;
 pub mod resource;
+mod plainscale;
 mod ring;
 pub mod root;
 pub mod rootsize;
 pub mod rr;
 mod rt;
+pub use rt::rt_positions_recovery_mb;
 mod sampler;
 mod sessionwatch;
+pub mod starved;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
 pub mod stabilise;
+mod upscaler_clean;
 mod memory;
 mod memdiag;
 mod movedoff;
@@ -197,6 +211,7 @@ mod texlevels;
 pub mod nvheap;
 pub mod tdr;
 mod texture;
+pub mod uploadheaps;
 mod timeleft;
 mod titleviews;
 mod twinsides;
@@ -213,19 +228,22 @@ mod work_queue;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+pub use host::screen::stop as stop_display_watch;
 pub use host::{
     AllocatorCommit, TitleMemorySnapshot, WindowMessageHandler, alt_enter, apply_host_f32tof16,
     apply_host_native16, device_removed, dispatch_presenter_message, erase_background, forget_title_window,
     is_noted_title_window, is_title_window, log_removal_context, native16_env_override, note_title_window,
     on_allocator_commit, on_alt_enter, on_every_report, on_failure, on_frame_thread, on_presenter_message,
     on_report, on_title_memory, on_wine, presentation_hwnd, probe_device_f16_conversion, probe_device_f32tof16,
-    probe_device_native16, set_borderless, window_destroyed,
+    probe_device_native16, set_borderless, set_tearing, window_destroyed,
 };
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use drivercache::{feed_watchdog_at as feed_watchdog_in_driver_at, shutdown as shutdown_driver_cache_trim};
 pub use stall::title_window_held;
 pub use titleviews::title_memory_view;
+
+pub use memdiag::on_minute;
 
 /// Starts the periodic memory diagnostics worker before title/present threads begin.
 /// Returns false if the worker could not be created.
@@ -314,7 +332,38 @@ pub fn host_is_uma() -> bool {
     false
 }
 
+/// Whether the card is a Radeon of the RX 6000 or 7000 family under Windows; false before the
+/// device is made.
+#[cfg(windows)]
+pub fn host_is_windows_rx_6000_or_7000() -> bool {
+    host::is_windows_rx_6000_or_7000()
+}
+
+#[cfg(not(windows))]
+pub fn host_is_windows_rx_6000_or_7000() -> bool {
+    false
+}
+
+/// The dedicated memory in MiB of the card the host device was made on; `None` before that (this
+/// makes none) and where the card does not say.
+#[cfg(windows)]
+pub fn host_card_mb() -> Option<u64> {
+    host::card_mb_if_ready()
+}
+
+#[cfg(not(windows))]
+pub fn host_card_mb() -> Option<u64> {
+    None
+}
+
 pub mod hud_layout;
 
 #[cfg(test)]
 larp_core::agility_for_tests!();
+
+// One list at a time for the software device, whose compiler crashes otherwise.
+#[cfg(all(test, target_env = "msvc"))]
+#[path = "../../larp-shader/tests/support/warp_turns.rs"]
+mod warp_turns;
+#[cfg(all(test, target_env = "msvc"))]
+mod warp_turns_test;

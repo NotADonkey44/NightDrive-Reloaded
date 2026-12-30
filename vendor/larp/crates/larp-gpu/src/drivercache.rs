@@ -415,9 +415,13 @@ pub(crate) fn start() {
             pipeline_busy,
             || {
                 set_idle_priority();
+                // Its only priority call: from here on it gets its turn on a
+                // full processor while it walks (`crate::starved`).
+                crate::starved::ours("larp-driver-cache-trim", crate::starved::IDLE, &WALKING);
                 (0u64, Vec::new())
             },
             |(total_trimmed, pages), shared, burst, periodic| {
+                let _job = crate::starved::job(&WALKING);
                 let began = Instant::now();
                 let found = views();
                 let mapped = found
@@ -669,6 +673,9 @@ pub fn shutdown() {
     };
     drop(worker);
 }
+
+/// Whether the trimmer is inside a walk (`crate::starved`).
+static WALKING: AtomicBool = AtomicBool::new(false);
 
 /// Lowers the current thread to Windows idle priority so address-space walks
 /// never preempt title or rendering threads.

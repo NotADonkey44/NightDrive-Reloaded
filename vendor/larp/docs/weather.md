@@ -26,8 +26,8 @@ authored 24-hour patterns. An in-game day is about 48 minutes. Winter is mostly 
 bring the showers and storms. So after turning the fix on, expect the sky to start changing within an in-game day
 or two, not at once.
 
-Not covered by `weather_fix`: rain falling under a clear sky, or a rainy sky with no rain. That is a different
-report; see [Rain (opt-in)](#rain-opt-in).
+Not covered by `weather_fix`: rain that is heard under a clear sky, or a rainy sky with no rain. That is a different
+report; see [Rain](#rain).
 
 ## What it touches
 
@@ -43,34 +43,38 @@ report; see [Rain (opt-in)](#rain-opt-in).
 Lines in `play.log` when it acts: `weather fix: cleared an expired weather hold`, `weather fix: let go of a weather
 lock a script left behind`, `weather fix: season set to <season>, as the story stands`.
 
-## Rain (opt-in)
+## Rain
 
-The calendar's rain types (drizzle, shower, rain, thunder, ...) get a rain value, but most of them point at the sky
-preset (the field at +0x28 of the type's record) of a type without rain. Their clouds leave the rain map almost
-empty: the sky clouds over and the ground gets wet, but little or no rain falls, while a mission's rain (type 36)
-rains. Two switches, **off by default**, independent of `weather_fix` (either, both or none can be on):
+Some calendar weather types play rain sounds under a clear sky. Two experimental options change how rain
+is drawn. Both are **off by default** and independent of `weather_fix`.
 
-- **Rain clouds**: the `F10` `weather_rain_sky` row, `weather_rain_sky = on` in `settings.ini`, or
-  `LARP_WEATHER_RAIN_SKY=1` (the variable wins). Those types draw the sky preset of the base type of their name
-  (heavy rain takes rain's, the tropical storm the thunderstorm's). `LARP_WEATHER_RAIN_SKY=<type>` (2-167, the
-  variable only) gives all of them that type's preset instead; `36` is a mission's rain. Read once at start; memory
-  only, nothing is saved, and starting without it is the way back.
-- `LARP_WEATHER_RAIN_LINEAR=1` (`LARP_WEATHER_RAIN_LINEAR_EXP`, environment only): the rain map's coverage value is
-  sent to the card raised to a power below 1, so a partial rain covers more. The title's own value is not written.
+- **Rain clouds** changes the sky and lighting in free roam. Enable it in F10 or set `weather_rain_sky = on` in
+  `settings.ini`, then restart. `LARP_WEATHER_RAIN_SKY=1` overrides the file. Falling drops may remain invisible.
+  - Rainy weather borrows the atmosphere of the corresponding base type. If it shares its sky with dry
+    weather, it borrows the sky too. Heavy rain uses the thunderstorm and tropical storms use the hurricane.
+    `LARP_WEATHER_RAIN_SKY=<type>` selects the source type (2-167). Type 36 is a mission's rain.
+  - The option requests drops based on the sky and precipitation of the two weather types in the current
+    blend. It stops requesting drops under water.
+- `LARP_WEATHER_RAIN_LINEAR=1` (`LARP_WEATHER_RAIN_LINEAR_EXP`, environment only), off by default: the rain map's
+  coverage value is sent to the card raised to a power below 1, so a partial rain covers more. The title's own value
+  is not written.
 
-Game build 1.0.2.1 only; on any other build nothing is read or written. Each switch compares its sites before it
-places anything and says in `play.log` why it stayed off (`weather rain sky: ...`, `weather rain linear: ...`). The
-rain sky checks the type table before any write: its counts (168 types, 25 presets, 26 infos), and the base types'
-names against their presets' names. It changes only the preset pointer of a rain type that shares its sky with a
-type without rain. It is placed before the `weather_fix` hook, whose jump replaces the first bytes it compares. It
-writes only in the weather task (on the title's job workers), before the weather update, holding the script mutex
-the weather natives take. The mutex is taken without waiting: while another thread holds it, nothing of the weather
-state is read, and the rain sky tries again at the next frame. The whole look runs under the mutex: the manager's
-globals are copied in one read, the type table is checked, and the change is planned and written before the mutex
-is let go. A change made, or a table refused, is looked at again once a second. While a rain type is shown, the
-change waits up to 120 s for it to go. See `docs/environment-variables.md`.
+The sky can change abruptly while a weather type is visible. In a mission or a cutscene with its own atmosphere,
+restoration starts at the next successful check. Checks are at least 100 ms apart. A busy lock or unreadable
+table can delay restoration. A mission requesting the same drop strength as a saved copy can lose that request.
+Safe Mode disables Rain clouds. To return to the original weather on a normal start, set
+`LARP_WEATHER_RAIN_SKY=0` and restart. The weather changes are in memory only.
 
-When it acts: `weather rain sky: <n> rain types now draw a sky with rain (Base)`.
+Both options check their code sites on game build 1.0.2.1 and leave other builds alone. If only the drop
+instructions differ, Rain clouds changes the sky without requesting drops. It checks the type table counts
+(168 types, 25 presets, 26 infos) and base names before lending any sky. It installs before `weather_fix`.
+The weather task tries the script mutex before the weather update and skips a busy frame. It reads the
+manager globals together and holds the mutex through the changes. It rechecks a modified table about once
+a second. See [environment variables](environment-variables.md).
+
+Lines in `play.log` when they act: `weather rain sky: <n> rain types now draw a sky with rain (Base)`, `weather rain
+sky: drops asked for at <strength> (types ...)`, `weather rain sky: drops no longer asked for`, and, around missions
+and cutscenes, `weather rain sky: the weather is now of: Mission`, `<n> rain types have their own sky again`.
 
 ## Credits
 
@@ -85,4 +89,8 @@ When it acts: `weather rain sky: <n> rain types now draw a sky with rain (Base)`
 - [KetcappDev/Larp-Universal-Rain-Fix](https://github.com/KetcappDev/Larp-Universal-Rain-Fix) (MIT): the finding
   that the calendar's rain types point at sky presets without rain, and repointing them at the title's own rainy
   presets. The rain sky here is written for larp from that idea; no code of it is used.
-- zorde23 (PRs 5574 and 5618): the rain sky and the rain linear for this build, and the analysis of the rain map.
+- The rain work of the VODKA builds by kGierek and CUWF, on Enlil's rain fix (GPL-3.0-or-later): that the atmosphere
+  keeps the sun out as much as the clouds do, which base type goes with how much rain is heard, and the place where
+  drops can be asked for. Mandy's rain fix (GPL-3.0-or-later): the copy the title keeps of that place over a still
+  scene, and no drops under water. Followed here in larp's own code, under its own locking and checks.
+- zorde23 (PRs 5574 and 5618): the rain sky it grew from and the rain linear for this build, and the analysis of the rain map.

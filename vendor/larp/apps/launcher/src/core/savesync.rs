@@ -306,6 +306,8 @@ pub struct Job {
     pub backups: PathBuf,
     /// The game's program, to see whether it is open.
     pub larp_exe: PathBuf,
+    /// Where Linux lists the running processes.
+    pub processes: PathBuf,
     pub pc_name: String,
     pub phase: Phase,
     pub now: u64,
@@ -428,8 +430,109 @@ impl Gate {
     }
 }
 
-/// Whether a program with the file name of LARP's runs, from the folder of processes
-/// Linux shows (`/proc`). Under Wine its command line names the `.exe`.
+/// Wine exposes the Windows image as argv[0] after startup. Before that,
+/// follow the launcher and loader arguments only up to the program being
+/// started. A file being inspected by another program is not running.
+fn launches_game(line: &[u8]) -> bool {
+    fn name(arg: &[u8]) -> &[u8] {
+        arg.rsplit(|&b| b == b'/' || b == b'\\')
+            .next()
+            .unwrap_or_default()
+    }
+    fn next<'a>(args: &mut impl Iterator<Item = &'a [u8]>) -> &'a [u8] {
+        args.next().unwrap_or_default()
+    }
+    let mut args = line.split(|&b| b == 0);
+    let mut program = name(next(&mut args));
+    // The flags that take no value: the script comes after them. After any other the
+    // interpreter runs something else, `-c` its own text.
+    let flags: Option<&[u8]> = match program {
+        b"sh" | b"bash" => Some(b"aeuvx"),
+        _ if program.starts_with(b"python") => Some(b"BEIOPSbdiqsuvx"),
+        _ => None,
+    };
+    if let Some(flags) = flags {
+        let mut script = next(&mut args);
+        while script
+            .strip_prefix(b"-")
+            .is_some_and(|f| !f.is_empty() && f.iter().all(|b| flags.contains(b)))
+        {
+            script = next(&mut args);
+        }
+        program = name(script);
+        if !matches!(
+            program,
+            b"proton"
+                | b"umu-run"
+                | b".umu-run-wrapped"
+                | b"umu_run.py"
+                | b"_v2-entry-point"
+                | b"wine"
+                | b"wine64"
+        ) {
+            return false;
+        }
+    }
+    loop {
+        match program {
+            b"wine" | b"wine64" | b"wine-preloader" | b"wine64-preloader" => {}
+            // Nix keeps the script under the second name.
+            b"umu-run" | b".umu-run-wrapped" | b"umu_run.py" => {}
+            // Steam's own steps: the program comes after their options.
+            b"reaper" | b"_v2-entry-point" | b"pv-adverb" => {
+                if !args.any(|arg| arg == b"--") {
+                    return false;
+                }
+            }
+            // Proton's helpers start the program that follows.
+            p if p.eq_ignore_ascii_case(b"umu.exe") || p.eq_ignore_ascii_case(b"steam.exe") => {}
+            b"proton" => {
+                if !matches!(next(&mut args), b"run" | b"waitforexitandrun" | b"runinprefix") {
+                    return false;
+                }
+            }
+            // Also how Wine's loader starts a program again that it cannot load itself.
+            p if p.eq_ignore_ascii_case(b"start") || p.eq_ignore_ascii_case(b"start.exe") => {
+                let mut arg = next(&mut args);
+                while arg.eq_ignore_ascii_case(b"/exec")
+                    || arg.eq_ignore_ascii_case(b"/unix")
+                    || arg.eq_ignore_ascii_case(b"/wait")
+                {
+                    arg = next(&mut args);
+                }
+                program = name(arg);
+                continue;
+            }
+            // linux/run.sh starts the game from a batch file it makes for each start.
+            p if p.eq_ignore_ascii_case(b"cmd") || p.eq_ignore_ascii_case(b"cmd.exe") => {
+                let batch = next(&mut args).eq_ignore_ascii_case(b"/c");
+                let file = name(next(&mut args));
+                return batch && file.starts_with(b"larp-launch.") && file.ends_with(b".cmd");
+            }
+            _ => return program.eq_ignore_ascii_case(b"larp.exe"),
+        }
+        program = name(next(&mut args));
+    }
+}
+
+// An unreaped process keeps its name. A zombie leader can still have live
+// threads, so require both facts from the same status file.
+fn exited(pid: &Path) -> bool {
+    let Ok(status) = fs::read(pid.join("status")) else {
+        return false;
+    };
+    let field = |key: &[u8]| {
+        status
+            .split(|&b| b == b'\n')
+            .find_map(|line| line.strip_prefix(key))
+            .map(|value| value.trim_ascii())
+    };
+    field(b"State:").is_some_and(|s| s.starts_with(b"Z "))
+        && field(b"Threads:") == Some(b"1".as_slice())
+}
+
+/// Whether LARP runs in the Linux process directory. A Wine process can
+/// keep its image name even when its command line is unavailable.
 pub fn runs_in(proc: &Path) -> bool {
     fs::read_dir(proc)
         .into_iter()
@@ -442,19 +545,17 @@ pub fn runs_in(proc: &Path) -> bool {
                 .all(|b| b.is_ascii_digit())
         })
         .any(|e| {
-            fs::read(e.path().join("cmdline")).is_ok_and(|line| {
-                line.split(|b| *b == 0).any(|arg| {
-                    let arg = String::from_utf8_lossy(arg);
-                    arg.rsplit(['/', '\\'])
-                        .next()
-                        .is_some_and(|name| name.eq_ignore_ascii_case("larp.exe"))
-                })
-            })
+            let pid = e.path();
+            fs::read(pid.join("cmdline")).is_ok_and(|line| launches_game(&line))
+                || (fs::read(pid.join("comm"))
+                    .is_ok_and(|name| name.trim_ascii_end().eq_ignore_ascii_case(b"larp.exe"))
+                    && !exited(&pid))
         })
 }
 
-pub(super) fn game_open(exe: &Path) -> bool {
-    gamesettings::in_use(exe) || (cfg!(target_os = "linux") && runs_in(Path::new("/proc")))
+/// `processes`: where Linux lists them.
+pub(super) fn game_open(exe: &Path, processes: &Path) -> bool {
+    gamesettings::in_use(exe) || (cfg!(target_os = "linux") && runs_in(processes))
 }
 
 /// Does what `job` asks for. Slow (it reads and writes the sync folder): never on the
@@ -593,7 +694,7 @@ impl<'a> Sync<'a> {
             Duration::ZERO
         };
         let since = Instant::now();
-        while game_open(&self.job.larp_exe) {
+        while game_open(&self.job.larp_exe, &self.job.processes) {
             if self.gate.stopped() {
                 return Err(STOPPED.into());
             }
@@ -806,7 +907,7 @@ impl<'a> Sync<'a> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(format!("Could not read {}: {e}", mine.display())),
             }
-            if game_open(&self.job.larp_exe) {
+            if game_open(&self.job.larp_exe, &self.job.processes) {
                 return Err(GAME_OPEN.into());
             }
             // From here on the window waits for this to finish.
@@ -825,6 +926,10 @@ impl<'a> Sync<'a> {
             "before-sync",
             self.job.now,
             &ready,
+            &|| match game_open(&self.job.larp_exe, &self.job.processes) {
+                true => Err(GAME_OPEN.into()),
+                false => Ok(()),
+            },
         )
         .inspect_err(|_| self.gate.placed())?;
         let local = staged.into_inner().expect("the saves were looked at");

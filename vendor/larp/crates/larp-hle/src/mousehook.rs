@@ -201,6 +201,12 @@ pub fn refresh_hud_state_cache() -> (bool, HudMenuState) {
     (wheel, hud_menu)
 }
 
+/// The title's menu state now, read afresh (any thread, no lock).
+#[cfg(all(windows, not(test)))]
+pub(crate) fn hud_menu_now() -> HudMenuState {
+    query_hud_state().1
+}
+
 /// Logs `state` when it differs from the last one noted in `last`, and says
 /// whether it did. The state decides whether the vehicle keys drive, and a
 /// release build's log shows info lines only.

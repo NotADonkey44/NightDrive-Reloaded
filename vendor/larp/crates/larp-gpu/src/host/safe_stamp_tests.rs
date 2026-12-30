@@ -145,9 +145,12 @@ mod mock_host {
     pub(super) struct QueueState {
         pub(super) ops: Vec<QueueOp>,
         waits: Vec<(usize, u64)>,
+        /// Waits put on the queue without the submission lock.
+        waits_unlocked: usize,
         fences: Vec<usize>,
         submitted_ptr: usize,
         pause: Option<Arc<ExecutePause>>,
+        pub(super) waits_at_execute: usize,
         defer_signal: bool,
         fail_signal_fence: Option<usize>,
     }
@@ -284,7 +287,9 @@ mod mock_host {
     unsafe extern "system" fn queue_wait(this: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
         // SAFETY: `this` is a live `MockQueue`.
         let obj = unsafe { &*this.cast::<MockQueue>() };
-        obj.data.lock().unwrap_or_else(|e| e.into_inner()).waits.push((fence as usize, value));
+        let mut s = obj.data.lock().unwrap_or_else(|e| e.into_inner());
+        s.waits_unlocked += usize::from(!s.is_submitted_locked());
+        s.waits.push((fence as usize, value));
         S_OK
     }
 
@@ -304,6 +309,7 @@ mod mock_host {
         let pause = {
             let mut s = obj.data.lock().unwrap_or_else(|e| e.into_inner());
             let locked = s.is_submitted_locked();
+            s.waits_at_execute = s.waits.len();
             s.ops.push(QueueOp::Execute(lists.clone(), registering_count() > 0, STARTED.load(Ordering::SeqCst), locked));
             s.pause.as_ref().filter(|p| lists.contains(&p.target_list)).cloned()
         };
@@ -535,6 +541,10 @@ mod mock_host {
             std::mem::take(&mut self.graphics_state.lock().unwrap_or_else(|e| e.into_inner()).waits)
         }
 
+        pub(super) fn waits_unlocked(&self) -> usize {
+            self.graphics_state.lock().unwrap_or_else(|e| e.into_inner()).waits_unlocked
+        }
+
         pub(super) fn assert_no_unexpected_calls(&self) {
             assert_eq!(UNEXPECTED_CALLS.load(Ordering::SeqCst), 0, "unexpected D3D12 COM vtable call");
         }
@@ -563,7 +573,7 @@ mod mock_host {
 
 // Drive the same queue path without spawning a real-device relay.
 fn send(host: &Host, list: &ID3D12GraphicsCommandList, caller: &ID3D12Fence) -> windows::core::Result<()> {
-    host.send_frame(list.cast()?, caller, 1, true, None)
+    host.send_frame(list.cast()?, caller, 1, true, &[], None)
 }
 
 fn land_ready(host: &Host) -> usize {
@@ -673,6 +683,29 @@ fn earlier_and_later_compute_cannot_bury_a_pending_graphics_flight() {
 }
 
 #[test]
+fn screen_copy_waits_for_a_compute_reader_before_execution() {
+    alone_in_process::module_alone!();
+    let picture = 0x1000;
+    for ahead in [false, true] {
+        for heap in [false, true] {
+            let _state = StateGuard::enter(55, 55);
+            let _line = LineGuard::enter();
+            let host = mock_host::MockHostGuard::new();
+            let mut reader = Touch { dynamic_heap_texture_reads: heap, binding_only: !heap, ..Touch::default() };
+            if !heap {
+                reader.textures.insert(picture, TexUse { write: false, bracket: false });
+            }
+            compute_in_the_air(&host, 7, Some(reader));
+            assert!(frame_behind(&host, ahead, &[]).is_empty());
+            assert_eq!(frame_behind(&host, ahead, &[picture]), [7], "ahead={ahead}, heap={heap}");
+            assert_eq!(host.graphics_state.lock().unwrap().waits_at_execute, 1);
+            assert_eq!(host.waits_unlocked(), 0);
+            host.assert_no_unexpected_calls();
+        }
+    }
+}
+
+#[test]
 fn run_own_registers_before_waiting_for_submission_order() {
     alone_in_process::module_alone!();
     let _state = StateGuard::enter(40, 40);
@@ -747,10 +780,10 @@ fn run_own_cast_failure_and_synchronous_timing_leave_no_flight() {
     let _line = LineGuard::enter();
     let host = mock_host::MockHostGuard::new();
     let caller = mock_host::new_mock_fence(Some(&host.graphics_state));
-    assert!(host.run_own(&mock_host::new_mock_non_command_list(), &caller, 1, None).is_err());
+    assert!(host.run_own(&mock_host::new_mock_non_command_list(), &caller, 1, &[], None).is_err());
     assert!(host.take_ops().is_empty());
     let list = mock_host::new_mock_graphics_list();
-    host.send_frame(list.cast().unwrap(), &caller, 1, false, None).unwrap();
+    host.send_frame(list.cast().unwrap(), &caller, 1, false, &[], None).unwrap();
     assert!(line().line.is_empty());
     assert_eq!(submissions(), (55, 55));
     assert_window_idle();
@@ -769,10 +802,134 @@ fn synchronous_frame_generation_waits_for_pending_early_heap_copies() {
     let caller = mock_host::new_mock_fence(Some(&host.graphics_state));
     let list = mock_host::new_mock_graphics_list();
 
-    host.send_frame(list.cast().unwrap(), &caller, 1, false, None).unwrap();
+    host.send_frame(list.cast().unwrap(), &caller, 1, false, &[], None).unwrap();
 
     assert_eq!(host.take_graphics_waits(), vec![(copy_fence, 1)]);
     host.assert_no_unexpected_calls();
+}
+
+/// Compute work of the title's sent and not over: a flight of value `fence`
+/// of which `touch` is known, put in the line as [`Host::submit`] does it,
+/// under the submission lock.
+fn compute_in_the_air(host: &Host, fence: u64, touch: Option<Touch>) {
+    let mut submitted = lock_submitted(&host.submitted);
+    submitted[crate::queues::COMPUTE] = fence;
+    line().line.push(Late::Run(Flight {
+        readback: None,
+        number: 50 + fence,
+        queue: crate::queues::COMPUTE,
+        fence,
+        sends_fence: 0,
+        copies: 0,
+        feed_summary: None,
+        lists: Vec::new(),
+        order: Vec::new(),
+        card: None,
+        back: Vec::new(),
+        closed: Vec::new(),
+        backs: Vec::new(),
+        touch: touch.map(|touch| FlightTouch::Ready(Box::new(touch))),
+        layers: Vec::new(),
+        sent_at: Default::default(),
+    }));
+    host.signalled[crate::queues::COMPUTE].store(fence, Ordering::Release);
+}
+
+/// Work that writes texture `key`; `named`: and that names all it touches.
+fn writes_texture(key: usize, named: bool) -> Option<Touch> {
+    let mut touch = Touch { binding_only: named, ..Touch::default() };
+    touch.textures.insert(key, TexUse { write: true, bracket: false });
+    Some(touch)
+}
+
+/// Sends a list of frame generation's that reads `reads`, with (`ahead`) and
+/// without the relay, and gives the compute values it was put behind.
+fn frame_behind(host: &mock_host::MockHostGuard, ahead: bool, reads: &[usize]) -> Vec<u64> {
+    let caller = mock_host::new_mock_fence(Some(&host.graphics_state));
+    let list = mock_host::new_mock_graphics_list();
+    host.send_frame(list.cast().unwrap(), &caller, 1, ahead, reads, None).unwrap();
+    let compute = host.fences[crate::queues::COMPUTE].as_raw() as usize;
+    host.take_graphics_waits()
+        .into_iter()
+        .map(|(fence, value)| {
+            assert_eq!(fence, compute);
+            value
+        })
+        .collect()
+}
+
+/// The picture the title presents may still be written by its compute queue
+/// when frame generation copies it: that list waits for the work that may
+/// touch the picture, and for no other.
+#[test]
+fn frame_generation_waits_for_the_compute_work_on_the_picture_it_reads() {
+    alone_in_process::module_alone!();
+    let (picture, other) = (0x1000, 0x2000);
+    for ahead in [false, true] {
+        let _state = StateGuard::enter(55, 55);
+        let _line = LineGuard::enter();
+        let host = mock_host::MockHostGuard::new();
+        for (fence, key) in [(4, other), (5, picture), (6, other)] {
+            compute_in_the_air(&host, fence, writes_texture(key, true));
+        }
+        assert!(frame_behind(&host, ahead, &[]).is_empty(), "a pacer list reads nothing of the title's (ahead={ahead})");
+        assert!(frame_behind(&host, ahead, &[0x3000]).is_empty(), "nothing in the air touches it (ahead={ahead})");
+        assert_eq!(frame_behind(&host, ahead, &[picture]), [5], "ahead={ahead}");
+        assert!(frame_behind(&host, ahead, &[picture]).is_empty(), "waited for already (ahead={ahead})");
+
+        // Nothing is known of the next one: it may write the picture.
+        compute_in_the_air(&host, 7, None);
+        assert!(frame_behind(&host, ahead, &[]).is_empty(), "ahead={ahead}");
+        assert_eq!(frame_behind(&host, ahead, &[picture]), [7], "ahead={ahead}");
+
+        // All of it is over: nothing to wait for.
+        compute_in_the_air(&host, 8, None);
+        // SAFETY: the mock's own fence.
+        unsafe { host.fences[crate::queues::COMPUTE].Signal(8) }.unwrap();
+        assert!(frame_behind(&host, ahead, &[picture]).is_empty(), "ahead={ahead}");
+        host.assert_no_unexpected_calls();
+    }
+}
+
+/// What is known of the work does not name the picture, but it writes
+/// textures through views picked from a heap: one of them may be the picture.
+#[test]
+fn frame_generation_waits_for_compute_work_with_unnamed_accesses() {
+    alone_in_process::module_alone!();
+    for ahead in [false, true] {
+        let _state = StateGuard::enter(55, 55);
+        let _line = LineGuard::enter();
+        let host = mock_host::MockHostGuard::new();
+        compute_in_the_air(&host, 4, writes_texture(0x1000, true));
+        let unnamed = Touch { dynamic_heap_texture_writes: true, ..writes_texture(0x2000, false).unwrap() };
+        compute_in_the_air(&host, 5, Some(unnamed));
+        assert!(frame_behind(&host, ahead, &[]).is_empty(), "ahead={ahead}");
+        assert_eq!(frame_behind(&host, ahead, &[0x1000]), [5], "ahead={ahead}");
+        host.assert_no_unexpected_calls();
+    }
+}
+
+/// The title's first compute submission goes to the card while the list is
+/// made and on its way: the look for what to wait for comes after it, under
+/// the lock the list is sent under.
+#[test]
+fn frame_generation_waits_for_compute_work_sent_while_its_list_is_on_the_way() {
+    alone_in_process::module_alone!();
+    for ahead in [false, true] {
+        let _state = StateGuard::enter(55, 55);
+        let _line = LineGuard::enter();
+        let host = Arc::new(mock_host::MockHostGuard::new());
+        for fence in [1, 2] {
+            let late = Arc::clone(&host);
+            ENTER_SUBMIT_GUARD_HOOK.with(|slot| {
+                slot.set(Some((GuardHookStage::AfterActivePush,
+                    Box::new(move || compute_in_the_air(&late, fence, writes_texture(0x1000, true))))));
+            });
+            assert_eq!(frame_behind(&host, ahead, &[0x1000]), [fence], "ahead={ahead}");
+        }
+        assert_eq!(host.waits_unlocked(), 0, "a submission may come between the look and the send (ahead={ahead})");
+        host.assert_no_unexpected_calls();
+    }
 }
 
 #[test]
@@ -804,11 +961,11 @@ fn reflex_synchronous_generation_only_ends_on_a_display_signal() {
     for display in [false, true] {
         let caller = mock_host::new_mock_fence(Some(&host.graphics_state));
         let total = crate::reflex::testing::with_frame(|frame, ends| {
-            host.send_frame(list.cast().unwrap(), &caller, 1, false, Some(crate::reflex::FrameWork::Start(frame))).unwrap();
+            host.send_frame(list.cast().unwrap(), &caller, 1, false, &[], Some(crate::reflex::FrameWork::Start(frame))).unwrap();
             assert_eq!(ends.get(), 0, "preparation has already waited");
             // A failed GetBuffer ends the attempt here, without a display list.
             if display {
-                host.send_frame(list.cast().unwrap(), &caller, 2, false, Some(crate::reflex::FrameWork::Finish(frame))).unwrap();
+                host.send_frame(list.cast().unwrap(), &caller, 2, false, &[], Some(crate::reflex::FrameWork::Finish(frame))).unwrap();
                 assert_eq!(ends.get(), 1, "before frame cleanup");
             }
         });
@@ -833,18 +990,18 @@ fn reflex_send_frame_marks_start_before_execution_for_prep_and_display_not_pacer
         },
         |frame| {
             // Pacer list carries None: executes without consuming SubmitStart.
-            host.send_frame(list.cast().unwrap(), &caller, 1, false, None).unwrap();
+            host.send_frame(list.cast().unwrap(), &caller, 1, false, &[], None).unwrap();
             assert!(events.borrow().is_empty(), "pacer list must not mark: {:?}", events.borrow());
             let _ = host.take_ops();
 
             // Manual generation preparation: marks SubmitStart before ExecuteCommandLists,
             // and does not emit SubmitEnd.
-            host.send_frame(list.cast().unwrap(), &caller, 2, false, Some(crate::reflex::FrameWork::Start(frame))).unwrap();
+            host.send_frame(list.cast().unwrap(), &caller, 2, false, &[], Some(crate::reflex::FrameWork::Start(frame))).unwrap();
             assert_eq!(events.take(), vec![(1, true, 0)], "SubmitStart must fire before queue ops");
             assert!(!host.take_ops().is_empty(), "preparation executed on the graphics queue");
 
             // Display list: SubmitStart already spent, SubmitEnd fires after signal.
-            host.send_frame(list.cast().unwrap(), &caller, 3, false, Some(crate::reflex::FrameWork::Finish(frame))).unwrap();
+            host.send_frame(list.cast().unwrap(), &caller, 3, false, &[], Some(crate::reflex::FrameWork::Finish(frame))).unwrap();
             let display_events = events.take();
             assert_eq!(display_events.len(), 1);
             assert_eq!((display_events[0].0, display_events[0].1), (1, false));
@@ -938,6 +1095,7 @@ fn reflex_two_submitters_serialize_start_marker_before_either_execute_and_end_af
                             &caller,
                             1,
                             ahead,
+                            &[],
                             Some(crate::reflex::FrameWork::Start(frame)),
                         )
                         .unwrap();
@@ -948,6 +1106,7 @@ fn reflex_two_submitters_serialize_start_marker_before_either_execute_and_end_af
                             &caller,
                             display_value,
                             ahead,
+                            &[],
                             Some(crate::reflex::FrameWork::Finish(frame)),
                         )
                         .unwrap();
@@ -990,6 +1149,7 @@ fn reflex_two_submitters_serialize_start_marker_before_either_execute_and_end_af
                             &caller,
                             display_value,
                             ahead,
+                            &[],
                             Some(crate::reflex::FrameWork::Finish(frame)),
                         )
                         .unwrap();
@@ -1079,6 +1239,7 @@ fn reflex_submit_start_waits_for_held_graphics_turn() {
                     &caller,
                     1,
                     ahead,
+                    &[],
                     Some(crate::reflex::FrameWork::Finish(frame)),
                 )
                 .unwrap();

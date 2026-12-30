@@ -4,7 +4,13 @@ larp generates frames itself (F10 → **Frame generation** and **Frame generatio
 
 The OptiScaler + MFG Unlocker method for larp was worked out and tested by **maraciuca** and **ProcyonVan** (Fluxer thread *Frame Generation Method | MFG Unlocker & Optiscaler*, pack: [chelugrasu/larpcity_mfg](https://github.com/chelugrasu/larpcity_mfg)). Thank you both.
 
-From v1.4-rc.2 the Windows NVIDIA package includes NVIDIA Streamline in `Larp\bin\streamline\` (NVIDIA's signed production DLLs, unchanged, with NVIDIA's licence texts beside them), as it already includes NVIDIA's DLSS models in `bin\dlss\`. larp does not ship OptiScaler, Intel's XeSS binaries or MFG Unlocker (which carries program data derived from Intel's XeSS SDK): each comes from its own source under its own terms. Get each from the place named below.
+From v1.4-rc.2 the Windows NVIDIA package includes NVIDIA Streamline in `Larp\bin\streamline\` (NVIDIA's signed production DLLs, unchanged, with NVIDIA's licence texts beside them), as it already includes NVIDIA's DLSS models in `bin\dlss\`. OptiScaler and MFG Unlocker are separate, optional tools for the setup in section 2.
+
+All four v1.4.2 packages include Intel XeSS. You need no extra download for
+[upscaling](#xess-super-resolution) or the XeFG files. Leave `bin\xess\libxess.dll`
+in place for upscaling. `bin\xefg\` holds `libxess_fg.dll` and
+`dlssg_to_xefg_intel_is_better.dll` for frame generation. If any of these files
+is missing, the package is incomplete. Unzip the matching FULL zip again.
 
 ## 1. What works without adding anything
 
@@ -14,8 +20,21 @@ From v1.4-rc.2 the Windows NVIDIA package includes NVIDIA Streamline in `Larp\bi
 | RTX 40 | DLSS | 2x; 3x–6x with F10 → Upscaling & FPS → **Multi frame generation unlock** on (with **Show advanced settings** on) (built in, no extra file; needs DLSS-G 310.1 or newer) |
 | RTX 20/30, GTX | FSR, or MVFG | FSR 2x; MVFG up to 6x |
 | AMD, Intel | FSR, or MVFG | FSR 2x; MVFG up to 6x |
+| NVIDIA RTX, AMD, Intel | [XeSS](#xess-frame-generation-in-f10) | 2x–6x after a restart |
 
 DLSS frame generation does not start on RTX 20/30 cards: NVIDIA's DLSS-G needs an RTX 40 or newer. With no generator named, larp uses FSR there.
+
+**The game's own frames count.** A generated frame is made between two of the game's own. The further apart those are, the more of what moves gets broken edges or a second copy in the generated one, with every generator. When the game itself stays under about 30 frames a second for a while with frame generation on, F10 says so beside **Frame generation**, and `play.log` says it once, the first time F10 does. A lower upscaling mode or lower settings help there; a higher factor does not. It is a warning while frame generation is on, not a count of generated frames: every frame the game presents then counts, also one that got no generated frame with it, such as a menu. Loads, hitches and pauses are left out of the count and of the rate, and what was counted is let go when frame generation is turned off or another generator takes over.
+
+## XeSS frame generation in F10
+
+**dlssg-to-xefg by FakeMichau, tuned by Valarck**. This optional method uses Intel's frame generator on NVIDIA RTX, AMD and Intel cards. The default stays the same. The provider can change Intel's code in memory and hook shared graphics interfaces until exit. Review the [provider source](https://github.com/Valarck82/xefg-FakeMichau-tuned-by-Valarck/tree/58a2deddc49fd7c73b6fae1795c58f7e2cd86911) and Intel's licence before use.
+
+1. All v1.4.2 packages include `dlssg_to_xefg_intel_is_better.dll` (build-34+vlck-v23.1), Intel's signed `libxess_fg.dll` 1.3.1 and both licences in `bin\xefg`. If either file is missing or the wrong version, unzip the matching FULL package again and restart.
+2. Leave `LARP_XEFG_PATH` unset to use these files. It can point to another folder with both files. Keep other XeFG loaders out of this run. This method calls the provider directly and needs neither OptiScaler nor Streamline.
+3. In F10 choose an upscaler, set **Frame generation method** to **XeSS**, choose **2x** to **6x** under **Frame generation**, apply and restart. The classic menu has the same choice. Alternatively save `frame_generator = xess` in `settings.ini` or start with `LARP_FG_GENERATOR=xess`.
+4. Move the camera as play starts. The first pictures are real while larp checks for generated frames. F10 reports the result. A long still scene can fail the check. Missing files, a failed check or a start after a crash with XeSS loaded leave the previous or automatic method in place. Safe Mode skips XeSS.
+5. Turning frame generation off and on can reuse the loaded provider. Switching methods stops XeSS for this run. Restart to remove its hooks or to choose it again.
 
 ## 2. RTX 20/30: OptiScaler + MFG Unlocker (2x–6x)
 
@@ -76,11 +95,13 @@ $env:LARP_MFG_UNLOCKER = '0'    # do not pick an unlocker in larp's folders by i
 $env:LARP_FG_BACKEND   = 'ngx'  # keep larp's own frame generation path
 ```
 
-`LARP_MFG_UNLOCKER=0` stops only that automatic pick. The unlocker set up above as `Larp\bin\winmm.dll` is still loaded at start, as any `winmm.dll` beside `larp.exe` is. To run without it, for example to see whether a crash happens without it: quit the game, clear `LARP_MFG_UNLOCKER_DLL` if you set it, move that `winmm.dll` to a folder outside `Larp\`, and start again. Leave Windows' own `winmm.dll` (in `C:\Windows\System32`) where it is. The `winmm.dll:` line in `play.log` then says `(Windows' own, ...)`, not `(proxy beside larp, ...)`.
+The same choices are in F10 → Upscaling & FPS, with **Show advanced settings** on: **Multi frame generation unlock** *off* and **Frame generation pacing** *larp*. Both rows stand on *auto* until you choose, and say in brackets what this run does. A change counts from the next start.
+
+Either line keeps the unlocker out, also the one set up above as `Larp\bin\winmm.dll`: larp then loads Windows' own `winmm.dll`, and the `winmm.dll:` line in `play.log` says `(Windows' own, ...)`, not `(proxy beside larp, ...)`. (Up to v1.4.0 a `winmm.dll` beside `larp.exe` was loaded in any case: move it to a folder outside `Larp\` there. Leave Windows' own in `C:\Windows\System32` where it is.) `LARP_MFG_UNLOCKER_DLL` asks for an unlocker by itself: clear it if you set it.
 
 ### Removing it
 
-Delete from `Larp\bin\`: `dxgi.dll`, `winmm.dll`, `OptiScaler.ini`, `libxess_fg.dll`, `libxell.dll`, `libxess.dll`, `RTXMFG-*`, `RTX40MFG-*`, and `D3D12_Optiscaler\` if you added it. The game then runs as before.
+Remove only the files you added directly to `Larp\bin\` for this setup. Keep the packaged `xess\` and `xefg\` folders and their contents. The external files are `dxgi.dll`, `winmm.dll`, `OptiScaler.ini`, `libxess_fg.dll`, `libxell.dll`, `libxess.dll`, `RTXMFG-*`, `RTX40MFG-*`, and `D3D12_Optiscaler\`.
 
 ## 3. Known issues
 
@@ -88,6 +109,7 @@ Delete from `Larp\bin\`: `dxgi.dll`, `winmm.dll`, `OptiScaler.ini`, `libxess_fg.
 - **Surfaces shimmer or flicker after installing a pack.** Some packs' `OptiScaler.ini` force a DLSS preset (`[DLSS] RenderPresetOverride = true`, `RenderPresetForAll = 1`). Set `RenderPresetOverride = auto`. larp warns about this line in `play.log`.
 - **Black, wrong or late textures, stutter.** XeFG, OptiScaler and DLSS all take video memory that larp's streaming budget does not know about. On an 8 GB card lower the stream budget by about 1 GB, use 2x or 3x, and DLSS Balanced or Performance. 16 GB of system memory is tight as well.
 - **"DLSS frame generation could not start on this GPU" (#4478).** That is MFG Unlocker's own message: its DLSS-G start failed on an RTX 20/30 card and it holds frame generation off. Without OptiScaler it has no other route. Add OptiScaler as above, or set the frame generator to FSR. larp now says this at start and in F10 when frame generation is on and nothing is generated.
+- **"Frame generation was switched off: the screen stayed black with it."** The screen was black in three checks while the game had a picture. To retry in F10, turn generation off, use Apply, then turn it back on and use Apply again. You can also apply a different method. The classic menu takes each change immediately. Larp respects the new choice for the rest of the run. The screen check is off by default. Set `LARP_FG_BLACK_CHECK=1` to enable it or `LARP_FG_BLACK_CHECK=0` to disable it.
 - **No generated frames while another window is in front.** Through Streamline, DLSS frame generation generates only for the window in front and goes on when you return to the game. `play.log` then says `no generated frame is shown while the game is not the window in front`, and `generated frames are shown again` afterwards. If the game is in front and nothing is generated, the log's line names the reason.
 - **Nothing above 2x in F10.** On v1.3.1 and older this is **MFG Unlocker** (F10 → Frames) being off (importing a settings file without it, or resetting the menu): the unlocker's `winmm.dll` is loaded all the same, but larp holds DLSS at what the card gives. From v1.4-rc.1 on the unlocker is known by its file. If one of the tools' own files was edited, put the original back.
 - **An FPS counter disappears when it is moved out of the top left corner.** Reported once and not traced yet (it is not established whether it was OptiScaler's counter, the unlocker's or larp's F9 panel). Leave the position at its default.
@@ -96,12 +118,32 @@ Delete from `Larp\bin\`: `dxgi.dll`, `winmm.dll`, `OptiScaler.ini`, `libxess_fg.
 
 ## 4. AMD and Intel
 
-FSR frame generation (2x) and MVFG (up to 6x) are built in and need nothing added. FSR's multi-frame mode is not in the FidelityFX runtime larp loads. The OptiScaler route above starts from DLSS frame generation's inputs, which larp offers on NVIDIA cards only; it is untested on AMD and Intel.
+FSR frame generation (2x) and MVFG (up to 6x) are built in and need nothing added. [XeSS frame generation](#xess-frame-generation-in-f10) (2x–6x) is included and takes effect after a restart. FSR's multi-frame mode is not in the FidelityFX runtime larp loads. The OptiScaler route above starts from DLSS frame generation's inputs, which larp offers on NVIDIA cards only.
+
+## XeSS super resolution
+
+XeSS-SR is upscaling, not XeFG (frame generation). larp has an XeSS
+upscaler of its own: choose **xess** as the upscaler in F10, or start with
+`LARP_UPSCALER=xess`. It runs on Intel Arc and on other makers' cards with
+shader model 6.4, with the upscaler modes of the other upscalers, the
+layer's sharpening and larp's frame generation. It answers only where it is
+chosen: no card's default is XeSS.
+
+Choosing XeSS loads the included `bin\xess\libxess.dll` under the Intel
+Simplified Software License. `LARP_XESS_PATH` overrides its folder. If you
+set it, clear it to use the packaged copy. A missing or
+incompatible library leaves the game's own upscaler active. Check F10 or
+`play.log` for the reason. If XeSS refuses a frame, larp tries plain
+enlargement while the XeSS context remains active. To return to the game's
+upscaler, restart with `LARP_UPSCALER=off`.
+See `LARP_XESS_CLEAN` and `LARP_XESS_REACTIVE` in the
+[environment-variable reference](environment-variables.md).
 
 ## XeSS super resolution on Intel Arc (experimental)
 
-XeSS-SR is upscaling, not XeFG (frame generation). larp does not have a
-native XeSS upscaler, and `LARP_UPSCALER=xess` is not a supported value.
+This section is about another route to XeSS, through OptiScaler, not about
+larp's own `xess` upscaler above: with `LARP_UPSCALER=xess` larp calls
+XeSS itself and OptiScaler is given no FidelityFX dispatch.
 
 A possible external route is OptiScaler's DirectX 12 FidelityFX input. larp
 has an FSR path which passes upscaling descriptions to AMD's FidelityFX
@@ -112,10 +154,8 @@ The combination has not been validated with larp on Intel Arc. It is an
 opt-in experiment, not a feature promised by this release.
 
 If you already installed OptiScaler from its official release (the
-OptiScaler-only step above, without MFG Unlocker) and have its required
-XeSS-SR runtime (`libxess.dll`, from
-[Intel](https://github.com/intel/xess/releases) or included by OptiScaler),
-try only its upscaler first. Keep both larp and OptiScaler frame generation
+OptiScaler-only step above, without MFG Unlocker), try only its upscaler
+first. Leave the packaged XeSS files in their folders. Keep both larp and OptiScaler frame generation
 off for this test. Save a copy of your original settings, then edit the
 existing sections in `OptiScaler.ini`:
 

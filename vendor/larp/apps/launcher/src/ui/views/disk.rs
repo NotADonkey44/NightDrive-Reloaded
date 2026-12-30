@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The "Disk space" row in Settings: what the folders that grow take, and a button for
-//! what is left over in them.
+//! what is left over in them, and one for what the graphics driver keeps by itself.
 
 use crate::core::timefmt;
 use crate::ui::app::{App, Confirm};
@@ -30,14 +30,17 @@ pub fn settings_row(ui: &mut Ui, app: &mut App, p: &Palette) {
                         let least = if line.size.at_least { "at least " } else { "" };
                         ui.label(format!("{}: {least}{}", line.name, timefmt::size(line.size.bytes)));
                     }
+                    for store in &usage.stores {
+                        ui.label(format!("{}: {}", store.driver.line(), timefmt::size(store.bytes)));
+                    }
                     if app.disk.counting() {
                         w::muted(ui, p, "Counting again…");
                     }
+                    let why = app.cannot_clear();
                     let found = usage.leftovers;
                     if found.folders == 0 {
                         w::muted(ui, p, "Nothing is left over from older drivers or versions.");
                     } else {
-                        let why = app.cannot_clear();
                         let button = egui::Button::new(format!(
                             "Clear {} of leftovers…",
                             timefmt::size(found.bytes)
@@ -50,6 +53,15 @@ pub fn settings_row(ui: &mut Ui, app: &mut App, p: &Palette) {
                         {
                             app.confirm = Some(Confirm::ClearLeftovers(found));
                         }
+                    }
+                    if !usage.stores.is_empty()
+                        && ui
+                            .add_enabled(why.is_none(), egui::Button::new("Empty the graphics driver's store…"))
+                            .on_hover_text("Asks first")
+                            .on_disabled_hover_text(why.unwrap_or_default())
+                            .clicked()
+                    {
+                        app.confirm = Some(Confirm::EmptyDriverStores(usage.stores));
                     }
                 }
             }

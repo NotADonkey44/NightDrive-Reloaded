@@ -72,8 +72,8 @@
 // ends the walk it ends the query (Abort()) with the committed state as it stands and leaves. The code after X gets
 // what the console's walk leaves it, where the translation gave it 0 (emit/sites.rs, Meaning::Zero): the cap flag,
 // all ones at the cap and else 0, and the count. A pass of the console's walk is a node visit and a pass of the
-// loop a candidate, and a ray has at most as many candidates as node visits: the host's stop never ends a ray the
-// console would not have ended, and it may let one go on that the console would have ended. Per site:
+// loop a candidate, and a ray has at most as many candidates as node visits: but for site 7, the host's stop never ends
+// a ray the console would not have ended, and it may let one go on that the console would have ended. Per site:
 // - Sites 1, 2 and 3: the count past 0xfffe, a constant of the code, ends the walk (0x101c-0x1024, 0x1dd4-0x1ddc,
 //   0x2d04-0x2d0c) with the cap flag (v44, v40, v46; site1_cap, site2_cap, site3_cap) all ones. The code after X
 //   takes the flag as a hit and gives the ray the nearest back face's result (0x198c-0x19e8, 0x2600-0x2680,
@@ -82,8 +82,10 @@
 //   counts, 0x3c14 compares; 6: 0x5258, 0x541c; 5: 0x4650, 0x4814; 8: 0x8d28, 0x8eec), from 0 again at sites 6 and
 //   8 (0x462c, 0x5234). The count (v32 of sites 4 and 6, site46_count; v27 of 5 and 8, site58_count) is read after
 //   the pair: past 0xfffe, as a hit with the nearest back face's result (0x5c58-0x5ccc, 0x9728-0x97a0).
-// - Site 7: the count reaching 0xffffffff, a constant of the code, ends the walk (0x79a4-0x79ac) with the cap flag
-//   v46 (site7_cap) all ones, which the code after X takes as a hit (0x7f70-0x7f94).
+// - Site 7: the console ends the walk when the count reaches 0xffffffff, a constant of the code (0x79a4-0x79ac), which
+//   no ray reaches in the time a PC's driver allows. Here the count past 0xfffe ends it, as at sites 1, 2 and 3, so a
+//   ray with more candidates than that ends sooner than the console's. The cap flag v46 (site7_cap) is all ones as
+//   the console leaves it, which the code after X takes as a hit (0x7f70-0x7f94).
 //
 // The reading of the sites (the comments of the program's entry in emit/sites/table.rs):
 //
@@ -197,6 +199,7 @@
 //   +48.
 
 #include "view_heap_layout.hlsli"
+#include "sound_rays.hlsli"
 
 static uint _571;
 
@@ -816,7 +819,7 @@ void comp_main()
                         {
                             RayDesc _16ident = {float3(_470, _472, _474), 0.0f, float3(_766, _776, _733), _2349};
                             // Site 1 (console entry 0xe60): structure view 0, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x58; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                            _2350.TraceRayInline(_48, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 88u, _16ident);
+                            _2350.TraceRayInline(_48, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, sound_mask(88u, _16ident), sound_ray(_16ident));
                         }
                         uint _2386;
                         uint _2387;
@@ -1992,7 +1995,7 @@ void comp_main()
                             {
                                 RayDesc _17ident = {float3(_470, _472, _474), 0.0f, float3(_766, _776, _733), _1918};
                                 // Site 2 (console entry 0x1c18): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x58; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                _1919.TraceRayInline(_49, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 88u, _17ident);
+                                _1919.TraceRayInline(_49, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, sound_mask(88u, _17ident), sound_ray(_17ident));
                             }
                             uint _1955;
                             uint _1957;
@@ -3018,7 +3021,7 @@ void comp_main()
                             {
                                 RayDesc _18ident = {float3(_470, _472, _474), 0.0f, float3(_766, _776, _733), _1130};
                                 // Site 5 (console entry 0x4650): structure view 0, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x58; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                _1133.TraceRayInline(_48, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 88u, _18ident);
+                                _1133.TraceRayInline(_48, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, sound_mask(88u, _18ident), sound_ray(_18ident));
                             }
                             uint _1170;
                             uint _1172;
@@ -3456,7 +3459,7 @@ void comp_main()
                                         {
                                             RayDesc _19ident = {float3(_1260, _1264, _1262), 0.0f, float3(_766, _776, _733), _1254};
                                             // Site 8 (console entry 0x8d28): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x58; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                            _1274.TraceRayInline(_49, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 88u, _19ident);
+                                            _1274.TraceRayInline(_49, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, sound_mask(88u, _19ident), sound_ray(_19ident));
                                         }
                                         uint _1298;
                                         uint _1300;
@@ -4760,7 +4763,7 @@ void comp_main()
                                 {
                                     RayDesc _20ident = {float3(_2794, _2792, _2796), 0.0f, float3(_766, _776, _733), _2985};
                                     // Site 3 (console entry 0x2b48): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x58; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                    _2986.TraceRayInline(_49, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 88u, _20ident);
+                                    _2986.TraceRayInline(_49, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, sound_mask(88u, _20ident), sound_ray(_20ident));
                                 }
                                 uint _3022;
                                 uint _3024;
@@ -5671,7 +5674,7 @@ void comp_main()
                                     {
                                         RayDesc _21ident = {float3(_3363, _3340, _3386), 0.0f, float3(_766, _776, _733), _3509};
                                         // Site 4 (console entry 0x3a50): structure view 0, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x58; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                        _3510.TraceRayInline(_48, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 88u, _21ident);
+                                        _3510.TraceRayInline(_48, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, sound_mask(88u, _21ident), sound_ray(_21ident));
                                     }
                                     uint _3546;
                                     uint _3548;
@@ -6100,7 +6103,7 @@ void comp_main()
                                                 {
                                                     RayDesc _22ident = {float3(_3637, _3634, _3636), 0.0f, float3(_766, _776, _733), _3629};
                                                     // Site 6 (console entry 0x5258): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x58; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                                    _3647.TraceRayInline(_49, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 88u, _22ident);
+                                                    _3647.TraceRayInline(_49, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, sound_mask(88u, _22ident), sound_ray(_22ident));
                                                 }
                                                 uint _3671;
                                                 uint _3673;
@@ -8428,7 +8431,7 @@ void comp_main()
                         {
                             RayDesc _23ident = {float3(_470, _472, _474), 0.0f, float3(_766, _776, _733), 10000.0f};
                             // Site 7 (console entry 0x77e8): structure view 2, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop.
-                            _6502.TraceRayInline(_54, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _23ident);
+                            _6502.TraceRayInline(_54, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, sound_mask(255u, _23ident), sound_ray(_23ident));
                         }
                         uint _6536;
                         _6536 = 1176256512u;
@@ -8451,10 +8454,10 @@ void comp_main()
                             {
                                 break;
                             }
-                            // The title's stop (console 0x79a4-0x79ac): the count reaching 0xffffffff ends the walk
-                            // with the cap flag all ones.
+                            // The title's stop (console 0x79a4-0x79ac) is a count of 0xffffffff, no end in practice:
+                            // the other sites' end instead, with the title's cap flag, all ones.
                             site7_count = site7_count + 1u;
-                            if (site7_count == 4294967295u)
+                            if (site7_count > 65534u)
                             {
                                 _6502.Abort();
                                 site7_cap = 4294967295u;

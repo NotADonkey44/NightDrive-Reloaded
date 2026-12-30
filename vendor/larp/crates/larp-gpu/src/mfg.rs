@@ -124,6 +124,16 @@ pub fn external_loaded() -> bool {
     EXTERNAL_LOADED.load(Ordering::Acquire)
 }
 
+/// Whether this run has an unlocker at work: an external one that was loaded, or the built-in one
+/// on a card it is for. For the settings menu.
+pub fn in_force() -> bool {
+    in_force_of(external_loaded(), enabled(), arch())
+}
+
+fn in_force_of(external: bool, enabled: bool, arch: Arch) -> bool {
+    external || (enabled && matches!(arch, Arch::Ada | Arch::Blackwell))
+}
+
 /// Whether the Ada `ngx_mfg_gate` in a loaded `nvngx_dlssg*.dll` has been patched.
 pub fn gate_patched() -> bool {
     GATE_PATCHED.load(Ordering::Acquire)
@@ -1204,6 +1214,15 @@ mod tests {
         assert_eq!(join_notes(Some("A.".into()), None).as_deref(), Some("A."));
         assert_eq!(join_notes(None, Some("B.")).as_deref(), Some("B."));
         assert_eq!(join_notes(Some("A.".into()), Some("B.")).as_deref(), Some("A. B."));
+    }
+
+    #[test]
+    fn an_unlocker_is_in_force_when_loaded_or_built_in_for_the_card() {
+        for arch in [Arch::Ada, Arch::Blackwell, Arch::AmpereTuring, Arch::Other] {
+            assert!(in_force_of(true, false, arch), "{arch:?}: external, found by itself");
+            assert!(!in_force_of(false, false, arch), "{arch:?}");
+            assert_eq!(in_force_of(false, true, arch), matches!(arch, Arch::Ada | Arch::Blackwell), "{arch:?}");
+        }
     }
 
     #[test]

@@ -288,8 +288,8 @@ struct Frame {
     extra: [usize; 4],
     water_ready: bool,
     past_46: bool,
-    // State::generation tags this slot along with the past_46 signal.
-    mirror: Option<patches::MirrorWeights>,
+    // State::generation tags these slots along with the past_46 signal.
+    mirror: patches::MirrorConstants,
     dil: Option<u8>,
     rt1_ready: bool,
     rt4_ready: bool,

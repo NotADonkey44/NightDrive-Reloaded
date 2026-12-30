@@ -36,10 +36,11 @@
 //! serve smaller concurrent copies. A drained heap that cannot fit this request
 //! is retired before the budget check.
 //!
-//! Optional device-local small size classes use the same zeroed/fresh bump
-//! invariant and one aggregate budget, with actual capacities instead of
-//! 16 MiB. They trade more heap creations for a smaller maximum per-heap
-//! retained range; this does not reclaim holes or change resource lifetime.
+//! Device-local small size classes (opt in with `LARP_OWNED_SLAB_SMALL_BINS=1`)
+//! use the same zeroed/fresh bump invariant and one
+//! aggregate budget, with actual capacities instead of 16 MiB. They trade more
+//! heap creations for a smaller maximum per-heap retained range; this does not
+//! reclaim holes or change resource lifetime.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -67,9 +68,13 @@ fn small_layout(bytes: u64) -> (usize, u64) {
     )
 }
 
+fn small_bins_enabled_for(asked: Option<bool>) -> bool {
+    asked.unwrap_or(false)
+}
+
 fn small_bins_enabled() -> bool {
     static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var("LARP_OWNED_SLAB_SMALL_BINS").ok().as_deref() == Some("1")
+        small_bins_enabled_for(larp_core::switch::asked("LARP_OWNED_SLAB_SMALL_BINS"))
     });
     *ENABLED
 }
@@ -311,8 +316,9 @@ fn place_in_layout_with<H: Clone>(
             retired.push(now.heap);
         }
     }
-    // Retain the legacy publication check on the default path. All small
-    // bins share this mutex and must include OTHER concurrent reservations.
+    // Retain the legacy publication check for 16 MiB slabs (shared slabs and
+    // `LARP_OWNED_SLAB_SMALL_BINS=0`). All small bins share this mutex and must
+    // include OTHER concurrent reservations.
     let pressure = counts.kept.load(Relaxed).saturating_add(if small {
         counts.reserved.load(Relaxed).saturating_sub(capacity)
     } else {
@@ -1842,6 +1848,30 @@ mod tests {
         assert_eq!(take_drained(&slabs), Some(1));
         assert_eq!(c.kept.load(Relaxed), 0);
         assert!(take_drained(&slabs).is_none());
+    }
+
+    #[test]
+    fn small_bins_require_an_on_word() {
+        use std::ffi::OsStr;
+        let parse = |raw: Option<&str>| {
+            small_bins_enabled_for(larp_core::switch::asked_in(
+                "LARP_OWNED_SLAB_SMALL_BINS",
+                raw.map(OsStr::new),
+            ))
+        };
+        assert!(!parse(None));
+        assert!(!parse(Some("")));
+        assert!(parse(Some("1")));
+        assert!(parse(Some("on")));
+        assert!(parse(Some("true")));
+        assert!(parse(Some("yes")));
+        assert!(!parse(Some("0")));
+        assert!(!parse(Some("off")));
+        assert!(!parse(Some("false")));
+        assert!(!parse(Some("no")));
+        assert!(!parse(Some(" 0 ")));
+        // Unknown values keep the default off.
+        assert!(!parse(Some("bogus")));
     }
 
     #[test]

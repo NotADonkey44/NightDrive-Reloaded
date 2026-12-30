@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
-use larp_shader::emit::host::{self, Host};
+use larp_shader::emit::host::{self, Host, IntelProfile};
 use larp_shader::emit::{self, validator::Validator};
 use larp_shader::structure::{self, Atom, LaneExit};
 use larp_shader::{
@@ -531,14 +531,6 @@ pub fn run(
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
     });
     larp_shader::emit::set_host_nvidia(nvidia);
-    // `LARP_HOST_INTEL=1`: translate as for an Intel card (under Windows its forms are on,
-    // `larp_shader::emit::intel_forms`, and `LARP_NO_LIVE_QUADS` takes its default there).
-    if std::env::var("LARP_HOST_INTEL").ok().is_some_and(|v| {
-        let s = v.trim();
-        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
-    }) {
-        larp_shader::emit::set_host_intel(true);
-    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -549,8 +541,10 @@ pub fn run(
         );
     }
     let asked = larp_gpu::native16_env_override();
-    let (checked, f32tof16) = if pipelines {
-        let host = Host::new().map_err(anyhow::Error::msg)?;
+    let device = pipelines.then(Host::for_pipeline_check).transpose().map_err(anyhow::Error::msg)?;
+    let detected = device.as_ref().map_or(IntelProfile::Off, |(_, profile)| *profile);
+    intel_profile(std::env::var("LARP_HOST_INTEL").ok().as_deref(), detected).apply();
+    let (checked, f32tof16) = if let Some((host, _)) = device {
         // As the runtime decides for its device; without one (no `--pipelines`) the card's own
         // f16 conversions stay off.
         let f16_conversion =
@@ -608,7 +602,7 @@ pub fn run(
                                 .then(|| Validator::load(dll.as_deref()).ok())
                                 .flatten(),
                             host: pipelines
-                                .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
+                                .then(|| Host::for_pipeline_check().ok().map(|(h, _)| (h, host::stub_ps())))
                                 .flatten(),
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
@@ -1216,6 +1210,31 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A requested translation profile takes precedence over the pipeline check device.
+fn intel_profile(value: Option<&str>, detected: IntelProfile) -> IntelProfile {
+    let word = value.map(str::trim).unwrap_or_default();
+    if word.eq_ignore_ascii_case("xe2") {
+        IntelProfile::Xe2
+    } else if word == "1" || word.eq_ignore_ascii_case("on") || word.eq_ignore_ascii_case("true") {
+        IntelProfile::Intel
+    } else {
+        detected
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pipeline_checks_keep_the_requested_intel_profile() {
+    for detected in [IntelProfile::Off, IntelProfile::Intel, IntelProfile::Xe2] {
+        assert_eq!(intel_profile(Some(" Xe2 "), detected), IntelProfile::Xe2);
+        for word in ["1", "ON", " true "] {
+            assert_eq!(intel_profile(Some(word), detected), IntelProfile::Intel);
+        }
+        assert_eq!(intel_profile(None, detected), detected);
+        assert_eq!(intel_profile(Some("0"), detected), detected);
+    }
 }
 
 /// Parses the `LARP_HOST_MAX_WAVE` override. Trim shell-added whitespace,

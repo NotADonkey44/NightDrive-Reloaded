@@ -11,6 +11,8 @@ pub fn read(card: &str, folders: &[(Role, PathBuf)]) -> Reading {
     Reading {
         ram_speed: larp_pccheck::ram_speed(),
         driver_date: driver_date(card),
+        card_window: larp_pccheck::unique_card_window(card, &larp_pccheck::card_windows()),
+        developer_mode: larp_pccheck::developer_mode(),
         power_saver: super::super::preflight::read().power_saver_active,
         drives: drives(folders),
         ..memory()
