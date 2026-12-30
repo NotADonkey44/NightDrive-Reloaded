@@ -36,9 +36,9 @@ Additional settings start at **Automatic** or **Keep**, preserving your existing
 
 - **Quality** selects Series X, 1440p output, DittoSR Quality, a 120 FPS target, borderless fullscreen, and HDR. It uses **Slow and known pipelines** and a 384 MB storage staging buffer, with automatic decompression threads. Its texture streaming and residency options are under **Performance → Memory & streaming**; async residency is experimental.
 - **Balanced** selects Series X, 1080p output, and Balanced render scale.
-- Both **Quality** and **Balanced** default to NVIDIA Reflex off. The old texture-address lookup switch has been removed because the current runtime no longer reads it.
+- Both **Quality** and **Balanced** default to NVIDIA Reflex off.
 - **Lower memory — Series S** selects Series S and 1080p output.
-- All presets default to **DittoSR upscaling** and **2× DLSS frame generation** (requires compatible NVIDIA hardware). Explicit choices in saved profiles are preserved; choose **Use this preset** to adopt the new defaults.
+- All presets default to **DittoSR upscaling** and **2× DLSS frame generation** (requires compatible NVIDIA hardware). Saved profiles keep your choices; choose **Use this preset** to apply the preset’s settings.
 
 **Active settings** shows the matching preset, or **Custom** if the applied settings differ from all three. Choosing or resetting a preset does not change the cache folder.
 
