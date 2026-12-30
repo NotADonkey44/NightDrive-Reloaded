@@ -138,7 +138,10 @@ internal sealed partial class LarpLauncher {
     }
     void TestSettingsPages() {
         RuntimeSettingsCatalog.Validate();
+        var presentationValues=Snapshot();
         foreach(var page in settingPages.Values)page.TestSearch();
+        foreach(var page in settingPages.Values)page.TestPresentation();
+        if(Snapshot().Any(x=>x.Value!=presentationValues[x.Key]))throw new Exception("Presentation controls changed profile values.");
         foreach(var pair in settingRows) {
             string target=PageFor(pair.Key);var entry=RuntimeSettingsCatalog.Entries.FirstOrDefault(e=>e.Key==pair.Key);if(entry!=null)target=entry.Page;
             if(target=="Mods")continue;
