@@ -182,6 +182,19 @@ fn eligible_clock(name: &str, starts_in_title: bool) -> bool {
     starts_in_title && name != "title-main" && !name.contains("worker") && !name.contains("job")
 }
 
+/// Command processing proves audio work, but known general-purpose threads
+/// must not inherit an audio task for the rest of their unrelated workload.
+pub(crate) fn processing_thread_name() -> Option<String> {
+    let (name, _, _) = who();
+    eligible_processing_thread(&name).then_some(name)
+}
+
+fn eligible_processing_thread(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let audio_named = ["audio", "sound", "mixer"].iter().any(|part| name.contains(part));
+    name != "title-main" && (audio_named || (!name.contains("worker") && !name.contains("job")))
+}
+
 /// The calling thread as the pacer line names it: its name (empty: none given), its priority within
 /// the process's class, and the routine it started at, in the title's image as an offset from it.
 #[cfg(windows)]
@@ -734,6 +747,16 @@ mod tests {
         assert!(!eligible_clock("", false));
         assert!(eligible_clock("", true));
         assert!(eligible_clock("audio clock", true));
+    }
+
+    #[test]
+    fn pcm_processing_keeps_main_and_general_workers_out_but_accepts_audio_workers() {
+        for name in ["title-main", "TITLE-MAIN", "job pool", "render-worker"] {
+            assert!(!eligible_processing_thread(name), "{name}");
+        }
+        for name in ["", "audio-worker", "sound job", "mixer", "FMOD mixer"] {
+            assert!(eligible_processing_thread(name), "{name}");
+        }
     }
 
     #[test]

@@ -2002,6 +2002,24 @@ pub(crate) fn revoke_pacer_thread() -> bool {
 
 thread_local! {
     static SOUND_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PROCESSING_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Successful PCM/Opus output identifies a feeder independently of XMA reads
+/// and of its sleep cadence. Called outside the connection's processing lock.
+pub(crate) fn processing_thread_seen() {
+    if !sound_threads() || PROCESSING_THREAD.replace(true) { return; }
+    let Some(name) = super::waits::processing_thread_name() else {
+        tracing::info!("audio: general-purpose PCM processing thread kept outside Pro Audio");
+        return;
+    };
+    let newly_registered = register_sound_thread();
+    #[cfg(windows)]
+    // SAFETY: queries only the calling thread's OS identity.
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    #[cfg(not(windows))]
+    let thread = 0u32;
+    tracing::info!(thread, name, newly_registered, "audio: PCM/Opus feeder identified");
 }
 
 /// Marks a guest thread calling `ADVANCE_XMA_READ` (mixer / packet feeder)

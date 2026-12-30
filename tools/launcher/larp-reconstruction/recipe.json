@@ -9,6 +9,10 @@
     {
       "patch": "22-audio-pacer-policy.patch.txt",
       "tree": "0703cc87a49cbbdeb30cbd8de53b5f4d26d44af4"
+    },
+    {
+      "patch": "23-audio-pcm-feeders.patch.txt",
+      "tree": "22df62c12b317c9688c59adee6ba93cd297963e1"
     }
   ]
 }

@@ -14,6 +14,7 @@ use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -273,6 +274,7 @@ pub extern "system" fn XApuEnqueueCommand(
     }
     // SAFETY: a connection from `XApuConnect`; every command starts with an id.
     let (connection, id) = unsafe { (&*handle, command.read_unaligned()) };
+    let started = (id.kind == PROCESS).then(Instant::now);
     let mut state = lock(connection);
     let stream = id.stream as usize;
     if stream >= state.streams.len() {
@@ -357,6 +359,7 @@ pub extern "system" fn XApuEnqueueCommand(
     report(&id, connection.process, &result);
     state.queued[stream] += 1;
     state.commands = state.commands.wrapping_add(1);
+    let (error, frames) = (result.error, result.frames);
     state.results.push_back(result);
     if !total.is_null() {
         // SAFETY: optional out parameter.
@@ -372,7 +375,76 @@ pub extern "system" fn XApuEnqueueCommand(
         // SAFETY: our event; the result has already been published.
         unsafe { SetEvent(event) };
     }
+    if let Some(started) = started {
+        // The consumer is signalled first; no connection lock is held here.
+        let completed = Instant::now();
+        if produced_audio(id.kind, error, frames) {
+            super::audio::processing_thread_seen();
+        }
+        processing_report(started, completed, connection.process, error, frames);
+    }
     S_OK
+}
+
+fn produced_audio(kind: u32, error: HRESULT, frames: u32) -> bool {
+    kind == PROCESS && error == S_OK && frames > 0
+}
+
+#[derive(Default)]
+struct ProcessingCounts {
+    commands: u64,
+    frames: u64,
+    empty: u64,
+    errors: u64,
+    max_command_us: u64,
+    max_gap_us: u64,
+}
+
+impl ProcessingCounts {
+    fn record(&mut self, command_us: u64, gap_us: u64, error: HRESULT, frames: u32) {
+        self.commands = self.commands.saturating_add(1);
+        self.frames = self.frames.saturating_add(u64::from(frames));
+        self.empty = self.empty.saturating_add(u64::from(error == S_OK && frames == 0));
+        self.errors = self.errors.saturating_add(u64::from(error != S_OK));
+        self.max_command_us = self.max_command_us.max(command_us);
+        self.max_gap_us = self.max_gap_us.max(gap_us);
+    }
+}
+
+struct ProcessingReport {
+    since: Instant,
+    previous: Instant,
+    counts: ProcessingCounts,
+}
+
+/// Per-thread command timing, not an endpoint-underrun counter. Empty output
+/// can legitimately mean the converter is waiting for a complete chunk.
+fn processing_report(started: Instant, now: Instant, process: u32, error: HRESULT, frames: u32) {
+    thread_local! {
+        static REPORT: std::cell::RefCell<Option<ProcessingReport>> = const { std::cell::RefCell::new(None) };
+    }
+    let micros = |duration: std::time::Duration| u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+    let _ = REPORT.try_with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let report = slot.get_or_insert_with(|| ProcessingReport {
+            since: now, previous: started, counts: ProcessingCounts::default(),
+        });
+        report.counts.record(micros(now.duration_since(started)),
+            micros(started.saturating_duration_since(report.previous)), error, frames);
+        report.previous = started;
+        if now.duration_since(report.since).as_secs() < 5 { return; }
+        let counts = std::mem::take(&mut report.counts);
+        report.since = now;
+        #[cfg(windows)]
+        // SAFETY: queries only the current thread's identity.
+        let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        #[cfg(not(windows))]
+        let thread = 0u32;
+        tracing::info!(thread, process, commands = counts.commands, frames = counts.frames,
+            empty_outputs = counts.empty, errors = counts.errors,
+            max_command_us = counts.max_command_us, max_gap_us = counts.max_gap_us,
+            "audio: PCM/Opus processing since last report");
+    });
 }
 
 /// The first commands of each outcome are logged (CodeFloe #243: music silent while voices and
@@ -1004,6 +1076,34 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
     use opus_pure::{Application, OpusEncoder};
+
+    #[test]
+    fn only_successful_process_output_identifies_a_pcm_feeder() {
+        assert!(produced_audio(PROCESS, S_OK, 256));
+        assert!(!produced_audio(PROCESS, S_OK, 0));
+        assert!(!produced_audio(PROCESS, INVALID_STREAM, 256));
+        for kind in [ACTIVATE, DEACTIVATE, RESET, NOTIFY] {
+            assert!(!produced_audio(kind, S_OK, 256));
+        }
+    }
+
+    #[test]
+    fn processing_counts_distinguish_work_time_gaps_and_legitimate_empty_output() {
+        let mut counts = ProcessingCounts::default();
+        counts.record(200, 42_000, S_OK, 256);
+        counts.record(350, 500, S_OK, 0);
+        counts.record(75, 700, BAD_PACKET, 0);
+        assert_eq!(counts.commands, 3);
+        assert_eq!(counts.frames, 256);
+        assert_eq!(counts.empty, 1);
+        assert_eq!(counts.errors, 1);
+        assert_eq!(counts.max_command_us, 350);
+        assert_eq!(counts.max_gap_us, 42_000);
+        let snapshot = std::mem::take(&mut counts);
+        assert_eq!(snapshot.frames, 256);
+        assert_eq!(counts.commands, 0);
+        assert_eq!(counts.max_gap_us, 0);
+    }
 
     fn id(kind: u32, stream: u32) -> CommandId {
         CommandId {
