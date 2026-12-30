@@ -13,6 +13,10 @@
     {
       "patch": "23-audio-pcm-feeders.patch.txt",
       "tree": "22df62c12b317c9688c59adee6ba93cd297963e1"
+    },
+    {
+      "patch": "24-xma-ring-observation.patch.txt",
+      "tree": "2ee70d018457b8eb89f4d5745831df75acba8507"
     }
   ]
 }

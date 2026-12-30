@@ -27,6 +27,8 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
+mod ring_observation;
+
 /// Measures how long `Sleep(1)` takes in diagnostics builds (1 ms vs 15.6 ms).
 #[cfg(feature = "diagnostics")]
 pub fn timing_probe() {
@@ -1216,6 +1218,8 @@ impl Xma {
         // Only short context snapshots/updates share this lock. The
         // decoder never holds it over decoding or copying output samples.
         let mut taken = lock(&self.slots[index as usize].ring);
+        ring_observation::record_read(context.snapshot(&taken), blocks,
+            self.slots[index as usize].state.load(Ordering::Acquire));
         let size = context.field(0, 22, 5).max(1);
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
@@ -2342,8 +2346,10 @@ fn wake_decoder_impl(slot_index: Option<usize>) {
                         if worker_id == 0 {
                             voice_log(&xma());
                         }
+                        let pass_started = Instant::now();
                         let has_active_slots =
                             decoder_pass(&xma(), &WAKE, &mut busy, &mut scratch, worker_id, workers);
+                        ring_observation::record_worker(pass_started, has_active_slots, worker_id);
                         // Active/drained contexts can receive refills through title words.
                         let timeout = has_active_slots.then_some(std::time::Duration::from_millis(2));
                         WAKE.park_if_clean(worker_id, timeout);
@@ -2802,6 +2808,10 @@ extern "system" fn submit(
         state.post(COMMAND_COMPLETED, &done);
     }
     write_notification(notification);
+    drop(_commands);
+    if command == ADVANCE_XMA_READ {
+        ring_observation::report_reads();
+    }
     S_OK
 }
 
