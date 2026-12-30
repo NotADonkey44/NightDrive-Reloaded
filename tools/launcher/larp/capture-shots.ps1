@@ -29,7 +29,8 @@ public struct RECT { public int Left, Top, Right, Bottom; }
 New-Item -ItemType Directory -Force -Path $Output | Out-Null
 
 $labels = @{
-    play = 'Play'; smoother = 'Smoother play'; settings = 'Settings'
+    play = 'Play'; smoother = 'Preparation'; settings = 'Launcher'
+    graphics = 'Graphics'; audio = 'Audio'; performance = 'Performance'; mods = 'Mods'
     controls = 'Controls'; activity = 'Activity'
 }
 

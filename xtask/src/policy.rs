@@ -233,6 +233,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         || (path.starts_with("vendor/larp/tools/input-tables/fixtures/")
             && matches!(ext.as_deref(), Some("xml" | "tsv")))
         || matches!(path, "tools/launcher/larp/LarpLauncher.cs" | "tools/launcher/larp/LarpRuntimeStore.cs" | "tools/launcher/larp/LarpSetup.cs" | "tools/launcher/larp/LarpRecipePack.cs" | "tools/launcher/larp/LarpSaveBackup.cs" | "tools/launcher/larp/LarpCacheLocation.cs" | "tools/launcher/larp/NvidiaShaderHeap.cs" | "tools/launcher/larp/ControlsPage.cs" | "tools/launcher/larp/KeyBindings.cs" | "tools/launcher/larp/NightDriveChrome.cs" | "tools/launcher/larp/AudioDeliveryCapture.cs" | "tools/launcher/larp/NightDriveLauncher.csproj")
+        || matches!(path, "tools/launcher/larp/LauncherSettingsLayout.cs" | "tools/launcher/larp/SettingsPage.cs" | "tools/launcher/larp/RuntimeSettingsCatalog.cs" | "tools/launcher/larp/TitleSettingsCatalog.cs" | "tools/launcher/larp/TitleSettingsFile.cs")
         // Launcher screenshots for README.md: our own UI, exact paths only.
         // These stay inside `check`, unlike the EXCEPTIONS list, so the
         // forbidden-magic tests below still run against them.
@@ -405,6 +406,12 @@ mod tests {
         assert!(check("tools/launcher/larp/NightDriveLauncher.csproj", b"<Project Sdk=\"Microsoft.NET.Sdk\" />").is_empty());
         assert!(!check("tools/launcher/larp/NightDriveLauncher.csproj", b"DXBC\0").is_empty());
         assert!(!check("tools/launcher/profile.xml", b"<profile />").is_empty());
+        for name in ["LauncherSettingsLayout", "SettingsPage", "RuntimeSettingsCatalog", "TitleSettingsCatalog", "TitleSettingsFile"] {
+            let path=format!("tools/launcher/larp/{name}.cs");
+            assert!(check(&path,b"internal class Settings {}").is_empty());
+            assert!(!check(&path,b"DXBC\0").is_empty());
+            assert!(!check(&format!("other/{name}.cs"),b"class Settings {}").is_empty());
+        }
     }
 
     #[test]

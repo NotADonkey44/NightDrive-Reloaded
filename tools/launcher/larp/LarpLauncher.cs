@@ -34,7 +34,7 @@ internal static class Env {
     }
 }
 
-internal sealed class LarpLauncher {
+internal sealed partial class LarpLauncher {
     static string AppRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Victory Launcher");
 
     static string ProfileFile { get { return Path.Combine(AppRoot,"launcher-larp.xml"); } }
@@ -62,7 +62,7 @@ internal sealed class LarpLauncher {
     internal const int ControlsTab = 3;
     internal const int ActivityTab = 4;
     internal const int ModsTab = 5;
-    internal const int TabCount = 6;
+    internal const int TabCount = 9;
     ModsPage modsPage;
     TabControl playOptionTabs;
     Grid playLayout;
@@ -165,7 +165,8 @@ internal sealed class LarpLauncher {
                 if(args[0]=="--export-plan")launcher.Set("LARP_UPSCALER","dlss");
                 bool folder=args[1]=="shader-folder";
                 var p=launcher.Plan(args[1]!="play",args[1]=="shaders"||folder,folder?launcher.game.Text:null);
-                new XElement("plan",new XAttribute("exe",p.FileName),new XAttribute("args",p.Arguments),new XAttribute("cwd",p.WorkingDirectory),p.EnvironmentVariables.Keys.Cast<string>().Where(k=>k.StartsWith("LARP_")||k.StartsWith("VISE_")).Select(k=>new XElement("env",new XAttribute("key",k),Env.Of(p, k)))).Save(args[4]);
+                TitleSettingsFile.Apply(TitleSettingsFile.PathFor(launcher.game.Text.Trim(),p.WorkingDirectory),launcher.Snapshot());
+                new XElement("plan",new XAttribute("exe",p.FileName),new XAttribute("args",p.Arguments),new XAttribute("cwd",p.WorkingDirectory),p.EnvironmentVariables.Keys.Cast<string>().Where(k=>k.StartsWith("LARP_")||k.StartsWith("VISE_")||k=="NIGHTDRIVE_TITLE_SETTINGS").Select(k=>new XElement("env",new XAttribute("key",k),Env.Of(p, k)))).Save(args[4]);
                 return 0;
             }catch(Exception e){File.WriteAllText(args[4],e.ToString());return 1;}
         }
@@ -220,6 +221,7 @@ internal sealed class LarpLauncher {
         tools.Children.Add(tuningCard);tools.Children.Add(savesBorder);playPage.Children.Add(tools);
         var saves=(Expander)saveCard.Children[0];var tuning=Find<Expander>("PlayTuning");
         Action arrangeTools=()=> {
+            if(!tools.Children.Contains(tuningCard)) {Grid.SetColumn(savesBorder,0);Grid.SetRow(savesBorder,0);Grid.SetColumnSpan(savesBorder,2);savesBorder.Margin=new Thickness(0,0,0,12);return;}
             bool beside=tools.ActualWidth>=620&&!saves.IsExpanded&&!tuning.IsExpanded;
             Grid.SetColumn(savesBorder,beside?1:0);Grid.SetRow(savesBorder,beside?0:1);
             Grid.SetColumnSpan(tuningCard,beside?1:2);Grid.SetColumnSpan(savesBorder,beside?1:2);
@@ -316,10 +318,11 @@ internal sealed class LarpLauncher {
             System.Windows.Automation.AutomationProperties.SetHelpText(applyButton,
                 "Keep the settings on screen. Play also applies them before it starts.");
         }
+        ReworkSettingsLayout();
         for(int i=0;i<TabCount;i++){int index=i;Click("Nav"+i,()=>Navigate(index));}
         Defaults(false); LoadProfile();
         game.TextChanged+=(s,e)=>RefreshGame();Navigate(0);RefreshGame();
-        view.Closing+=(s,e)=>{if(busy) {e.Cancel=true;status.Text="Close the title before closing the launcher.";} else Guard(SaveProfile);};
+        view.Closing+=(s,e)=>{if(busy) {e.Cancel=true;status.Text="Close the title before closing the launcher.";} else {try {SaveProfile();}catch(Exception error){e.Cancel=true;status.Text=error.Message;}}};
     }
     // A preset replaces every setting on every page, so it is the biggest overwrite the
     // launcher offers. Warn first, then say exactly what it changed rather than only that
@@ -392,7 +395,7 @@ internal sealed class LarpLauncher {
     void Click(string name,Action action){Find<Button>(name).Click+=(s,e)=>Guard(action);}
     StackPanel Card(Panel page){var body=new StackPanel();page.Children.Add(new Border{Style=(Style)view.Resources["Card"],Child=body});return body;}
     void SetWorkPagesEnabled(bool enabled) {
-        foreach(int page in new[]{0,1,2,ModsTab})Find<StackPanel>("Page"+page).IsEnabled=enabled;
+        foreach(int page in new[]{0,1,2,ModsTab,GraphicsTab,AudioTab,PerformanceTab})Find<StackPanel>("Page"+page).IsEnabled=enabled;
     }
     void Navigate(int page) {
         // Reject an out-of-range page instead of silently selecting nothing. A stray
@@ -450,19 +453,8 @@ internal sealed class LarpLauncher {
                     if(!first&&size.Height==1380&&Find<Grid>("HeroScene").ActualHeight<=shortHero+400)throw new Exception("Play banner does not fill the available height.");
                 }
             }
-            var tuningCard=(Border)tuning.Parent;var tools=(Grid)tuningCard.Parent;
-            if(Grid.GetColumnSpan(tuningCard)!=1||Grid.GetRow((UIElement)tools.Children[1])!=0)throw new Exception("Collapsed Play tools do not share a row.");
-            if(playOptionTabs.Items.Count!=4)throw new Exception("Play options do not have four grouped tabs.");
-            journey.Visibility=Visibility.Collapsed;tuning.IsExpanded=true;
-            var keys=new[]{"", "LARP_RESOLUTION", "LARP_UPSCALER", "LARP_FRAME_GENERATION"};
-            for(int i=0;i<4;i++) {
-                playOptionTabs.SelectedIndex=i;layout(new Size(1200,900));
-                TestHeroArtwork();
-                if(Grid.GetColumnSpan(tuningCard)!=2||viewport.ScrollableHeight>1)throw new Exception("Grouped Play options do not fit at a normal size: "+i+" / "+viewport.ScrollableHeight+" hero="+Find<Grid>("HeroScene").ActualHeight+" bottom="+playBottom.ActualHeight+" tabs="+playOptionTabs.ActualHeight);
-                var content=(Grid)((TabItem)playOptionTabs.Items[i]).Content;
-                if(i>0&&!choices[keys[i]].IsDescendantOf(content))throw new Exception("Play setting is not visible on its grouped tab.");
-            }
-            if(Snapshot().Any(x=>before[x.Key]!=x.Value))throw new Exception("Changing Play tabs changed saved settings.");
+            if(((Border)tuning.Parent).IsDescendantOf(Find<StackPanel>("Page0")))throw new Exception("Play options expander remains on Play.");
+            if(Snapshot().Any(x=>before[x.Key]!=x.Value))throw new Exception("Resizing Play changed saved settings.");
             tuning.IsExpanded=false;journey.Visibility=Visibility.Visible;layout(new Size(760,480));
             if(viewport.ScrollableHeight<=0)throw new Exception("Small Play windows cannot scroll to their content.");
         } finally {journey.Visibility=oldJourney;tuning.IsExpanded=oldTuning;playOptionTabs.SelectedIndex=oldTab;}
@@ -493,7 +485,7 @@ internal sealed class LarpLauncher {
         Find<TextBlock>("WelcomeTitle").Text=first?"Let’s get you on the road":"Ready to play";
         Find<TextBlock>("WelcomeHint").Text=!valid?"Pick your title folder once and Night Drive remembers it.":first?"Prepare graphics first, or use Play to get started without waiting.":"Pick up where you left off, or get the graphics ready for a smoother start.";
         Find<Button>("NextStep").Content=!valid?"Find my title…":first?"Prepare graphics":"Play now";
-        Find<Button>("HeroSecondary").Content="Make it smoother";
+        Find<Button>("HeroSecondary").Content="Prepare graphics";
         var state=Find<TextBlock>("FolderState");state.Foreground=(Brush)view.Resources[valid?"Sea":"Muted"];
         state.Text=valid?"Title found — Night Drive reads this folder without changing it.":"Choose the folder containing your title.";
         Find<TextBlock>("SharedState").Text=valid&&Directory.Exists(Path.Combine(Session(),"data"))?"This launcher’s saves are ready.":"";
@@ -521,7 +513,7 @@ internal sealed class LarpLauncher {
         };
         add("LARP_TEXTURE_DETAIL","Streamed texture detail",new[]{"Runtime default|","Full|full","One level lower|1","Two levels lower|2"});
         add("LARP_BYTE_VIEWS","Buffer views",new[]{"Runtime default|","Use element offsets|0"});
-        add("LARP_TEXTURE_AT_CACHE","Cache texture address lookups",new[]{"Runtime default|","On|1","Off|0"});
+
         add("LARP_NIGHTDRIVE_MIPS_READ_POOL","Reuse streamed texture read buffers",new[]{"Runtime default|","On|1","Off|0"});
         add(MipAheadBudgetSwitch,"Mip-worker byte budget",new[]{"Runtime default (64 MiB)|","32 MiB|32","128 MiB|128","256 MiB|256","512 MiB|512"});
         add(AsyncResidencySwitch,"Async texture residency (experimental)",new[]{"Off|0","On|1"});
@@ -838,7 +830,7 @@ internal sealed class LarpLauncher {
     }
     Button Button(Panel p,string text,Action action) {var button=new Button {Content=text,Margin=new Thickness(0,4,6,4),Padding=new Thickness(10,4,10,4)};button.Click+=(s,e)=>Guard(action);p.Children.Add(button);return button;}
     void Guard(Action action) {try{action();}catch(Exception e){status.Text=e.Message;}}
-    void Set(string key,string value) {var box=choices[key];foreach(ComboBoxItem item in box.Items)if((string)item.Tag==value){box.SelectedItem=item;break;}}
+    void Set(string key,string value) {var box=choices[key];foreach(ComboBoxItem item in box.Items)if((string)item.Tag==value){box.SelectedItem=item;break;}if(numberEditors.TryGetValue(key,out var editor))editor.Refresh();}
     string Get(string key) {return (string)((ComboBoxItem)choices[key].SelectedItem).Tag;}
     Dictionary<string,string> PresetSettings(int index) {
         // Mods are independent of graphics presets: changing Quality/Balanced must
@@ -853,7 +845,7 @@ internal sealed class LarpLauncher {
         if(index==2)values["console"]="series-s";
         if(index<2) {
             values["LARP_REFLEX"]="off";
-            values["LARP_TEXTURE_AT_CACHE"]="0";
+
         }
         if(index==0) {
             values["LARP_FRAME_RATE"]="120";values["LARP_DISPLAY_MODE"]="borderless";values["LARP_HDR"]="1";
@@ -968,10 +960,12 @@ internal sealed class LarpLauncher {
                 string key=(string)setting.Attribute("key")??"";
                 IntChoice spec;
                 if(key==CacheKey) {cacheFolder=(setting.Value??"").Trim();if(cacheShown!=null)cacheShown.Text=LarpCacheLocation.Display(cacheFolder);}
+                else if(extraNumbers.ContainsKey(key))RestoreExtraNumber(key,setting.Value);
                 else if(numericChoices.TryGetValue(key,out spec))RestoreNumericChoice(key,spec,setting.Value);
                 else if(choices.ContainsKey(key))Set(key,setting.Value);
             }
         } finally {restoring=false;}
+        foreach(var editor in numberEditors.Values)editor.Refresh();
         if(!String.Equals(previousCacheFolder,cacheFolder,StringComparison.OrdinalIgnoreCase))RefreshCacheUsage();
     }
     void RestoreNumericChoice(string key,IntChoice spec,string saved) {
@@ -991,6 +985,7 @@ internal sealed class LarpLauncher {
             .Concat(new[]{new XElement("setting",new XAttribute("key",CacheKey),cacheFolder)});
     }
     void SaveProfile() {
+        ValidateNumberEdits();
         Directory.CreateDirectory(AppRoot);
         WriteProfile(ProfileFile,new XElement("profile",new XElement("game",game.Text.Trim()),Settings()));
         GameLocation.Remember(ProfileFile,game.Text.Trim());
@@ -1044,6 +1039,7 @@ internal sealed class LarpLauncher {
         var p=new ProcessStartInfo(runtime,"run "+Quote(Path.Combine(game.Text.Trim(),"game_scarlett_master.exe"))+" --console "+Get("console")+" --execute") {WorkingDirectory=session,UseShellExecute=false,RedirectStandardError=true,RedirectStandardOutput=true,CreateNoWindow=true};
         foreach(var key in p.EnvironmentVariables.Keys.Cast<string>().Where(k=>k.StartsWith("VICTORY_",StringComparison.OrdinalIgnoreCase)||k.StartsWith("LARP_",StringComparison.OrdinalIgnoreCase)).ToArray())p.EnvironmentVariables.Remove(key);
         foreach(var key in choices.Keys.Where(k=>k.StartsWith("LARP_"))) {string value=Get(key);if(value!=""&&!(up=="off"&&key=="LARP_UPSCALER_SCALE"))p.EnvironmentVariables[key]=value;}
+        p.EnvironmentVariables["NIGHTDRIVE_TITLE_SETTINGS"]=string.Join(";",choices.Keys.Where(k=>k.StartsWith("title:")&&Get(k)!="").OrderBy(k=>k,StringComparer.Ordinal).Select(k=>k+"="+Get(k)));
         foreach(var key in new[]{"--stream-budget","--card-budget"}) {string value=Get(key);if(value!="")p.Arguments+=" "+key+" "+value;}
         string cache=CacheRoot(session);
         p.EnvironmentVariables["LARP_CACHE_DIR"]=cache;
@@ -1090,7 +1086,7 @@ internal sealed class LarpLauncher {
         using(var sha=System.Security.Cryptography.SHA256.Create()) {
             Func<string,string> hash=path=>{using(var file=File.OpenRead(path))return Convert.ToBase64String(sha.ComputeHash(file));};
             return new XElement("prepared",new XAttribute("version",1),new XAttribute("runtime",Path.GetFileName(Path.GetDirectoryName(plan.FileName))),
-                new XElement("arguments",plan.Arguments),new XElement("catalog",hash(list)),new XElement("inputs",hash(Path.Combine(Path.GetDirectoryName(list),Catalog[1]))),
+                new XElement("arguments",plan.Arguments),string.IsNullOrEmpty(Env.Of(plan,"NIGHTDRIVE_TITLE_SETTINGS"))?null:new XElement("title-settings",Env.Of(plan,"NIGHTDRIVE_TITLE_SETTINGS")),new XElement("catalog",hash(list)),new XElement("inputs",hash(Path.Combine(Path.GetDirectoryName(list),Catalog[1]))),
                 plan.EnvironmentVariables.Keys.Cast<string>().Where(k=>k.StartsWith("LARP_")&&k!="LARP_PRELOAD"&&k!="LARP_NIGHTDRIVE_PIPELINE_LIST"&&k!="LARP_NIGHTDRIVE_BACKGROUND_PREP"&&k!=EarlyPlaySwitch&&k!=AsyncResidencySwitch&&k!=MipAheadBudgetSwitch&&k!=NativeModsSwitch)
                     .OrderBy(k=>k,StringComparer.Ordinal).Select(k=>new XElement("setting",new XAttribute("key",k),Env.Of(plan, k))));
         }
@@ -1309,7 +1305,7 @@ internal sealed class LarpLauncher {
         // Play uses what is on screen, so anything not applied yet is applied here rather
         // than silently launched with the previous settings. Nothing to do when there is
         // nothing pending, which is the normal case.
-        if(Pending().Count!=0)ApplySettings(false);
+
         var report=Find<TextBox>("Report");
         var updates=new ConcurrentQueue<string>();
         var timer=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(250)};
@@ -1324,16 +1320,19 @@ internal sealed class LarpLauncher {
         };
         timer.Tick+=(s,e)=>flush();
         try {
+            ValidateNumberEdits();
+            if(Pending().Count!=0)ApplySettings(false);
             var plan=Plan(warm,shaders,shaderSource);var pipelines=Env.Of(plan, "LARP_PIPELINE_CACHE_DIR");
             string selected=Env.Of(plan, "LARP_NIGHTDRIVE_PIPELINE_LIST");
             if(warm&&!shaders&&shaderSource==null)RequirePreparationRecipes(pipelines,selected);
-            SaveProfile();busy=true;Find<StackPanel>("Page0").IsEnabled=false;Find<StackPanel>("Page1").IsEnabled=false;Find<StackPanel>("Page2").IsEnabled=false;Find<Button>("Launch").IsEnabled=false;
+            SaveProfile();busy=true;SetWorkPagesEnabled(false);Find<Button>("Launch").IsEnabled=false;
             string log=Path.Combine(plan.WorkingDirectory,shaders?"shaders.log":warm?"prepare.log":"play.log");
             status.Text=shaders?"Preparing shaders…":warm?"Preparing pipelines…":"Running NightDrive…";
             OpenActivity();
             report.Text=status.Text+Environment.NewLine+log+Environment.NewLine;
             timer.Start();
             using(Lease(plan.WorkingDirectory)) {
+                TitleSettingsFile.Apply(TitleSettingsFile.PathFor(game.Text.Trim(),plan.WorkingDirectory),Snapshot());
                 var setup=DependencySetup(Path.GetDirectoryName(plan.FileName));
                 bool vise=!warm&&Get(ViseChoice)=="1";
                 string viseHome=LarpMods.Vise.Home(AppRoot);
@@ -1447,7 +1446,7 @@ internal sealed class LarpLauncher {
         // The shader heap card must be on Settings, right after the display card, and must
         // have read the driver: a mixed-vendor PC still gets it, a PC with no NVIDIA driver
         // does not. Executable is verified by the parser tests; this is the live read.
-        if(!Find<StackPanel>("Page2").Children.Contains(heapCard))throw new Exception("Shader heap card is not on the Settings page");
+        if(heapCard!=null&&!LogicallyInside(heapCard,settingPages["Performance"].View))throw new Exception("Shader heap card is not on the Performance page");
         if(!shaderHeap.Checked&&shaderHeap.Note==null)throw new Exception("Shader heap check neither read nor explained itself");
         var peek=new NvidiaShaderHeap();peek.Check(LarpRuntimeStore.Resolve(AppRoot));
         if(peek.Nvidia==false&&peek.Applicable)throw new Exception("Shader heap card would show without an NVIDIA card");
@@ -1462,6 +1461,7 @@ internal sealed class LarpLauncher {
         if(Find<StackPanel>("Page"+ModsTab).Visibility!=Visibility.Visible)throw new Exception("Play-page Mods shortcut opens the wrong page.");
         NightDriveChrome.TestWorkAreas();
         TestPlayLayout();
+        TestSettingsPages();
         SetWorkPagesEnabled(false);
         if(Find<StackPanel>("Page"+ModsTab).IsEnabled)throw new Exception("Mod changes remain enabled during Play.");
         SetWorkPagesEnabled(true);
@@ -1480,6 +1480,8 @@ internal sealed class LarpLauncher {
         string tmp=Path.Combine(Path.GetTempPath(),"nd-larp-test-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(tmp);
         try {
             AppRoot=Path.Combine(tmp,"app"); game.Text=tmp; File.WriteAllText(Path.Combine(tmp,"game_scarlett_master.exe"),"");
+            TestSettingPlans();
+            TitleSettingsFile.Test(Path.Combine(tmp,"title-settings-test"));
             if(Env.Of(Plan(false),AudioDeliveryCapture.Choice)!=null)throw new Exception("Audio capture choice leaks into runtime settings");
             // A graphics preset does not control executable mods. Preparation always
             // suppresses both loaders, even when Play was explicitly opted into them.
@@ -1523,7 +1525,7 @@ internal sealed class LarpLauncher {
                 if(Get("LARP_FRAME_GENERATION")!="2x"||Get("LARP_FRAME_GENERATOR")!="dlss"||Env.Of(plan,"LARP_FRAME_GENERATION")!="2x"||Env.Of(plan,"LARP_FRAME_GENERATOR")!="dlss")throw new Exception("Preset DLSS frame generation default mismatch");
                 if(Get("console")!=(i==2?"series-s":"series-x")||Get("LARP_RESOLUTION")!=(i==0?"1440p":"1080p")||Get("LARP_UPSCALER_SCALE")!=(i==1?"balanced":"quality")||Env.Of(plan,"LARP_DSTORAGE_WORKERS")!=null||Env.Of(preparation,"LARP_DSTORAGE_WORKERS")!=null)throw new Exception("Preset display or decompression default mismatch");
                 foreach(var launch in new[]{plan,preparation}) {
-                    if(Env.Of(launch,"LARP_REFLEX")!=(i<2?"off":"on")||Env.Of(launch,"LARP_TEXTURE_AT_CACHE")!=(i<2?"0":null)||new[]{"LARP_DRAW_TIMES","LARP_CARD_TIMES"}.Any(key=>Env.Of(launch,key)!=null))throw new Exception("Preset advanced or diagnostic default mismatch");
+                    if(Env.Of(launch,"LARP_REFLEX")!=(i<2?"off":"on")||Env.Of(launch,"LARP_TEXTURE_AT_CACHE")!=null||new[]{"LARP_DRAW_TIMES","LARP_CARD_TIMES"}.Any(key=>Env.Of(launch,key)!=null))throw new Exception("Preset advanced or diagnostic default mismatch");
                     if(launch.Arguments.Contains("--stream-budget")||launch.Arguments.Contains("--card-budget")||!new[]{"LARP_NIGHTDRIVE_MIPS_READ_POOL","LARP_NIGHTDRIVE_MIPS_KEEP_REUSED"}.All(key=>Env.Of(launch,key)==(i==0?"1":null)))throw new Exception("Preset memory and streaming defaults changed");
                 }
                 if(Get("pipeline-scope")!=(i==0?"slow":"known")||Env.Of(plan,AsyncResidencySwitch)!=(i==0?"1":"0")||Env.Of(preparation,AsyncResidencySwitch)!=Env.Of(plan,AsyncResidencySwitch)||Env.Of(plan,"LARP_DSTORAGE_STAGING_MB")!=(i==0?"384":null))throw new Exception("Preset preparation or streaming default mismatch");
