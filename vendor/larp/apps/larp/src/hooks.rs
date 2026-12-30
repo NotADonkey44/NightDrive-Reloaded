@@ -275,6 +275,11 @@ pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
             spec.init.rva
         ),
     }
+    // SAFETY: same hash-matched image and pre-title installation as above.
+    match unsafe { larp_hle::mixed_output::install(base, spec) } {
+        Ok(()) => tracing::info!("audio: mixed-output queue observation installed"),
+        Err(e) => tracing::warn!("audio: mixed-output queue observation not installed: {e}"),
+    }
 }
 
 /// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI

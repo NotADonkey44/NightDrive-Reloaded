@@ -17,6 +17,10 @@
     {
       "patch": "24-xma-ring-observation.patch.txt",
       "tree": "2ee70d018457b8eb89f4d5745831df75acba8507"
+    },
+    {
+      "patch": "25-mixed-output-observation.patch.txt",
+      "tree": "a2b604c29e99d4f68d75bc5a93e4c5869be1b3d0"
     }
   ]
 }

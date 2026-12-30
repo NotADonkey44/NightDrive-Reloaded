@@ -101,6 +101,7 @@ mod keybinds;
 pub mod weather;
 pub mod water_order;
 pub mod spatial_fallback;
+pub mod mixed_output;
 pub mod vehicle;
 pub mod actionnames;
 
