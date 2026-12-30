@@ -21,7 +21,7 @@ internal sealed partial class LarpLauncher {
             view.RegisterName(nav.Name,nav);navParent.Children.Add(nav);
             var host=new StackPanel {Name="Page"+item.Item1,Visibility=Visibility.Collapsed};view.RegisterName(host.Name,host);pageParent.Children.Add(host);
             var page=new SettingsPage(view,item.Item2,item.Item2=="Graphics"?"Display, rendering and image quality. Changes apply on your next Play launch.":item.Item2=="Audio"?"Audio processing, scheduling and diagnostics. Runtime default preserves larp’s policy.":"Frame pacing, memory, streaming and GPU submission. Advanced overrides can trade stability for speed.");
-            settingPages.Add(item.Item2,page);host.Children.Add(page.View);
+            page.InheritedValue=InheritedSettingValue;settingPages.Add(item.Item2,page);host.Children.Add(page.View);
             var profileTools=new WrapPanel();Button(profileTools,"Save profile…",()=>TransferProfile(false));Button(profileTools,"Load profile…",()=>TransferProfile(true));
             if(item.Item2=="Graphics")Button(profileTools,"Import in-game graphics",()=>{
                 string file=TitleSettingsFile.PathFor(game.Text.Trim(),Session());var values=TitleSettingsFile.Read(file).ToArray();
@@ -30,6 +30,7 @@ internal sealed partial class LarpLauncher {
             });page.View.Children.Insert(2,profileTools);
         }
         var launcherPage=new SettingsPage(view,"Launcher","Profiles and input preferences. Graphics, audio and performance have their own pages.");
+        launcherPage.InheritedValue=InheritedSettingValue;
         settingPages.Add("Launcher",launcherPage);
         // Move every existing setting once, retaining its exact control, binding,
         // keys, values and preset semantics. Remove abandoned cards afterwards.
@@ -92,6 +93,7 @@ internal sealed partial class LarpLauncher {
             settingRows.Add(entry.Key,row);settingPages["Graphics"].Add(entry.Key,entry.Label,entry.Group,row,entry.Description);
         }
         Find<Button>("Nav2").Content="Launcher";
+        choices["LARP_FAST_DEFAULTS"].SelectionChanged+=(s,e)=>RefreshInheritedSettings();
         Find<Button>("Nav1").Content="Preparation";
         var prepActions=new WrapPanel();Button(prepActions,"Compilation settings",()=>Navigate(PerformanceTab));Find<StackPanel>("Page1").Children.Insert(2,prepActions);
         foreach(int i in new[]{0,6,7,8,1,5,3,2,4}) {var nav=Find<Button>("Nav"+i);navParent.Children.Remove(nav);navParent.Children.Add(nav);}
@@ -104,6 +106,35 @@ internal sealed partial class LarpLauncher {
             foreach(var nested in Descendants(child))yield return nested;
         }
     }
+    string inheritedTitleFile="";Dictionary<string,string> inheritedTitleValues=new();
+    string inheritedLogFile="";Dictionary<string,string> inheritedRuntimeValues=new();
+    string InheritedSettingValue(string key) {
+        string savedKey=key.StartsWith("title:")?key.Substring(6):TitleSettingsCatalog.FileKey(key);
+        if(savedKey!=null) {
+            string file="";try {if(GameLocation.Valid(game.Text.Trim()))file=TitleSettingsFile.PathFor(game.Text.Trim(),Session());}catch(System.IO.IOException){}catch(System.Xml.XmlException){}catch(UnauthorizedAccessException){}
+            if(file!=inheritedTitleFile){inheritedTitleFile=file;inheritedTitleValues=new();
+                try {if(file.Length>0){inheritedTitleValues=TitleSettingsFile.ReadRaw(file);foreach(var item in TitleSettingsFile.Read(file))inheritedTitleValues[item.Key.Substring(6)]=item.Value;}}catch(System.IO.IOException){}catch(UnauthorizedAccessException){}
+            }
+            if(inheritedTitleValues.TryGetValue(savedKey,out var value)&&value!="default")return value+" (saved in-game)";
+            if(key.StartsWith("title:"))return "Title default — no value reported";
+        }
+        if(!key.StartsWith("title:",StringComparison.Ordinal)) {
+            string sourceDefault=SettingDefaults.Value(key);if(sourceDefault!=null) {
+                if(SettingDefaults.FastPolicy(key))return choices.TryGetValue("LARP_FAST_DEFAULTS",out var fast)&&fast.SelectedItem is ComboBoxItem selected&&selected.Tag as string=="0"?"Determined at launch · fast defaults off":sourceDefault+" (normal launch)";
+                return sourceDefault;
+            }
+            string log="";try {if(GameLocation.Valid(game.Text.Trim()))log=System.IO.Path.Combine(Session(),"play.log");}catch(System.IO.IOException){}
+            if(log!=inheritedLogFile){inheritedLogFile=log;inheritedRuntimeValues=new();
+                try {if(System.IO.File.Exists(log))foreach(string line in System.IO.File.ReadLines(log).Take(120)) {
+                    if(!line.StartsWith("performance ",StringComparison.Ordinal))continue;
+                    foreach(System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(line,@"\b(LARP_[A-Z0-9_]+)=([^\s]+)"))inheritedRuntimeValues[match.Groups[1].Value]=match.Groups[2].Value;
+                }}catch(System.IO.IOException){}
+            }
+            return inheritedRuntimeValues.TryGetValue(key,out var observed)?"Last run: "+observed+" (may change)":null;
+        }
+        return "Title default — no value reported";
+    }
+    void RefreshInheritedSettings(){inheritedTitleFile="";inheritedLogFile="";foreach(var page in settingPages.Values)page.RefreshInherited();}
     static bool LogicallyInside(DependencyObject node,DependencyObject parent) {
         for(var current=node;current!=null;current=LogicalTreeHelper.GetParent(current))if(current==parent)return true;
         return false;
@@ -138,6 +169,9 @@ internal sealed partial class LarpLauncher {
     }
     void TestSettingsPages() {
         RuntimeSettingsCatalog.Validate();
+        SettingNumber.TestIntegratedInput();
+        SettingsPage.TestPublicControls(view);
+        if(RuntimeSettingsCatalog.Entries.Any(e=>SettingDefaults.Value(e.Key)==null)||SettingDefaults.Value("LARP_HAPTICS_GAIN_DB")!="8 dB")throw new Exception("Runtime defaults lack verified display values.");
         var presentationValues=Snapshot();
         foreach(var page in settingPages.Values)page.TestSearch();
         foreach(var page in settingPages.Values)page.TestPresentation();

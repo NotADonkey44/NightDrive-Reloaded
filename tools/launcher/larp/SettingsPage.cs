@@ -15,6 +15,7 @@ internal sealed class SettingsPage {
     internal readonly CheckBox Advanced=new CheckBox {Content="Show advanced tuning",Foreground=Brushes.LightGray,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(12,0,0,6)};
     readonly TextBlock count=new TextBlock();
     readonly Window window;
+    internal Func<string,string> InheritedValue;
     readonly Dictionary<string,StackPanel> groups=new();
     readonly Dictionary<string,WrapPanel> tiles=new();
     readonly Dictionary<string,TabItem> tabs=new();
@@ -24,9 +25,11 @@ internal sealed class SettingsPage {
         internal Border Card;
         internal TextBlock Details;
         internal bool Advanced;
+        internal bool HasHelp;
         internal Func<bool> Configured;
     }
     readonly List<SettingRow> rows=new();
+    readonly List<Action> inheritedRefresh=new();
     // Deliberate presentation priorities, not restrictions or runtime defaults.
     static readonly HashSet<string> Everyday=new(StringComparer.Ordinal) {
         "LARP_RESOLUTION","LARP_DISPLAY_MODE","console","LARP_HDR","LARP_UPSCALER","LARP_UPSCALER_SCALE",
@@ -55,7 +58,11 @@ internal sealed class SettingsPage {
         Search.ToolTip="Search all settings, including advanced tuning, by name or technical key.";
         Advanced.ToolTip="Show less-common and experimental controls. Your configured overrides remain visible even when this is off.";
         View.Children.Add(toolbar);count.Style=(Style)window.Resources["Hint"];count.Margin=new Thickness(0,0,0,8);View.Children.Add(count);
-        Tabs.Style=(Style)window.Resources["PlayTabs"];Tabs.Margin=new Thickness(0,4,0,0);View.Children.Add(Tabs);
+        Tabs.Style=(Style)System.Windows.Markup.XamlReader.Parse(@"<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='TabControl'>
+          <Setter Property='Background' Value='Transparent'/><Setter Property='BorderThickness' Value='0'/>
+          <Setter Property='Template'><Setter.Value><ControlTemplate TargetType='TabControl'><Grid><Grid.RowDefinitions><RowDefinition Height='Auto'/><RowDefinition/></Grid.RowDefinitions><Border Background='#0B1A21' CornerRadius='10' Padding='4' Margin='0,0,0,14'><TabPanel IsItemsHost='True'/></Border><ContentPresenter Grid.Row='1' ContentSource='SelectedContent'/></Grid></ControlTemplate></Setter.Value></Setter>
+          <Setter Property='ItemContainerStyle'><Setter.Value><Style TargetType='TabItem'><Setter Property='Foreground' Value='#93AEB6'/><Setter Property='Padding' Value='12,9'/><Setter Property='Template'><Setter.Value><ControlTemplate TargetType='TabItem'><Border Name='Surface' Background='Transparent' CornerRadius='7' Padding='{TemplateBinding Padding}' Margin='2'><ContentPresenter ContentSource='Header'/></Border><ControlTemplate.Triggers><Trigger Property='IsSelected' Value='True'><Setter TargetName='Surface' Property='Background' Value='#234652'/><Setter Property='Foreground' Value='#F2FBFB'/></Trigger><Trigger Property='IsMouseOver' Value='True'><Setter TargetName='Surface' Property='Background' Value='#183540'/></Trigger><Trigger Property='IsKeyboardFocusWithin' Value='True'><Setter TargetName='Surface' Property='BorderBrush' Value='#3FCBB8'/><Setter TargetName='Surface' Property='BorderThickness' Value='1'/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter></Style></Setter.Value></Setter>
+        </Style>");Tabs.Margin=new Thickness(0,4,0,0);View.Children.Add(Tabs);
         Search.TextChanged+=(s,e)=>Filter();Advanced.Checked+=(s,e)=>Filter();Advanced.Unchecked+=(s,e)=>Filter();
         Tabs.SelectionChanged+=(s,e)=>{if(e.Source==Tabs)UpdateCount();};
     }
@@ -82,7 +89,8 @@ internal sealed class SettingsPage {
         var titleBar=new DockPanel {LastChildFill=true,Margin=new Thickness(0,0,0,10)};
         var help=new Button {Content="?",Width=26,Height=26,Padding=new Thickness(0),Margin=new Thickness(8,0,0,0)};
         AutomationProperties.SetName(help,"About "+label);AutomationProperties.SetHelpText(help,"Show or hide help for this setting. The tooltip includes its technical name.");
-        DockPanel.SetDock(help,Dock.Right);titleBar.Children.Add(help);
+        bool specificHelp=!string.IsNullOrWhiteSpace(description);
+        DockPanel.SetDock(help,Dock.Right);if(specificHelp)titleBar.Children.Add(help);
         if(heading is TextBlock title) {title.Foreground=Brushes.WhiteSmoke;title.FontSize=14;title.FontWeight=FontWeights.SemiBold;title.TextWrapping=TextWrapping.Wrap;title.TextTrimming=TextTrimming.CharacterEllipsis;title.LineHeight=18;title.MaxHeight=36;title.ToolTip=label;title.Margin=new Thickness(0);title.VerticalAlignment=VerticalAlignment.Center;}
         titleBar.Children.Add(heading);stack.Children.Add(titleBar);
         if(control is FrameworkElement input){input.Margin=new Thickness(0);input.HorizontalAlignment=HorizontalAlignment.Stretch;}
@@ -94,12 +102,19 @@ internal sealed class SettingsPage {
         tooltipBody.Children.Add(new TextBlock {Text=details.Text,TextWrapping=TextWrapping.Wrap});
         tooltipBody.Children.Add(new TextBlock {Text=key,FontFamily=new FontFamily("Consolas"),FontSize=11,Margin=new Thickness(0,8,0,0),TextWrapping=TextWrapping.Wrap});
         help.ToolTip=new ToolTip {Content=tooltipBody};
+        if(!specificHelp&&heading is FrameworkElement plainTitle)plainTitle.ToolTip=label+"\n"+key;
         help.Click+=(s,e)=>{details.Visibility=details.Visibility==Visibility.Visible?Visibility.Collapsed:Visibility.Visible;AutomationProperties.SetHelpText(help,details.Visibility==Visibility.Visible?"Hide setting help":"Show setting help");};
         var model=control as ComboBox??(control as SettingNumber)?.Model;
+        void refreshInherited() {
+            string inherited=InheritedValue?.Invoke(key)??SettingDefaults.Value(key)??(key.StartsWith("title:")?"Title default — not reported":"Automatic — determined at launch");
+            if(model!=null&&model.Items[0] is ComboBoxItem first&&string.IsNullOrEmpty(first.Tag as string))first.Content=(key.StartsWith("title:")?"Keep · ":"Automatic · ")+inherited;
+            if(control is SettingNumber number)number.SetInherited(inherited);
+        }
+        inheritedRefresh.Add(refreshInherited);refreshInherited();
         bool configured()=>model?.SelectedItem is ComboBoxItem item&&!string.IsNullOrEmpty(item.Tag as string);
         var card=new Border {Background=(Brush)window.Resources["CardFill"],BorderBrush=(Brush)window.Resources["CardLine"],BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(10),Padding=new Thickness(14),Margin=new Thickness(6,0,6,12),VerticalAlignment=VerticalAlignment.Top,Child=stack};
         Group(group);tiles[group].Children.Add(card);
-        rows.Add(new SettingRow {Key=key,Search=label+" "+key+" "+group+" "+description,Row=row,Card=card,Details=details,Group=group,Advanced=!Everyday.Contains(key),Configured=configured});
+        rows.Add(new SettingRow {Key=key,Search=label+" "+key+" "+group+" "+description,Row=row,Card=card,Details=details,Group=group,Advanced=!Everyday.Contains(key),HasHelp=specificHelp,Configured=configured});
         if(model!=null)model.SelectionChanged+=(s,e)=>Filter();
         Filter();
     }
@@ -127,6 +142,20 @@ internal sealed class SettingsPage {
         count.Text=group+(shown==0?"":" • "+shown+" "+(shown==1?"setting":"settings"))+(Search.Text.Trim().Length!=0?" • search includes advanced tuning":"");
     }
     internal int Count=>rows.Count;
+    internal void RefreshInherited(){foreach(var refresh in inheritedRefresh)refresh();}
+    internal static void TestPublicControls(Window window) {
+        var page=new SettingsPage(window,"Audio","Audio settings");
+        var numberModel=new ComboBox();numberModel.Items.Add(new ComboBoxItem {Tag="",Content="Automatic"});numberModel.SelectedIndex=0;
+        var number=new SettingNumber(numberModel,-24,24,false,()=>{});var row=new StackPanel();row.Children.Add(new TextBlock {Text="Haptics gain"});row.Children.Add(number);
+        page.Add("LARP_HAPTICS_GAIN_DB","Haptics gain","Mixing",row,"");
+        if(((DockPanel)row.Children[0]).Children.OfType<Button>().Any())throw new Exception("An undescribed setting has a help button.");
+        if(!Equals(((ComboBoxItem)numberModel.Items[0]).Content,"Automatic · 8 dB"))throw new Exception("Inherited value is not resolved on a public control.");
+        page.InheritedValue=k=>"12 dB (saved in-game)";page.RefreshInherited();
+        if(!Equals(((ComboBoxItem)numberModel.Items[0]).Tag,""))throw new Exception("Displaying a saved value created a profile override.");
+        number.Automatic.IsChecked=false;number.Input.Text="9";page.RefreshInherited();
+        if(number.Input.Text!="9"||((ComboBoxItem)numberModel.SelectedItem).Tag as string!="9")throw new Exception("Refreshing inherited values changed an explicit choice.");
+        page.TestPresentation();
+    }
     internal void TestSearch() {
         if(rows.Count==0)return;
         bool old=Advanced.IsChecked==true;Advanced.IsChecked=true;
@@ -140,7 +169,9 @@ internal sealed class SettingsPage {
         foreach(var row in rows) {
             if(row.Details.Visibility!=Visibility.Collapsed)throw new Exception("Setting help is expanded by default.");
             if(((StackPanel)row.Row).Children.OfType<TextBlock>().Any(t=>t.Text==row.Key))throw new Exception("Technical setting name is visible outside help.");
-            var help=((DockPanel)((StackPanel)row.Row).Children[0]).Children.OfType<Button>().Single();
+            var help=((DockPanel)((StackPanel)row.Row).Children[0]).Children.OfType<Button>().SingleOrDefault();
+            if((help!=null)!=row.HasHelp)throw new Exception("Help button does not match the available description.");
+            if(help==null)continue;
             help.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));if(row.Details.Visibility!=Visibility.Visible)throw new Exception("Setting help cannot be expanded.");
             help.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));if(row.Details.Visibility!=Visibility.Collapsed)throw new Exception("Setting help cannot be dismissed.");
         }
@@ -162,23 +193,35 @@ internal sealed class SettingNumber : StackPanel {
     internal readonly CheckBox Automatic=new CheckBox {Content="Runtime default",Margin=new Thickness(0,4,0,8)};
     internal readonly TextBlock Error=new TextBlock {TextWrapping=TextWrapping.Wrap};
     readonly ComboBox model;readonly double min,max;readonly bool integer;bool syncing;
+    string inherited="Automatic — determined at launch";
+    readonly TextBlock inheritedText=new TextBlock {Foreground=Brushes.LightGray,FontSize=12,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(10,7,28,7),IsHitTestVisible=false};
     internal ComboBox Model=>model;
     internal SettingNumber(ComboBox model,double min,double max,bool integer,Action edited) {
         this.model=model;this.min=min;this.max=max;this.integer=integer;
         Automatic.Foreground=Brushes.LightGray;
-        Children.Add(Automatic);var line=new DockPanel();var buttons=new StackPanel {Orientation=Orientation.Horizontal};
-        foreach(int delta in new[]{-1,1}) {var button=new Button {Content=delta<0?"−":"+",Padding=new Thickness(6,3,6,3)};button.Click+=(s,e)=>{
-            double value=double.TryParse(Input.Text,System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out var v)?v:min;
-            double step=integer||max-min>10?1:0.1;
-            Automatic.IsChecked=false;Input.Text=Math.Round(Math.Clamp(value+delta*step,min,max),8).ToString(System.Globalization.CultureInfo.InvariantCulture);
-        };buttons.Children.Add(button);}
-        DockPanel.SetDock(buttons,Dock.Right);line.Children.Add(buttons);line.Children.Add(Input);Children.Add(line);Children.Add(Error);
+        Children.Add(Automatic);
+        var field=new Grid();field.ColumnDefinitions.Add(new ColumnDefinition());field.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(26)});
+        Input.BorderThickness=new Thickness(0);Input.Background=Brushes.Transparent;Input.Padding=new Thickness(10,6,0,6);Input.Margin=new Thickness(0);
+        field.Children.Add(Input);field.Children.Add(inheritedText);Grid.SetColumnSpan(inheritedText,2);
+        var buttons=new Grid();buttons.RowDefinitions.Add(new RowDefinition());buttons.RowDefinitions.Add(new RowDefinition());Grid.SetColumn(buttons,1);
+        var arrowTemplate=(ControlTemplate)System.Windows.Markup.XamlReader.Parse(@"<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='RepeatButton'><Border Name='Surface' Background='Transparent' CornerRadius='4'><ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'/></Border><ControlTemplate.Triggers><Trigger Property='IsMouseOver' Value='True'><Setter TargetName='Surface' Property='Background' Value='#234652'/></Trigger><Trigger Property='IsPressed' Value='True'><Setter TargetName='Surface' Property='Background' Value='#326272'/></Trigger></ControlTemplate.Triggers></ControlTemplate>");
+        int index=0;foreach(int delta in new[]{1,-1}) {var button=new System.Windows.Controls.Primitives.RepeatButton {Template=arrowTemplate,Content=delta>0?"▴":"▾",Foreground=Brushes.LightGray,Background=Brushes.Transparent,BorderThickness=new Thickness(0),Padding=new Thickness(0),Focusable=false,Delay=400,Interval=100};Grid.SetRow(button,index++);AutomationProperties.SetName(button,delta>0?"Increase value":"Decrease value");button.Click+=(s,e)=>Step(delta);buttons.Children.Add(button);}
+        field.Children.Add(buttons);var outline=new Border {Background=new SolidColorBrush(Color.FromRgb(11,26,33)),BorderBrush=new SolidColorBrush(Color.FromRgb(39,70,82)),BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(8),Child=field};
+        Input.IsKeyboardFocusWithinChanged+=(s,e)=>outline.BorderBrush=Input.IsKeyboardFocusWithin?new SolidColorBrush(Color.FromRgb(63,203,184)):new SolidColorBrush(Color.FromRgb(39,70,82));
+        Input.PreviewKeyDown+=(s,e)=>{if(e.Key==System.Windows.Input.Key.Up||e.Key==System.Windows.Input.Key.Down){Step(e.Key==System.Windows.Input.Key.Up?1:-1);e.Handled=true;}};
+        Children.Add(outline);Children.Add(Error);
         Error.Foreground=Brushes.OrangeRed;
-        Input.ToolTip=(integer?"Whole number":"Number")+" from "+min+" to "+max+". Empty values use the runtime default.";
+        Input.ToolTip=(integer?"Whole number":"Number")+" from "+min+" to "+max+". Type a value or use the integrated arrows. Automatic leaves the runtime in control.";
         Automatic.Checked+=(s,e)=>{if(!syncing){model.SelectedIndex=0;Refresh();edited();}};
         Automatic.Unchecked+=(s,e)=>{if(!syncing){Input.IsEnabled=true;Commit();}};
         Input.TextChanged+=(s,e)=>{if(!syncing)Commit();};model.SelectionChanged+=(s,e)=>Refresh();Refresh();
     }
+    void Step(int delta) {
+        double value=double.TryParse(Input.Text,System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out var v)?v:min;
+        if(Automatic.IsChecked==true) {var match=System.Text.RegularExpressions.Regex.Match(inherited,@"-?\d+(?:\.\d+)?");if(match.Success&&double.TryParse(match.Value,System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out var d))value=Math.Clamp(d,min,max);}
+        double step=integer||max-min>10?1:0.1;Automatic.IsChecked=false;Input.Text=Math.Round(Math.Clamp(value+delta*step,min,max),8).ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
+    internal void SetInherited(string value) {inherited=value;Automatic.Content="Automatic";inheritedText.Text=value;if(Automatic.IsChecked==true)Refresh();}
     void Commit() {
         if(Automatic.IsChecked==true)return;
         if(!TryValue(Input.Text,min,max,integer,out var value)){Error.Text=Input.ToolTip.ToString();return;}
@@ -190,9 +233,17 @@ internal sealed class SettingNumber : StackPanel {
     }
     internal void Refresh() {
         if(syncing)return;syncing=true;
-        try {string value=(string)(model.SelectedItem as ComboBoxItem)?.Tag??"";Automatic.IsChecked=value.Length==0;Input.Text=value;Input.IsEnabled=value.Length!=0;Error.Text="";}
+        try {string value=(string)(model.SelectedItem as ComboBoxItem)?.Tag??"";Automatic.IsChecked=value.Length==0;Input.Text=value;Input.IsEnabled=value.Length!=0;inheritedText.Visibility=value.Length==0?Visibility.Visible:Visibility.Collapsed;Error.Text="";}
         finally {syncing=false;}
     }
     internal bool Valid=>Automatic.IsChecked==true||TryValue(Input.Text,min,max,integer,out _);
+    internal static void TestIntegratedInput() {
+        var model=new ComboBox();model.Items.Add(new ComboBoxItem {Tag="",Content="Automatic"});model.SelectedIndex=0;
+        var editor=new SettingNumber(model,-24,24,false,()=>{});editor.SetInherited("0 dB");
+        if(editor.inheritedText.Text!="0 dB"||editor.inheritedText.Visibility!=Visibility.Visible)throw new Exception("Inherited number is not displayed.");
+        editor.Step(1);if((string)((ComboBoxItem)model.SelectedItem).Tag!="1")throw new Exception("Number stepper did not start at the inherited value.");
+        editor.Input.Text="bad";editor.SetInherited("0 dB");if(editor.Input.Text!="bad"||editor.Valid)throw new Exception("Inherited refresh discarded an invalid edit.");
+        editor.Automatic.IsChecked=true;if((string)((ComboBoxItem)model.SelectedItem).Tag!="")throw new Exception("Automatic number became an explicit override.");
+    }
     internal static bool TryValue(string text,double min,double max,bool integer,out double value)=>double.TryParse(text,System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out value)&&double.IsFinite(value)&&value>=min&&value<=max&&(!integer||value==Math.Truncate(value));
 }

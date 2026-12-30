@@ -98,6 +98,32 @@ internal static class TitleSettingsCatalog {
         new Entry {Key="title:gamma",Label="Gamma",Description="The picture's gamma, 2.4 at the title's default of 15 (gamma x 0.0533 + 1.6). Applies at the next launch; in-game changes can be made in F10. Some title options are marked untested upstream.",Group="Effects & quality",Options=new[]{"Keep in-game setting|","Title default|default","0|0","1|1","2|2","3|3","4|4","5|5","6|6","7|7","8|8","9|9","10|10","11|11","12|12","13|13","14|14","15|15","16|16","17|17","18|18","19|19","20|20","21|21","22|22","23|23","24|24","25|25","26|26","27|27","28|28","29|29","30|30"},Numbers=new double[]{0.0,1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0,10.0,11.0,12.0,13.0,14.0,15.0,16.0,17.0,18.0,19.0,20.0,21.0,22.0,23.0,24.0,25.0,26.0,27.0,28.0,29.0,30.0}},
         new Entry {Key="title:sync_interval",Label="VSync interval",Description="How many display refreshes each frame of the game lasts: 1 is every refresh, 2 every second one. It sets the frame rate only while the frame-rate cap is 0, and it does not stop tearing. Applies at the next launch; in-game changes can be made in F10. Some title options are marked untested upstream.",Group="Effects & quality",Options=new[]{"Keep in-game setting|","Title default|default","1|1","2|2","3|3","4|4"},Numbers=new double[]{1.0,2.0,3.0,4.0}},
     };
+    internal static string FileKey(string runtimeKey) { switch(runtimeKey) {
+        case "LARP_LANGUAGE": return "language";
+        case "LARP_RESOLUTION": return "resolution";
+        case "LARP_FRAME_RATE": return "frame_rate";
+        case "LARP_UPSCALER": return "upscaler";
+        case "LARP_UPSCALER_SCALE": return "upscaler_mode";
+        case "LARP_SHARPENING": return "upscaler_sharpening";
+        case "LARP_SHADOW_SHARPNESS": return "shadow_sharpness";
+        case "LARP_DLSS_STABILISE": return "upscaler_stabilise";
+        case "LARP_HUD_PLACEMENT": return "hud_placement";
+        case "LARP_HUD_SCALE": return "hud_scale";
+        case "LARP_EXPOSURE": return "exposure";
+        case "LARP_HDR": return "hdr";
+        case "LARP_HDR_PAPER_WHITE": return "hdr_paper_white";
+        case "LARP_HDR_MAX_NITS": return "hdr_peak_nits";
+        case "LARP_FRAME_GENERATION": return "frame_generation";
+        case "LARP_FRAME_GENERATOR": return "frame_generator";
+        case "LARP_REFLEX": return "reflex";
+        case "LARP_ANTILAG2": return "antilag2";
+        case "LARP_TEXTURE_DETAIL": return "texture_detail";
+        case "LARP_SMALL_CARD": return "small_card";
+        case "LARP_CVV": return "nvapi_cvv";
+        case "LARP_WEATHER_FIX": return "weather_fix";
+        case "LARP_WEATHER_RAIN_SKY": return "weather_rain_sky";
+        default: return null;
+    }}
     internal static void Validate() {
         if(Entries.Select(e=>e.Key).Distinct().Count()!=Entries.Length || Entries.Any(e=>e.Options.Length<3 || e.Numbers.Length!=e.Options.Length-2))throw new Exception("Invalid title settings catalogue.");
     }

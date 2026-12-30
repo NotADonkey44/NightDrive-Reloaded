@@ -406,6 +406,7 @@ internal sealed partial class LarpLauncher {
         if(page!=ControlsTab&&controlsPage!=null)controlsPage.CancelCapture();
         if(page==ControlsTab&&controlsPage!=null)Guard(controlsPage.Reload);
         if(page==ModsTab&&modsPage!=null)modsPage.Refresh();
+        if(page==GraphicsTab||page==AudioTab||page==PerformanceTab)RefreshInheritedSettings();
         for(int i=0;i<TabCount;i++) {
             Find<StackPanel>("Page"+i).Visibility=i==page?Visibility.Visible:Visibility.Collapsed;
             var nav=Find<Button>("Nav"+i);nav.Tag=i==page?"on":null;

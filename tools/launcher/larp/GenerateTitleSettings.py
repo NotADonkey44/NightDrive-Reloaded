@@ -33,6 +33,11 @@ q=lambda s:json.dumps(s,ensure_ascii=False)
 out=['using System;','using System.Linq;','','// Generated from larp-game/src/settings.rs and settings_values.rs.', '// These keys are file-backed title settings, not invented LARP variables.', 'internal static class TitleSettingsCatalog {','    internal sealed class Entry { internal string Key,Label,Description,Group; internal string[] Options; internal double[] Numbers; }','    internal static readonly Entry[] Entries={']
 for key,label,about,group,options in entries:
     out.append('        new Entry {Key='+q('title:'+key)+',Label='+q(label)+',Description='+q(about+' Applies at the next launch; in-game changes can be made in F10. Some title options are marked untested upstream.')+',Group='+q(group)+',Options=new[]{'+','.join(q(x) for x in ['Keep in-game setting|','Title default|default']+[v+'|'+v for v,n in options])+'},Numbers=new double[]{'+','.join(n for v,n in options)+'}},')
-out+=['    };','    internal static void Validate() {','        if(Entries.Select(e=>e.Key).Distinct().Count()!=Entries.Length || Entries.Any(e=>e.Options.Length<3 || e.Numbers.Length!=e.Options.Length-2))throw new Exception("Invalid title settings catalogue.");','    }','}']
+out+=['    };','    internal static string FileKey(string runtimeKey) { switch(runtimeKey) {']
+for block in re.findall(r'Setting \{(.*?)\n    \},',body,re.S):
+    env=re.search(r'env:\s*Some\("([^"]+)"\)',block)
+    key=re.search(r'key:\s*"([^"]+)"',block)
+    if env and key:out.append('        case '+q(env[1])+': return '+q(key[1])+';')
+out+=['        default: return null;','    }}','    internal static void Validate() {','        if(Entries.Select(e=>e.Key).Distinct().Count()!=Entries.Length || Entries.Any(e=>e.Options.Length<3 || e.Numbers.Length!=e.Options.Length-2))throw new Exception("Invalid title settings catalogue.");','    }','}']
 Path(__file__).with_name('TitleSettingsCatalog.cs').write_text('\n'.join(out)+'\n',encoding='utf-8')
 print('Generated',len(entries),'file-backed title graphics settings')

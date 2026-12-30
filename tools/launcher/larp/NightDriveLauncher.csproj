@@ -55,6 +55,7 @@
     <Compile Include="LarpLauncher.cs" />
     <Compile Include="LauncherSettingsLayout.cs" />
     <Compile Include="SettingsPage.cs" />
+    <Compile Include="SettingDefaults.cs" />
     <Compile Include="RuntimeSettingsCatalog.cs" />
     <Compile Include="TitleSettingsCatalog.cs" />
     <Compile Include="TitleSettingsFile.cs" />

@@ -47,6 +47,12 @@ internal static class TitleSettingsFile {
             if(option!=null)yield return new KeyValuePair<string,string>(entry.Key,option.Substring(option.IndexOf('|')+1));
         }
     }
+    internal static Dictionary<string,string> ReadRaw(string file) {
+        var values=new Dictionary<string,string>(StringComparer.Ordinal);
+        if(!File.Exists(file))return values;
+        foreach(string line in File.ReadLines(file)) {var match=Regex.Match(line,@"^\s*([a-zA-Z0-9_]+)\s*=\s*([^;#\r\n]*)");if(match.Success)values[match.Groups[1].Value]=match.Groups[2].Value.Trim();}
+        return values;
+    }
     internal static void Apply(string file,IEnumerable<KeyValuePair<string,string>> values) {
         var selected=values.Where(p=>p.Key.StartsWith("title:",StringComparison.Ordinal)&&p.Value.Length!=0).ToArray();
         if(selected.Length==0)return;
