@@ -9,7 +9,7 @@ Pinned runtime: `vendor/larp` at larp3d150012 (repo HEAD `fe8f90646`).
 
 ## How the catalogue is built
 
-- **Unset by default.** Every option entry starts with `Runtime default|` (an empty
+- **Unset by default.** Every option entry starts with `Automatic|` (an empty
   value). The launcher only writes a variable into the launch environment when a
   person picks a non-default option, so larp's own default stands until then.
 - **Option values are parser-grounded.** Each option's value is a word or number the
@@ -39,7 +39,7 @@ control is built. It throws on the first structural problem and checks:
 4. every entry has a group, label and description;
 5. numeric entries have both `Min` and `Max`, are finite, have `Min <= Max`, have
    integer bounds when marked `Integer`, and carry no option values;
-6. option entries are not marked `Integer`, have the `Runtime default|` first option
+6. option entries are not marked `Integer`, have the `Automatic|` first option
    with an empty value, have `Label|value` options with non-empty unique values, and
    have at least one value besides the default.
 
