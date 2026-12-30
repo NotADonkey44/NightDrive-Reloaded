@@ -195,7 +195,7 @@ internal sealed partial class LarpLauncher {
         Choice("LARP_NO_TEARING","Screen tearing","Allow (lowest latency)|","Prevent (composited)|1");
         form.Children.Add(new TextBlock {Style=(Style)view.Resources["Hint"],Text="Preventing tearing asks Windows to compose each frame before it reaches the screen. That costs about one frame of latency, so leave it on Allow unless you can see tearing."});
         var rendering=PlayTab("Rendering",true);form=rendering[0];
-        Choice("LARP_UPSCALER","Upscaler","DittoSR|dittosr","Automatic|","DLSS|dlss","FSR|fsr","Title upscaler|off");
+        Choice("LARP_UPSCALER","Upscaler","DittoSR|dittosr","Automatic|","DLSS|dlss","FSR|fsr","Game upscaler|off");
         Choice("LARP_UPSCALER_SCALE","Render scale","Quality|quality","Balanced|balanced","Performance|performance","Ultra performance|ultra performance","Ultra quality|ultra quality","Native|native");form=rendering[1];
         Choice("console","Console model","Series X|series-x","Series S|series-s");
         Choice("LARP_NIGHTDRIVE_DISABLE_DXR","Hardware ray tracing","On (recommended)|","Off (for troubleshooting)|1");
@@ -205,7 +205,7 @@ internal sealed partial class LarpLauncher {
         Choice("LARP_PERF_OVERLAY","FPS display","Compact|mini","Detailed|medium","Off|off");form=frames[1];
         Choice("LARP_FRAME_GENERATION","Frame generation","Off|off","2×|2x","3×|3x","4×|4x","5×|5x","6×|6x");
         Choice("LARP_FRAME_GENERATOR","Frame generator","Automatic|","DLSS|dlss","FSR|fsr","MVFG|mvfg","DittoSR|ditto");
-        choices["LARP_FRAME_GENERATION"].ToolTip="Frame generation adds displayed frames; it does not increase simulation speed. More settings are available on the Settings page.";
+        choices["LARP_FRAME_GENERATION"].ToolTip="Adds displayed frames without increasing simulation speed. Configure it under Performance → Frame generation.";
         var saveCard=Card(Find<StackPanel>("Page0"));
         form=new StackPanel {Margin=new Thickness(0,8,0,0)};
         saveCard.Children.Add(new Expander {Header="Saves",Content=form});
@@ -251,7 +251,7 @@ internal sealed partial class LarpLauncher {
         catch(Exception) {}
         form=Card(settings);
         Heading("Memory & streaming");
-        NumericChoice("--stream-budget","Title streaming budget","Runtime default",1,1048576," MB",MemoryBudgets);
+        NumericChoice("--stream-budget","Game streaming budget","Automatic",1,1048576," MB",MemoryBudgets);
         NumericChoice("--card-budget","GPU memory budget","Runtime default",1,1048576," MB",MemoryBudgets);
         NumericChoice("LARP_DSTORAGE_WORKERS","Decompression threads","Automatic",1,64,"",Enumerable.Range(1,64));
         NumericChoice("LARP_DSTORAGE_STAGING_MB","Storage staging buffer","Runtime default",16,512," MB",new[]{16,24,32,48,64,96,128,192,256,384,512});
@@ -525,7 +525,8 @@ internal sealed partial class LarpLauncher {
         // asked for. LARP_CARD_TIMES also needs no extra build.
         add("LARP_DRAW_TIMES","Log per-draw CPU timings",new[]{"Off|","On|1"});
         add("LARP_CARD_TIMES","Log GPU time by kind of work",new[]{"Off|","On|1"});
-        add(AudioDeliveryCapture.Choice,"Record Windows audio delivery (test build)",new[]{"Next Play: first two minutes of audio|1","Off|0"});
+        add(AudioDeliveryCapture.Choice,"Record Windows audio diagnostics",new[]{"Next session: first two minutes|1","Off|0"});
+        choices[AudioDeliveryCapture.Choice].ToolTip="Records Windows audio events for troubleshooting during the next session. No sound content is recorded or uploaded.";
         filter.TextChanged+=(s,e)=>{foreach(var row in entries)row.Value.Visibility=row.Key.IndexOf(filter.Text.Trim(),StringComparison.OrdinalIgnoreCase)>=0?Visibility.Visible:Visibility.Collapsed;};
     }
     void TransferBindings(bool import) {

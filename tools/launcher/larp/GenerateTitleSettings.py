@@ -32,7 +32,8 @@ assert len({e[0] for e in entries})==len(entries)
 q=lambda s:json.dumps(s,ensure_ascii=False)
 out=['using System;','using System.Linq;','','// Generated from larp-game/src/settings.rs and settings_values.rs.', '// These keys are file-backed title settings, not invented LARP variables.', 'internal static class TitleSettingsCatalog {','    internal sealed class Entry { internal string Key,Label,Description,Group; internal string[] Options; internal double[] Numbers; }','    internal static readonly Entry[] Entries={']
 for key,label,about,group,options in entries:
-    out.append('        new Entry {Key='+q('title:'+key)+',Label='+q(label)+',Description='+q(about+' Applies at the next launch; in-game changes can be made in F10. Some title options are marked untested upstream.')+',Group='+q(group)+',Options=new[]{'+','.join(q(x) for x in ['Keep in-game setting|','Title default|default']+[v+'|'+v for v,n in options])+'},Numbers=new double[]{'+','.join(n for v,n in options)+'}},')
+    about=about.replace("The title's", "The game's").replace("the title's", "the game's").replace("the title", "the game")
+    out.append('        new Entry {Key='+q('title:'+key)+',Label='+q(label)+',Description='+q(about+' Changes apply the next time you play. You can also adjust this in F10.')+',Group='+q(group)+',Options=new[]{'+','.join(q(x) for x in ['Keep in-game setting|','Game default|default']+[v+'|'+v for v,n in options])+'},Numbers=new double[]{'+','.join(n for v,n in options)+'}},')
 out+=['    };','    internal static string FileKey(string runtimeKey) { switch(runtimeKey) {']
 for block in re.findall(r'Setting \{(.*?)\n    \},',body,re.S):
     env=re.search(r'env:\s*Some\("([^"]+)"\)',block)

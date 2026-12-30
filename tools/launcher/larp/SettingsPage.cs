@@ -106,7 +106,7 @@ internal sealed class SettingsPage {
         help.Click+=(s,e)=>{details.Visibility=details.Visibility==Visibility.Visible?Visibility.Collapsed:Visibility.Visible;AutomationProperties.SetHelpText(help,details.Visibility==Visibility.Visible?"Hide setting help":"Show setting help");};
         var model=control as ComboBox??(control as SettingNumber)?.Model;
         void refreshInherited() {
-            string inherited=InheritedValue?.Invoke(key)??SettingDefaults.Value(key)??(key.StartsWith("title:")?"Title default — not reported":"Automatic — determined at launch");
+            string inherited=InheritedValue?.Invoke(key)??SettingDefaults.Value(key)??(key.StartsWith("title:")?"Game default · no saved value":"Chosen when the game starts");
             if(model!=null&&model.Items[0] is ComboBoxItem first&&string.IsNullOrEmpty(first.Tag as string))first.Content=(key.StartsWith("title:")?"Keep · ":"Automatic · ")+inherited;
             if(control is SettingNumber number)number.SetInherited(inherited);
         }
@@ -207,21 +207,22 @@ internal sealed class SettingNumber : StackPanel {
         var arrowTemplate=(ControlTemplate)System.Windows.Markup.XamlReader.Parse(@"<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='RepeatButton'><Border Name='Surface' Background='Transparent' CornerRadius='4'><ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'/></Border><ControlTemplate.Triggers><Trigger Property='IsMouseOver' Value='True'><Setter TargetName='Surface' Property='Background' Value='#234652'/></Trigger><Trigger Property='IsPressed' Value='True'><Setter TargetName='Surface' Property='Background' Value='#326272'/></Trigger></ControlTemplate.Triggers></ControlTemplate>");
         int index=0;foreach(int delta in new[]{1,-1}) {var button=new System.Windows.Controls.Primitives.RepeatButton {Template=arrowTemplate,Content=delta>0?"▴":"▾",Foreground=Brushes.LightGray,Background=Brushes.Transparent,BorderThickness=new Thickness(0),Padding=new Thickness(0),Focusable=false,Delay=400,Interval=100};Grid.SetRow(button,index++);AutomationProperties.SetName(button,delta>0?"Increase value":"Decrease value");button.Click+=(s,e)=>Step(delta);buttons.Children.Add(button);}
         field.Children.Add(buttons);var outline=new Border {Background=new SolidColorBrush(Color.FromRgb(11,26,33)),BorderBrush=new SolidColorBrush(Color.FromRgb(39,70,82)),BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(8),Child=field};
-        Input.IsKeyboardFocusWithinChanged+=(s,e)=>outline.BorderBrush=Input.IsKeyboardFocusWithin?new SolidColorBrush(Color.FromRgb(63,203,184)):new SolidColorBrush(Color.FromRgb(39,70,82));
+        Input.IsKeyboardFocusWithinChanged+=(s,e)=>{outline.BorderBrush=Input.IsKeyboardFocusWithin?new SolidColorBrush(Color.FromRgb(63,203,184)):new SolidColorBrush(Color.FromRgb(39,70,82));UpdatePlaceholder();};
         Input.PreviewKeyDown+=(s,e)=>{if(e.Key==System.Windows.Input.Key.Up||e.Key==System.Windows.Input.Key.Down){Step(e.Key==System.Windows.Input.Key.Up?1:-1);e.Handled=true;}};
         Children.Add(outline);Children.Add(Error);
         Error.Foreground=Brushes.OrangeRed;
-        Input.ToolTip=(integer?"Whole number":"Number")+" from "+min+" to "+max+". Type a value or use the integrated arrows. Automatic leaves the runtime in control.";
+        Input.ToolTip=(integer?"Whole number":"Number")+" from "+min+" to "+max+". Type a value or use the arrows. Select Automatic to let Night Drive choose.";
         Automatic.Checked+=(s,e)=>{if(!syncing){model.SelectedIndex=0;Refresh();edited();}};
         Automatic.Unchecked+=(s,e)=>{if(!syncing){Input.IsEnabled=true;Commit();}};
-        Input.TextChanged+=(s,e)=>{if(!syncing)Commit();};model.SelectionChanged+=(s,e)=>Refresh();Refresh();
+        Input.TextChanged+=(s,e)=>{UpdatePlaceholder();if(!syncing)Commit();};model.SelectionChanged+=(s,e)=>Refresh();Refresh();
     }
     void Step(int delta) {
         double value=double.TryParse(Input.Text,System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out var v)?v:min;
         if(Automatic.IsChecked==true) {var match=System.Text.RegularExpressions.Regex.Match(inherited,@"-?\d+(?:\.\d+)?");if(match.Success&&double.TryParse(match.Value,System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out var d))value=Math.Clamp(d,min,max);}
         double step=integer||max-min>10?1:0.1;Automatic.IsChecked=false;Input.Text=Math.Round(Math.Clamp(value+delta*step,min,max),8).ToString(System.Globalization.CultureInfo.InvariantCulture);
     }
-    internal void SetInherited(string value) {inherited=value;Automatic.Content="Automatic";inheritedText.Text=value;if(Automatic.IsChecked==true)Refresh();}
+    void UpdatePlaceholder()=>inheritedText.Visibility=Input.Text.Length==0&&!Input.IsKeyboardFocusWithin?Visibility.Visible:Visibility.Collapsed;
+    internal void SetInherited(string value) {inherited=value;Automatic.Content="Automatic";inheritedText.Text=value;if(Automatic.IsChecked==true)Refresh();else UpdatePlaceholder();}
     void Commit() {
         if(Automatic.IsChecked==true)return;
         if(!TryValue(Input.Text,min,max,integer,out var value)){Error.Text=Input.ToolTip.ToString();return;}
@@ -233,7 +234,7 @@ internal sealed class SettingNumber : StackPanel {
     }
     internal void Refresh() {
         if(syncing)return;syncing=true;
-        try {string value=(string)(model.SelectedItem as ComboBoxItem)?.Tag??"";Automatic.IsChecked=value.Length==0;Input.Text=value;Input.IsEnabled=value.Length!=0;inheritedText.Visibility=value.Length==0?Visibility.Visible:Visibility.Collapsed;Error.Text="";}
+        try {string value=(string)(model.SelectedItem as ComboBoxItem)?.Tag??"";Automatic.IsChecked=value.Length==0;Input.Text=value;Input.IsEnabled=value.Length!=0;UpdatePlaceholder();Error.Text="";}
         finally {syncing=false;}
     }
     internal bool Valid=>Automatic.IsChecked==true||TryValue(Input.Text,min,max,integer,out _);
@@ -242,7 +243,12 @@ internal sealed class SettingNumber : StackPanel {
         var editor=new SettingNumber(model,-24,24,false,()=>{});editor.SetInherited("0 dB");
         if(editor.inheritedText.Text!="0 dB"||editor.inheritedText.Visibility!=Visibility.Visible)throw new Exception("Inherited number is not displayed.");
         editor.Step(1);if((string)((ComboBoxItem)model.SelectedItem).Tag!="1")throw new Exception("Number stepper did not start at the inherited value.");
+        if(editor.inheritedText.Visibility!=Visibility.Collapsed)throw new Exception("Placeholder covers an entered value.");
         editor.Input.Text="bad";editor.SetInherited("0 dB");if(editor.Input.Text!="bad"||editor.Valid)throw new Exception("Inherited refresh discarded an invalid edit.");
+        if(editor.inheritedText.Visibility!=Visibility.Collapsed)throw new Exception("Placeholder covers invalid typed text.");
+        editor.Input.Text="-";if(editor.inheritedText.Visibility!=Visibility.Collapsed)throw new Exception("Placeholder covers an unfinished number.");
+        editor.Input.Text="-1";if(editor.inheritedText.Visibility!=Visibility.Collapsed||!editor.Valid)throw new Exception("Placeholder covers a negative value.");
+        editor.Input.Text="";if(editor.inheritedText.Visibility!=Visibility.Visible)throw new Exception("Empty number field has no placeholder.");
         editor.Automatic.IsChecked=true;if((string)((ComboBoxItem)model.SelectedItem).Tag!="")throw new Exception("Automatic number became an explicit override.");
     }
     internal static bool TryValue(string text,double min,double max,bool integer,out double value)=>double.TryParse(text,System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out value)&&double.IsFinite(value)&&value>=min&&value<=max&&(!integer||value==Math.Truncate(value));

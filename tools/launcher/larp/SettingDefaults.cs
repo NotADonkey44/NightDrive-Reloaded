@@ -79,11 +79,11 @@ internal static class SettingDefaults {
         // by_hash.rs lamp_contact_shadows_left_out: unset keeps the title's picture; only an off word leaves them out.
         {"LARP_LAMP_CONTACT_SHADOWS","On"},
         // hair_shadows.rs start(): unset patches (retail 1.0.2.1 build only).
-        {"LARP_HAIR_SUN_SHADOWS","On (retail 1.0.2.1 only)"},
+        {"LARP_HAIR_SUN_SHADOWS","On (supported game versions)"},
         // reflection_tiles.rs start(): unset patches (retail 1.0.2.1 build only).
-        {"LARP_REFLECTION_TILE_LISTS","On (retail 1.0.2.1 only)"},
+        {"LARP_REFLECTION_TILE_LISTS","On (supported game versions)"},
         // gi_probe_spacing.rs start(): unset patches (retail 1.0.2.1 build only).
-        {"LARP_GI_PROBE_LIMIT","On (retail 1.0.2.1 only)"},
+        {"LARP_GI_PROBE_LIMIT","On (supported game versions)"},
         // shadow_drawing.rs: switch::on.
         {"LARP_SHADOW_BY_DRAWING","Off"},
         // emit/mod.rs LodDither::read: empty -> Kept (the title's LOD fade is kept).
@@ -151,7 +151,7 @@ internal static class SettingDefaults {
         // audio.rs wake_decoder_impl: default_workers = 1 in production builds.
         {"LARP_XMA_WORKERS","1"},
         // audio.rs xma_priority(None, sound_threads_on): Pro Audio MMCSS class at AVRT_PRIORITY_HIGH, no offset.
-        {"LARP_XMA_PRIORITY","Pro Audio MMCSS (high priority)"},
+        {"LARP_XMA_PRIORITY","Windows-managed audio priority"},
         // audio.rs parse_sound_threads: on unless 0/off.
         {"LARP_SOUND_THREADS","On"},
         // waits.rs pacer_places_of(None): MAX_PACER_THREADS = 6.
@@ -388,9 +388,9 @@ internal static class SettingDefaults {
         // hooks.rs: only the word "block"; unset is one lock.
         {"LARP_TABLE_LOCKS","One lock"},
         // subrender.rs asked(most, None): the build's maximum, 8 on retail 1.0.2.1 (BUILT 5 + 5 added, capped at 8).
-        {"LARP_SUBRENDER_WORKERS","Automatic (8 on retail 1.0.2.1)"},
+        {"LARP_SUBRENDER_WORKERS","Automatic (8 on the supported game version)"},
         // subrender.rs Plan::new: disabled above BUILT (5) recording threads; the default is 8, so off.
-        {"LARP_ASYNC_COMPUTE","Off on retail (8 recording threads by default)"},
+        {"LARP_ASYNC_COMPUTE","Off with the default 8 rendering workers"},
         // list/thin/merge.rs: switch::exact_on("1").
         {"LARP_MERGE_TITLE_LISTS","Off"},
         // subrender/schedule.rs: switch::word_in(..) == Some("1").

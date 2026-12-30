@@ -20,7 +20,7 @@ internal sealed partial class LarpLauncher {
             var nav=new Button {Name="Nav"+item.Item1,Content=item.Item2,Style=(Style)view.Resources["Nav"]};
             view.RegisterName(nav.Name,nav);navParent.Children.Add(nav);
             var host=new StackPanel {Name="Page"+item.Item1,Visibility=Visibility.Collapsed};view.RegisterName(host.Name,host);pageParent.Children.Add(host);
-            var page=new SettingsPage(view,item.Item2,item.Item2=="Graphics"?"Display, rendering and image quality. Changes apply on your next Play launch.":item.Item2=="Audio"?"Audio processing, scheduling and diagnostics. Runtime default preserves larp’s policy.":"Frame pacing, memory, streaming and GPU submission. Advanced overrides can trade stability for speed.");
+            var page=new SettingsPage(view,item.Item2,item.Item2=="Graphics"?"Adjust display and image quality. Changes apply the next time you play.":item.Item2=="Audio"?"Adjust audio and controller effects, or collect diagnostics. Automatic uses the recommended settings.":"Adjust frame pacing, memory and background work. Advanced options can affect stability.");
             page.InheritedValue=InheritedSettingValue;settingPages.Add(item.Item2,page);host.Children.Add(page.View);
             var profileTools=new WrapPanel();Button(profileTools,"Save profile…",()=>TransferProfile(false));Button(profileTools,"Load profile…",()=>TransferProfile(true));
             if(item.Item2=="Graphics")Button(profileTools,"Import in-game graphics",()=>{
@@ -69,7 +69,7 @@ internal sealed partial class LarpLauncher {
         }
         var actions=new WrapPanel();Button(actions,"Apply settings",()=>ApplySettings(true));
         Button(actions,"Restore Quality…",()=>{if(!ConfirmDiscard("Quality defaults"))return;Defaults(false);SaveProfile();status.Text="Quality defaults restored. Mod choices and cache location kept.";});profiles.Children.Add(actions);
-        settingPages["Performance"].Group("GPU submission").Children.Add(new TextBlock {Text="Runtime default preserves larp’s automatic policy. Crash recovery can temporarily use conservative submission settings; the effective choices are recorded in Activity’s Play log.",Style=(Style)view.Resources["Hint"]});
+        settingPages["Performance"].Group("GPU submission").Children.Add(new TextBlock {Text="Automatic uses the recommended settings. After a crash, Night Drive may temporarily use safer settings.",Style=(Style)view.Resources["Hint"]});
         // Build source-grounded extra controls; unset means no environment override.
         RuntimeSettingsCatalog.Validate();
         foreach(var entry in RuntimeSettingsCatalog.Entries) {
@@ -116,7 +116,7 @@ internal sealed partial class LarpLauncher {
                 try {if(file.Length>0){inheritedTitleValues=TitleSettingsFile.ReadRaw(file);foreach(var item in TitleSettingsFile.Read(file))inheritedTitleValues[item.Key.Substring(6)]=item.Value;}}catch(System.IO.IOException){}catch(UnauthorizedAccessException){}
             }
             if(inheritedTitleValues.TryGetValue(savedKey,out var value)&&value!="default")return value+" (saved in-game)";
-            if(key.StartsWith("title:"))return "Title default — no value reported";
+            if(key.StartsWith("title:"))return "Game default · no saved value";
         }
         if(!key.StartsWith("title:",StringComparison.Ordinal)) {
             string sourceDefault=SettingDefaults.Value(key);if(sourceDefault!=null) {
@@ -132,7 +132,7 @@ internal sealed partial class LarpLauncher {
             }
             return inheritedRuntimeValues.TryGetValue(key,out var observed)?"Last run: "+observed+" (may change)":null;
         }
-        return "Title default — no value reported";
+        return "Game default · no saved value";
     }
     void RefreshInheritedSettings(){inheritedTitleFile="";inheritedLogFile="";foreach(var page in settingPages.Values)page.RefreshInherited();}
     static bool LogicallyInside(DependencyObject node,DependencyObject parent) {
@@ -171,6 +171,9 @@ internal sealed partial class LarpLauncher {
         RuntimeSettingsCatalog.Validate();
         SettingNumber.TestIntegratedInput();
         SettingsPage.TestPublicControls(view);
+        foreach(string text in RuntimeSettingsCatalog.Entries.Select(e=>e.Description).Concat(TitleSettingsCatalog.Entries.Select(e=>e.Description))) {
+            if(new[]{"upstream","the parser","the reader","integrated arrows","untested"}.Any(word=>text.Contains(word,StringComparison.OrdinalIgnoreCase)))throw new Exception("Player-facing settings contain development commentary.");
+        }
         if(RuntimeSettingsCatalog.Entries.Any(e=>SettingDefaults.Value(e.Key)==null)||SettingDefaults.Value("LARP_HAPTICS_GAIN_DB")!="8 dB")throw new Exception("Runtime defaults lack verified display values.");
         var presentationValues=Snapshot();
         foreach(var page in settingPages.Values)page.TestSearch();
