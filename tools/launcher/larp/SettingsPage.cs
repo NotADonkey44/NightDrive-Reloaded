@@ -46,7 +46,11 @@ internal sealed class SettingsPage {
         View.Children.Add(new TextBlock {Text=description,Style=(Style)window.Resources["Hint"]});
         var toolbar=new Grid {Margin=new Thickness(0,6,0,4)};
         toolbar.ColumnDefinitions.Add(new ColumnDefinition());toolbar.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
-        Grid.SetColumn(Advanced,1);toolbar.Children.Add(Search);toolbar.Children.Add(Advanced);
+        var searchBox=new Grid();searchBox.Children.Add(Search);
+        var placeholder=new TextBlock {Text="Search settings…",Foreground=(Brush)window.Resources["Muted"],FontSize=13,Margin=new Thickness(12,7,0,6),IsHitTestVisible=false};searchBox.Children.Add(placeholder);
+        Action watermark=()=>placeholder.Visibility=Search.Text.Length==0&&!Search.IsKeyboardFocusWithin?Visibility.Visible:Visibility.Collapsed;
+        Search.GotKeyboardFocus+=(s,e)=>watermark();Search.LostKeyboardFocus+=(s,e)=>watermark();Search.TextChanged+=(s,e)=>watermark();
+        Grid.SetColumn(Advanced,1);toolbar.Children.Add(searchBox);toolbar.Children.Add(Advanced);
         AutomationProperties.SetName(Search,"Search "+title+" settings");
         Search.ToolTip="Search all settings, including advanced tuning, by name or technical key.";
         Advanced.ToolTip="Show less-common and experimental controls. Your configured overrides remain visible even when this is off.";
