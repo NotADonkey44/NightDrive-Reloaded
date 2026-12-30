@@ -33,6 +33,10 @@ q=lambda s:json.dumps(s,ensure_ascii=False)
 out=['using System;','using System.Linq;','','// Generated from larp-game/src/settings.rs and settings_values.rs.', '// These keys are file-backed title settings, not invented LARP variables.', 'internal static class TitleSettingsCatalog {','    internal sealed class Entry { internal string Key,Label,Description,Group; internal string[] Options; internal double[] Numbers; }','    internal static readonly Entry[] Entries={']
 for key,label,about,group,options in entries:
     about=about.replace("The title's", "The game's").replace("the title's", "the game's").replace("the title", "the game")
+    if key == 'ray_reconstruction':
+        about = 'Uses NVIDIA DLSS to reduce noise in ray-traced lighting. Requires a compatible NVIDIA RTX graphics card and DLSS upscaling. If unavailable, your selected upscaler is used without Ray Reconstruction.'
+    elif key == 'draw_scale':
+        about = "Adjusts how far away objects and grass remain visible. Lower values hide distant detail sooner; higher values keep it visible farther away. Individual object and grass distance settings take priority when you change them separately. Game default leaves the game's distances unchanged."
     out.append('        new Entry {Key='+q('title:'+key)+',Label='+q(label)+',Description='+q(about+' Changes apply the next time you play. You can also adjust this in F10.')+',Group='+q(group)+',Options=new[]{'+','.join(q(x) for x in ['Keep in-game setting|','Game default|default']+[v+'|'+v for v,n in options])+'},Numbers=new double[]{'+','.join(n for v,n in options)+'}},')
 out+=['    };','    internal static string FileKey(string runtimeKey) { switch(runtimeKey) {']
 for block in re.findall(r'Setting \{(.*?)\n    \},',body,re.S):

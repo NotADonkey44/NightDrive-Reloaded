@@ -180,7 +180,7 @@ internal sealed partial class LarpLauncher {
         SettingNumber.TestIntegratedInput();
         SettingsPage.TestPublicControls(view);
         foreach(string text in RuntimeSettingsCatalog.Entries.Select(e=>e.Description).Concat(TitleSettingsCatalog.Entries.Select(e=>e.Description))) {
-            if(new[]{"upstream","the parser","the reader","integrated arrows","untested"}.Any(word=>text.Contains(word,StringComparison.OrdinalIgnoreCase)))throw new Exception("Player-facing settings contain development commentary.");
+            if(new[]{"upstream","the parser","the reader","integrated arrows","untested","raw settings",".dll"}.Any(word=>text.Contains(word,StringComparison.OrdinalIgnoreCase)))throw new Exception("Player-facing settings contain development commentary.");
         }
         if(RuntimeSettingsCatalog.Entries.Any(e=>SettingDefaults.Value(e.Key)==null)||SettingDefaults.Value("LARP_HAPTICS_GAIN_DB")!="8 dB")throw new Exception("Runtime defaults lack verified display values.");
         var presentationValues=Snapshot();
