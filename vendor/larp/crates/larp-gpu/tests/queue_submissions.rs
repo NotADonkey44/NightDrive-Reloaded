@@ -12,13 +12,10 @@ use std::path::{Path, PathBuf};
 /// them can read a title's read-only texture.
 const DIRECT: &[(&str, &str, usize, &str)] = &[
     ("direct_stream_ops.rs", "send_readback", 1, "the copy queue, which copies buffers only"),
-    ("host.rs", "card_back", 1, "copies from buffers into a read-back buffer"),
-    ("host.rs", "card_before_logged", 2, "copies and compares of buffers"),
-    ("host.rs", "copy_send_inline_graphics", 1, "copies between buffers"),
+
     ("host.rs", "copy_send_runs", 2, "the copy queue, which copies buffers only"),
     ("host.rs", "execute_command_lists", 1, "the wait stands in front of it"),
-    ("host.rs", "relay_card_back", 1, "copies from buffers into a read-back buffer"),
-    ("host.rs", "small_send", 1, "copies between buffers"),
+
     ("overlap.rs", "indirect", 1, "a test's own queue"),
     ("placedrt.rs", "submit", 1, "its own queue, for render targets, which are made resident"),
 ];
@@ -54,6 +51,10 @@ fn function(line: &str) -> Option<&str> {
 /// it declares for tests only. A test item ends at the first line that is `}`:
 /// where a shader's text has such a line, the rest of the item counts as code.
 fn calls(text: &str) -> (Vec<String>, Vec<String>) {
+    calls_for(text, ".ExecuteCommandLists(")
+}
+
+fn calls_for(text: &str, method: &str) -> (Vec<String>, Vec<String>) {
     let (mut calls, mut test_modules) = (Vec::new(), Vec::new());
     let (mut current, mut test_next, mut in_test) = (String::new(), false, false);
     for line in text.lines() {
@@ -77,7 +78,7 @@ fn calls(text: &str) -> (Vec<String>, Vec<String>) {
             current = name.to_owned();
         }
         let code = line.split("//").next().unwrap();
-        calls.extend((0..code.matches(".ExecuteCommandLists(").count()).map(|_| current.clone()));
+        calls.extend((0..code.matches(method).count()).map(|_| current.clone()));
     }
     (calls, test_modules)
 }
@@ -114,6 +115,22 @@ fn lists_with_textures_go_through_the_one_submission_that_waits() {
         "left: the submissions found, right: those listed here. A list that may read a title's texture goes through \
          Host::execute_command_lists; another one is listed in DIRECT with its reason"
     );
+}
+
+#[test]
+fn formerly_direct_buffer_sends_share_texture_ordering() {
+    // Night Drive keeps these graphics-queue sends behind the same paging
+    // waits as texture-bearing lists. They are no longer direct exceptions.
+    let required = [
+        ("card_back", 1usize), ("card_before_logged", 2),
+        ("copy_send_inline_graphics", 1), ("relay_card_back", 1), ("small_send", 1),
+    ];
+    let source = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/host.rs")).unwrap();
+    let (wrapped, _) = calls_for(&source, ".execute_command_lists(");
+    for (name, expected) in required {
+        assert_eq!(wrapped.iter().filter(|found| found.as_str() == name).count(), expected,
+            "{name} must use Host::execute_command_lists rather than a direct queue call");
+    }
 }
 
 #[test]
