@@ -7,7 +7,8 @@ RETIRED = (
     "pipeline worker stack", "quad-mask", "raw settings",
     "nvngx_dlssd.dll", "old texture-address lookup switch",
     "mip-worker byte budget", "mip workers", "vram",
-    "without a pipeline catalog",
+    "without a pipeline catalog", "technical key", "runtime key",
+    "technical name", "larp runtime",
 )
 
 def main():

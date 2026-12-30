@@ -55,7 +55,7 @@ internal sealed class SettingsPage {
         Search.GotKeyboardFocus+=(s,e)=>watermark();Search.LostKeyboardFocus+=(s,e)=>watermark();Search.TextChanged+=(s,e)=>watermark();
         Grid.SetColumn(Advanced,1);toolbar.Children.Add(searchBox);toolbar.Children.Add(Advanced);
         AutomationProperties.SetName(Search,"Search "+title+" settings");
-        Search.ToolTip="Search all settings, including advanced tuning, by name or technical key.";
+        Search.ToolTip="Find settings by name, including advanced tuning.";
         Advanced.ToolTip="Show less-common and experimental controls. Your configured overrides remain visible even when this is off.";
         View.Children.Add(toolbar);count.Style=(Style)window.Resources["Hint"];count.Margin=new Thickness(0,0,0,8);View.Children.Add(count);
         Tabs.Style=(Style)System.Windows.Markup.XamlReader.Parse(@"<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='TabControl'>
@@ -88,7 +88,7 @@ internal sealed class SettingsPage {
         stack.Children.Clear();stack.Margin=new Thickness(0);
         var titleBar=new DockPanel {LastChildFill=true,Margin=new Thickness(0,0,0,10)};
         var help=new Button {Content="?",Width=26,Height=26,Padding=new Thickness(0),Margin=new Thickness(8,0,0,0)};
-        AutomationProperties.SetName(help,"About "+label);AutomationProperties.SetHelpText(help,"Show or hide help for this setting. The tooltip includes its technical name.");
+        AutomationProperties.SetName(help,"About "+label);AutomationProperties.SetHelpText(help,"Show or hide help for this setting.");
         bool specificHelp=!string.IsNullOrWhiteSpace(description);
         DockPanel.SetDock(help,Dock.Right);if(specificHelp)titleBar.Children.Add(help);
         if(heading is TextBlock title) {title.Foreground=Brushes.WhiteSmoke;title.FontSize=14;title.FontWeight=FontWeights.SemiBold;title.TextWrapping=TextWrapping.Wrap;title.TextTrimming=TextTrimming.CharacterEllipsis;title.LineHeight=18;title.MaxHeight=36;title.ToolTip=label;title.Margin=new Thickness(0);title.VerticalAlignment=VerticalAlignment.Center;}
@@ -154,6 +154,12 @@ internal sealed class SettingsPage {
         if(!Equals(((ComboBoxItem)numberModel.Items[0]).Tag,""))throw new Exception("Displaying a saved value created a profile override.");
         number.Automatic.IsChecked=false;number.Input.Text="9";page.RefreshInherited();
         if(number.Input.Text!="9"||((ComboBoxItem)numberModel.SelectedItem).Tag as string!="9")throw new Exception("Refreshing inherited values changed an explicit choice.");
+        var helpModel=new ComboBox();helpModel.Items.Add(new ComboBoxItem {Content="Automatic",Tag=""});helpModel.SelectedIndex=0;
+        var described=new StackPanel();described.Children.Add(new TextBlock {Text="Audio scheduling"});described.Children.Add(helpModel);
+        page.Add("test:help","Audio scheduling","Mixing",described,"Helps audio meet playback deadlines.");
+        var help=((DockPanel)described.Children[0]).Children.OfType<Button>().Single();
+        foreach(string text in new[]{page.Search.ToolTip as string??"",AutomationProperties.GetHelpText(help)})
+            if(new[]{"technical key","runtime key","technical name"}.Any(term=>text.Contains(term,StringComparison.OrdinalIgnoreCase)))throw new Exception("Settings search or accessible help contains unnecessary implementation terms.");
         page.TestPresentation();
     }
     internal void TestSearch() {

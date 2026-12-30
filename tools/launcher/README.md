@@ -1,11 +1,11 @@
 # Night Drive launcher
 
-Night Drive uses the [larp runtime](https://git.larpcity.xyz/larpcity/larp) on Windows. The launcher manages profiles, graphics preparation, local saves and optional mods; larp provides the renderer, shader compiler, ray tracing, upscaling, and file streaming.
+Night Drive brings your game, graphics and audio settings, profiles, saves, and optional mods together in one Windows launcher. Powered by [larp](https://git.larpcity.xyz/larpcity/larp).
 
 ## Getting started
 
 1. Keep the `runtime` folder beside `VictoryLauncher.exe`. Open the launcher and select the folder containing `game_scarlett_master.exe`.
-2. Open **Launcher → Profiles** to pick a preset. Use **Graphics**, **Audio**, and **Performance** for their respective settings; each page has grouped tabs and search by name or runtime key.
+2. Open **Launcher → Profiles** to pick a preset. Use **Graphics**, **Audio**, and **Performance** for their respective settings; each page has grouped tabs and search by name.
 3. Choose **Play now** to start the title. To prepare graphics ahead of time, choose **Prepare graphics** or open **Preparation**.
 
 Choose **Choose save history…** to select a previous Night Drive save, or **Copy existing save…** to browse to a save folder. Both copy into an empty launcher session without changing the original. **Activity** shows setup and runtime output as it arrives. Choose **Open session logs** for the complete logs.
