@@ -39,8 +39,10 @@ internal sealed class SettingsPage {
             var grid=new Grid {Margin=new Thickness(0,8,0,4)};
             grid.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(1,GridUnitType.Star)});
             grid.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(1,GridUnitType.Star)});
+            grid.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});grid.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
             if(heading is FrameworkElement h){h.Margin=new Thickness(0,4,16,0);h.VerticalAlignment=VerticalAlignment.Center;}
             Grid.SetColumn(control,1);grid.Children.Add(heading);grid.Children.Add(control);stack.Children.Insert(0,grid);
+            grid.SizeChanged+=(s,e)=>{bool narrow=grid.ActualWidth<440;Grid.SetRow(control,narrow?1:0);Grid.SetColumn(control,narrow?0:1);Grid.SetColumnSpan(control,narrow?2:1);Grid.SetColumnSpan(heading,narrow?2:1);};
             stack.Children.Add(new TextBlock {Text=key,Foreground=(Brush)window.Resources["Muted"],FontSize=10,Margin=new Thickness(0,0,0,8)});
         }
         Group(group).Children.Add(row);rows.Add((label+" "+key+" "+description,row,group));Filter();
@@ -73,7 +75,8 @@ internal sealed class SettingNumber : StackPanel {
         Children.Add(Automatic);var line=new DockPanel();var buttons=new StackPanel {Orientation=Orientation.Horizontal};
         foreach(int delta in new[]{-1,1}) {var button=new Button {Content=delta<0?"−":"+",Padding=new Thickness(6,3,6,3)};button.Click+=(s,e)=>{
             double value=double.TryParse(Input.Text,System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out var v)?v:min;
-            Automatic.IsChecked=false;Input.Text=Math.Clamp(value+delta,min,max).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            double step=integer||max-min>10?1:0.1;
+            Automatic.IsChecked=false;Input.Text=Math.Round(Math.Clamp(value+delta*step,min,max),8).ToString(System.Globalization.CultureInfo.InvariantCulture);
         };buttons.Children.Add(button);}
         DockPanel.SetDock(buttons,Dock.Right);line.Children.Add(buttons);line.Children.Add(Input);Children.Add(line);Children.Add(Error);
         Error.Foreground=Brushes.OrangeRed;
@@ -87,7 +90,9 @@ internal sealed class SettingNumber : StackPanel {
         if(!TryValue(Input.Text,min,max,integer,out var value)){Error.Text=Input.ToolTip.ToString();return;}
         Error.Text="";string text=value.ToString(System.Globalization.CultureInfo.InvariantCulture);
         var item=model.Items.Cast<ComboBoxItem>().FirstOrDefault(i=>(string)i.Tag==text);
-        if(item==null){item=new ComboBoxItem {Content=text,Tag=text};model.Items.Add(item);}model.SelectedItem=item;
+        syncing=true;
+        try {if(item==null){item=new ComboBoxItem {Content=text,Tag=text};model.Items.Add(item);}model.SelectedItem=item;}
+        finally {syncing=false;}
     }
     internal void Refresh() {
         if(syncing)return;syncing=true;

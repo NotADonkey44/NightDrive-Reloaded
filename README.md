@@ -22,6 +22,7 @@ The practical consequence is worth knowing when you go looking for answers: wher
 | --- | --- |
 | **Runs the title natively** | Not an emulator and not a recompiler. The console executable runs directly against Direct3D 12. |
 | **Mod support and management** | A dedicated Mods tab for native DLL/ASI mods, optional VISE plugins and Luau scripts. Search and filter installed files, enable or disable multiple mods, and remove files with recoverable backups. See [mod setup](#mods-and-vise). |
+| **Grouped settings and profiles** | Dedicated Graphics, Audio, and Performance pages with searchable groups, supported enum choices and validated numeric controls. Import saved in-game graphics choices and keep them in launcher profiles. |
 | **Controls you can rebind** | 44 actions across five groups, with press-to-bind capture, conflict detection, alternative bindings and profiles. |
 | **Stability fix for NVIDIA** | Raises the driver's shader heap from 512 MiB to 1 or 2 GiB through the driver's own profile, which removes a known long-session crash. |
 | **Graphics prepared before you play** | Builds shaders and pipelines from your installed title files so the first minutes in a new scene are not spent compiling. |
@@ -32,8 +33,8 @@ The practical consequence is worth knowing when you go looking for answers: wher
 
 1. Extract the launcher package into its own folder. Keep the `runtime` folder beside `VictoryLauncher.exe`.
 2. Open `VictoryLauncher.exe`. Choose **Find my title…** or **Browse…** and select the folder containing the title's `game_scarlett_master.exe`.
-3. Expand **Play options**. Use **Profiles** to choose and apply a preset, **Display** for resolution and window settings, **Rendering** for upscaling and ray tracing, and **Frame rate** for the target and frame generation.
-4. Choose **Play now**, or open **Smoother play** to prepare shaders and pipelines before playing.
+3. Open **Launcher → Profiles** to choose a preset. Use **Graphics**, **Audio**, and **Performance** to configure their grouped settings. Additional overrides stay at runtime or in-game defaults until selected.
+4. Choose **Play now**, or open **Preparation** to prepare shaders and pipelines before playing.
 
 ### What it needs
 
@@ -45,12 +46,14 @@ The title calls into `xgameruntime.dll`, `xmem.dll` and `d3d12_xs.dll`; the runt
 
 | Area | What you can do |
 | --- | --- |
-| **Play** | Start with **Play now**, open **Mods** directly, or choose **Make it smoother** to prepare graphics. The banner fills the available space while the title folder and tools stay below it. |
-| **Play options** | Four tabs—**Profiles**, **Display**, **Rendering**, and **Frame rate**—group presets, window settings, upscaling, ray tracing, and frame generation. Saved profiles retain their choices. |
-| **Settings** | Configure HDR, NVIDIA Reflex, streaming and GPU memory budgets, decompression workers, and input. Every option can go back to the build's recommended value on its own. |
+| **Play** | Start with **Play now**, open **Mods** directly, or choose **Prepare graphics**. The banner fills the available space while the title folder and save tools stay below it. |
+| **Graphics** | Grouped display, upscaling, image quality, lighting, shadows, textures, effects and ray-tracing controls. Import recognized F10 settings into a profile; unrelated in-game settings stay intact. |
+| **Audio** | Mixing, voices, audio timing, controller audio and optional diagnostics, with the runtime's defaults preserved unless overridden. |
+| **Performance** | Frame pacing and generation, memory, streaming, storage, GPU submission, CPU scheduling, pipeline compilation, diagnostics and the NVIDIA shader heap control. |
+| **Launcher** | Apply Quality, Balanced or Lower memory presets, save/load profiles, and manage input preferences. All settings pages share one Apply and profile system. |
 | **Mods** | Manage native DLL/ASI mods, VISE plugins, and Luau scripts in one installed-file list. Search, filter, inspect enabled/disabled states, select multiple files, and remove files with recoverable backups. See [mod setup](#mods-and-vise). |
 | **Controls** | Rebind the keyboard keys and mouse buttons the title uses. See [Controls](#controls) below. |
-| **Smoother play** | Build shaders from the installed title or an extracted folder. Choose **Known startup**, **Slow and known**, or **All recorded** pipelines. Play loads the selected list when available; **All recorded** requires successful preparation first. **New pipelines during Play → Queue when created** starts compiling new pipelines earlier after the initial world load, without expanding the startup preparation queue. It can reduce first-use waits but may increase background work. |
+| **Preparation** | Build shaders from the installed title or an extracted folder. Select pipeline scope under **Performance → Compilation**. Play loads the selected list when available; **All recorded** requires successful preparation first. **Queue when created** starts compiling new pipelines earlier after the initial world load; it can reduce first-use waits but may increase background work. |
 | **Saves and profiles** | In **Play → Saves**, back up your progress to a `.ndsave` file or restore it. Restore keeps the saves it replaces in a recovery backup in the session folder. You can still copy saves from an older session. Save backups don’t include profiles, settings, or graphics caches. |
 | **Activity** | Review everything this session has done, and open the session folder for logs. |
 
@@ -98,7 +101,7 @@ Presets default to **DittoSR upscaling with 2× DLSS frame generation**, which r
 
 Frame generation is the setting that clearly raises what you see on screen, because it adds frames between the ones the title draws.
 
-The in-game panel (**FPS display** under Play options, or **F9** in play) reports the title's own rate, and the rate frame generation presents at in brackets after it. The runtime's log file records only the first of those, so a generated session will read lower in the log than it looks in play.
+The in-game panel (**FPS display** under **Performance → Frame pacing**, or **F9** in play) reports the title's own rate, and the rate frame generation presents at in brackets after it. The runtime's log file records only the first of those, so a generated session will read lower in the log than it looks in play.
 
 ### Audio
 
@@ -108,7 +111,7 @@ Audio crackling has been reported and remains under investigation. [Preview 29](
 
 larp keeps compiled pipeline code in an NVIDIA driver shader heap that is **512 MiB by default**. In long sessions that heap fills, and the driver removes the device — the title closes with `0x887A0005` and a "device removed" message. That failure sends most people looking for a fix in the first place.
 
-Night Drive fixes it at the driver level. The **Settings** page has a *Shader heap* card, shown only when an NVIDIA card is present, that reads the current value and offers **1024 MiB** or **2048 MiB**. It writes through the driver's own profile store, so the change is visible in the NVIDIA control panel and applies to this title only.
+Night Drive fixes it at the driver level. **Performance → Driver** has a *Shader heap* card, shown only when an NVIDIA card is present, that reads the current value and offers **1024 MiB** or **2048 MiB**. It writes through the driver's own profile store, so the change is visible in the NVIDIA control panel and applies to this title only.
 
 The write needs administrator rights; the driver refuses it otherwise, so the card raises the Windows UAC prompt itself rather than asking you to open a terminal. Reading the current value needs no privileges.
 
@@ -117,6 +120,8 @@ The card tells you plainly when the heap is still too small for long sessions, a
 ## Screenshots
 
 These are Night Drive's own interface, captured from the launcher itself. No game footage is included, so nothing here needs a copy of the title to look at.
+
+The screenshots below show the earlier layout; the current Graphics, Audio, Performance and Launcher navigation is described above.
 
 | | |
 |---|---|

@@ -42,6 +42,7 @@ internal sealed partial class LarpLauncher {
             var row=new StackPanel {Margin=new Thickness(0,0,0,8)};
             if(label!=null)row.Children.Add(label);
             if(numericChoices.TryGetValue(pair.Key,out var spec)) {
+                if(label!=null&&spec.Unit.Trim().Length>0)label.Text=titles[pair.Key]+" ("+spec.Unit.Trim()+")";
                 var editor=new SettingNumber(model,spec.Min,spec.Max,true,SettingsEdited);System.Windows.Automation.AutomationProperties.SetName(editor.Input,titles[pair.Key]);System.Windows.Automation.AutomationProperties.SetName(editor.Automatic,titles[pair.Key]+" runtime default");numberEditors[pair.Key]=editor;row.Children.Add(editor);
             } else row.Children.Add(model);
             string page=PageFor(pair.Key),group=GroupFor(pair.Key,page);
@@ -177,6 +178,11 @@ internal sealed partial class LarpLauncher {
             if(numeric.Value.Valid||Get(numeric.Key)!=old)throw new Exception("Invalid number overwrote its profile value.");
             bool refused=false;try{ValidateNumberEdits();}catch(InvalidOperationException){refused=true;}if(!refused)throw new Exception("Invalid numeric edit did not block Apply.");
             numeric.Value.Automatic.IsChecked=true;
+            var decimalEditor=numberEditors.First(e=>extraNumbers.TryGetValue(e.Key,out var spec)&&!spec.Integer&&spec.Min<=0&&spec.Max>=0.5);
+            decimalEditor.Value.Automatic.IsChecked=false;decimalEditor.Value.Input.Text="0.";
+            if(decimalEditor.Value.Input.Text!="0.")throw new Exception("Numeric editing rewrote an unfinished decimal.");
+            decimalEditor.Value.Input.Text="0.5";
+            if(Get(decimalEditor.Key)!="0.5")throw new Exception("Decimal editor did not accept a fractional value.");
         } finally {ApplySettings(new System.Xml.Linq.XElement("profile",before.Select(e=>new System.Xml.Linq.XElement("setting",new System.Xml.Linq.XAttribute("key",e.Key),e.Value))));}
     }
 }
