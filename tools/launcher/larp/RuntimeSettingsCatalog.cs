@@ -7,7 +7,7 @@ using System.Linq;
 // hand. Every entry names a variable that a reader in vendor/larp actually
 // reads: option values are the words or numbers that reader accepts, and a
 // numeric Min/Max is the range its own parser clamps to (never a launcher
-// invention). "Runtime default|" (an empty value) is always the first option,
+// invention). "Automatic|" (an empty value) is always the first option,
 // so nothing is written to the launch environment until a person chooses
 // otherwise and larp keeps deciding its own default. Keys already owned by the
 // launcher, file paths, safe-mode/process switches and test/build switches are
@@ -22,7 +22,7 @@ internal static class RuntimeSettingsCatalog {
     }
 
     const string Graphics="Graphics",Audio="Audio",Performance="Performance";
-    const string RuntimeDefault="Runtime default|";
+    const string RuntimeDefault="Automatic|";
     // On|1 and Off|0. Used where the reader parses a switch word (on words
     // 1/on/true/yes, off words 0/off/false/no). A reader that only accepts one
     // specific value gets an explicit option list instead.
@@ -526,7 +526,7 @@ internal static class RuntimeSettingsCatalog {
             } else {
                 if(e.Integer)throw new InvalidOperationException("Option entry cannot be marked Integer: "+id);
                 if(e.Options==null||e.Options.Length<2)throw new InvalidOperationException("Option entry needs the runtime default and at least one value: "+id);
-                if(e.Options[0]!=RuntimeDefault)throw new InvalidOperationException("Option entry must start with Runtime default| (an empty value): "+id);
+                if(e.Options[0]!=RuntimeDefault)throw new InvalidOperationException("Option entry must start with Automatic| (an empty value): "+id);
                 var values=new HashSet<string>(StringComparer.Ordinal);
                 for(int i=0;i<e.Options.Length;i++) {
                     string option=e.Options[i]??"";int split=option.IndexOf('|');

@@ -252,9 +252,9 @@ internal sealed partial class LarpLauncher {
         form=Card(settings);
         Heading("Memory & streaming");
         NumericChoice("--stream-budget","Game streaming budget","Automatic",1,1048576," MB",MemoryBudgets);
-        NumericChoice("--card-budget","GPU memory budget","Runtime default",1,1048576," MB",MemoryBudgets);
+        NumericChoice("--card-budget","GPU memory budget","Automatic",1,1048576," MB",MemoryBudgets);
         NumericChoice("LARP_DSTORAGE_WORKERS","Decompression threads","Automatic",1,64,"",Enumerable.Range(1,64));
-        NumericChoice("LARP_DSTORAGE_STAGING_MB","Storage staging buffer","Runtime default",16,512," MB",new[]{16,24,32,48,64,96,128,192,256,384,512});
+        NumericChoice("LARP_DSTORAGE_STAGING_MB","Storage staging buffer","Automatic",16,512," MB",new[]{16,24,32,48,64,96,128,192,256,384,512});
         form=Card(settings);
         Heading("Input");
         Choice("LARP_CONTROLS","Control mode","Automatic|auto","Keyboard and mouse|mnk","Gamepad|pad");
@@ -499,26 +499,27 @@ internal sealed partial class LarpLauncher {
         return !File.Exists(Path.Combine(session,"setup-complete"))&&
             !(Directory.Exists(Path.Combine(session,"data"))&&File.Exists(Path.Combine(session,"play.log")));
     }
+    const string SettingsSearchHint="Search settings by name. Automatic lets Night Drive choose.";
     void AddExpertSettings(Panel page) {
         var body=new StackPanel();
         var expander=new Expander {Header="Expert settings",Content=body};
         page.Children.Add(new Border {Style=(Style)view.Resources["Card"],Child=expander});
         var filter=new TextBox {Margin=new Thickness(0,6,0,12)};
         System.Windows.Automation.AutomationProperties.SetName(filter,"Search Expert settings");
-        body.Children.Add(new TextBlock {Text="Search by setting name or runtime key. Runtime default leaves the choice to larp.",Style=(Style)view.Resources["Hint"]});
+        body.Children.Add(new TextBlock {Text=SettingsSearchHint,Style=(Style)view.Resources["Hint"]});
         body.Children.Add(filter);
         var entries=new List<KeyValuePair<string,StackPanel>>();
         Action<string,string,string[]> add=(key,title,values)=>{
             var row=new StackPanel();body.Children.Add(row);form=row;Choice(key,title,values);
             entries.Add(new KeyValuePair<string,StackPanel>(title+" "+key,row));
         };
-        add("LARP_TEXTURE_DETAIL","Streamed texture detail",new[]{"Runtime default|","Full|full","One level lower|1","Two levels lower|2"});
-        add("LARP_BYTE_VIEWS","Buffer views",new[]{"Runtime default|","Use element offsets|0"});
+        add("LARP_TEXTURE_DETAIL","Streamed texture detail",new[]{"Automatic|","Full|full","One level lower|1","Two levels lower|2"});
+        add("LARP_BYTE_VIEWS","Buffer views",new[]{"Automatic|","Use element offsets|0"});
 
-        add("LARP_NIGHTDRIVE_MIPS_READ_POOL","Reuse streamed texture read buffers",new[]{"Runtime default|","On|1","Off|0"});
-        add(MipAheadBudgetSwitch,"Mip-worker byte budget",new[]{"Runtime default (64 MiB)|","32 MiB|32","128 MiB|128","256 MiB|256","512 MiB|512"});
+        add("LARP_NIGHTDRIVE_MIPS_READ_POOL","Reuse streamed texture read buffers",new[]{"Automatic|","On|1","Off|0"});
+        add(MipAheadBudgetSwitch,"Mip-worker byte budget",new[]{"Automatic (64 MiB)|","32 MiB|32","128 MiB|128","256 MiB|256","512 MiB|512"});
         add(AsyncResidencySwitch,"Async texture residency (experimental)",new[]{"Off|0","On|1"});
-        add("LARP_NIGHTDRIVE_MIPS_KEEP_REUSED","Prefer keeping frequently reloaded textures",new[]{"Runtime default|","On|1","Off|0"});
+        add("LARP_NIGHTDRIVE_MIPS_KEEP_REUSED","Prefer keeping frequently reloaded textures",new[]{"Automatic|","On|1","Off|0"});
         add("LARP_SKIP_BINK","Startup videos",new[]{"Play|0","Skip|1"});
         // Measurement only: these make the runtime log where a frame's time
         // goes, and both cost frame time themselves, so they stay off unless

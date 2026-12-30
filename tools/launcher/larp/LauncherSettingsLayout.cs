@@ -76,7 +76,7 @@ internal sealed partial class LarpLauncher {
             if(choices.ContainsKey(entry.Key))throw new InvalidOperationException("Duplicate setting: "+entry.Key);
             var row=new StackPanel {Margin=new Thickness(0,0,0,8)};form=row;
             if(entry.Min.HasValue) {
-                Choice(entry.Key,entry.Label,"Runtime default|");
+                Choice(entry.Key,entry.Label,"Automatic|");
                 var model=choices[entry.Key];row.Children.Remove(model);
                 var editor=new SettingNumber(model,entry.Min.Value,entry.Max.Value,entry.Integer,SettingsEdited);
                 System.Windows.Automation.AutomationProperties.SetName(editor.Input,entry.Label);System.Windows.Automation.AutomationProperties.SetName(editor.Automatic,entry.Label+" runtime default");
@@ -169,6 +169,8 @@ internal sealed partial class LarpLauncher {
     }
     void TestSettingsPages() {
         RuntimeSettingsCatalog.Validate();
+        if(SettingsSearchHint.Contains("larp",StringComparison.OrdinalIgnoreCase)||SettingsSearchHint.Contains("Runtime default",StringComparison.OrdinalIgnoreCase)||!SettingsSearchHint.Contains("Automatic"))throw new Exception("Settings hint is inconsistent with the displayed choices.");
+        foreach(var model in choices.Values)foreach(ComboBoxItem item in model.Items)if((item.Content as string??"").Contains("Runtime default",StringComparison.OrdinalIgnoreCase))throw new Exception("A settings choice still uses an obsolete label.");
         SettingNumber.TestIntegratedInput();
         SettingsPage.TestPublicControls(view);
         foreach(string text in RuntimeSettingsCatalog.Entries.Select(e=>e.Description).Concat(TitleSettingsCatalog.Entries.Select(e=>e.Description))) {

@@ -190,7 +190,7 @@ internal sealed class SettingsPage {
 // with a default toggle and +/- buttons; invalid text never overwrites it.
 internal sealed class SettingNumber : StackPanel {
     internal readonly TextBox Input=new TextBox {MinWidth=32,Margin=new Thickness(0,0,6,0)};
-    internal readonly CheckBox Automatic=new CheckBox {Content="Runtime default",Margin=new Thickness(0,4,0,8)};
+    internal readonly CheckBox Automatic=new CheckBox {Content="Automatic",Margin=new Thickness(0,4,0,8)};
     internal readonly TextBlock Error=new TextBlock {TextWrapping=TextWrapping.Wrap};
     readonly ComboBox model;readonly double min,max;readonly bool integer;bool syncing;
     string inherited="Automatic — determined at launch";

@@ -93,6 +93,6 @@ VODKA is a different larp-based launcher, not a dependency of Night Drive. A mod
 
 ## Memory and streaming
 
-The title streaming budget and GPU memory budget are separate. Leave them at **Runtime default** unless you want to override the corresponding budget. **Decompression threads** defaults to **Automatic**. The **Storage staging buffer** controls the amount of memory available to stage streaming data. These same selections apply to Play and graphics preparation.
+The title streaming budget and GPU memory budget are separate. Leave them at **Automatic** unless you want to override the corresponding budget. **Decompression threads** defaults to **Automatic**. The **Storage staging buffer** controls the amount of memory available to stage streaming data. These same selections apply to Play and graphics preparation.
 
 See [build and packaging](../../docs/release-packaging.md) for runtime components, source, and package verification.
