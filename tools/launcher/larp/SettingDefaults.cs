@@ -33,6 +33,14 @@ using System.Collections.Generic;
 // example the last run's value).
 internal static class SettingDefaults {
     static readonly Dictionary<string,string> Defaults=new(StringComparer.Ordinal) {
+        // dstorage.rs set_staging_buffer_size: no override preserves the title's request.
+        {"LARP_DSTORAGE_STAGING_MB","Title request (32 MiB on the supported title)"},
+        // dstorage.rs STARTED: CPU/RAM cap, then at most four on UMA.
+        {"LARP_DSTORAGE_WORKERS","Automatic (CPU, RAM and GPU dependent)"},
+        // Night Drive mips.rs ahead-budget parser.
+        {"LARP_NIGHTDRIVE_MIPS_AHEAD_MIB","64 MiB"},
+        {"--stream-budget","Automatic (title and available memory)"},
+        {"--card-budget","Automatic (GPU memory budget)"},
         // ==================================================================
         // Graphics: display, image quality, upscaling, ray tracing, textures
         // ==================================================================
