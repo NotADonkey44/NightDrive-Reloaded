@@ -190,7 +190,7 @@ internal sealed partial class LarpLauncher {
         preset.SelectionChanged+=(s,e)=>usePreset.IsEnabled=preset.SelectedIndex>=0&&preset.SelectedIndex<CustomPreset;
         Button(presets,"Save profile…",()=>TransferProfile(false)); Button(presets,"Load profile…",()=>TransferProfile(true));form.Children.Add(presets);
         var display=PlayTab("Display",true);form=display[0];
-        Choice("LARP_RESOLUTION","Output resolution","Title default|","4K|4k","1440p|1440p","1080p|1080p","936p|936p","720p|720p");
+        Choice("LARP_RESOLUTION","Output resolution","Game default|","4K|4k","1440p|1440p","1080p|1080p","936p|936p","720p|720p");
         Choice("LARP_DISPLAY_MODE","Window mode","Windowed|windowed","Borderless fullscreen|borderless");form=display[1];
         Choice("LARP_NO_TEARING","Screen tearing","Allow (lowest latency)|","Prevent (composited)|1");
         form.Children.Add(new TextBlock {Style=(Style)view.Resources["Hint"],Text="Preventing tearing asks Windows to compose each frame before it reaches the screen. That costs about one frame of latency, so leave it on Allow unless you can see tearing."});
@@ -201,7 +201,7 @@ internal sealed partial class LarpLauncher {
         Choice("LARP_NIGHTDRIVE_DISABLE_DXR","Hardware ray tracing","On (recommended)|","Off (for troubleshooting)|1");
         choices["LARP_NIGHTDRIVE_DISABLE_DXR"].ToolTip="Turning ray tracing off can leave lighting and reflections missing. Some scenes may not load correctly without it.";
         var frames=PlayTab("Frame rate",true);form=frames[0];
-        Choice("LARP_FRAME_RATE","Frame rate target","Title default|","30 FPS|30","40 FPS|40","60 FPS|60","120 FPS|120","Effectively uncapped (1,000 FPS target)|1000");
+        Choice("LARP_FRAME_RATE","Frame rate target","Game default|","30 FPS|30","40 FPS|40","60 FPS|60","120 FPS|120","Effectively uncapped (1,000 FPS target)|1000");
         Choice("LARP_PERF_OVERLAY","FPS display","Compact|mini","Detailed|medium","Off|off");form=frames[1];
         Choice("LARP_FRAME_GENERATION","Frame generation","Off|off","2×|2x","3×|3x","4×|4x","5×|5x","6×|6x");
         Choice("LARP_FRAME_GENERATOR","Frame generator","Automatic|","DLSS|dlss","FSR|fsr","MVFG|mvfg","DittoSR|ditto");
@@ -382,7 +382,7 @@ internal sealed partial class LarpLauncher {
         Set("LARP_DISPLAY_MODE",(string)profile.Element("fullscreen")=="false"?"windowed":"borderless");
         switch((string)profile.Element("res")) {
             case "1440p": case "1080p to 1440p": Set("LARP_RESOLUTION","1440p");break;
-            case "Title default": Set("LARP_RESOLUTION","");break;
+            case "Title default": case "Game default": Set("LARP_RESOLUTION","");break;
         }
         var dlss=(string)profile.Element("dlss");
         if(dlss=="off")Set("LARP_UPSCALER","off");

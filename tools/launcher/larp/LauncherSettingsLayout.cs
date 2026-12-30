@@ -44,7 +44,7 @@ internal sealed partial class LarpLauncher {
             if(label!=null)row.Children.Add(label);
             if(numericChoices.TryGetValue(pair.Key,out var spec)) {
                 if(label!=null&&spec.Unit.Trim().Length>0)label.Text=titles[pair.Key]+" ("+spec.Unit.Trim()+")";
-                var editor=new SettingNumber(model,spec.Min,spec.Max,true,SettingsEdited);System.Windows.Automation.AutomationProperties.SetName(editor.Input,titles[pair.Key]);System.Windows.Automation.AutomationProperties.SetName(editor.Automatic,titles[pair.Key]+" runtime default");numberEditors[pair.Key]=editor;row.Children.Add(editor);
+                var editor=new SettingNumber(model,spec.Min,spec.Max,true,SettingsEdited);System.Windows.Automation.AutomationProperties.SetName(editor.Input,titles[pair.Key]);System.Windows.Automation.AutomationProperties.SetName(editor.Automatic,titles[pair.Key]+" automatic");numberEditors[pair.Key]=editor;row.Children.Add(editor);
             } else row.Children.Add(model);
             string page=PageFor(pair.Key),group=GroupFor(pair.Key,page);
             settingRows.Add(pair.Key,row);settingPages[page].Add(pair.Key,titles[pair.Key],group,row,model.ToolTip as string??"");
@@ -79,9 +79,12 @@ internal sealed partial class LarpLauncher {
                 Choice(entry.Key,entry.Label,"Automatic|");
                 var model=choices[entry.Key];row.Children.Remove(model);
                 var editor=new SettingNumber(model,entry.Min.Value,entry.Max.Value,entry.Integer,SettingsEdited);
-                System.Windows.Automation.AutomationProperties.SetName(editor.Input,entry.Label);System.Windows.Automation.AutomationProperties.SetName(editor.Automatic,entry.Label+" runtime default");
+                System.Windows.Automation.AutomationProperties.SetName(editor.Input,entry.Label);System.Windows.Automation.AutomationProperties.SetName(editor.Automatic,entry.Label+" automatic");
                 numberEditors.Add(entry.Key,editor);extraNumbers.Add(entry.Key,(entry.Min.Value,entry.Max.Value,entry.Integer));row.Children.Add(editor);
             } else Choice(entry.Key,entry.Label,entry.Options);
+            // Retain the profile model for older configurations, but do not offer
+            // a diagnostics-only feature that this packaged runtime cannot use.
+            if(entry.Key=="LARP_DSTORAGE_CACHE_CHECK")continue;
             choices[entry.Key].ToolTip=entry.Description;
             row.Children.Add(new TextBlock {Text=entry.Description,Style=(Style)view.Resources["Hint"]});
             settingRows.Add(entry.Key,row);settingPages[entry.Page].Add(entry.Key,entry.Label,entry.Group=="Textures & memory"?"Textures & detail":entry.Group,row,entry.Description);
@@ -171,6 +174,9 @@ internal sealed partial class LarpLauncher {
         RuntimeSettingsCatalog.Validate();
         if(SettingsSearchHint.Contains("larp",StringComparison.OrdinalIgnoreCase)||SettingsSearchHint.Contains("Runtime default",StringComparison.OrdinalIgnoreCase)||!SettingsSearchHint.Contains("Automatic"))throw new Exception("Settings hint is inconsistent with the displayed choices.");
         foreach(var model in choices.Values)foreach(ComboBoxItem item in model.Items)if((item.Content as string??"").Contains("Runtime default",StringComparison.OrdinalIgnoreCase))throw new Exception("A settings choice still uses an obsolete label.");
+        foreach(var model in choices.Values)foreach(ComboBoxItem item in model.Items)if((item.Content as string??"").Contains("Title default",StringComparison.OrdinalIgnoreCase))throw new Exception("A settings choice still uses an obsolete game-default label.");
+        if(settingRows.ContainsKey("LARP_DSTORAGE_CACHE_CHECK")||!choices.ContainsKey("LARP_DSTORAGE_CACHE_CHECK"))throw new Exception("Unavailable diagnostics must remain profile-compatible but not visible.");
+        if(LogicallyInside(choices["LARP_DSTORAGE_CACHE_CHECK"],settingPages["Performance"].View))throw new Exception("Unavailable diagnostics are attached to the public page.");
         SettingNumber.TestIntegratedInput();
         SettingsPage.TestPublicControls(view);
         foreach(string text in RuntimeSettingsCatalog.Entries.Select(e=>e.Description).Concat(TitleSettingsCatalog.Entries.Select(e=>e.Description))) {
@@ -204,6 +210,10 @@ internal sealed partial class LarpLauncher {
     void TestSettingPlans() {
         var before=Snapshot();
         try {
+            foreach(string label in new[]{"Title default","Game default"}) {
+                Set("LARP_RESOLUTION","4k");ApplyLegacy(new System.Xml.Linq.XElement("profile",new System.Xml.Linq.XElement("res",label)));
+                if(Get("LARP_RESOLUTION")!="")throw new Exception("Game-default selection did not preserve legacy profile compatibility.");
+            }
             foreach(var e in RuntimeSettingsCatalog.Entries) {
                 string value=e.Min.HasValue?e.Min.Value.ToString(System.Globalization.CultureInfo.InvariantCulture):e.Options.Last().Split('|')[1];
                 ApplySettings(new System.Xml.Linq.XElement("profile",new System.Xml.Linq.XElement("setting",new System.Xml.Linq.XAttribute("key",e.Key),value)));
