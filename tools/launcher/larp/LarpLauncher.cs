@@ -114,6 +114,14 @@ internal sealed class LarpLauncher {
 
     [STAThread] static int Main(string[] args) {
         var app = new Application();
+        if(args.Length==3 && args[0]=="--test-audio-delivery") {
+            using(var log=new StreamWriter(args[2])) {
+                try {
+                    string folder=AudioDeliveryCapture.NativeTest(args[1],line=>{lock(log){log.WriteLine(line);log.Flush();}});
+                    log.WriteLine("Audio trace ownership, silent Windows output and XML export passed. "+folder);return 0;
+                }catch(Exception ex){log.WriteLine(ex);return 1;}
+            }
+        }
         if(args.Length==3 && args[0]=="--setup-runtime") {
             using(var log=new StreamWriter(args[2])) {
                 try {
@@ -524,6 +532,7 @@ internal sealed class LarpLauncher {
         // asked for. LARP_CARD_TIMES also needs no extra build.
         add("LARP_DRAW_TIMES","Log per-draw CPU timings",new[]{"Off|","On|1"});
         add("LARP_CARD_TIMES","Log GPU time by kind of work",new[]{"Off|","On|1"});
+        add(AudioDeliveryCapture.Choice,"Record Windows audio delivery (test build)",new[]{"Next Play: first two minutes of audio|1","Off|0"});
         filter.TextChanged+=(s,e)=>{foreach(var row in entries)row.Value.Visibility=row.Key.IndexOf(filter.Text.Trim(),StringComparison.OrdinalIgnoreCase)>=0?Visibility.Visible:Visibility.Collapsed;};
     }
     void TransferBindings(bool import) {
@@ -1340,8 +1349,10 @@ internal sealed class LarpLauncher {
                 if(!warm&&Get("pipeline-scope")=="all"&&selected==null)
                     updates.Enqueue("Using Known startup. Prepare All recorded for these settings to load that list at startup.");
                 int exit;
-                try {exit=await Task.Run(()=>Run(plan,log,setup,updates.Enqueue));}
+                var audio=!warm&&Get(AudioDeliveryCapture.Choice)=="1"?new AudioDeliveryCapture(plan.WorkingDirectory,updates.Enqueue):null;
+                try {exit=await Task.Run(()=>Run(plan,log,setup,line=>{updates.Enqueue(line);audio?.Observe(line);}));}
                 finally {
+                    if(audio!=null)await audio.StopAsync();
                     if(vise&&LarpMods.Vise.IsInstalled(viseHome))
                         await Task.Run(()=>LarpMods.Vise.CaptureRuntimeChanges(viseHome,plan.FileName,updates.Enqueue));
                 }
@@ -1405,6 +1416,9 @@ internal sealed class LarpLauncher {
         }
     }
     void SelfTest() {
+        AudioDeliveryCapture.SelfTest(AppRoot);
+        if(Get(AudioDeliveryCapture.Choice)!="1")
+            throw new Exception("Audio capture choice is missing");
         // Walk up the visual tree to prove a control really sits on the named page.
         Func<FrameworkElement,string,bool> inside=(element,name)=>{
             for(DependencyObject node=element;node!=null;node=VisualTreeHelper.GetParent(node))
@@ -1466,6 +1480,7 @@ internal sealed class LarpLauncher {
         string tmp=Path.Combine(Path.GetTempPath(),"nd-larp-test-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(tmp);
         try {
             AppRoot=Path.Combine(tmp,"app"); game.Text=tmp; File.WriteAllText(Path.Combine(tmp,"game_scarlett_master.exe"),"");
+            if(Env.Of(Plan(false),AudioDeliveryCapture.Choice)!=null)throw new Exception("Audio capture choice leaks into runtime settings");
             // A graphics preset does not control executable mods. Preparation always
             // suppresses both loaders, even when Play was explicitly opted into them.
             Set(ViseChoice,"1");Set(NativeModsSwitch,"1");
