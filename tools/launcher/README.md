@@ -30,11 +30,11 @@ Diagnostics can reduce performance. Leave them off unless you are troubleshootin
 
 Additional settings start at **Automatic** or **Keep**, preserving your existing choices. **Import in-game graphics** brings saved F10 options into your profile. Choosing **Game default** restores that option to the game's default. Changes apply the next time you play; use F10 to adjust settings during gameplay. Night Drive keeps unrelated settings intact and backs up the settings file before changing it.
 
-**Mip-worker byte budget** sets how much estimated texture data the mip workers can prepare ahead. The default is **64 MiB** and at most **256 textures** can be queued or in progress regardless of the byte setting. Work that does not fit uses normal streaming. This is not a total VRAM limit. Changing the budget takes effect on the next launch and does not require preparing pipelines again on the same runtime.
+Under **Performance → Memory & streaming**, the texture-preparation budget controls how much texture data can be prepared in advance. Increasing it allows more preparation ahead of gameplay but can use more memory; it does not set your graphics card’s total memory limit. The default is **64 MiB**. Textures outside this budget still load normally when needed. Changes take effect the next time you play; you do not need to prepare graphics again just for this change.
 
 ## Profiles and display
 
-- **Quality** selects Series X, 1440p output, DittoSR Quality, a 120 FPS target, borderless fullscreen, and HDR. It uses **Slow and known pipelines** and a 384 MB storage staging buffer, with automatic decompression threads. Its texture streaming and residency options are under **Performance → Memory & streaming**; async residency is experimental.
+- **Quality** selects Series X, 1440p output, DittoSR Quality, a 120 FPS target, borderless fullscreen, and HDR. It uses **Slow and known pipelines** and a 384 MB storage staging buffer, with automatic decompression threads. Find its texture loading and video-memory options under **Performance → Memory & streaming**. Experimental options are marked in their help.
 - **Balanced** selects Series X, 1080p output, and Balanced render scale.
 - Both **Quality** and **Balanced** default to NVIDIA Reflex off.
 - **Lower memory — Series S** selects Series S and 1080p output.
@@ -42,7 +42,7 @@ Additional settings start at **Automatic** or **Keep**, preserving your existing
 
 **Active settings** shows the matching preset, or **Custom** if the applied settings differ from all three. Choosing or resetting a preset does not change the cache folder.
 
-Window mode, output resolution, and render scale are separate controls. Choose **Windowed** or **Borderless fullscreen**. Render scale applies when using a runtime upscaler, rather than the title’s own upscaler. DLSS, FSR, and DittoSR require compatible hardware and their respective runtime components.
+Window mode, output resolution, and render scale are separate controls. Choose **Windowed** or **Borderless fullscreen**. Render scale applies to the launcher’s selected upscaler, not the game’s built-in upscaler. DLSS, FSR, and DittoSR require compatible hardware; Night Drive installs the components they need.
 
 Under **Performance → Frame pacing**, choose a frame-rate target or **Effectively uncapped (1,000 FPS target)**. The **FPS display** defaults to Compact; Detailed and Off are also available. Press **F9** in-game to toggle the performance panel. **Hardware ray tracing** is on by default under **Graphics → Ray tracing**. Turning it off is for troubleshooting: larp skips hardware ray-tracing work rather than substituting a software renderer, so lighting or reflections can be missing and some scenes may not load correctly.
 
@@ -52,9 +52,9 @@ Use **Save profile…** and **Load profile…** to keep multiple configurations.
 
 All built-in presets default to **DittoSR** and **New pipelines during Play → Queue when created**. Existing saved choices are respected. Early queueing starts after the initial world load and does not expand the startup preparation list.
 
-In **Preparation → Graphics files**, use **Build from title files** or **Build from extracted folder…** to populate larp’s shader cache without a pipeline catalog.
+In **Preparation → Graphics files**, use **Build from title files** or **Build from extracted folder…** to prepare shaders from your game files. You can do this even if you have not played yet or imported any graphics-preparation records. Shaders are the programs that draw the game’s picture; this step prepares them without opening the game.
 
-For a local recipe catalog, choose a **Preparation scope** under **Performance → Compilation**:
+To prepare graphics using records collected during play or imported from a pack, choose a **Preparation scope** under **Performance → Compilation**. Pipelines combine shaders with the drawing settings a scene needs:
 
 | Scope | Recipes selected |
 | --- | --- |
