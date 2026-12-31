@@ -19,10 +19,16 @@ A more coherent launcher, clearer graphics preparation, and an updated compatibi
 - Open **Preparation** to build shaders and prepare pipelines for your selected settings. Preparing graphics reduces first-use compilation work; it cannot cover every new scene in advance.
 - VISE remains optional and is not bundled. Install its official Windows Runner Bundle through the Mods page, then add compatible plugins or scripts. Only install mods you trust.
 
+## Updating from Preview 29
+
+Extract the new package into its own folder and keep `runtime` beside `VictoryLauncher.exe`. Keep your existing saves, profiles, recipe catalogs and caches; do not delete them. Open **Preparation** and run **Prepare pipelines** once before Play, using your selected profile, because the runtime and replacement shaders have changed since Preview 29.
+
+If you already prepared graphics with the matching 0.2.0 test build and the same settings, you can keep that prepared cache. Saved profiles retain explicitly enabled diagnostics; turn those options off under **Audio → Diagnostics** and **Performance → Diagnostics** for normal play.
+
 ## Known limitations
 
 - Audio crackling or skipping may still occur in scenes with heavy frame drops.
 - Performance and compatibility depend on the title, scene, hardware, drivers and selected settings. Preparation does not guarantee stall-free play.
 - An enabled mod is available for the next launch, not a guarantee it has attached successfully. Mods that require another launcher's hooks or a particular runtime build may not work.
 
-See the [launcher guide](../tools/launcher/README.md) for setup, profiles, graphics preparation and mod management. No game files or proprietary vendor components are included.
+Video playback limitations remain unchanged. See the [launcher guide](../tools/launcher/README.md) for setup, profiles, graphics preparation and mod management, and the [credits](../README.md#credits) for the projects and carried contributions behind Night Drive. No game files or proprietary vendor components are included.
