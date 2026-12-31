@@ -1,0 +1,42 @@
+diff --git a/apps/larp/src/hooks.rs b/apps/larp/src/hooks.rs
+index d1149470bb765dd6d5c61bdaf6eea436f421d34d..6bed7606f3bfa890a9660fead9612e42808b5ec2 100644
+--- a/apps/larp/src/hooks.rs
++++ b/apps/larp/src/hooks.rs
+@@ -277,7 +277,8 @@ pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
+     }
+     // SAFETY: same hash-matched image and pre-title installation as above.
+     match unsafe { larp_hle::mixed_output::install(base, spec) } {
+-        Ok(()) => tracing::info!("audio: mixed-output queue observation installed"),
++        Ok(true) => tracing::info!("audio: mixed-output queue observation installed"),
++        Ok(false) => {},
+         Err(e) => tracing::warn!("audio: mixed-output queue observation not installed: {e}"),
+     }
+ }
+diff --git a/crates/larp-hle/src/mixed_output.rs b/crates/larp-hle/src/mixed_output.rs
+index 39c30f73d700c74353cb7b5f646dfa66c8730bbd..fac81ccb1f3c17d3eb9c50d5ff80e87edb4d283a 100644
+--- a/crates/larp-hle/src/mixed_output.rs
++++ b/crates/larp-hle/src/mixed_output.rs
+@@ -56,17 +56,19 @@ thread_local! {
+ /// Installs only for the known title image, before its threads start. The
+ /// caller has already matched the spatial initializer specification by hash.
+ /// A mismatched writer prologue is refused by the loader, not patched blindly.
++/// Returns whether the observation hook was installed; false when disabled or
++/// when the image does not use this adapter.
+ ///
+ /// # Safety
+ /// `base` is the matching mapped image and no title thread is running.
+-pub unsafe fn install(base: usize, spec: &larp_game::hooks::SpatialAudioInit) -> Result<(), larp_loader::DetourError> {
+-    if !crate::modules::audio::diagnostics_enabled() { return Ok(()); }
++pub unsafe fn install(base: usize, spec: &larp_game::hooks::SpatialAudioInit) -> Result<bool, larp_loader::DetourError> {
++    if !crate::modules::audio::diagnostics_enabled() { return Ok(false); }
+     if spec.init.rva != 0x1E7_F580 || spec.force_stereo_rva != 0x9AE_A534 {
+-        return Ok(());
++        return Ok(false);
+     }
+     // SAFETY: verified whole-instruction entry, ABI, and image identity; caller
+     // guarantees installation precedes execution.
+-    unsafe { larp_loader::detour(base + WRITER_RVA, WRITER_ENTRY, &[], observe as *const () as usize, &ORIGINAL) }
++    unsafe { larp_loader::detour(base + WRITER_RVA, WRITER_ENTRY, &[], observe as *const () as usize, &ORIGINAL) }.map(|()| true)
+ }
+ 
+ unsafe extern "system" fn observe(queue: *mut c_void, source: *const c_void, requested: u32, channel: u32, advance: u8) -> u32 {

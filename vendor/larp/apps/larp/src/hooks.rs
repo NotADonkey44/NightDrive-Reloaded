@@ -277,7 +277,8 @@ pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
     }
     // SAFETY: same hash-matched image and pre-title installation as above.
     match unsafe { larp_hle::mixed_output::install(base, spec) } {
-        Ok(()) => tracing::info!("audio: mixed-output queue observation installed"),
+        Ok(true) => tracing::info!("audio: mixed-output queue observation installed"),
+        Ok(false) => {},
         Err(e) => tracing::warn!("audio: mixed-output queue observation not installed: {e}"),
     }
 }

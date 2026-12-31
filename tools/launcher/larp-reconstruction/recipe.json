@@ -9,6 +9,10 @@
     {
       "patch": "27-release-progress-diagnostics.patch.txt",
       "tree": "b2f1d511d84b557773e386afd170f82a7441c1be"
+    },
+    {
+      "patch": "28-audio-probe-install-state.patch.txt",
+      "tree": "ab74a0ebd1fd7516f59d538023d0f0d4765b02b6"
     }
   ]
 }
