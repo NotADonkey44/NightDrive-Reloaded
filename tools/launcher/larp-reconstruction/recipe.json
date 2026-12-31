@@ -5,6 +5,10 @@
     {
       "patch": "26-cumulative-989b83495.patch.txt",
       "tree": "c42a9a3c9c6213d98c46a4224f0cdba17a2c1914"
+    },
+    {
+      "patch": "27-release-progress-diagnostics.patch.txt",
+      "tree": "b2f1d511d84b557773e386afd170f82a7441c1be"
     }
   ]
 }

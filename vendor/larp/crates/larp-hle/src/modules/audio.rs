@@ -29,6 +29,13 @@ use crate::{HleModule, hle_export};
 
 mod ring_observation;
 
+/// Enables passive audio reports only when explicitly requested. Playback and
+/// thread placement do not depend on recording being enabled.
+pub(crate) fn diagnostics_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| larp_core::switch::on("LARP_AUDIO_DIAGNOSTICS"))
+}
+
 /// Measures how long `Sleep(1)` takes in diagnostics builds (1 ms vs 15.6 ms).
 #[cfg(feature = "diagnostics")]
 pub fn timing_probe() {
@@ -1218,8 +1225,10 @@ impl Xma {
         // Only short context snapshots/updates share this lock. The
         // decoder never holds it over decoding or copying output samples.
         let mut taken = lock(&self.slots[index as usize].ring);
-        ring_observation::record_read(context.snapshot(&taken), blocks,
-            self.slots[index as usize].state.load(Ordering::Acquire));
+        if diagnostics_enabled() {
+            ring_observation::record_read(context.snapshot(&taken), blocks,
+                self.slots[index as usize].state.load(Ordering::Acquire));
+        }
         let size = context.field(0, 22, 5).max(1);
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
@@ -2352,10 +2361,12 @@ fn wake_decoder_impl(slot_index: Option<usize>) {
                         if worker_id == 0 {
                             voice_log(&xma());
                         }
-                        let pass_started = Instant::now();
+                        let pass_started = diagnostics_enabled().then(Instant::now);
                         let has_active_slots =
                             decoder_pass(&xma(), &WAKE, &mut busy, &mut scratch, worker_id, workers);
-                        ring_observation::record_worker(pass_started, has_active_slots, worker_id);
+                        if let Some(pass_started) = pass_started {
+                            ring_observation::record_worker(pass_started, has_active_slots, worker_id);
+                        }
                         // Active/drained contexts can receive refills through title words.
                         let timeout = has_active_slots.then_some(std::time::Duration::from_millis(2));
                         let parked = std::time::Instant::now();
@@ -2892,6 +2903,25 @@ mod load_bench;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_diagnostics_require_explicit_opt_in() {
+        const CHILD: &str = "NIGHTDRIVE_AUDIO_DIAGNOSTICS_TEST";
+        if let Some(expected) = std::env::var_os(CHILD) {
+            assert_eq!(diagnostics_enabled(), expected == "1");
+            return;
+        }
+        for value in [None, Some("0"), Some("1")] {
+            let mut child = std::process::Command::new(std::env::current_exe().expect("test executable"));
+            child.args(["--exact", "modules::audio::tests::audio_diagnostics_require_explicit_opt_in", "--nocapture"])
+                .env(CHILD, if value == Some("1") { "1" } else { "0" })
+                .env_remove("LARP_AUDIO_DIAGNOSTICS");
+            if let Some(value) = value { child.env("LARP_AUDIO_DIAGNOSTICS", value); }
+            let output = child.output().expect("run isolated switch test");
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "switch {value:?}: {} {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        }
+    }
 
     #[test]
     fn heap_range_check_rejects_overflow_and_out_of_bounds() {

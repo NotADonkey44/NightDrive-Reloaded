@@ -54,7 +54,16 @@ pub(crate) fn nightdrive_scan(root: &std::path::Path) -> Result<()> {
     let mut unsupported = 0;
     let mut unreadable = 0;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    for entry in walkdir::WalkDir::new(root) {
+    let entries: Vec<_> = walkdir::WalkDir::new(root).into_iter()
+        .filter(|entry| entry.as_ref().map_or(true, |entry| entry.file_type().is_file())).collect();
+    let files = entries.len();
+    let mut last_report = std::time::Instant::now();
+    tracing::info!("Scanning shader files: 0 / {files}");
+    for (done, entry) in entries.into_iter().enumerate() {
+        if last_report.elapsed().as_secs() >= 1 {
+            tracing::info!("Scanning shader files: {done} / {files}");
+            last_report = std::time::Instant::now();
+        }
         let Ok(entry) = entry else { unreadable += 1; continue };
         if !entry.file_type().is_file() { continue; }
         let Ok(meta) = entry.metadata() else { unreadable += 1; continue };
@@ -83,6 +92,7 @@ pub(crate) fn nightdrive_scan(root: &std::path::Path) -> Result<()> {
         total += prepared.load(Relaxed);
         unsupported += failed.load(Relaxed);
     }
+    tracing::info!("Scanning shader files: {files} / {files}");
     tracing::info!(total, unsupported, unreadable, "Night Drive: shader folder preparation finished");
     anyhow::ensure!(total != 0, "no usable shaders found in the selected folder");
     Ok(())

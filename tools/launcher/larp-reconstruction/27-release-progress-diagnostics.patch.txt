@@ -1,0 +1,206 @@
+diff --git a/apps/larp/src/shader.rs b/apps/larp/src/shader.rs
+index 7d7406ac8957dbf84682a1ceb5c58bdcb4327e54..b24703ac3d2b6935035abded459edd8172e902d8 100644
+--- a/apps/larp/src/shader.rs
++++ b/apps/larp/src/shader.rs
+@@ -54,7 +54,16 @@ pub(crate) fn nightdrive_scan(root: &std::path::Path) -> Result<()> {
+     let mut unsupported = 0;
+     let mut unreadable = 0;
+     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+-    for entry in walkdir::WalkDir::new(root) {
++    let entries: Vec<_> = walkdir::WalkDir::new(root).into_iter()
++        .filter(|entry| entry.as_ref().map_or(true, |entry| entry.file_type().is_file())).collect();
++    let files = entries.len();
++    let mut last_report = std::time::Instant::now();
++    tracing::info!("Scanning shader files: 0 / {files}");
++    for (done, entry) in entries.into_iter().enumerate() {
++        if last_report.elapsed().as_secs() >= 1 {
++            tracing::info!("Scanning shader files: {done} / {files}");
++            last_report = std::time::Instant::now();
++        }
+         let Ok(entry) = entry else { unreadable += 1; continue };
+         if !entry.file_type().is_file() { continue; }
+         let Ok(meta) = entry.metadata() else { unreadable += 1; continue };
+@@ -83,6 +92,7 @@ pub(crate) fn nightdrive_scan(root: &std::path::Path) -> Result<()> {
+         total += prepared.load(Relaxed);
+         unsupported += failed.load(Relaxed);
+     }
++    tracing::info!("Scanning shader files: {files} / {files}");
+     tracing::info!(total, unsupported, unreadable, "Night Drive: shader folder preparation finished");
+     anyhow::ensure!(total != 0, "no usable shaders found in the selected folder");
+     Ok(())
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index cb57ec01ed1988afbfafa1d13e1df18e9918fdd1..27096379f6f0890ed997519722edaf7efc09a424 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -3608,14 +3608,22 @@ fn listed() {
+                     shader
+                 }).collect();
+                 let failed = AtomicU64::new(0);
++                let completed = AtomicU64::new(0);
++                let total = jobs.len();
++                tracing::info!("Building shaders: 0 / {total}");
+                 let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(jobs.len().max(1));
+                 std::thread::scope(|scope| {
+                     for offset in 0..threads {
+                         let jobs = &jobs;
+                         let failed = &failed;
++                        let completed = &completed;
+                         scope.spawn(move || {
+                             for shader in jobs.iter().skip(offset).step_by(threads) {
+                                 failed.fetch_add(u64::from(shader.translated().is_none()), Ordering::Relaxed);
++                                let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
++                                if done % 128 == 0 || done == total as u64 {
++                                    tracing::info!("Building shaders: {done} / {total}");
++                                }
+                             }
+                         });
+                     }
+diff --git a/crates/larp-hle/src/mixed_output.rs b/crates/larp-hle/src/mixed_output.rs
+index 0b04cd4479f2bf708f5e3a2b87d38b4f85da3b1c..39c30f73d700c74353cb7b5f646dfa66c8730bbd 100644
+--- a/crates/larp-hle/src/mixed_output.rs
++++ b/crates/larp-hle/src/mixed_output.rs
+@@ -60,6 +60,7 @@ thread_local! {
+ /// # Safety
+ /// `base` is the matching mapped image and no title thread is running.
+ pub unsafe fn install(base: usize, spec: &larp_game::hooks::SpatialAudioInit) -> Result<(), larp_loader::DetourError> {
++    if !crate::modules::audio::diagnostics_enabled() { return Ok(()); }
+     if spec.init.rva != 0x1E7_F580 || spec.force_stereo_rva != 0x9AE_A534 {
+         return Ok(());
+     }
+diff --git a/crates/larp-hle/src/modules/apu.rs b/crates/larp-hle/src/modules/apu.rs
+index 1e38bd40fb2599575d5037b17ea568476298fda1..210b5bd1b64a7f38c76417159d5b970e501bf424 100644
+--- a/crates/larp-hle/src/modules/apu.rs
++++ b/crates/larp-hle/src/modules/apu.rs
+@@ -478,7 +478,8 @@ fn enqueue(
+ }
+ 
+ fn run_job(job: Job) {
+-    let started = matches!(&job.command, Command::Process(_)).then(Instant::now);
++    let processing = matches!(&job.command, Command::Process(_));
++    let started = (processing && super::audio::diagnostics_enabled()).then(Instant::now);
+     let Job { shared, stream, signal, wake_owed, command, slot } = job;
+     // SAFETY: this job owns the unpublished result (see Slot).
+     let before = unsafe { slot.result.get().read() };
+@@ -508,13 +509,13 @@ fn run_job(job: Job) {
+         // SAFETY: our event, closed only once `in_flight` reaches zero.
+         unsafe { SetEvent(shared.event as HANDLE) };
+     }
++    // The asynchronous pool already owns its Windows audio placement.
++    // Feeder recognition remains active even when passive reports are off.
++    if processing && !wake_owed && produced_audio(result.id.kind, result.error, result.frames) {
++        super::audio::processing_thread_seen();
++    }
+     if let Some(started) = started {
+         let completed = Instant::now();
+-        // The asynchronous pool already owns its Windows audio placement.
+-        // Preserve feeder recognition only for the synchronous game-thread path.
+-        if !wake_owed && produced_audio(result.id.kind, result.error, result.frames) {
+-            super::audio::processing_thread_seen();
+-        }
+         processing_report(started, completed, shared.process, result.error, result.frames);
+     }
+     shared.in_flight.fetch_sub(1, Ordering::AcqRel);
+diff --git a/crates/larp-hle/src/modules/audio.rs b/crates/larp-hle/src/modules/audio.rs
+index 68685d9a35ae8af847c149dc85bbe57dc75bc558..26281582a0e51281e1d70c5f73927ddda4d83a0a 100644
+--- a/crates/larp-hle/src/modules/audio.rs
++++ b/crates/larp-hle/src/modules/audio.rs
+@@ -29,6 +29,13 @@ use crate::{HleModule, hle_export};
+ 
+ mod ring_observation;
+ 
++/// Enables passive audio reports only when explicitly requested. Playback and
++/// thread placement do not depend on recording being enabled.
++pub(crate) fn diagnostics_enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| larp_core::switch::on("LARP_AUDIO_DIAGNOSTICS"))
++}
++
+ /// Measures how long `Sleep(1)` takes in diagnostics builds (1 ms vs 15.6 ms).
+ #[cfg(feature = "diagnostics")]
+ pub fn timing_probe() {
+@@ -1218,8 +1225,10 @@ impl Xma {
+         // Only short context snapshots/updates share this lock. The
+         // decoder never holds it over decoding or copying output samples.
+         let mut taken = lock(&self.slots[index as usize].ring);
+-        ring_observation::record_read(context.snapshot(&taken), blocks,
+-            self.slots[index as usize].state.load(Ordering::Acquire));
++        if diagnostics_enabled() {
++            ring_observation::record_read(context.snapshot(&taken), blocks,
++                self.slots[index as usize].state.load(Ordering::Acquire));
++        }
+         let size = context.field(0, 22, 5).max(1);
+         // The count is the title's: reduced first, so the sum stays small.
+         let read = (context.field(9, 0, 5) + blocks % size) % size;
+@@ -2352,10 +2361,12 @@ fn wake_decoder_impl(slot_index: Option<usize>) {
+                         if worker_id == 0 {
+                             voice_log(&xma());
+                         }
+-                        let pass_started = Instant::now();
++                        let pass_started = diagnostics_enabled().then(Instant::now);
+                         let has_active_slots =
+                             decoder_pass(&xma(), &WAKE, &mut busy, &mut scratch, worker_id, workers);
+-                        ring_observation::record_worker(pass_started, has_active_slots, worker_id);
++                        if let Some(pass_started) = pass_started {
++                            ring_observation::record_worker(pass_started, has_active_slots, worker_id);
++                        }
+                         // Active/drained contexts can receive refills through title words.
+                         let timeout = has_active_slots.then_some(std::time::Duration::from_millis(2));
+                         let parked = std::time::Instant::now();
+@@ -2893,6 +2904,25 @@ mod load_bench;
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn audio_diagnostics_require_explicit_opt_in() {
++        const CHILD: &str = "NIGHTDRIVE_AUDIO_DIAGNOSTICS_TEST";
++        if let Some(expected) = std::env::var_os(CHILD) {
++            assert_eq!(diagnostics_enabled(), expected == "1");
++            return;
++        }
++        for value in [None, Some("0"), Some("1")] {
++            let mut child = std::process::Command::new(std::env::current_exe().expect("test executable"));
++            child.args(["--exact", "modules::audio::tests::audio_diagnostics_require_explicit_opt_in", "--nocapture"])
++                .env(CHILD, if value == Some("1") { "1" } else { "0" })
++                .env_remove("LARP_AUDIO_DIAGNOSTICS");
++            if let Some(value) = value { child.env("LARP_AUDIO_DIAGNOSTICS", value); }
++            let output = child.output().expect("run isolated switch test");
++            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
++                "switch {value:?}: {} {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
++        }
++    }
++
+     #[test]
+     fn heap_range_check_rejects_overflow_and_out_of_bounds() {
+         assert!(heap_range_fits(16, 8, 8));
+diff --git a/crates/larp-hle/src/modules/audio/ring_observation.rs b/crates/larp-hle/src/modules/audio/ring_observation.rs
+index 9683424b3cbb6d8122787aced0b74e8fb383bbc3..d20ec53e041960931c1f544515621b85af1e9a82 100644
+--- a/crates/larp-hle/src/modules/audio/ring_observation.rs
++++ b/crates/larp-hle/src/modules/audio/ring_observation.rs
+@@ -89,6 +89,7 @@ pub(super) fn record_read(words: ContextWords, requested: u32, state: u8) {
+ 
+ /// Called after command completion and release of all coprocessor locks.
+ pub(super) fn report_reads() {
++    if !super::diagnostics_enabled() { return; }
+     let _ = READS.try_with(|slot| {
+         let mut slot = slot.borrow_mut();
+         let Some(report) = slot.as_mut() else { return; };
+diff --git a/crates/larp-hle/src/modules/audio_late.rs b/crates/larp-hle/src/modules/audio_late.rs
+index 32a64d4ba5fc2ac99ad6a843dae25a1e9646549b..8157fefcccd9fe14b40bc662871b0f6dfbfc9939 100644
+--- a/crates/larp-hle/src/modules/audio_late.rs
++++ b/crates/larp-hle/src/modules/audio_late.rs
+@@ -69,6 +69,7 @@ static TITLE: Gauge = Gauge::new();
+ 
+ /// The decoder thread waited `took` where it asked for `asked`.
+ pub(super) fn decoder(asked: Duration, took: Duration) {
++    if !super::diagnostics_enabled() { return; }
+     if DECODER.note(asked, took, super::super::dstorage::places::under_way) {
+         larp_gpu::on_minute(report);
+     }
+@@ -76,6 +77,7 @@ pub(super) fn decoder(asked: Duration, took: Duration) {
+ 
+ /// A thread of the title at normal priority or above slept `took` where it asked for `asked`.
+ pub(crate) fn title(asked: Duration, took: Duration) {
++    if !super::diagnostics_enabled() { return; }
+     if TITLE.note(asked, took, super::super::dstorage::places::under_way) {
+         larp_gpu::on_minute(report);
+     }

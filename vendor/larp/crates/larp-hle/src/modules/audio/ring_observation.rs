@@ -89,6 +89,7 @@ pub(super) fn record_read(words: ContextWords, requested: u32, state: u8) {
 
 /// Called after command completion and release of all coprocessor locks.
 pub(super) fn report_reads() {
+    if !super::diagnostics_enabled() { return; }
     let _ = READS.try_with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(report) = slot.as_mut() else { return; };

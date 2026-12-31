@@ -15,6 +15,7 @@
     <UseWindowsForms>true</UseWindowsForms>
 
     <AssemblyName>VictoryLauncher</AssemblyName>
+    <Version>0.2.0</Version>
     <RootNamespace>NightDrive</RootNamespace>
     <StartupObject>LarpLauncher</StartupObject>
     <ApplicationIcon>../victory.ico</ApplicationIcon>
@@ -53,6 +54,7 @@
 
   <ItemGroup>
     <Compile Include="LarpLauncher.cs" />
+    <Compile Include="PreparationProgress.cs" />
     <Compile Include="LauncherSettingsLayout.cs" />
     <Compile Include="SettingsPage.cs" />
     <Compile Include="SettingDefaults.cs" />

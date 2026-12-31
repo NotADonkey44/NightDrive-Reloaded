@@ -319,6 +319,8 @@ internal sealed partial class LarpLauncher {
                 "Keep the settings on screen. Play also applies them before it starts.");
         }
         ReworkSettingsLayout();
+        Find<StackPanel>("Page4").Children.Insert(1,preparationActivity.View);
+        Find<StackPanel>("Page1").Children.Insert(2,preparationPage.View);
         for(int i=0;i<TabCount;i++){int index=i;Click("Nav"+i,()=>Navigate(index));}
         Defaults(false); LoadProfile();
         game.TextChanged+=(s,e)=>RefreshGame();Navigate(0);RefreshGame();
@@ -526,8 +528,10 @@ internal sealed partial class LarpLauncher {
         // asked for. LARP_CARD_TIMES also needs no extra build.
         add("LARP_DRAW_TIMES","Log per-draw CPU timings",new[]{"Off|","On|1"});
         add("LARP_CARD_TIMES","Log GPU time by kind of work",new[]{"Off|","On|1"});
-        add(AudioDeliveryCapture.Choice,"Record Windows audio diagnostics",new[]{"Next session: first two minutes|1","Off|0"});
+        add(AudioDeliveryCapture.Choice,"Record Windows audio diagnostics",new[]{"Off|0","Next session: first two minutes|1"});
         choices[AudioDeliveryCapture.Choice].ToolTip="Records Windows audio events for troubleshooting during the next session. No sound content is recorded or uploaded.";
+        add("LARP_AUDIO_DIAGNOSTICS","Record audio processing diagnostics",new[]{"Off|0","On|1"});
+        choices["LARP_AUDIO_DIAGNOSTICS"].ToolTip="Adds decoder and mixer timing reports to Activity for troubleshooting. No sound content is recorded. Leave this off for normal play.";
         filter.TextChanged+=(s,e)=>{foreach(var row in entries)row.Value.Visibility=row.Key.IndexOf(filter.Text.Trim(),StringComparison.OrdinalIgnoreCase)>=0?Visibility.Visible:Visibility.Collapsed;};
     }
     void TransferBindings(bool import) {
@@ -1303,6 +1307,11 @@ internal sealed partial class LarpLauncher {
         string list=selected??Path.Combine(pipelines,Catalog[0]);
         if(!File.Exists(list))throw new IOException("The selected scope needs "+Path.GetFileName(list)+". Import that scope or choose another in Smoother play.");
     }
+    readonly PreparationProgress preparationProgress=new PreparationProgress();
+    readonly PreparationProgressView preparationActivity=new PreparationProgressView();
+    readonly PreparationProgressView preparationPage=new PreparationProgressView();
+
+    void ShowPreparationProgress() {preparationActivity.Update(preparationProgress);preparationPage.Update(preparationProgress);}
     async void Start(bool warm,bool shaders=false,string shaderSource=null) {
         if(busy)return;
         // Play uses what is on screen, so anything not applied yet is applied here rather
@@ -1312,9 +1321,11 @@ internal sealed partial class LarpLauncher {
         var report=Find<TextBox>("Report");
         var updates=new ConcurrentQueue<string>();
         var timer=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(250)};
+        if(warm){preparationProgress.Begin(shaders);ShowPreparationProgress();}
         Action flush=()=>{
             var text=new System.Text.StringBuilder();string next;
-            while(updates.TryDequeue(out next))text.AppendLine(next);
+            while(updates.TryDequeue(out next)) {text.AppendLine(next);if(warm)preparationProgress.Observe(next);}
+            if(warm)ShowPreparationProgress();
             if(text.Length==0)return;
             report.AppendText(text.ToString());
             // The complete output stays in the session log, not in the WPF text buffer.
@@ -1329,6 +1340,8 @@ internal sealed partial class LarpLauncher {
             string selected=Env.Of(plan, "LARP_NIGHTDRIVE_PIPELINE_LIST");
             if(warm&&!shaders&&shaderSource==null)RequirePreparationRecipes(pipelines,selected);
             SaveProfile();busy=true;SetWorkPagesEnabled(false);Find<Button>("Launch").IsEnabled=false;
+
+            if(!warm){preparationActivity.View.Visibility=Visibility.Collapsed;preparationPage.View.Visibility=Visibility.Collapsed;}
             string log=Path.Combine(plan.WorkingDirectory,shaders?"shaders.log":warm?"prepare.log":"play.log");
             status.Text=shaders?"Preparing shaders…":warm?"Preparing pipelines…":"Running NightDrive…";
             OpenActivity();
@@ -1359,6 +1372,7 @@ internal sealed partial class LarpLauncher {
                         await Task.Run(()=>LarpMods.Vise.CaptureRuntimeChanges(viseHome,plan.FileName,updates.Enqueue));
                 }
                 bool prepared=warm&&exit==0&&(shaders?File.ReadLines(log).Any(l=>l.Contains(shaderSource==null?"Night Drive: shader preparation finished":"Night Drive: shader folder preparation finished")):PipelinePreparationComplete(File.ReadLines(log)));
+                if(warm){flush();preparationProgress.Finish(prepared);ShowPreparationProgress();}
                 if(prepared&&!shaders&&Get("pipeline-scope")=="all")
                     WriteProfile(AllReceipt(plan),AllPreparation(plan,selected));
                 string kind=shaders?"Shader":"Pipeline";
@@ -1375,7 +1389,7 @@ internal sealed partial class LarpLauncher {
             if(MessageBox.Show(view,"Install the Microsoft Visual C++ Redistributable (x64), then try again. Open Microsoft’s download page?","Microsoft Visual C++ required",MessageBoxButton.YesNo)==MessageBoxResult.Yes)
                 Guard(()=>Process.Start(VendorSetup.VisualCppHelp));
         }catch(Exception e){status.Text=e.Message;updates.Enqueue(e.Message);}
-        finally{timer.Stop();flush();busy=false;SetWorkPagesEnabled(true);Find<Button>("Launch").IsEnabled=GameLocation.Valid(game.Text.Trim());}
+        finally{timer.Stop();flush();if(warm&&preparationProgress.Active){preparationProgress.Finish(false);ShowPreparationProgress();}busy=false;SetWorkPagesEnabled(true);Find<Button>("Launch").IsEnabled=GameLocation.Valid(game.Text.Trim());}
     }
     static bool PipelinePreparationComplete(IEnumerable<string> lines) {
         bool finished=false, listComplete=false;
@@ -1419,8 +1433,16 @@ internal sealed partial class LarpLauncher {
     }
     void SelfTest() {
         AudioDeliveryCapture.SelfTest(AppRoot);
-        if(Get(AudioDeliveryCapture.Choice)!="1")
-            throw new Exception("Audio capture choice is missing");
+        PreparationProgress.SelfTest();
+        if(Get(AudioDeliveryCapture.Choice)!="0"||Get("LARP_AUDIO_DIAGNOSTICS")!="0")
+            throw new Exception("Audio capture must be off by default");
+        if(new[]{"LARP_DRAW_TIMES","LARP_CARD_TIMES","LARP_DLSS_LOG","LARP_HAPTICS_LOG","LARP_PAD_EFFECTS_LOG","LARP_LOG_FRAME_TIMES","LARP_GPU_TIMING","LARP_D3D12_DEBUG","LARP_D3D12_DRED"}.Any(key=>Get(key)!=""&&Get(key)!="0"))
+            throw new Exception("Diagnostic recording must be off by default");
+        if(preparationActivity.View.Parent!=Find<StackPanel>("Page4")||preparationPage.View.Parent!=Find<StackPanel>("Page1"))throw new Exception("Preparation progress is not on both pages.");
+        preparationProgress.Begin(false);preparationProgress.Observe("Preparing pipelines: 2 / 10");ShowPreparationProgress();
+        if(preparationActivity.View.Visibility!=Visibility.Visible||preparationPage.View.Visibility!=Visibility.Visible)throw new Exception("Preparation progress is not visible.");
+        preparationProgress.Finish(true);ShowPreparationProgress();
+        preparationActivity.View.Visibility=Visibility.Collapsed;preparationPage.View.Visibility=Visibility.Collapsed;
         // Walk up the visual tree to prove a control really sits on the named page.
         Func<FrameworkElement,string,bool> inside=(element,name)=>{
             for(DependencyObject node=element;node!=null;node=VisualTreeHelper.GetParent(node))
@@ -1486,6 +1508,9 @@ internal sealed partial class LarpLauncher {
             TestSettingPlans();
             TitleSettingsFile.Test(Path.Combine(tmp,"title-settings-test"));
             if(Env.Of(Plan(false),AudioDeliveryCapture.Choice)!=null)throw new Exception("Audio capture choice leaks into runtime settings");
+            Set("LARP_AUDIO_DIAGNOSTICS","1");
+            if(Env.Of(Plan(false),"LARP_AUDIO_DIAGNOSTICS")!="1")throw new Exception("Audio diagnostic opt-in was not forwarded.");
+            Set("LARP_AUDIO_DIAGNOSTICS","0");
             // A graphics preset does not control executable mods. Preparation always
             // suppresses both loaders, even when Play was explicitly opted into them.
             Set(ViseChoice,"1");Set(NativeModsSwitch,"1");
@@ -1528,7 +1553,7 @@ internal sealed partial class LarpLauncher {
                 if(Get("LARP_FRAME_GENERATION")!="2x"||Get("LARP_FRAME_GENERATOR")!="dlss"||Env.Of(plan,"LARP_FRAME_GENERATION")!="2x"||Env.Of(plan,"LARP_FRAME_GENERATOR")!="dlss")throw new Exception("Preset DLSS frame generation default mismatch");
                 if(Get("console")!=(i==2?"series-s":"series-x")||Get("LARP_RESOLUTION")!=(i==0?"1440p":"1080p")||Get("LARP_UPSCALER_SCALE")!=(i==1?"balanced":"quality")||Env.Of(plan,"LARP_DSTORAGE_WORKERS")!=null||Env.Of(preparation,"LARP_DSTORAGE_WORKERS")!=null)throw new Exception("Preset display or decompression default mismatch");
                 foreach(var launch in new[]{plan,preparation}) {
-                    if(Env.Of(launch,"LARP_REFLEX")!=(i<2?"off":"on")||Env.Of(launch,"LARP_TEXTURE_AT_CACHE")!=null||new[]{"LARP_DRAW_TIMES","LARP_CARD_TIMES"}.Any(key=>Env.Of(launch,key)!=null))throw new Exception("Preset advanced or diagnostic default mismatch");
+                    if(Env.Of(launch,"LARP_REFLEX")!=(i<2?"off":"on")||Env.Of(launch,"LARP_TEXTURE_AT_CACHE")!=null||new[]{"LARP_DRAW_TIMES","LARP_CARD_TIMES"}.Any(key=>Env.Of(launch,key)!=null)||Env.Of(launch,"LARP_AUDIO_DIAGNOSTICS")!="0"||Get(AudioDeliveryCapture.Choice)!="0")throw new Exception("Preset advanced or diagnostic default mismatch");
                     if(launch.Arguments.Contains("--stream-budget")||launch.Arguments.Contains("--card-budget")||!new[]{"LARP_NIGHTDRIVE_MIPS_READ_POOL","LARP_NIGHTDRIVE_MIPS_KEEP_REUSED"}.All(key=>Env.Of(launch,key)==(i==0?"1":null)))throw new Exception("Preset memory and streaming defaults changed");
                 }
                 if(Get("pipeline-scope")!=(i==0?"slow":"known")||Env.Of(plan,AsyncResidencySwitch)!=(i==0?"1":"0")||Env.Of(preparation,AsyncResidencySwitch)!=Env.Of(plan,AsyncResidencySwitch)||Env.Of(plan,"LARP_DSTORAGE_STAGING_MB")!=(i==0?"384":null))throw new Exception("Preset preparation or streaming default mismatch");

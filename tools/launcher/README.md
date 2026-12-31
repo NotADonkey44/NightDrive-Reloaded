@@ -26,7 +26,7 @@ Use **Graphics** for picture quality, **Audio** for sound and controller effects
 
 Use **?** for additional help. For numbers, type a value or use the arrows; the keyboard's Up and Down keys work too. **Automatic** shows the usual value where known, or explains what determines it. Saved in-game values are identified separately. Seeing a value does not change your settings. Some automatic settings may temporarily change after a crash.
 
-Diagnostics can reduce performance. Leave them off unless you are troubleshooting.
+Diagnostic recording is off by default and can reduce performance. **Audio → Diagnostics** offers audio processing reports and an optional Windows audio-event recording for the next session. Neither records sound content. Saved profiles retain any recording options you explicitly enabled; leave them off unless you are troubleshooting.
 
 Additional settings start at **Automatic** or **Keep**, preserving your existing choices. **Import in-game graphics** brings saved F10 options into your profile. Choosing **Game default** restores that option to the game's default. Changes apply the next time you play; use F10 to adjust settings during gameplay. Night Drive keeps unrelated settings intact and backs up the settings file before changing it.
 
@@ -62,7 +62,9 @@ To prepare graphics using records collected during play or imported from a pack,
 | **Slow and known pipelines** | The shortlist plus recorded slow pipelines. |
 | **All recorded pipelines** | The complete recorded catalog. This may take significantly longer. |
 
-**Build shaders only** translates the shader inputs for the selected scope. **Prepare pipelines** builds the selected pipelines. These tasks run in the background without opening a game window; follow progress in **Activity**. **Check queue size** counts recipes in that scope, not just entries missing from the compiled cache. Keep the scope selected to load it at startup. **All recorded** requires a successful **Prepare pipelines** run with this launcher and the current settings and catalog. Until then, or if the selected catalog is unavailable, Play uses **Known startup**. New pipelines can still compile on first use.
+**Build shaders only** translates the shader inputs for the selected scope. **Prepare pipelines** builds the selected pipelines. These tasks run in the background without opening a game window. A progress card in **Preparation** and **Activity** shows the current stage and completed file, shader or pipeline counts. It displays a percentage when the total is known and an activity indicator while discovering work or downloading components. Completion is shown only when preparation succeeds; failures remain visible with details in Activity.
+
+**Check queue size** counts recipes in that scope, not just entries missing from the compiled cache. Keep the scope selected to load it at startup. **All recorded** requires a successful **Prepare pipelines** run with this launcher and the current settings and catalog. Until then, or if the selected catalog is unavailable, Play uses **Known startup**. New pipelines can still compile on first use.
 
 Use **Export recipes…** to save all recorded scopes. Choose a **shareable pack** (`.vlarp`) for pipeline recipes without shader files, or a **private backup** (`.ndrecipes`) to keep the local shader inputs as well. Do not share private backups.
 

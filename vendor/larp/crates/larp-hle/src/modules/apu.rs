@@ -478,7 +478,8 @@ fn enqueue(
 }
 
 fn run_job(job: Job) {
-    let started = matches!(&job.command, Command::Process(_)).then(Instant::now);
+    let processing = matches!(&job.command, Command::Process(_));
+    let started = (processing && super::audio::diagnostics_enabled()).then(Instant::now);
     let Job { shared, stream, signal, wake_owed, command, slot } = job;
     // SAFETY: this job owns the unpublished result (see Slot).
     let before = unsafe { slot.result.get().read() };
@@ -508,13 +509,13 @@ fn run_job(job: Job) {
         // SAFETY: our event, closed only once `in_flight` reaches zero.
         unsafe { SetEvent(shared.event as HANDLE) };
     }
+    // The asynchronous pool already owns its Windows audio placement.
+    // Feeder recognition remains active even when passive reports are off.
+    if processing && !wake_owed && produced_audio(result.id.kind, result.error, result.frames) {
+        super::audio::processing_thread_seen();
+    }
     if let Some(started) = started {
         let completed = Instant::now();
-        // The asynchronous pool already owns its Windows audio placement.
-        // Preserve feeder recognition only for the synchronous game-thread path.
-        if !wake_owed && produced_audio(result.id.kind, result.error, result.frames) {
-            super::audio::processing_thread_seen();
-        }
         processing_report(started, completed, shared.process, result.error, result.frames);
     }
     shared.in_flight.fetch_sub(1, Ordering::AcqRel);

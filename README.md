@@ -25,7 +25,7 @@ The practical consequence is worth knowing when you go looking for answers: wher
 | **Grouped settings and profiles** | Dedicated Graphics, Audio, and Performance pages with searchable groups, supported enum choices and validated numeric controls. Import saved in-game graphics choices and keep them in launcher profiles. |
 | **Controls you can rebind** | 44 actions across five groups, with press-to-bind capture, conflict detection, alternative bindings and profiles. |
 | **Stability fix for NVIDIA** | Raises the driver's shader heap from 512 MiB to 1 or 2 GiB through the driver's own profile, which removes a known long-session crash. |
-| **Graphics prepared before you play** | Builds shaders and pipelines from your installed title files so the first minutes in a new scene are not spent compiling. |
+| **Graphics prepared before you play** | Build shaders and pipelines ahead of play. A progress card shows the current stage, completed counts and percentage when available, with an activity indicator while work is being discovered. |
 | **Self-contained launcher** | No .NET runtime to install. Keep the matching runtime folder beside the launcher; dependencies and user data are managed separately. |
 | **Your saves kept intact** | Copies an existing save without touching the original, and keeps profiles and caches separate. |
 
@@ -55,7 +55,7 @@ The title calls into `xgameruntime.dll`, `xmem.dll` and `d3d12_xs.dll`; the runt
 | **Controls** | Rebind the keyboard keys and mouse buttons the title uses. See [Controls](#controls) below. |
 | **Preparation** | Build shaders from the installed title or an extracted folder. Select pipeline scope under **Performance → Compilation**. Play loads the selected list when available; **All recorded** requires successful preparation first. **Queue when created** starts compiling new pipelines earlier after the initial world load; it can reduce first-use waits but may increase background work. |
 | **Saves and profiles** | In **Play → Saves**, back up your progress to a `.ndsave` file or restore it. Restore keeps the saves it replaces in a recovery backup in the session folder. You can still copy saves from an older session. Save backups don’t include profiles, settings, or graphics caches. |
-| **Activity** | Review everything this session has done, and open the session folder for logs. |
+| **Activity** | Follow shader and pipeline preparation with a progress card, review session messages, and open the session folder for logs. |
 
 DLSS, FSR, and DittoSR require their corresponding vendor components and compatible hardware. The title's own upscaler is also available. See the [launcher guide](tools/launcher/README.md) for setup and graphics preparation.
 
@@ -105,7 +105,9 @@ The in-game panel (**FPS display** under **Performance → Frame pacing**, or **
 
 ### Audio
 
-Audio crackling has been reported and remains under investigation. [Preview 29](https://github.com/NotADonkey44/NightDrive-Reloaded/releases/tag/v0.1.0-preview.29) does not contain a confirmed fix for this symptom.
+Audio crackling or skipping can still occur during heavy frame drops. Audio handling has been improved, but this is not a guarantee of uninterrupted sound in every scene.
+
+Diagnostic recording is **off by default**. For troubleshooting, open **Audio → Diagnostics** to enable audio processing reports or record Windows audio events. These do not record sound content. Leave diagnostic recording and detailed performance logging off for normal play; saved profiles retain your explicit choices.
 
 ## Stability: the NVIDIA shader heap
 

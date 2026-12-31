@@ -69,6 +69,7 @@ static TITLE: Gauge = Gauge::new();
 
 /// The decoder thread waited `took` where it asked for `asked`.
 pub(super) fn decoder(asked: Duration, took: Duration) {
+    if !super::diagnostics_enabled() { return; }
     if DECODER.note(asked, took, super::super::dstorage::places::under_way) {
         larp_gpu::on_minute(report);
     }
@@ -76,6 +77,7 @@ pub(super) fn decoder(asked: Duration, took: Duration) {
 
 /// A thread of the title at normal priority or above slept `took` where it asked for `asked`.
 pub(crate) fn title(asked: Duration, took: Duration) {
+    if !super::diagnostics_enabled() { return; }
     if TITLE.note(asked, took, super::super::dstorage::places::under_way) {
         larp_gpu::on_minute(report);
     }

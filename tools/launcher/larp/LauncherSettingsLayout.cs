@@ -144,7 +144,7 @@ internal sealed partial class LarpLauncher {
     }
     static string PageFor(string key) {
         if(key.StartsWith("title:",StringComparison.Ordinal))return "Graphics";
-        if(key==AudioDeliveryCapture.Choice)return "Audio";
+        if(key==AudioDeliveryCapture.Choice||key=="LARP_AUDIO_DIAGNOSTICS")return "Audio";
         if(new[]{"LARP_CONTROLS","LARP_PROMPTS","controller-backend","LARP_SKIP_BINK",NativeModsSwitch,ViseChoice}.Contains(key))return key==NativeModsSwitch||key==ViseChoice?"Mods":"Launcher";
         if(new[]{"LARP_RESOLUTION","LARP_DISPLAY_MODE","LARP_HDR","LARP_UPSCALER","LARP_UPSCALER_SCALE","console","LARP_NIGHTDRIVE_DISABLE_DXR","LARP_TEXTURE_DETAIL"}.Contains(key))return "Graphics";
         return "Performance";

@@ -3608,14 +3608,22 @@ fn listed() {
                     shader
                 }).collect();
                 let failed = AtomicU64::new(0);
+                let completed = AtomicU64::new(0);
+                let total = jobs.len();
+                tracing::info!("Building shaders: 0 / {total}");
                 let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(jobs.len().max(1));
                 std::thread::scope(|scope| {
                     for offset in 0..threads {
                         let jobs = &jobs;
                         let failed = &failed;
+                        let completed = &completed;
                         scope.spawn(move || {
                             for shader in jobs.iter().skip(offset).step_by(threads) {
                                 failed.fetch_add(u64::from(shader.translated().is_none()), Ordering::Relaxed);
+                                let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                                if done % 128 == 0 || done == total as u64 {
+                                    tracing::info!("Building shaders: {done} / {total}");
+                                }
                             }
                         });
                     }

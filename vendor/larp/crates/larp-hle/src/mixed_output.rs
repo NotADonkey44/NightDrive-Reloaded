@@ -60,6 +60,7 @@ thread_local! {
 /// # Safety
 /// `base` is the matching mapped image and no title thread is running.
 pub unsafe fn install(base: usize, spec: &larp_game::hooks::SpatialAudioInit) -> Result<(), larp_loader::DetourError> {
+    if !crate::modules::audio::diagnostics_enabled() { return Ok(()); }
     if spec.init.rva != 0x1E7_F580 || spec.force_stereo_rva != 0x9AE_A534 {
         return Ok(());
     }
