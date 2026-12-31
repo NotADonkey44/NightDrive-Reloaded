@@ -13,6 +13,10 @@
     {
       "patch": "28-audio-probe-install-state.patch.txt",
       "tree": "ab74a0ebd1fd7516f59d538023d0f0d4765b02b6"
+    },
+    {
+      "patch": "29-release-fence-diagnostics.patch.txt",
+      "tree": "6859185cf01773ec0bdf0b472173798955843c04"
     }
   ]
 }

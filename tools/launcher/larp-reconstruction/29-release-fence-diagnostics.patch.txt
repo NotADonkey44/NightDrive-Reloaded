@@ -1,0 +1,51 @@
+diff --git a/apps/larp/src/hooks.rs b/apps/larp/src/hooks.rs
+index 6bed7606f3bfa890a9660fead9612e42808b5ec2..e77ef05ca27e896473c999aaf2b5cc5401eb702b 100644
+--- a/apps/larp/src/hooks.rs
++++ b/apps/larp/src/hooks.rs
+@@ -61,7 +61,7 @@ fn fence_reached(observed: u64, expected: u64) -> bool {
+ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
+     let _waited = larp_gpu::overlay::waits::wait(larp_gpu::overlay::waits::Cause::Card);
+     let fallback = || {
+-        FALLBACKS.fetch_add(1, Ordering::Relaxed);
++        if cfg!(feature = "diagnostics") { FALLBACKS.fetch_add(1, Ordering::Relaxed); }
+         type Original = extern "system" fn(*const c_void, u64, *const FenceDesc, u8);
+         // SAFETY: the installed detour saved the original with this ABI.
+         let original: Original = unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
+@@ -92,7 +92,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
+         return fallback();
+     }
+     if fence_reached(observed, expected) {
+-        FAST_HITS.fetch_add(1, Ordering::Relaxed);
++        if cfg!(feature = "diagnostics") { FAST_HITS.fetch_add(1, Ordering::Relaxed); }
+         return;
+     }
+     for _ in 0..64 {
+@@ -102,7 +102,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
+             return fallback();
+         }
+         if fence_reached(observed, expected) {
+-            SPIN_HITS.fetch_add(1, Ordering::Relaxed);
++            if cfg!(feature = "diagnostics") { SPIN_HITS.fetch_add(1, Ordering::Relaxed); }
+             return;
+         }
+     }
+@@ -127,6 +127,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
+             return fallback();
+         }
+         if fence_reached(observed, expected) {
++            if cfg!(feature = "diagnostics") {
+             let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
+             let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
+             if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits.is_multiple_of(4096) {
+@@ -140,9 +141,10 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
+                     "hook: title fence wait counters"
+                 );
+             }
++            }
+             return;
+         }
+-        if !woken {
++        if !woken && cfg!(feature = "diagnostics") {
+             TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+         }
+     }
